@@ -162,6 +162,8 @@ pub struct TableInfo {
     pub foreign_keys: Vec<ShapeForeignKey>,
     /// Every foreign key either way, with this table's columns in it (design section 22.5).
     pub key_reach: Vec<KeyReach>,
+    /// (generated column, a column its expression reads), from pg_depend (design section 22.11).
+    pub generated_from: Vec<(String, String)>,
     /// Code that runs when a row is written and that the preview cannot show (finding 1).
     pub code: Vec<ShapeCode>,
     /// Functions of extensions that run when a row is written and are treated as built
@@ -370,6 +372,23 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
             &[Some(&oid)],
         )
         .await?;
+    // The columns each generated column reads, as Postgres recorded them when it stored the
+    // expression: pg_depend from the column's pg_attrdef row to the table's columns, never
+    // read from the expression's text (design section 22.11).
+    let generated_rows = conn
+        .catalog_query(
+            "SELECT ga.attname, sa.attname
+               FROM pg_catalog.pg_attrdef d
+               JOIN pg_catalog.pg_attribute ga ON ga.attrelid = d.adrelid AND ga.attnum = d.adnum AND ga.attgenerated <> '' AND NOT ga.attisdropped
+               JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dp.objid = d.oid
+                AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = d.adrelid AND dp.refobjsubid > 0 AND dp.refobjsubid <> d.adnum
+               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = d.adrelid AND sa.attnum = dp.refobjsubid AND NOT sa.attisdropped
+              WHERE d.adrelid = $1::pg_catalog.oid
+              ORDER BY ga.attnum, sa.attnum",
+            &[Some(&oid)],
+        )
+        .await?;
+    let generated_from = generated_rows.rows.iter().map(|r| (s(&r[0]), s(&r[1]))).collect();
     // One entry per constraint, told apart by its oid: names are unique per table only, so
     // two keys from different tables can share one (design section 22.11).
     let mut key_reach: Vec<KeyReach> = Vec::new();
@@ -432,6 +451,7 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         referenced_by: referenced_by.into_iter().map(|(_, r)| r).collect(),
         foreign_keys,
         key_reach,
+        generated_from,
         code,
         extension_code,
         code_search_stopped,
@@ -919,6 +939,16 @@ pub fn compatibility(info: Option<&TableInfo>, chosen: &[(String, String)]) -> C
             ));
         }
     }
+    // A generated column is recomputed from the columns it reads, so changing one of them
+    // changes it: a locked generated column locks every column it reads, with its own
+    // reason (design section 22.11). Postgres forbids a generated column to read another,
+    // so one pass is enough.
+    for (generated, source) in &info.generated_from {
+        let Some(why) = out.locked(generated).map(str::to_string) else { continue };
+        if out.locked(source).is_none() {
+            out.locked_columns.push((source.clone(), format!("read by the generated column \"{generated}\", which is {why}")));
+        }
+    }
     out.supported = out.reasons.is_empty();
     out
 }
@@ -1264,6 +1294,7 @@ mod tests {
             referenced_by: vec![],
             foreign_keys: vec![],
             key_reach: vec![],
+            generated_from: vec![],
             code: vec![],
             extension_code: vec![],
             relatives: vec![],
@@ -1587,6 +1618,18 @@ mod tests {
         assert_eq!(c.locked("id"), None, "the same table");
         // Not chosen any more: locked.
         assert!(compatibility(Some(&info), &[]).locked("parent_id").is_some());
+    }
+
+    #[test]
+    fn a_locked_generated_column_locks_the_columns_it_reads() {
+        // Design section 22.11.
+        let mut info = table();
+        info.key_reach = vec![KeyReach { constraint: "g_fk".into(), incoming: false, other_schema: "public".into(), other_name: "codes".into(), columns: vec!["g".into()] }];
+        info.generated_from = vec![("g".into(), "x".into()), ("g".into(), "y".into()), ("free".into(), "z".into())];
+        let c = compatibility(Some(&info), &[]);
+        assert!(c.locked("x").unwrap().starts_with("read by the generated column \"g\", which is part of the foreign key \"g_fk\", which points to public.codes"));
+        assert!(c.locked("y").is_some());
+        assert_eq!(c.locked("z"), None, "a generated column that is not locked locks nothing");
     }
 
     #[test]

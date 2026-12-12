@@ -896,6 +896,7 @@ mod tests {
             referenced_by: vec![],
             foreign_keys: vec![],
             key_reach: vec![],
+            generated_from: vec![],
             code: vec![],
             extension_code: vec![],
             relatives: vec![],
