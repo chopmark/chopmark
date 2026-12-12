@@ -1,0 +1,256 @@
+// chopmark init and serve from the command line (sections 8 and 9): the
+// capability check comes first; the SQL runs only after "apply"; the client
+// configuration is written only where told; serve refuses a different database.
+// Section 14's rough edges: init prints the exact next command for a table it
+// cannot support yet; the client file is kept out of git; a taken port is said
+// in a plain sentence.
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { isAbsolute, join } from 'node:path';
+import { after, before, test } from 'node:test';
+import type pg from 'pg';
+import { chopmarkCommand, runCli, startServer } from './helpers/chopmark.ts';
+import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
+
+const SCHEMA = `
+CREATE TABLE customers (id integer PRIMARY KEY, plan text);
+INSERT INTO customers VALUES (1, 'free');
+CREATE TABLE orders (id integer PRIMARY KEY, total numeric);
+INSERT INTO orders VALUES (1, 10);
+`;
+const PASSPHRASE = 'a passphrase long enough';
+
+let cluster: Cluster;
+let appUrl: string;
+let owner: pg.Client;
+let project: string;
+
+before(async () => {
+  cluster = await startCluster();
+  appUrl = await createAppDatabase(cluster, 'app', SCHEMA);
+  owner = await cluster.connect('app');
+  await owner.query("CREATE ROLE plain_user LOGIN PASSWORD 'plain-password'");
+  await owner.query('GRANT SELECT ON customers TO plain_user');
+  project = join(cluster.dir, 'project');
+  mkdirSync(project);
+});
+
+after(async () => {
+  await owner?.end().catch(() => {});
+  cluster?.stop();
+});
+
+async function roleExists(name: string): Promise<boolean> {
+  return ((await owner.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [name])).rowCount ?? 0) > 0;
+}
+
+function init(args: string[], env: Record<string, string>, input?: string) {
+  return runCli(['init', ...args], { cwd: project, env: { CHOPMARK_PASSPHRASE: PASSPHRASE, ...env }, input });
+}
+
+test('init refuses, before asking anything else, when the connecting user cannot create roles; nothing is changed', async () => {
+  const result = await init(['--dir', join(project, 'd1'), '--role-prefix', 'refused', '--apply'], { CHOPMARK_DATABASE_URL: cluster.url('plain_user', 'plain-password', 'app') });
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /NO: {2}plain_user cannot create roles/);
+  assert.match(result.stdout, /Nothing was changed/);
+  assert.doesNotMatch(result.stdout, /Tables|Compatibility report|CREATE ROLE/);
+  assert.equal(await roleExists('refused_reader'), false);
+  assert.equal(existsSync(join(project, 'd1')), false);
+});
+
+test('init prints the role and schema SQL and runs nothing unless "apply" is typed', async () => {
+  const result = await init(['--dir', join(project, 'd2'), '--role-prefix', 'declined', '--tables', 'public.customers'], { CHOPMARK_DATABASE_URL: appUrl }, 'no\n');
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /CREATE ROLE "declined_reader" WITH LOGIN NOSUPERUSER/);
+  assert.match(result.stdout, /GRANT SELECT, UPDATE ON TABLE "public"."customers" TO "declined_writer"/);
+  assert.match(result.stdout, /GRANT INSERT, SELECT ON TABLE chopmark\.applied TO "declined_writer"/);
+  assert.doesNotMatch(result.stdout, /SCRAM-SHA-256\$/, 'the printed SQL does not include the verifier');
+  assert.match(result.stdout, /Type apply to run it.*Nothing was changed\./s);
+  assert.equal(await roleExists('declined_reader'), false);
+  assert.equal(existsSync(join(project, 'd2', 'config.json')), false);
+});
+
+test('init runs the SQL after "apply" is typed, stores the passphrase only as a salted scrypt hash, and writes its data directory privately', async () => {
+  const dir = join(project, 'd3');
+  const result = await init(['--dir', dir, '--role-prefix', 'typed', '--tables', 'public.customers', '--port', '7999'], { CHOPMARK_DATABASE_URL: appUrl }, 'apply\n');
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.equal(await roleExists('typed_reader'), true);
+  assert.equal(await roleExists('typed_writer'), true);
+  const configText = readFileSync(join(dir, 'config.json'), 'utf8');
+  assert.ok(!configText.includes(PASSPHRASE), 'the passphrase is not stored');
+  const config = JSON.parse(configText);
+  assert.equal(config.passphrase.algorithm, 'scrypt');
+  assert.ok(config.passphrase.N >= 2 ** 17);
+  assert.equal(config.tokenSha256.length, 64);
+  assert.equal(statSync(join(dir, 'config.json')).mode & 0o777, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(readFileSync(join(dir, '.gitignore'), 'utf8').trim().split('\n').pop(), '*');
+  assert.match(result.stdout, /MCP client settings \(shown once\):\n {2}URL: {4}http:\/\/localhost:7999\/mcp\n {2}Header: Authorization: Bearer [A-Za-z0-9_-]{43}/);
+});
+
+test('init --client claude writes the Claude Code configuration only into the file it was told, keeping other servers', async () => {
+  const path = join(project, 'client', 'mcp.json');
+  mkdirSync(join(project, 'client'));
+  writeFileSync(path, JSON.stringify({ mcpServers: { other: { type: 'stdio', command: 'x' } } }));
+  const result = await init(
+    ['--dir', join(project, 'd4'), '--role-prefix', 'client', '--tables', 'public.customers', '--port', '7998', '--client', 'claude', '--client-config', path, '--apply'],
+    { CHOPMARK_DATABASE_URL: appUrl },
+  );
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const written = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(written.mcpServers.other, { type: 'stdio', command: 'x' });
+  assert.equal(written.mcpServers.chopmark.type, 'http');
+  assert.equal(written.mcpServers.chopmark.url, 'http://localhost:7998/mcp');
+  assert.match(written.mcpServers.chopmark.headers.Authorization, /^Bearer [A-Za-z0-9_-]{43}$/);
+  assert.doesNotMatch(result.stdout, /Bearer /, 'the token is written to the file, not printed');
+  // Without --client-config the file goes into the directory init runs in.
+  const result2 = await init(['--dir', join(project, 'd5'), '--role-prefix', 'clienttwo', '--tables', 'public.customers', '--client', 'claude', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(result2.code, 0, result2.stdout + result2.stderr);
+  assert.equal(statSync(join(project, '.mcp.json')).mode & 0o777, 0o600);
+});
+
+test('init refuses to overwrite an existing configuration unless --replace; with --replace the grants follow the new table list', async () => {
+  const dir = join(project, 'd6');
+  const first = await init(['--dir', dir, '--role-prefix', 'again', '--tables', 'public.customers,public.orders', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  const refused = await init(['--dir', dir, '--role-prefix', 'again', '--tables', 'public.customers', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /already exists\. Pass --replace/);
+  const second = await init(['--dir', dir, '--role-prefix', 'again', '--tables', 'public.customers', '--apply', '--replace'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(second.code, 0, second.stdout + second.stderr);
+  assert.match(second.stdout, /ALTER ROLE "again_writer"/);
+  assert.match(second.stdout, /REVOKE ALL ON TABLE "public"."orders" FROM "again_writer"/);
+  const grants = await owner.query("SELECT has_table_privilege('again_writer', 'orders', 'UPDATE')::text AS upd, has_table_privilege('again_writer', 'customers', 'UPDATE')::text AS cust");
+  assert.deepEqual(grants.rows[0], { upd: 'false', cust: 'true' });
+});
+
+test('init prints the exact command that makes a table supported when an option can, says plainly when none can, and that command works', async () => {
+  const app = await cluster.connect('app', APP_OWNER, APP_OWNER_PASSWORD);
+  try {
+    await app.query(`
+      CREATE TABLE audited (id integer PRIMARY KEY, v text, updated_at timestamptz NOT NULL DEFAULT now());
+      CREATE FUNCTION touch_audited() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := clock_timestamp(); RETURN NEW; END $$;
+      CREATE TRIGGER touch_audited BEFORE UPDATE ON audited FOR EACH ROW EXECUTE FUNCTION touch_audited();
+      CREATE TABLE loose (id integer, v text);
+    `);
+  } finally {
+    await app.end();
+  }
+  const dir = join(project, 'd7');
+  const first = await init(['--dir', dir, '--role-prefix', 'nextcmd', '--tables', 'public.audited,public.loose', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, /public\.audited: NOT SUPPORTED/);
+  assert.match(first.stdout, /public\.loose cannot be supported by any option of init: it has no primary key/);
+  // Design section 15.3: the column the trigger sets is read from its source and declared in the command.
+  assert.match(first.stdout, /trigger "touch_audited" sets "updated_at" on update \(read from its source\), so the command below declares it automatic: --automatic public\.audited\.updated_at/);
+  const lines = first.stdout.split('\n');
+  const at = lines.findIndex((line) => line.startsWith('To set Chopmark up again'));
+  assert.ok(at >= 0, `no next command was printed:\n${first.stdout}`);
+  const words = lines[at + 1]!.trim().split(' ');
+  // Design section 15.3: printed commands name the program by its absolute path.
+  assert.ok(isAbsolute(words[0]!), `the command does not name the program by its absolute path: ${words[0]}`);
+  assert.equal(words[0], chopmarkCommand().at(-1), 'the command names the program that ran');
+  assert.deepEqual(words.slice(1), ['init', '--replace', '--dir', dir, '--tables', 'public.audited,public.loose', '--automatic', 'public.audited.updated_at', '--acknowledge-trigger', 'public.audited.touch_audited', '--role-prefix', 'nextcmd', '--apply']);
+  // Run it exactly as printed.
+  const second = await runCli(words.slice(1), { cwd: project, env: { CHOPMARK_DATABASE_URL: appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE } });
+  assert.equal(second.code, 0, second.stdout + second.stderr);
+  assert.match(second.stdout, /public\.audited: supported/);
+  assert.match(second.stdout, /public\.loose: NOT SUPPORTED/);
+  assert.doesNotMatch(second.stdout, /To set Chopmark up again/, 'nothing left that an option can fix');
+  assert.match(second.stdout, new RegExp(`Next: \\S+ serve --dir ${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
+});
+
+test('init --client claude adds the client file to the .gitignore beside it, creating that file when absent, and says so', async () => {
+  const dir = join(project, 'gitproj');
+  mkdirSync(dir);
+  const run = (replace: boolean) =>
+    init(
+      ['--dir', join(dir, '.chopmark'), '--role-prefix', 'gitignored', '--tables', 'public.customers', '--client', 'claude', '--client-config', join(dir, '.mcp.json'), '--apply', ...(replace ? ['--replace'] : [])],
+      { CHOPMARK_DATABASE_URL: appUrl },
+    );
+  const entries = () => readFileSync(join(dir, '.gitignore'), 'utf8').split('\n').filter((line) => line === '/.mcp.json' || line === '.mcp.json').length;
+  const first = await run(false);
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  assert.equal(entries(), 1);
+  assert.match(first.stdout, /\.gitignore/);
+  assert.match(first.stdout, /\/\.mcp\.json/);
+  // An existing .gitignore keeps its lines and gains the entry once.
+  writeFileSync(join(dir, '.gitignore'), 'node_modules/');
+  const second = await run(true);
+  assert.equal(second.code, 0, second.stdout + second.stderr);
+  assert.equal(entries(), 1);
+  assert.ok(readFileSync(join(dir, '.gitignore'), 'utf8').startsWith('node_modules/\n'));
+  const third = await run(true);
+  assert.equal(third.code, 0, third.stdout + third.stderr);
+  assert.equal(entries(), 1, 'not added twice');
+  // And git agrees, where git is installed.
+  if (spawnSync('git', ['--version']).status === 0) {
+    spawnSync('git', ['init', '-q'], { cwd: dir });
+    assert.equal(spawnSync('git', ['check-ignore', '-q', '.mcp.json'], { cwd: dir }).status, 0, 'git ignores the client file');
+  }
+});
+
+test('serve says in a plain sentence when its port is taken, and exits 1', async () => {
+  const blocker = createServer();
+  await new Promise<void>((resolveListen) => blocker.listen(0, '127.0.0.1', () => resolveListen()));
+  const port = (blocker.address() as AddressInfo).port;
+  try {
+    const result = await runCli(['serve', '--dir', join(project, 'd4'), '--port', String(port)], { cwd: project });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, new RegExp(`^chopmark: Port ${port} on 127\\.0\\.0\\.1 is already in use`));
+    assert.match(result.stderr, /choose another port with --port/);
+    assert.doesNotMatch(result.stderr, /EADDRINUSE|os error|errno|Address already in use/i);
+    assert.doesNotMatch(result.stdout, /Review page:/);
+  } finally {
+    await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+  }
+});
+
+test('serve prints the database and tables and the review address, and refuses a database other than the one init saw', async () => {
+  const dir = join(project, 'd3');
+  const port = await freePort();
+  const server = await startServer({ cwd: project, dir, port });
+  try {
+    assert.match(server.output(), new RegExp(`Connected: app on 127\\.0\\.0\\.1:${cluster.port} / public\\.customers`));
+    assert.match(server.output(), new RegExp(`Review page: http://localhost:${port}`));
+  } finally {
+    await server.stop();
+  }
+  // Point the stored connection strings at another database with the same tables.
+  const admin = await cluster.connect();
+  await admin.query(`CREATE DATABASE other OWNER ${APP_OWNER} TEMPLATE app`).catch(async () => {
+    await admin.query(`CREATE DATABASE other OWNER ${APP_OWNER}`);
+  });
+  await admin.end();
+  const configPath = join(dir, 'config.json');
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  // The role strings carry sslmode since design section 15 (finding 11), so the database name may be followed by "?".
+  config.readerUrl = config.readerUrl.replace(/\/app(\?|$)/, '/other$1');
+  config.writerUrl = config.writerUrl.replace(/\/app(\?|$)/, '/other$1');
+  assert.match(config.readerUrl, /\/other(\?|$)/);
+  writeFileSync(configPath, JSON.stringify(config));
+  const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /This is not the database Chopmark was set up for: database name is other, expected app/);
+});
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],
+  );
+}
+
+test('finding 11: an owner password given as a query parameter is stored nowhere in the data directory, and the stored role strings still work', async () => {
+  const dir = join(project, 'd9');
+  const url = `postgres://127.0.0.1:${cluster.port}/app?user=${APP_OWNER}&password=${APP_OWNER_PASSWORD}`;
+  const result = await init(['--dir', dir, '--role-prefix', 'queryparams', '--tables', 'public.customers', '--apply'], { CHOPMARK_DATABASE_URL: url });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const holding = filesUnder(dir).filter((file) => readFileSync(file, 'utf8').includes(APP_OWNER_PASSWORD));
+  assert.deepEqual(holding, [], `the owner's password is stored in ${holding.join(', ')}`);
+  assert.ok(!result.stdout.includes(APP_OWNER_PASSWORD), 'the password was printed');
+  const server = await startServer({ cwd: project, dir, port: await freePort() });
+  await server.stop();
+});

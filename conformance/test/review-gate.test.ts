@@ -1,0 +1,181 @@
+// Design section 14, rough edge 4: the review page must not be readable by any
+// local process. It asks for the passphrase before it shows any pending data;
+// a correct passphrase gives the browser a session for that. The anti-forgery
+// and rate-limit rules apply to unlocking as they do to approving.
+
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { Browser, decodeHtml, rawRequest } from './helpers/chopmark.ts';
+import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
+
+const SCHEMA = `
+CREATE TABLE secrets (id integer PRIMARY KEY, holder text, value text);
+INSERT INTO secrets VALUES (1, 'Ada', 'secret-cell-before');
+`;
+
+let s: Scenario;
+let proposal: any;
+
+before(async () => {
+  s = await startScenario({ schema: SCHEMA, tables: ['public.secrets'], serveEnv: { CHOPMARK_LIMIT_PASSPHRASE_MAX_FAILURES: '4' } });
+  proposal = await s.agent.call('propose', {
+    table: 'public.secrets',
+    reason: 'Rotate the gate-test-reason value.',
+    operations: [{ key: { id: '1' }, set: { value: 'secret-cell-after' } }],
+  });
+});
+
+after(async () => {
+  await s?.stop();
+});
+
+const PRIVATE = ['gate-test-reason', 'secret-cell-before', 'secret-cell-after', 'Ada'];
+
+/** The page reveals nothing about the change. Its id may appear only when it came from the page's own address. */
+function assertShowsNothing(text: string, where: string, addressHasId = false): void {
+  for (const word of [...PRIVATE, proposal.digest, ...(addressHasId ? [] : [proposal.change_id])]) {
+    assert.ok(!text.includes(word), `${where} shows ${word}`);
+  }
+}
+
+test('before the passphrase is given, the index, the change page and the change data show nothing about any change', async () => {
+  const locked = new Browser(s.port);
+  const index = await locked.get('/');
+  assert.equal(index.status, 200);
+  assert.match(index.text, /<form [^>]*action="\/unlock"/);
+  assert.match(index.text, /<input type="password" id="passphrase" name="passphrase"/);
+  assertShowsNothing(index.text, 'the index');
+  const pageView = await locked.get(`/changes/${proposal.change_id}`);
+  assert.match(pageView.text, /action="\/unlock"/);
+  assert.doesNotMatch(pageView.text, /name="digest"/);
+  assertShowsNothing(pageView.text, 'the change page', true);
+  const json = await locked.get(`/changes/${proposal.change_id}.json`);
+  assert.equal(json.status, 403);
+  assertShowsNothing(json.text, 'the change data');
+  // Without any cookie at all, the same.
+  const bare = await rawRequest(s.port, 'GET', `/changes/${proposal.change_id}.json`, { Host: `localhost:${s.port}` });
+  assert.equal(bare.status, 403);
+  assert.match(bare.text, /Unlock the review page with the passphrase first/);
+});
+
+test('unlocking needs the session\'s anti-forgery token, an allowed Origin and no agent token; a wrong passphrase unlocks nothing and counts toward the limit', async () => {
+  const browser = new Browser(s.port);
+  const page = await browser.get('/');
+  const csrf = decodeHtml(/name="csrf" value="([^"]*)"/.exec(page.text)![1]!);
+  const form = { csrf, next: '/', passphrase: PASSPHRASE };
+  assert.equal((await browser.post('/unlock', { ...form, csrf: 'wrong' })).status, 403);
+  assert.equal((await browser.post('/unlock', form, { Origin: 'http://evil.example' })).status, 403);
+  assert.equal((await browser.post('/unlock', form, { Authorization: `Bearer ${s.token}` })).status, 403);
+  const noOrigin = await rawRequest(
+    s.port,
+    'POST',
+    '/unlock',
+    { Host: `localhost:${s.port}`, Cookie: page.headers['set-cookie']!.toString().split(';')[0]!, 'Content-Type': 'application/x-www-form-urlencoded' },
+    new URLSearchParams(form).toString(),
+  );
+  assert.equal(noOrigin.status, 403);
+  const wrong = await browser.post('/unlock', { ...form, passphrase: 'not the passphrase at all' });
+  assert.equal(wrong.status, 401);
+  assert.match(wrong.text, /Wrong passphrase/);
+  assertShowsNothing(wrong.text, 'the wrong-passphrase page');
+  assertShowsNothing((await browser.get(`/changes/${proposal.change_id}`)).text, 'the change page after a wrong passphrase', true);
+  assert.equal((await browser.get(`/changes/${proposal.change_id}.json`)).status, 403);
+});
+
+test('a locked session cannot approve, even with the anti-forgery token, the digest and the passphrase', async () => {
+  const browser = new Browser(s.port);
+  const page = await browser.get(`/changes/${proposal.change_id}`);
+  const csrf = decodeHtml(/name="csrf" value="([^"]*)"/.exec(page.text)![1]!);
+  const response = await browser.post(`/changes/${proposal.change_id}/approve`, { csrf, digest: proposal.digest, passphrase: PASSPHRASE });
+  assert.equal(response.status, 403);
+  assert.match(response.text, /Unlock the review page with the passphrase first/);
+  assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'pending');
+});
+
+test('the correct passphrase unlocks this browser only: it returns to the page asked for, with a new session; then the change can be reviewed and approved', async () => {
+  const browser = new Browser(s.port);
+  const locked = await browser.get(`/changes/${proposal.change_id}`);
+  const oldCookie = locked.headers['set-cookie']!.toString().split(';')[0]!;
+  const csrf = decodeHtml(/name="csrf" value="([^"]*)"/.exec(locked.text)![1]!);
+  const next = decodeHtml(/name="next" value="([^"]*)"/.exec(locked.text)![1]!);
+  assert.equal(next, `/changes/${proposal.change_id}`);
+  const unlocked = await browser.post('/unlock', { csrf, next, passphrase: PASSPHRASE });
+  assert.equal(unlocked.status, 303);
+  // Design section 15.1, finding 6: the page asked for, under this session's private path.
+  assert.match(String(unlocked.headers.location), new RegExp(`^/s/[A-Za-z0-9_-]{43}/changes/${proposal.change_id}$`));
+  const newCookie = String(unlocked.headers['set-cookie']).split(';')[0]!;
+  assert.notEqual(newCookie, oldCookie, 'unlocking starts a new session');
+  assert.match(String(unlocked.headers['set-cookie']), new RegExp(`^chopmark_session_${s.port}=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/$`));
+  // The old session's cookie shows nothing.
+  const old = await rawRequest(s.port, 'GET', `/changes/${proposal.change_id}.json`, { Host: `localhost:${s.port}`, Cookie: oldCookie });
+  assert.equal(old.status, 403);
+  // Another browser is still locked.
+  assertShowsNothing((await new Browser(s.port).get('/')).text, 'another browser');
+  // This one sees the change, and approving still asks for the passphrase.
+  const opened = await browser.open(proposal.change_id);
+  assert.ok(opened.html.includes('Rotate the gate-test-reason value.'));
+  assert.equal(opened.digest, proposal.digest);
+  assert.equal((await browser.post(browser.path(`/changes/${proposal.change_id}/approve`), { csrf: opened.csrf, digest: opened.digest, passphrase: 'wrong' })).status, 401);
+  assert.equal((await browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
+  assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'applied');
+});
+
+test('finding 6: an unlocked session\'s cookie, replayed by another program without the private path, shows nothing on any read route', async () => {
+  const fresh = await s.agent.call('propose', {
+    table: 'public.secrets',
+    reason: 'Rotate the gate-test-reason value once more.',
+    operations: [{ key: { id: '1' }, set: { value: 'secret-cell-after-again' } }],
+  });
+  const words = ['gate-test-reason', 'secret-cell-before', 'secret-cell-after', fresh.digest];
+  const segment = s.browser.prefix.replace(/^\/s\//, '');
+  const cookie = s.browser.cookie();
+  const guess = 'A'.repeat(43);
+  for (const path of ['/', `/changes/${fresh.change_id}`, `/changes/${fresh.change_id}.json`, `/s/${guess}/`, `/s/${guess}/changes/${fresh.change_id}`, `/s/${guess}/changes/${fresh.change_id}.json`]) {
+    const r = await rawRequest(s.port, 'GET', path, { Host: `localhost:${s.port}`, Cookie: cookie });
+    for (const word of words) assert.ok(!r.text.includes(word), `GET ${path} with only the cookie shows ${word}`);
+    if (segment) {
+      assert.ok(!r.text.includes(segment), `GET ${path} with only the cookie reveals the private path`);
+      assert.ok(!String(r.headers.location ?? '').includes(segment), `GET ${path} with only the cookie redirects to the private path`);
+    }
+  }
+  // The private path with another session's cookie shows nothing either.
+  const other = new Browser(s.port);
+  await other.get('/');
+  const borrowed = await other.get(`${s.browser.prefix}/changes/${fresh.change_id}`);
+  for (const word of words) assert.ok(!borrowed.text.includes(word), `the private path with another session's cookie shows ${word}`);
+  // The browser that unlocked, with its private path, sees the change.
+  assert.ok(segment.length > 0, 'unlocking gave no private path: the cookie alone is the only key');
+  const page = await s.browser.open(fresh.change_id);
+  assert.ok(page.html.includes('gate-test-reason'));
+});
+
+test('finding 6: the private path never leaves the review page: no referrer, no external links, not in error pages, not in the server output', async () => {
+  const segment = s.browser.prefix.replace(/^\/s\//, '');
+  assert.ok(segment.length >= 43, `no private path was given (prefix ${JSON.stringify(s.browser.prefix)})`);
+  const index = await s.browser.get(s.browser.path('/'));
+  assert.equal(index.status, 200);
+  assert.equal(index.headers['referrer-policy'], 'no-referrer');
+  assert.match(index.text, /<meta name="referrer" content="no-referrer">/);
+  assert.doesNotMatch(index.text, /(href|action|src)="https?:/, 'the page links to another origin');
+  const missing = await s.browser.get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000'));
+  assert.equal(missing.status, 404);
+  assert.ok(!missing.text.includes(segment), 'the not-found page repeats the private path');
+  const garbage = await s.browser.get(s.browser.path('/nothing-here'));
+  assert.ok(!garbage.text.includes(segment), 'the error page repeats the private path');
+  assert.ok(!s.server.output().includes(segment), 'the server printed the private path');
+});
+
+test('unlocking is rate-limited with approving: once too many wrong passphrases were given, even the right one is refused for a while', async () => {
+  const browser = new Browser(s.port);
+  const page = await browser.get('/');
+  const csrf = decodeHtml(/name="csrf" value="([^"]*)"/.exec(page.text)![1]!);
+  // Two wrong attempts were made above; the limit is four.
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await browser.post('/unlock', { csrf, next: '/', passphrase: `wrong ${i}` })).status, 401);
+  }
+  const limited = await browser.post('/unlock', { csrf, next: '/', passphrase: PASSPHRASE });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers['retry-after']) > 0);
+  assert.match(limited.text, /Too many wrong passphrases/);
+  assertShowsNothing(limited.text, 'the rate-limited page');
+});

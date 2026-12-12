@@ -1,0 +1,287 @@
+// The tables whose rows say whether a change was applied (design section 18,
+// finding 2). chopmark.applied holds the marker apply writes in the same
+// transaction as the change; recovery reads it to decide a lost reply.
+// chopmark.installation holds the id that tells this database from another.
+// Both must be as init made them: ordinary, permanent, logged tables, with
+// their columns, defaults, constraints and one primary key index, and no
+// triggers, rules, row security or inheritance. An unlogged marker table is
+// emptied by a crash while the change it records survives, and an empty table
+// would then read as "not applied".
+//
+// init checks them inside its transaction, serve at every start, apply after
+// taking a lock on chopmark.applied that no ALTER TABLE can pass until it
+// commits, and recovery after taking a lock on it too; any difference refuses
+// (recovery stays "unknown").
+
+use crate::pg::{Cell, Conn, PgError};
+
+/// The catalog's description of both tables, one row each.
+const QUERY: &str = r"
+SELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text, c.relpersistence::pg_catalog.text,
+       c.relrowsecurity OR c.relforcerowsecurity, c.relispartition,
+       am.amname::pg_catalog.text,
+       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(t.tgname), ', ' ORDER BY t.tgname) FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid),
+       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(r.rulename), ', ' ORDER BY r.rulename) FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid),
+       EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid),
+       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname) || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod)
+               || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
+               || COALESCE(' default ' || pg_catalog.pg_get_expr(d.adbin, d.adrelid), '')
+               || CASE WHEN a.attgenerated <> '' THEN ' generated' ELSE '' END
+               || CASE WHEN a.attidentity <> '' THEN ' identity' ELSE '' END
+               || CASE WHEN a.attcollation <> 0 AND a.attcollation <> 100 THEN ' collate ' || pg_catalog.quote_ident(co.collname) ELSE '' END,
+               E'\n' ORDER BY a.attnum)
+          FROM pg_catalog.pg_attribute a
+          LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
+         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),
+       (SELECT pg_catalog.string_agg(pg_catalog.pg_get_constraintdef(con.oid), E'\n' ORDER BY pg_catalog.pg_get_constraintdef(con.oid))
+          FROM pg_catalog.pg_constraint con WHERE con.conrelid = c.oid AND con.contype <> 'n'),
+       (SELECT pg_catalog.string_agg(CASE WHEN i.indisprimary THEN 'primary key: ' ELSE '' END
+               || pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(i.indexrelid), '^CREATE (UNIQUE )?INDEX \S+ ON ', 'CREATE \1INDEX ON '),
+               E'\n' ORDER BY 1)
+          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid)
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+ WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
+ ORDER BY 1";
+
+/// How init makes a table: its columns (name, then type, not null, default), its
+/// constraints, its indexes, as the query above describes them.
+struct Expected {
+    name: &'static str,
+    columns: &'static [&'static str],
+    constraints: &'static str,
+    indexes: &'static str,
+}
+
+const EXPECTED: [Expected; 2] = [
+    Expected {
+        name: "applied",
+        columns: &[
+            "change_id text not null",
+            "digest text not null",
+            "applied_at timestamp with time zone not null default now()",
+            "approver text not null",
+            "xact_id xid8 not null default pg_current_xact_id()",
+        ],
+        constraints: "PRIMARY KEY (change_id)",
+        indexes: "primary key: CREATE UNIQUE INDEX ON chopmark.applied USING btree (change_id)",
+    },
+    Expected {
+        name: "installation",
+        columns: &["only_row boolean not null default true", "id text not null", "created_at timestamp with time zone not null default now()"],
+        constraints: "CHECK (only_row)\nPRIMARY KEY (only_row)",
+        indexes: "primary key: CREATE UNIQUE INDEX ON chopmark.installation USING btree (only_row)",
+    },
+];
+
+/// One way a marker table differs from what init made, with the SQL that puts it right when there is one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Difference {
+    pub text: String,
+    pub fix: Option<String>,
+}
+
+fn cell(row: &[Cell], i: usize) -> String {
+    row.get(i).cloned().flatten().unwrap_or_default()
+}
+
+/// Compares the catalog's rows (QUERY) with how init makes the tables.
+pub fn differences(rows: &[Vec<Cell>]) -> Vec<Difference> {
+    let mut out = Vec::new();
+    let mut add = |text: String, fix: Option<String>| out.push(Difference { text, fix });
+    for expected in &EXPECTED {
+        let table = format!("chopmark.{}", expected.name);
+        let Some(row) = rows.iter().find(|r| cell(r, 0) == expected.name) else {
+            add(format!("{table} is missing"), None);
+            continue;
+        };
+        if cell(row, 1) != "r" {
+            add(format!("{table} is not an ordinary table"), None);
+            continue;
+        }
+        match cell(row, 2).as_str() {
+            "p" => {}
+            "u" => add(
+                format!("{table} is unlogged: a crash of the database server would empty it and keep the changes its rows record, and Chopmark would then read their absence as \"not applied\""),
+                Some(format!("ALTER TABLE {table} SET LOGGED;")),
+            ),
+            other => add(format!("{table} is not a permanent table (persistence {other})"), None),
+        }
+        if cell(row, 3) == "t" {
+            add(
+                format!("{table} has row-level security enabled"),
+                Some(format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY;")),
+            );
+        }
+        if cell(row, 4) == "t" || cell(row, 8) == "t" {
+            add(format!("{table} takes part in table inheritance or partitioning"), None);
+        }
+        let access_method = cell(row, 5);
+        if access_method != "heap" {
+            add(format!("{table} is stored by the access method {access_method}, not heap"), None);
+        }
+        let triggers = cell(row, 6);
+        if !triggers.is_empty() {
+            let fix = triggers.split(", ").map(|t| format!("DROP TRIGGER {t} ON {table};")).collect::<Vec<_>>().join(" ");
+            add(format!("{table} has triggers ({triggers})"), Some(fix));
+        }
+        let rules = cell(row, 7);
+        if !rules.is_empty() {
+            let fix = rules.split(", ").map(|r| format!("DROP RULE {r} ON {table};")).collect::<Vec<_>>().join(" ");
+            add(format!("{table} has rules ({rules})"), Some(fix));
+        }
+        let columns = cell(row, 9);
+        let actual: Vec<(&str, &str)> = columns.lines().map(|l| l.split_once(' ').unwrap_or((l, ""))).collect();
+        for want in expected.columns {
+            let (name, description) = want.split_once(' ').unwrap_or((want, ""));
+            match actual.iter().find(|(n, _)| *n == name) {
+                None => add(format!("{table} has no column {name}"), None),
+                Some((_, is)) if *is != description => add(format!("column {name} of {table} is \"{is}\", not \"{description}\""), None),
+                Some(_) => {}
+            }
+        }
+        for (name, _) in actual.iter().filter(|(n, _)| !expected.columns.iter().any(|w| w.split_once(' ').is_some_and(|(wn, _)| wn == *n))) {
+            add(format!("{table} has a column Chopmark did not make: {name}"), Some(format!("ALTER TABLE {table} DROP COLUMN {name};")));
+        }
+        let constraints = cell(row, 10);
+        if constraints != expected.constraints {
+            add(format!("the constraints of {table} are ({}), not ({})", constraints.replace('\n', "; "), expected.constraints.replace('\n', "; ")), None);
+        }
+        let indexes = cell(row, 11);
+        if indexes != expected.indexes {
+            add(format!("the indexes of {table} are ({}), not ({})", indexes.replace('\n', "; "), expected.indexes.replace('\n', "; ")), None);
+        }
+    }
+    out
+}
+
+/// How the marker tables differ from what init made, read on this connection.
+pub async fn check(conn: &mut Conn) -> Result<Vec<Difference>, PgError> {
+    let rows = conn.catalog_query(QUERY, &[]).await?.rows;
+    Ok(differences(&rows))
+}
+
+/// The differences in one sentence, for a refusal, a status or an error.
+pub fn sentence(differences: &[Difference]) -> String {
+    let texts: Vec<&str> = differences.iter().map(|d| d.text.as_str()).collect();
+    let fixes: Vec<&str> = differences.iter().filter_map(|d| d.fix.as_deref()).collect();
+    let mut out = format!(
+        "the tables chopmark.applied and chopmark.installation must be as init made them (ordinary, logged tables with their columns and constraints, and no triggers, rules or row security), because whether a change was applied is read from them: {}",
+        texts.join("; ")
+    );
+    if !fixes.is_empty() {
+        out.push_str(&format!(". An administrator can put that right with: {}", fixes.join(" ")));
+    }
+    out
+}
+
+/// What init says, after rolling its SQL back, when the marker tables differ.
+pub fn init_refusal(differences: &[Difference]) -> String {
+    let mut out = vec!["chopmark.applied and chopmark.installation are not as init makes them:".to_string()];
+    out.extend(lines(differences));
+    out.push("Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back.".into());
+    out.join("\n")
+}
+
+/// What serve says, and does not start, when the marker tables differ.
+pub fn serve_refusal(differences: &[Difference]) -> String {
+    let mut out = vec!["chopmark.applied and chopmark.installation are not as init made them, so Chopmark will not start:".to_string()];
+    out.extend(lines(differences));
+    out.push("Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security.".into());
+    out.join("\n")
+}
+
+/// The differences as lines for a person, then the SQL that puts them right.
+pub fn lines(differences: &[Difference]) -> Vec<String> {
+    let mut out: Vec<String> = differences.iter().map(|d| format!("  NO:  {}.", d.text)).collect();
+    let fixes: Vec<&String> = differences.iter().filter_map(|d| d.fix.as_ref()).collect();
+    if !fixes.is_empty() {
+        out.push("To put them right, an administrator can run:".into());
+        out.extend(fixes.iter().map(|f| format!("  {f}")));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows Postgres 16 gives for the tables as init makes them (read from a real server).
+    fn as_made() -> Vec<Vec<Cell>> {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(str::to_string)).collect::<Vec<Cell>>();
+        vec![
+            row(&[
+                Some("applied"),
+                Some("r"),
+                Some("p"),
+                Some("f"),
+                Some("f"),
+                Some("heap"),
+                None,
+                None,
+                Some("f"),
+                Some("change_id text not null\ndigest text not null\napplied_at timestamp with time zone not null default now()\napprover text not null\nxact_id xid8 not null default pg_current_xact_id()"),
+                Some("PRIMARY KEY (change_id)"),
+                Some("primary key: CREATE UNIQUE INDEX ON chopmark.applied USING btree (change_id)"),
+            ]),
+            row(&[
+                Some("installation"),
+                Some("r"),
+                Some("p"),
+                Some("f"),
+                Some("f"),
+                Some("heap"),
+                None,
+                None,
+                Some("f"),
+                Some("only_row boolean not null default true\nid text not null\ncreated_at timestamp with time zone not null default now()"),
+                Some("CHECK (only_row)\nPRIMARY KEY (only_row)"),
+                Some("primary key: CREATE UNIQUE INDEX ON chopmark.installation USING btree (only_row)"),
+            ]),
+        ]
+    }
+
+    #[test]
+    fn the_tables_as_init_makes_them_have_no_differences() {
+        assert_eq!(differences(&as_made()), vec![]);
+    }
+
+    #[test]
+    fn every_kind_of_difference_is_named() {
+        // Design section 18, finding 2.
+        let mut rows = as_made();
+        rows[0][2] = Some("u".into());
+        rows[0][3] = Some("t".into());
+        rows[0][5] = Some("my_heap".into());
+        rows[0][6] = Some("audit_marks".into());
+        rows[0][7] = Some("keep_quiet".into());
+        rows[0][9] = Some(rows[0][9].clone().unwrap().replace("pg_current_xact_id()", "'1'::xid8") + "\nnote text");
+        rows[0][11] = Some("primary key: CREATE UNIQUE INDEX ON chopmark.applied USING btree (change_id)\nCREATE INDEX ON chopmark.applied USING btree (public.f(digest))".into());
+        let texts: Vec<String> = differences(&rows).into_iter().map(|d| d.text).collect();
+        for expected in [
+            "chopmark.applied is unlogged",
+            "chopmark.applied has row-level security enabled",
+            "chopmark.applied is stored by the access method my_heap, not heap",
+            "chopmark.applied has triggers (audit_marks)",
+            "chopmark.applied has rules (keep_quiet)",
+            "column xact_id of chopmark.applied is \"xid8 not null default '1'::xid8\", not \"xid8 not null default pg_current_xact_id()\"",
+            "chopmark.applied has a column Chopmark did not make: note",
+            "the indexes of chopmark.applied are",
+        ] {
+            assert!(texts.iter().any(|t| t.starts_with(expected)), "missing {expected:?} in {texts:#?}");
+        }
+        let missing = differences(&as_made()[1..]);
+        assert_eq!(missing[0].text, "chopmark.applied is missing");
+    }
+
+    #[test]
+    fn the_sentence_says_why_and_how_to_put_it_right() {
+        let mut rows = as_made();
+        rows[1][2] = Some("u".into());
+        let said = sentence(&differences(&rows));
+        assert!(said.starts_with("the tables chopmark.applied") && said.contains("because whether a change was applied is read from them: chopmark.installation is unlogged"), "{said}");
+        assert!(said.ends_with("An administrator can put that right with: ALTER TABLE chopmark.installation SET LOGGED;"), "{said}");
+    }
+}

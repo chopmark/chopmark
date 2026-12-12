@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+/target-s6/
+# Node packages for the conformance suite and the prototype
+node_modules/
+# The prototype's build output
+/prototype/dist/
+/prototype/build-test/
+# Tools installed into the project for checks (for example cargo-audit)
+/.tools/
+# Chopmark's own configuration and data directory (holds database passwords and row images)
+.chopmark/
+# MCP client configuration written by `chopmark init --client claude` holds the agent token
+.mcp.json
+*.log
+.DS_Store

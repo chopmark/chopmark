@@ -1,0 +1,52 @@
+[package]
+name = "chopmark"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Review and approve an agent's exact Postgres row changes, with stale checks and an honest outcome."
+publish = false
+
+# Every version is pinned exactly; Cargo.lock pins the rest of the tree.
+[dependencies]
+# Async runtime: sockets, timers, signals.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync"] }
+# HTTP/1.1 server for the review page and the MCP endpoint.
+hyper = { version = "=1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+http-body-util = { version = "=0.1.5", default-features = false }
+bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
+# Postgres wire protocol messages and SCRAM; Chopmark's own client sits on top (src/pg.rs).
+postgres-protocol = { version = "=0.6.13", default-features = false }
+fallible-iterator = { version = "=0.2.0", default-features = false, features = ["std"] }
+# JSON.
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+# The approval passphrase hash.
+scrypt = { version = "=0.12.0", default-features = false }
+unicode-normalization = { version = "=0.1.26", default-features = false, features = ["std"] }
+# Digests, encodings, randomness.
+sha2 = { version = "=0.11.3", default-features = false }
+# The keyed hash that derives apply's database lock keys (design section 17); already
+# in the tree through scrypt, so it adds no crate.
+hmac = { version = "=0.13.0", default-features = false }
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+getrandom = { version = "=0.4.4", default-features = false }
+# Terminal settings for hidden input (already in the tree through tokio).
+libc = { version = "=0.2.191", default-features = false }
+# Encrypted connections to Postgres: TLS (rustls) with its default cryptography
+# provider, aws-lc-rs (design section 16.1), and its async adapter. aws-lc is C
+# and assembly, so building needs a C compiler; it runs on any processor.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+tokio-rustls = { version = "=0.26.6", default-features = false }
+# The operating system's trusted certificate authorities.
+rustls-native-certs = { version = "=0.8.5", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Tests only: a paused clock for the timing of retries.
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "macros", "test-util"] }

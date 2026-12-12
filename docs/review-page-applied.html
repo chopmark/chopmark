@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Chopmark: change to public.customers</title><style>
+:root{
+ color-scheme:light dark;
+ --ink:#201922;--paper:#F6F1E8;--accent:#C44129;--secondary:#756873;--applied:#296448;
+ --tint:#EAE5DD;--rule:#D8D1C7;--rule-strong:#201922;
+ --ground:var(--paper);--text:var(--ink);--muted:var(--secondary);--focus:var(--ink);--edge:var(--rule);
+ --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+ --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+ --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--s8:64px;
+}
+@media (prefers-color-scheme:dark){:root{--ground:var(--ink);--text:var(--paper);--muted:#B6B0AD;--focus:var(--paper);--edge:#4A3F49}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--ground);color:var(--text);font:400 16px/24px var(--sans);font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:0 auto;padding:var(--s4) var(--s4) var(--s8)}
+h1,h2,h3{font-weight:600;letter-spacing:-0.025em;margin:0}
+h1{font-size:24px;line-height:32px}
+h2{font-size:18px;line-height:28px}
+h3{font-size:16px;line-height:24px}
+a{color:inherit;text-decoration-thickness:1px;text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s2) var(--s4);font-size:14px;line-height:20px;color:var(--muted);padding:var(--s2) 0 var(--s4)}
+.top a{display:inline-flex;align-items:center;min-height:44px;color:var(--text);font-weight:600;letter-spacing:-0.025em}
+/* The sheet: paper, in light and dark alike. */
+.sheet{--focus:var(--ink);--muted:var(--secondary);background:var(--paper);color:var(--ink);border:1px solid var(--edge);border-radius:8px;padding:var(--s5) var(--s4)}
+.sheet>*+*{margin-top:var(--s4)}
+.sheet>section{margin-top:var(--s6);padding-top:var(--s5);border-top:1px solid var(--rule)}
+.reason{font-size:18px;line-height:28px;padding-left:var(--s3);border-left:2px solid var(--ink)}
+.meta{color:var(--muted);font-size:14px;line-height:20px}
+/* Status: a word in a shape of its own, never colour alone. */
+.status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);font-size:14px;line-height:20px}
+.badge{display:inline-flex;align-items:center;min-height:28px;padding:0 var(--s3);border:2px solid var(--ink);border-radius:4px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;color:var(--ink)}
+.badge-pending{background:transparent}
+.badge-approved{border-style:dotted}
+.badge-applied{background:var(--applied);border-color:var(--applied);color:var(--paper)}
+.badge-applied::before{content:"\2713\00a0"}
+.badge-unknown{background:var(--ink);color:var(--paper)}
+.badge-unknown::before{content:"?\00a0"}
+.badge-not-applied{border-style:double;border-width:4px}
+.badge-not-applied::before{content:"\00d7\00a0"}
+.badge-stale{border-style:dashed}
+.badge-rejected{background:var(--secondary);border-color:var(--secondary);color:var(--paper)}
+dl.facts{display:grid;grid-template-columns:1fr;gap:0;margin:0;font-size:14px;line-height:20px}
+dl.facts dt{color:var(--muted);margin-top:var(--s3)}
+dl.facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.warning,.error{border:2px solid var(--ink);border-radius:8px;padding:var(--s3) var(--s4);background:var(--tint);color:var(--ink)}
+.error{font-weight:600}
+.row h2{margin-bottom:var(--s3);overflow-wrap:anywhere}
+h2 code{font-size:0.875em;line-height:inherit}
+table{width:100%;border-collapse:collapse;table-layout:fixed;border-radius:0}
+th,td{text-align:left;vertical-align:top;padding:var(--s3) var(--s4);border-bottom:1px solid var(--rule);min-width:0;overflow-wrap:anywhere}
+/* Every cell carries its own label, so the header row is for screen readers only. */
+table.cells thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+table.cells{border-top:2px solid var(--ink)}
+th.col,td.col{width:22%;padding-left:0}
+td.col{font-weight:600;font-size:14px;line-height:20px}
+tr[data-kind] td.col{border-left:0}
+/* Every changed cell says which side it is. */
+td.before::before,td.after::before{display:block;font:600 12px/16px var(--sans);letter-spacing:0;color:var(--muted);margin-bottom:var(--s1)}
+td.before::before{content:"Before"}
+td.after::before{content:"After"}
+code{font:400 14px/20px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--tint);border-radius:0;padding:0 var(--s1);color:var(--ink)}
+td.after code{box-shadow:inset 0 -2px 0 var(--ink)}
+code.null,code.empty,table code.null,table code.empty{background:none;box-shadow:none;padding:0}
+code.null::before{content:"null";font-style:italic;color:var(--muted)}
+code.empty::before{content:"(empty text)";font-family:var(--sans);font-style:italic;color:var(--muted)}
+.type{display:block;font:400 12px/16px var(--mono);color:var(--muted);margin-top:var(--s1)}
+.note{display:block;font-size:12px;line-height:16px;color:var(--muted);margin-top:var(--s2)}
+.flag{color:var(--ink);font-weight:600;border-left:2px solid var(--ink);padding-left:var(--s2)}
+details{margin-top:var(--s3)}
+summary{display:flex;align-items:center;gap:var(--s2);min-height:44px;cursor:pointer;font-size:14px;line-height:20px;font-weight:600;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"+";display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border:2px solid var(--ink);border-radius:4px;font:600 14px/1 var(--mono)}
+details[open]>summary::before{content:"\2212"}
+form.decide{margin-top:var(--s7);padding-top:var(--s5);border-top:2px solid var(--ink)}
+form.decide>*+*{margin-top:var(--s3)}
+label{display:block;font-weight:600}
+input[type=password]{display:block;width:100%;max-width:420px;min-height:44px;font:inherit;padding:var(--s2) var(--s3);border:2px solid var(--ink);border-radius:4px;background:var(--paper);color:var(--ink)}
+.actions{display:flex;flex-wrap:wrap;gap:var(--s3);margin-top:var(--s4)}
+button{min-height:44px;padding:0 var(--s5);font:600 16px/24px var(--sans);border-radius:4px;border:2px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer}
+button.approve{background:var(--accent);border-color:var(--accent);color:var(--paper)}
+ul.plain{list-style:none;padding:0;margin:0}
+ul.plain li{border-bottom:1px solid var(--rule);padding:var(--s3) 0}
+ul.plain li>a{display:inline-flex;align-items:center;min-height:44px;font-weight:600}
+ul.plain .meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin-top:var(--s1)}
+ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--s2)}
+.receipt dl.facts{margin-top:var(--s2)}
+.receipt h3{margin-top:var(--s5)}
+@media (max-width:599px){
+ table.cells,table.cells tbody,table.cells tr,table.cells td{display:block;width:auto}
+ table.cells{border-top-width:1px}
+ table.cells tr{border-bottom:1px solid var(--rule);padding:var(--s3) 0}
+ table.cells td{border:none;padding:var(--s1) 0}
+ table.cells td.col{padding-bottom:var(--s2)}
+}
+@media (min-width:600px){
+ main{padding:var(--s5) var(--s5) var(--s8)}
+ .sheet{padding:var(--s6)}
+ dl.facts{grid-template-columns:max-content 1fr;gap:var(--s2) var(--s5)}
+ dl.facts dt{margin-top:0}
+}
+@media (min-width:900px){
+ h1{font-size:32px;line-height:40px}
+ h2{font-size:24px;line-height:32px}
+ .sheet{padding:var(--s7)}
+ .sheet>section{margin-top:var(--s7)}
+}
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:53427</span></div><div class="sheet"><h1>Change to public.customers</h1>
+<p class="status status-applied" data-status="applied"><span class="badge badge-applied">Applied</span><span>Written to the database.</span></p>
+
+<p class="reason">Correct the spelling of a customer name the agent was asked to fix.</p>
+
+
+
+<dl class="facts">
+<dt>Database</dt><dd>app on 127.0.0.1:53427<span class="note">system identifier 7718215733954372443 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Table</dt><dd>public.customers</dd>
+<dt>Rows</dt><dd>1</dd>
+<dt>Cells asked</dt><dd>1</dd>
+<dt>Stored differently than asked</dt><dd>0</dd>
+<dt>Changed by the database</dt><dd>1</dd>
+<dt>Change id</dt><dd><code>c6521c99-2201-47bc-b61d-4c0e55130567</code></dd>
+<dt>Digest</dt><dd><code>ee76332ac89371cb4c83fc663d9587c027a78a291e2da668f294699668e5df53</code></dd>
+</dl>
+<section class="row" data-row="0">
+<h2>Row id = <code data-text="">41</code></h2>
+<table class="cells changed"><thead><tr><th class="col">Column</th><th>Before</th><th>After</th></tr></thead><tbody>
+<tr data-col="name" data-kind="asked">
+<td class="col">name<span class="type">text</span></td>
+<td class="before" data-label="Before"><code data-text="">Ada Lovelace</code></td>
+<td class="after" data-label="After"><code data-text="">Ada King, Countess of Lovelace</code><span class="note">Stored as asked.</span></td>
+</tr><tr data-col="updated_at" data-kind="automatic">
+<td class="col">updated_at<span class="type">timestamp with time zone</span></td>
+<td class="before" data-label="Before"><code data-text="">2026-11-30 09:15:00+00</code></td>
+<td class="after" data-label="After"><code data-text="">2026-12-12 00:58:59.082515+00</code><span class="note flag">Set by the database at write time.</span><span class="note" data-written="true">Written: <code data-text="">2026-12-12 00:58:59.343673+00</code></span></td>
+</tr>
+</tbody></table>
+<details><summary>4 untouched cells</summary>
+<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">41</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">ada@example.com</code></td></tr><tr data-col="plan" data-kind="unchanged"><td class="col">plan<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">free</code></td></tr><tr data-col="note" data-kind="unchanged"><td class="col">note<span class="type">text</span></td><td class="value" data-label="Value"><code class="null" data-null="true"></code></td></tr></tbody></table></details>
+</section>
+
+<section class="receipt"><h2>Receipt</h2>
+<h3>Authorisation</h3><dl class="facts">
+<dt>Approver</dt><dd>test reviewer</dd>
+<dt>Method</dt><dd>passphrase</dd>
+<dt>Digest</dt><dd><code>ee76332ac89371cb4c83fc663d9587c027a78a291e2da668f294699668e5df53</code></dd>
+<dt>Approved at</dt><dd>2026-12-12T00:58:59.323Z</dd>
+<dt>Note</dt><dd>Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed.</dd></dl>
+<h3>Execution</h3><dl class="facts">
+<dt>Outcome</dt><dd>applied</dd>
+<dt>Transaction id</dt><dd><code>737</code></dd>
+<dt>Transaction time</dt><dd>2026-12-12 00:58:59.335556+00</dd>
+<dt>Learned from</dt><dd>commit reply</dd>
+<dt>Rows read back</dt><dd><div>id = <code data-text="">41</code>: <code>4b8b1faf0f4086f04f087c4b6d05f0c5ae044f813a2bdf6a486d5aedd4663e2b</code></div></dd></dl>
+</section></div></main></body></html>

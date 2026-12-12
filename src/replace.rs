@@ -1,0 +1,520 @@
+// init --replace onto another database (design sections 16.1 and 17, finding 2).
+//
+// When the data directory holds change records of another database, they are
+// moved aside into a folder of their own, so that serve never shows or applies
+// them. The move and the new configuration are the last steps of init, done
+// together after everything else has succeeded (the SQL committed, both roles
+// logged in):
+//
+//   1. write the marker <dir>/moving-aside.json, naming both databases and the folder;
+//   2. write the new configuration beside the old one, as <dir>/config.json.next;
+//   3. make the folder, and copy the old configuration into it;
+//   4. move <dir>/changes into the folder;
+//   5. rename config.json.next over config.json, and flush the folder;
+//   6. remove the marker.
+//
+// Each file is flushed, and its folder after it. A failure at any step before the
+// configuration is replaced puts back what the steps before it did, so the
+// directory is exactly as it was; a failure after it (the flush, or removing the
+// marker) puts nothing back and keeps the marker (design section 18, finding 5). A process
+// killed between steps leaves the marker: serve and init refuse to start on it,
+// say what was done, and print the commands that finish it or undo it.
+//
+// Before the SQL is committed, init only checks that the folder can be made (it
+// makes it and removes it again), so that a move that could never be made
+// changes nothing in the database either.
+
+use crate::catalog::{DatabaseIdentity, identity_difference};
+use crate::config::{Config, changes_dir, config_path, sync_dir, write_new_private};
+use crate::util::{now_iso, shell_word};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Written first and removed last: a move that did not finish is detectable.
+pub const MARKER: &str = "moving-aside.json";
+/// The new configuration, until it is renamed over the old one.
+pub const STAGED: &str = "config.json.next";
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct Marker {
+    format: u32,
+    started_at: String,
+    /// The folder the records go to (absolute).
+    folder: String,
+    /// The database the directory was set up for.
+    from: String,
+    /// The database init --replace sets it up for.
+    to: String,
+}
+
+/// Records of another database, to be moved aside.
+#[derive(Debug)]
+pub struct Plan {
+    folder: PathBuf,
+    records: usize,
+    from: String,
+    why: String,
+}
+
+impl Plan {
+    /// What init says once the records were moved.
+    pub fn message(&self) -> String {
+        format!(
+            "This data directory held {} change record(s) for another database ({}: {}). They were moved to {}; serve will not show or apply them.",
+            self.records,
+            self.from,
+            self.why,
+            self.folder.display()
+        )
+    }
+}
+
+/// The first of `base`, `base-2`, `base-3`, ... that names nothing in `dir`.
+fn free_name(dir: &Path, base: &str) -> Result<PathBuf, String> {
+    for n in 1..=1000 {
+        let path = dir.join(if n == 1 { base.to_string() } else { format!("{base}-{n}") });
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(format!("Could not look at {}: {e}.", path.display())),
+            Ok(_) => continue,
+        }
+    }
+    Err(format!("Every name from {base} to {base}-1000 is taken in {}.", dir.display()))
+}
+
+/// Whether the data directory holds change records of a database other than
+/// `now`, and where they would go. Reads only.
+pub fn plan(dir: &Path, now: &DatabaseIdentity) -> Result<Option<Plan>, String> {
+    let config_file = config_path(dir);
+    let changes = changes_dir(dir);
+    if !config_file.exists() || !changes.exists() {
+        return Ok(None);
+    }
+    let records = fs::read_dir(&changes)
+        .map_err(|e| format!("Could not read {}: {e}.", changes.display()))?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        .count();
+    if records == 0 {
+        return Ok(None);
+    }
+    let old: Option<Config> = fs::read_to_string(&config_file).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let (from, why) = match &old {
+        Some(old) => match identity_difference(&old.database, now) {
+            Some(difference) => (old.database.label.clone(), difference),
+            None => return Ok(None),
+        },
+        None => ("unknown".to_string(), "the old configuration could not be read".to_string()),
+    };
+    let stamp = now_iso();
+    let stamp = format!("{}Z", stamp.get(..19).unwrap_or("").replace(':', "-"));
+    let folder = free_name(dir, &format!("moved-aside-{stamp}"))?;
+    Ok(Some(Plan { folder, records, from, why }))
+}
+
+/// Before the COMMIT: the folder can be made here (it is made and removed again).
+pub fn probe(plan: &Plan) -> Result<(), String> {
+    make_private_dir(&plan.folder).map_err(|e| format!("Could not create a folder in {} to move the old records aside: {e}.", parent(&plan.folder).display()))?;
+    fs::remove_dir(&plan.folder).map_err(|e| format!("Could not remove the folder {} made as a test: {e}.", plan.folder.display()))
+}
+
+fn parent(path: &Path) -> &Path {
+    crate::config::parent_of(path)
+}
+
+fn make_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The steps, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    WriteMarker,
+    WriteStaged,
+    MakeFolder,
+    MoveRecords,
+    /// The rename of config.json.next over config.json.
+    SaveConfig,
+    /// The flush of the folder after that rename (design section 18, finding 5).
+    FlushConfig,
+    RemoveMarker,
+}
+
+pub const STEPS: [Step; 7] =
+    [Step::WriteMarker, Step::WriteStaged, Step::MakeFolder, Step::MoveRecords, Step::SaveConfig, Step::FlushConfig, Step::RemoveMarker];
+
+/// What happens before a step: it runs, it fails, or the process stops there as a
+/// killed one would (no cleanup). Only tests use anything but Go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum Hook {
+    Go,
+    Fail,
+    Die,
+}
+
+/// Moves the records aside and saves the new configuration (`config_text`, for the database labelled `to`).
+pub fn finish(dir: &Path, plan: &Plan, to: &str, config_text: &[u8]) -> Result<(), String> {
+    finish_with(dir, plan, to, config_text, &mut |_| Hook::Go)
+}
+
+pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: &mut dyn FnMut(Step) -> Hook) -> Result<(), String> {
+    let marker = dir.join(MARKER);
+    let staged = dir.join(STAGED);
+    let changes = changes_dir(dir);
+    let moved = plan.folder.join("changes");
+    let mut folder_made = false;
+    // Set once config.json has been replaced: from then on nothing may be put back
+    // (design section 18, finding 5).
+    let mut replaced = false;
+    for step in STEPS {
+        let result: io::Result<()> = match hook(step) {
+            Hook::Die => return Err(format!("stopped before {step:?}, as a killed process would")),
+            Hook::Fail => Err(io::Error::other(format!("{step:?} made to fail"))),
+            Hook::Go => match step {
+                Step::WriteMarker => serde_json::to_string_pretty(&Marker {
+                    format: 1,
+                    started_at: now_iso(),
+                    folder: plan.folder.to_string_lossy().into_owned(),
+                    from: plan.from.clone(),
+                    to: to.to_string(),
+                })
+                .map_err(io::Error::other)
+                .and_then(|text| write_new_private(&marker, format!("{text}\n").as_bytes()))
+                .and_then(|_| sync_dir(dir)),
+                Step::WriteStaged => write_new_private(&staged, config_text).and_then(|_| sync_dir(dir)),
+                Step::MakeFolder => make_private_dir(&plan.folder).and_then(|_| {
+                    folder_made = true;
+                    let old = fs::read(config_path(dir))?;
+                    write_new_private(&plan.folder.join("config.json"), &old)?;
+                    sync_dir(&plan.folder)?;
+                    sync_dir(dir)
+                }),
+                Step::MoveRecords => fs::rename(&changes, &moved).and_then(|_| sync_dir(&plan.folder)).and_then(|_| sync_dir(dir)),
+                Step::SaveConfig => fs::rename(&staged, config_path(dir)).map(|_| replaced = true),
+                Step::FlushConfig => sync_dir(dir),
+                Step::RemoveMarker => fs::remove_file(&marker).and_then(|_| sync_dir(dir)),
+            },
+        };
+        let Err(error) = result else { continue };
+        if step == Step::RemoveMarker {
+            return Err(format!(
+                "This data directory is now set up for {to}, and the old records are in {}, but Chopmark could not remove {} ({error}). Remove that file; until then serve will not start.",
+                plan.folder.display(),
+                marker.display()
+            ));
+        }
+        if replaced {
+            // The new configuration is in place: putting the old records back would leave
+            // them beside a configuration for another database, and the archived old
+            // configuration and the marker are what say how to finish or undo the move.
+            return Err(format!(
+                "This data directory is now set up for {to}, and the old records and configuration are in {}, but Chopmark could not flush {} after saving the configuration ({error}), so a crash could still undo that save. The marker {} stays: serve will not start until it is settled, and says how.",
+                plan.folder.display(),
+                dir.display(),
+                marker.display()
+            ));
+        }
+        // Put back what the steps before this one did; the configuration was not replaced.
+        if !changes.exists() && moved.exists() && fs::rename(&moved, &changes).is_err() {
+            return Err(format!(
+                "Chopmark could not finish moving the old records aside ({error}), nor put them back. Nothing else was changed; serve will say how to finish or undo the move."
+            ));
+        }
+        if folder_made {
+            let _ = fs::remove_file(plan.folder.join("config.json"));
+            let _ = fs::remove_dir(&plan.folder);
+        }
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&marker);
+        let _ = sync_dir(dir);
+        return Err(format!(
+            "Chopmark could not move the old records aside and save the new configuration ({error}). The data directory {} is as it was, still set up for {}.",
+            dir.display(),
+            plan.from
+        ));
+    }
+    Ok(())
+}
+
+/// When init --replace stopped half-way through moving another database's records
+/// aside, the sentence that explains it and the commands that finish or undo it.
+/// serve and init refuse to start while this is Some.
+pub fn pending(dir: &Path) -> Option<String> {
+    let marker_path = dir.join(MARKER);
+    if !marker_path.exists() {
+        return None;
+    }
+    let shown = |p: &Path| shell_word(&p.to_string_lossy());
+    let marker: Marker = match fs::read_to_string(&marker_path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+        Ok(m) => m,
+        Err(e) => {
+            return Some(format!(
+                "{} is there, which means init --replace stopped while it was moving another database's change records aside, but Chopmark cannot read it ({e}). Look at {}: the records belong in its changes folder, with the configuration of their database. Remove {} when that is so.",
+                marker_path.display(),
+                dir.display(),
+                marker_path.display()
+            ));
+        }
+    };
+    let folder = PathBuf::from(&marker.folder);
+    let staged = dir.join(STAGED);
+    let changes = changes_dir(dir);
+    let config = config_path(dir);
+    let moved = folder.join("changes");
+    let mut out = vec![format!(
+        "init --replace stopped before it finished setting this data directory up for {} (it was set up for {}). Chopmark will not start until that is settled. What is there:",
+        marker.to, marker.from
+    )];
+    let back_folder = |parts: &mut Vec<String>| {
+        if folder.join("config.json").exists() {
+            parts.push(format!("rm {}", shown(&folder.join("config.json"))));
+        }
+        if folder.exists() {
+            parts.push(format!("rmdir {}", shown(&folder)));
+        }
+    };
+    if !moved.exists() && changes.exists() {
+        out.push(format!("  Nothing was moved yet: the change records of {} are still in {}, and the configuration is still theirs.", marker.from, changes.display()));
+        let mut parts = Vec::new();
+        if staged.exists() {
+            parts.push(format!("rm {}", shown(&staged)));
+        }
+        back_folder(&mut parts);
+        parts.push(format!("rm {}", shown(&marker_path)));
+        out.push(format!("To go back to {} as it was, run:", marker.from));
+        out.push(format!("  {}", parts.join(" && ")));
+        out.push(format!("To set it up for {}, go back as above, then run init --replace again.", marker.to));
+    } else if moved.exists() && !changes.exists() && staged.exists() {
+        out.push(format!(
+            "  The change records of {} were moved to {}, but the configuration for {} was not yet saved (it is in {}).",
+            marker.from,
+            moved.display(),
+            marker.to,
+            staged.display()
+        ));
+        let mut parts = vec![format!("mv {} {}", shown(&moved), shown(&changes)), format!("rm {}", shown(&staged))];
+        back_folder(&mut parts);
+        parts.push(format!("rm {}", shown(&marker_path)));
+        out.push(format!("To go back to {} with its change records, run:", marker.from));
+        out.push(format!("  {}", parts.join(" && ")));
+        out.push(format!("To finish setting up for {} (the records of {} stay in {}), run:", marker.to, marker.from, folder.display()));
+        out.push(format!("  mv {} {} && rm {}", shown(&staged), shown(&config), shown(&marker_path)));
+    } else if moved.exists() && !staged.exists() {
+        out.push(format!(
+            "  The change records of {} were moved to {} and the configuration for {} was saved; only removing the marker was left.",
+            marker.from,
+            moved.display(),
+            marker.to
+        ));
+        out.push(format!("To finish setting up for {}, run:", marker.to));
+        out.push(format!("  rm {}", shown(&marker_path)));
+    } else {
+        out.push(format!(
+            "  Chopmark cannot tell how far it got: {} {}, {} {}, {} {}.",
+            changes.display(),
+            if changes.exists() { "exists" } else { "is missing" },
+            moved.display(),
+            if moved.exists() { "exists" } else { "is missing" },
+            staged.display(),
+            if staged.exists() { "exists" } else { "is missing" }
+        ));
+        out.push(format!(
+            "Put the change records of the database that {} names in {}, then remove {}.",
+            config.display(),
+            changes.display(),
+            marker_path.display()
+        ));
+    }
+    Some(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const RECORD: &str = "0f8fad5b-d9cb-469f-a165-70867728950e.json";
+
+    /// A data directory set up for database A, with one change record.
+    fn directory() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        fs::create_dir_all(dir.join("changes")).unwrap();
+        fs::write(dir.join("config.json"), "{\"for\": \"A\"}\n").unwrap();
+        fs::write(dir.join("changes").join(RECORD), "{\"status\": \"pending\"}\n").unwrap();
+        fs::write(dir.join(".gitignore"), "*\n").unwrap();
+        fs::write(dir.join("serve.lock"), "1\n").unwrap();
+        dir
+    }
+
+    fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, path: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(path).unwrap().flatten() {
+                let p = entry.path();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                if p.is_dir() {
+                    out.insert(format!("{rel}/"), Vec::new());
+                    walk(root, &p, out);
+                } else {
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn the_plan(dir: &Path) -> Plan {
+        Plan { folder: dir.join("moved-aside-2026-12-12T00-00-00Z"), records: 1, from: "app on 127.0.0.1:5000".into(), why: "database name is ok, expected app".into() }
+    }
+
+    const NEW: &[u8] = b"{\"for\": \"B\"}\n";
+
+    /// The command on the line after the one that starts with `label`.
+    fn command(said: &str, label: &str) -> Option<String> {
+        let lines: Vec<&str> = said.lines().collect();
+        let i = lines.iter().position(|l| l.starts_with(label))?;
+        Some(lines[i + 1].trim().to_string())
+    }
+
+    #[cfg(unix)]
+    fn run(command: &str) {
+        let status = std::process::Command::new("sh").arg("-c").arg(command).status().unwrap();
+        assert!(status.success(), "{command}");
+    }
+
+    #[test]
+    fn done_without_trouble_the_records_are_aside_and_the_new_configuration_in_place() {
+        let dir = directory();
+        let plan = the_plan(&dir);
+        probe(&plan).unwrap();
+        assert!(!plan.folder.exists(), "the probe leaves nothing");
+        finish(&dir, &plan, "ok on 127.0.0.1:6000", NEW).unwrap();
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW);
+        assert_eq!(fs::read_to_string(plan.folder.join("config.json")).unwrap(), "{\"for\": \"A\"}\n");
+        assert!(plan.folder.join("changes").join(RECORD).exists());
+        assert!(!dir.join("changes").exists() && !dir.join(MARKER).exists() && !dir.join(STAGED).exists());
+        assert_eq!(pending(&dir), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_at_any_step_before_the_last_leaves_the_directory_exactly_as_it_was() {
+        for failing in STEPS {
+            let dir = directory();
+            let before = snapshot(&dir);
+            let plan = the_plan(&dir);
+            let result = finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == failing { Hook::Fail } else { Hook::Go });
+            let error = result.unwrap_err();
+            if failing == Step::RemoveMarker || failing == Step::FlushConfig {
+                // The configuration was replaced; only the marker is left, and serve says so (design section 18, finding 5).
+                assert!(error.contains("could not remove") || error.contains("could not flush"), "{error}");
+                assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW);
+                assert!(pending(&dir).unwrap().contains("only removing the marker was left"));
+            } else {
+                assert!(error.contains("is as it was, still set up for app on 127.0.0.1:5000"), "{failing:?}: {error}");
+                assert_eq!(snapshot(&dir), before, "{failing:?} failed and the directory changed");
+                assert_eq!(pending(&dir), None);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_at_any_step_is_detected_and_the_commands_serve_prints_undo_or_finish_it() {
+        for killed_before in STEPS {
+            // Undo, where offered: back to the directory as it was.
+            let dir = directory();
+            let before = snapshot(&dir);
+            let plan = the_plan(&dir);
+            assert!(finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == killed_before { Hook::Die } else { Hook::Go }).is_err());
+            let said = pending(&dir);
+            if killed_before == Step::WriteMarker {
+                assert_eq!(said, None, "nothing was done");
+                assert_eq!(snapshot(&dir), before);
+                fs::remove_dir_all(&dir).unwrap();
+                continue;
+            }
+            let said = said.unwrap_or_else(|| panic!("killed before {killed_before:?}: not detected"));
+            assert!(said.starts_with("init --replace stopped before it finished setting this data directory up for ok on 127.0.0.1:6000"), "{said}");
+            match killed_before {
+                Step::WriteStaged | Step::MakeFolder | Step::MoveRecords => assert!(said.contains("Nothing was moved yet"), "{killed_before:?}: {said}"),
+                // The kill between the move and the save (design section 17, finding 2).
+                Step::SaveConfig => assert!(said.contains("were moved to") && said.contains("was not yet saved"), "{said}"),
+                _ => assert!(said.contains("only removing the marker was left"), "{said}"),
+            }
+            if let Some(undo) = command(&said, "To go back to app on 127.0.0.1:5000") {
+                run(&undo);
+                assert_eq!(snapshot(&dir), before, "killed before {killed_before:?}; after {undo}");
+                assert_eq!(pending(&dir), None);
+            } else {
+                assert!(matches!(killed_before, Step::FlushConfig | Step::RemoveMarker), "no way back offered: {said}");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+
+            // Finish, where offered: set up for B, with A's records aside.
+            let dir = directory();
+            let plan = the_plan(&dir);
+            assert!(finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == killed_before { Hook::Die } else { Hook::Go }).is_err());
+            let said = pending(&dir).unwrap();
+            if let Some(finish) = command(&said, "To finish setting up for ok on 127.0.0.1:6000") {
+                run(&finish);
+                assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW, "killed before {killed_before:?}; after {finish}");
+                assert!(plan.folder.join("changes").join(RECORD).exists());
+                assert_eq!(pending(&dir), None);
+            } else {
+                assert!(said.contains("run init --replace again"), "{said}");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_flush_after_the_configuration_was_replaced_keeps_the_marker_and_the_old_configuration() {
+        // Design section 18, finding 5: the rename succeeded and the folder flush failed.
+        // The configuration was replaced, so the cleanup for "not replaced" must not run:
+        // it would put the old records back beside the new configuration, delete the
+        // archived old configuration and remove the marker, and say all was as it was.
+        let dir = directory();
+        let plan = the_plan(&dir);
+        let error = finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == Step::FlushConfig { Hook::Fail } else { Hook::Go }).unwrap_err();
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW, "the new configuration is in place");
+        assert!(!dir.join("changes").exists(), "the old records are not beside the new configuration");
+        assert!(plan.folder.join("changes").join(RECORD).exists(), "the old records stay aside");
+        assert_eq!(fs::read_to_string(plan.folder.join("config.json")).unwrap(), "{\"for\": \"A\"}\n", "the archived old configuration is kept");
+        assert!(dir.join(MARKER).exists(), "the marker stays, so serve checks the state before it starts");
+        assert!(!error.contains("is as it was"), "{error}");
+        assert!(error.contains("now set up for ok on 127.0.0.1:6000") && error.contains(&plan.folder.display().to_string()), "{error}");
+        let said = pending(&dir).unwrap();
+        assert!(said.contains("only removing the marker was left"), "{said}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_still_stops_serve() {
+        let dir = directory();
+        fs::write(dir.join(MARKER), "not json").unwrap();
+        assert!(pending(&dir).unwrap().contains("cannot read it"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_folder_gets_a_name_nothing_has() {
+        let dir = directory();
+        fs::create_dir(dir.join("moved-aside-x")).unwrap();
+        fs::write(dir.join("moved-aside-x-2"), "a file").unwrap();
+        assert_eq!(free_name(&dir, "moved-aside-x").unwrap(), dir.join("moved-aside-x-3"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

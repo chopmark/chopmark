@@ -1,0 +1,129 @@
+// Names and literals placed in SQL text.
+//
+// Values sent by the agent never reach SQL text: they travel as protocol
+// parameters (see pg.rs). Two things are placed in SQL text, each through
+// one function here:
+//   - identifiers (schema, table, column, database names), and only names
+//     read from the catalog: the `Ident` type can be made only by catalog
+//     code, and `quote_ident` accepts nothing else;
+//   - literals, only for statements that take no parameters (the role
+//     password verifier in CREATE ROLE). `quote_literal` refuses to work
+//     unless the connection has standard_conforming_strings on, so a
+//     backslash is always just a backslash.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// A name as read from the Postgres catalog.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Ident(String);
+
+impl Ident {
+    /// Marks a string as read from the catalog. Only catalog code calls this.
+    pub(crate) fn from_catalog(value: String) -> Ident {
+        Ident(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Ident {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for Ident {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl PartialEq<str> for Ident {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+/// Quotes a catalog name: double quotes, inner double quotes doubled.
+pub fn quote_ident(name: &Ident) -> String {
+    // A catalog name is never empty and never holds NUL; if one does, something is badly wrong.
+    assert!(!name.0.is_empty() && !name.0.contains('\0'), "a catalog name was empty or held NUL");
+    format!("\"{}\"", name.0.replace('"', "\"\""))
+}
+
+pub fn qualified(schema: &Ident, name: &Ident) -> String {
+    format!("{}.{}", quote_ident(schema), quote_ident(name))
+}
+
+/// Quotes a name Chopmark chose itself (role names), after checking it is plain.
+pub fn quote_own_name(name: &str) -> Result<String, String> {
+    let b = name.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
+    if ok { Ok(format!("\"{name}\"")) } else { Err(format!("Chopmark names must be lower-case letters, digits and underscores: {name:?}")) }
+}
+
+/// Quotes text as an SQL string literal. With standard_conforming_strings on,
+/// the only special character inside '...' is the quote itself, which is
+/// doubled. Refuses when the setting is off (backslashes would then escape),
+/// and refuses NUL, which Postgres text cannot hold.
+pub fn quote_literal(value: &str, standard_conforming_strings: bool) -> Result<String, String> {
+    if !standard_conforming_strings {
+        return Err("standard_conforming_strings is off on this connection; Chopmark will not place text in SQL".into());
+    }
+    if value.contains('\0') {
+        return Err("the text holds a NUL character, which Postgres text cannot hold".into());
+    }
+    Ok(format!("'{}'", value.replace('\'', "''")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_are_double_quoted_with_quotes_doubled() {
+        assert_eq!(quote_ident(&Ident::from_catalog("items".into())), "\"items\"");
+        assert_eq!(quote_ident(&Ident::from_catalog("<b>bold</b>".into())), "\"<b>bold</b>\"");
+        assert_eq!(quote_ident(&Ident::from_catalog("a\"; DROP TABLE x; --".into())), "\"a\"\"; DROP TABLE x; --\"");
+        assert_eq!(qualified(&Ident::from_catalog("public".into()), &Ident::from_catalog("Mixed Case".into())), "\"public\".\"Mixed Case\"");
+    }
+
+    #[test]
+    #[should_panic]
+    fn an_empty_identifier_is_a_bug() {
+        quote_ident(&Ident::from_catalog(String::new()));
+    }
+
+    #[test]
+    fn own_names_must_be_plain() {
+        assert_eq!(quote_own_name("chopmark_reader").unwrap(), "\"chopmark_reader\"");
+        assert!(quote_own_name("Chopmark").is_err());
+        assert!(quote_own_name("a\"b").is_err());
+        assert!(quote_own_name("").is_err());
+        assert!(quote_own_name("1abc").is_err());
+        assert!(quote_own_name(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn literals_double_quotes_and_keep_backslashes() {
+        assert_eq!(quote_literal("plain", true).unwrap(), "'plain'");
+        assert_eq!(quote_literal("it's", true).unwrap(), "'it''s'");
+        assert_eq!(quote_literal("'); DROP TABLE items; --", true).unwrap(), "'''); DROP TABLE items; --'");
+        assert_eq!(quote_literal("back\\slash\\'", true).unwrap(), "'back\\slash\\'''");
+        assert_eq!(quote_literal("", true).unwrap(), "''");
+        assert_eq!(quote_literal("SCRAM-SHA-256$4096:c2FsdA==$a+b/c=:d+e/f=", true).unwrap(), "'SCRAM-SHA-256$4096:c2FsdA==$a+b/c=:d+e/f='");
+    }
+
+    #[test]
+    fn literals_are_refused_without_standard_conforming_strings_or_with_nul() {
+        assert!(quote_literal("x", false).is_err());
+        assert!(quote_literal("a\0b", true).is_err());
+    }
+}

@@ -1,0 +1,787 @@
+// What Chopmark's two roles can actually do in the database (design sections
+// 15.1, finding 4, and 16.1, "Privileges"). Postgres records it, so Chopmark
+// reads the records themselves, in one query, for both roles:
+//
+//   - Ownership comes first and is always refused: an owner can do anything
+//     with what it owns, whatever anyone else may do (pg_shdepend, "o").
+//   - Every grant to either role, on any object of this database or of the
+//     cluster, is listed by Postgres in pg_shdepend ("a"); for tables, columns,
+//     functions, schemas, the database and large objects Chopmark reads the
+//     access list itself and compares it, privilege by privilege and column by
+//     column, with what it granted. Anything else is refused. A grant to
+//     everyone (PUBLIC) is a different entry of the access list, so it can
+//     never hide a grant to the role.
+//   - A role membership is refused: even with NOINHERIT, a member can take on
+//     the other role's rights with SET ROLE (set_config('role', ...) in a query).
+//   - What every role has because it is granted to everyone cannot be revoked
+//     by Chopmark. It is reported: relations and columns (in the system
+//     catalogs, only grants beyond the defaults, which are what initdb
+//     recorded in pg_init_privs, or for information_schema SELECT), the
+//     table's access list and each column's read in two separate parts of the
+//     query, so that a column grant can never hide the table's (design
+//     section 17, finding 1); functions
+//     that run with their owner's rights, functions in languages that are not
+//     sandboxed, and functions from extensions; large objects (all of them
+//     when lo_compat_privileges is on); and, on Postgres 15 and later,
+//     settings anyone may change.
+//
+// init runs this inside its transaction, after its own grants, and rolls back
+// on any problem; serve runs it at every start, before each propose and each
+// apply, and before a read at most every privilegeCheckIntervalMs. The answer
+// is held to catalogMaxBytes.
+
+use crate::pg::{Cell, Conn, PgError};
+use crate::sql::{Ident, qualified, quote_ident};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PublicTable {
+    pub table: String,
+    /// Present for a grant on some columns only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    pub privileges: Vec<String>,
+    /// The table's inheritance children (at every level): their rows are read through
+    /// it, with only its privileges checked (design section 18, finding 3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inheritance_children: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ExtensionFunctions {
+    pub extension: String,
+    pub functions: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LargeObjects {
+    pub count: u64,
+    /// The first few, by oid.
+    pub first: Vec<String>,
+}
+
+/// Something that makes Chopmark refuse, with the SQL that removes it when there is one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub text: String,
+    pub fix: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Access {
+    pub problems: Vec<Problem>,
+    /// Relations and columns the roles can reach because everyone can.
+    pub public_tables: Vec<PublicTable>,
+    /// Functions everyone can run that run with their owner's rights.
+    pub definer_functions: Vec<String>,
+    /// Functions everyone can run that are written in a language that is not sandboxed, with the language.
+    pub unsandboxed_functions: Vec<String>,
+    /// Extensions with functions everyone can run.
+    pub extension_functions: Vec<ExtensionFunctions>,
+    /// Functions of the system catalogs that everyone can run beyond the defaults.
+    pub catalog_functions: Vec<String>,
+    /// Large objects everyone can read or write.
+    pub large_objects: Option<LargeObjects>,
+    /// Settings everyone may change (Postgres 15 and later).
+    pub settings: Vec<String>,
+}
+
+pub const PUBLIC_NOTE: &str = "These are granted to everyone (PUBLIC) in this database, so Chopmark's roles have them too, and Chopmark cannot revoke them. read can reach these tables and large objects, and can call these functions: one that runs with its owner's rights can read what its owner can, and one written in a language that is not sandboxed can do anything the server can. Revoke them from PUBLIC in the database if the agent must not reach them.";
+
+fn s(cell: &Cell) -> String {
+    cell.clone().unwrap_or_default()
+}
+
+fn ident(name: String) -> Ident {
+    Ident::from_catalog(name)
+}
+
+/// What Chopmark grants on relations: the reader may read the chosen tables;
+/// the writer may read and update them (a superset of what init grants, so
+/// that a table becoming unsupported later is not a problem), and record and
+/// read its marks.
+fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, chosen: &[(String, String)]) -> BTreeSet<&'static str> {
+    let (reader, writer) = roles;
+    let is_chosen = chosen.iter().any(|(sc, tb)| sc == schema && tb == table);
+    let mut out = BTreeSet::new();
+    if role == reader && is_chosen {
+        out.insert("SELECT");
+    }
+    if role == writer {
+        if is_chosen {
+            out.extend(["SELECT", "UPDATE"]);
+        }
+        if schema == "chopmark" && table == "applied" {
+            out.extend(["SELECT", "INSERT"]);
+        }
+        if schema == "chopmark" && table == "installation" {
+            out.insert("SELECT");
+        }
+    }
+    out
+}
+
+/// What Chopmark grants on schemas: USAGE on the chosen tables' schemas, and on chopmark for the writer.
+fn expected_schema(role: &str, roles: (&str, &str), schema: &str, chosen: &[(String, String)]) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    if chosen.iter().any(|(sc, _)| sc == schema) || (role == roles.1 && schema == "chopmark") {
+        out.insert("USAGE");
+    }
+    out
+}
+
+/// What Chopmark grants on functions: the writer may read the server's system identifier.
+fn expected_function(role: &str, roles: (&str, &str), schema: &str, name: &str, arguments: &str) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    if role == roles.1 && schema == "pg_catalog" && name == "pg_control_system" && arguments.is_empty() {
+        out.insert("EXECUTE");
+    }
+    out
+}
+
+/// "SELECT,UPDATE+" (a "+" marks a grant option) as (privilege, grantable) pairs.
+fn privileges_of(cell: &Cell) -> Vec<(String, bool)> {
+    s(cell)
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.strip_suffix('+') {
+            Some(name) => (name.to_string(), true),
+            None => (p.to_string(), false),
+        })
+        .collect()
+}
+
+/// The privileges held beyond `allowed`, and the allowed ones held with a grant option Chopmark never gives.
+fn beyond(held: &[(String, bool)], allowed: &BTreeSet<&'static str>) -> (Vec<String>, Vec<String>) {
+    let extra = held.iter().filter(|(p, _)| !allowed.contains(p.as_str())).map(|(p, _)| p.clone()).collect();
+    let options = held.iter().filter(|(p, g)| *g && allowed.contains(p.as_str())).map(|(p, _)| p.clone()).collect();
+    (extra, options)
+}
+
+/// Grants on the parameters of the cluster (Postgres 15 and later have pg_parameter_acl).
+const PARAMETERS: &str = "
+UNION ALL
+SELECT 'public setting', NULL, pa.parname, NULL, NULL, NULL, pg_catalog.string_agg(x.privilege_type, ',' ORDER BY x.privilege_type)
+  FROM pg_catalog.pg_parameter_acl pa
+ CROSS JOIN LATERAL pg_catalog.aclexplode(pa.paracl) x
+ WHERE x.grantee = 0
+ GROUP BY pa.parname";
+
+/// One query for everything (design section 16.1: cheap enough to run before each propose and apply).
+/// Each row: kind, role, then five texts whose meaning depends on the kind.
+const QUERY: &str = "
+WITH RECURSIVE me AS (SELECT d.oid AS db FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()),
+roles AS (
+  SELECT x.name, r.oid, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls
+    FROM pg_catalog.unnest(ARRAY[$1, $2]::pg_catalog.text[]) AS x(name)
+    LEFT JOIN pg_catalog.pg_roles r ON r.rolname = x.name),
+dep AS (
+  SELECT d.deptype, d.classid, d.objid, d.objsubid, r.name AS role, r.oid AS roleid
+    FROM pg_catalog.pg_shdepend d
+    JOIN roles r ON d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = r.oid
+   WHERE d.dbid = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)]) AND d.deptype = ANY (ARRAY['o', 'a']::pg_catalog.\"char\"[])),
+usable AS (
+  SELECT n.oid FROM pg_catalog.pg_namespace n
+   WHERE EXISTS (SELECT 1 FROM roles r WHERE r.oid IS NOT NULL AND pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE'))),
+inherited(parent, child) AS (
+  SELECT i.inhparent, i.inhrelid FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class p ON p.oid = i.inhparent WHERE p.relkind <> 'p'
+  UNION
+  SELECT h.parent, i.inhrelid FROM inherited h JOIN pg_catalog.pg_inherits i ON i.inhparent = h.child)
+SELECT 'attributes', name,
+       CASE WHEN oid IS NULL THEN 'missing'
+            ELSE pg_catalog.concat_ws(', ', CASE WHEN rolsuper THEN 'SUPERUSER' END, CASE WHEN rolcreaterole THEN 'CREATEROLE' END,
+                 CASE WHEN rolcreatedb THEN 'CREATEDB' END, CASE WHEN rolreplication THEN 'REPLICATION' END, CASE WHEN rolbypassrls THEN 'BYPASSRLS' END) END,
+       NULL, NULL, NULL, NULL
+  FROM roles
+UNION ALL
+SELECT 'member', m.rolname, g.rolname, NULL, NULL, NULL, NULL
+  FROM pg_catalog.pg_auth_members am
+  JOIN pg_catalog.pg_roles m ON m.oid = am.member
+  JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+ WHERE m.oid = ANY (SELECT oid FROM roles WHERE oid IS NOT NULL)
+UNION ALL
+SELECT 'owns', role, pg_catalog.pg_describe_object(classid, objid, objsubid), NULL, NULL, NULL, NULL FROM dep WHERE deptype = 'o'
+UNION ALL
+SELECT 'relation', dep.role, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind::pg_catalog.text, att.attname::pg_catalog.text,
+       pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
+  FROM dep
+  JOIN pg_catalog.pg_class c ON c.oid = dep.objid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_catalog.pg_attribute att ON dep.objsubid > 0 AND att.attrelid = c.oid AND att.attnum = dep.objsubid
+ CROSS JOIN LATERAL pg_catalog.aclexplode(CASE WHEN dep.objsubid = 0 THEN c.relacl ELSE att.attacl END) x
+ WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND x.grantee = dep.roleid
+ GROUP BY dep.role, n.nspname, c.relname, c.relkind, att.attname
+UNION ALL
+SELECT 'function', dep.role, n.nspname::pg_catalog.text, p.proname::pg_catalog.text, pg_catalog.oidvectortypes(p.proargtypes),
+       p.prokind::pg_catalog.text || CASE WHEN p.prosecdef THEN ' definer' ELSE '' END,
+       pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
+  FROM dep
+  JOIN pg_catalog.pg_proc p ON p.oid = dep.objid
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+ CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) x
+ WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND x.grantee = dep.roleid
+ GROUP BY dep.role, n.nspname, p.proname, p.oid, p.prokind, p.prosecdef
+UNION ALL
+SELECT 'schema', dep.role, n.nspname::pg_catalog.text, NULL, NULL, NULL,
+       pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
+  FROM dep
+  JOIN pg_catalog.pg_namespace n ON n.oid = dep.objid
+ CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x
+ WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND x.grantee = dep.roleid
+ GROUP BY dep.role, n.nspname
+UNION ALL
+SELECT 'database', dep.role, d.datname::pg_catalog.text, NULL, NULL, NULL,
+       pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
+  FROM dep
+  JOIN pg_catalog.pg_database d ON d.oid = dep.objid AND d.oid = (SELECT db FROM me)
+ CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) x
+ WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_database'::pg_catalog.regclass AND x.grantee = dep.roleid
+ GROUP BY dep.role, d.datname
+UNION ALL
+SELECT 'large object', dep.role, m.oid::pg_catalog.text, NULL, NULL, NULL,
+       pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
+  FROM dep
+  JOIN pg_catalog.pg_largeobject_metadata m ON m.oid = dep.objid
+ CROSS JOIN LATERAL pg_catalog.aclexplode(m.lomacl) x
+ WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_largeobject'::pg_catalog.regclass AND x.grantee = dep.roleid
+ GROUP BY dep.role, m.oid
+UNION ALL
+SELECT 'other', dep.role, pg_catalog.pg_describe_object(dep.classid, dep.objid, dep.objsubid), NULL, NULL, NULL, NULL
+  FROM dep
+ WHERE dep.deptype = 'a'
+   AND dep.classid <> ALL (ARRAY['pg_catalog.pg_class'::pg_catalog.regclass, 'pg_catalog.pg_proc'::pg_catalog.regclass,
+                                 'pg_catalog.pg_namespace'::pg_catalog.regclass, 'pg_catalog.pg_largeobject'::pg_catalog.regclass]::pg_catalog.oid[])
+   AND NOT (dep.classid = 'pg_catalog.pg_database'::pg_catalog.regclass AND dep.objid = (SELECT db FROM me))
+UNION ALL
+SELECT 'public relation', NULL, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind::pg_catalog.text, NULL::pg_catalog.text,
+       pg_catalog.string_agg(x.privilege_type, ',' ORDER BY x.privilege_type)
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.oid = ANY (SELECT oid FROM usable)
+  LEFT JOIN pg_catalog.pg_init_privs ip ON ip.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND ip.objoid = c.oid
+        AND ip.objsubid = 0 AND ip.privtype = 'i'
+ CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) x
+ WHERE c.relacl IS NOT NULL AND x.grantee = 0
+   AND (c.oid >= 16384
+        OR CASE WHEN ip.objoid IS NOT NULL
+                THEN NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(ip.initprivs) y WHERE y.grantee = 0 AND y.privilege_type = x.privilege_type)
+                ELSE x.privilege_type <> 'SELECT' END)
+ GROUP BY n.nspname, c.relname, c.relkind
+UNION ALL
+SELECT 'public relation', NULL, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind::pg_catalog.text, att.attname::pg_catalog.text,
+       pg_catalog.string_agg(x.privilege_type, ',' ORDER BY x.privilege_type)
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.oid = ANY (SELECT oid FROM usable)
+  JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+  LEFT JOIN pg_catalog.pg_init_privs ip ON ip.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND ip.objoid = c.oid
+        AND ip.objsubid = att.attnum AND ip.privtype = 'i'
+ CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) x
+ WHERE x.grantee = 0
+   AND (c.oid >= 16384
+        OR ip.objoid IS NULL
+        OR NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(ip.initprivs) y WHERE y.grantee = 0 AND y.privilege_type = x.privilege_type))
+ GROUP BY n.nspname, c.relname, c.relkind, att.attname
+UNION ALL
+SELECT 'public function', NULL, n.nspname || '.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')',
+       CASE WHEN p.oid < 16384 THEN 'beyond the defaults' WHEN p.prosecdef THEN 'definer' WHEN e.oid IS NOT NULL THEN 'extension' ELSE 'language' END,
+       l.lanname::pg_catalog.text, e.extname::pg_catalog.text, NULL
+  FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace AND n.oid = ANY (SELECT oid FROM usable)
+  JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+  LEFT JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND dp.objid = p.oid
+        AND dp.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND dp.deptype = 'e'
+  LEFT JOIN pg_catalog.pg_extension e ON e.oid = dp.refobjid
+  LEFT JOIN pg_catalog.pg_init_privs ip ON ip.classoid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND ip.objoid = p.oid AND ip.privtype = 'i'
+ WHERE (p.proacl IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) y WHERE y.grantee = 0 AND y.privilege_type = 'EXECUTE'))
+   AND CASE WHEN p.oid >= 16384 THEN p.prosecdef OR NOT l.lanpltrusted OR e.oid IS NOT NULL
+            ELSE p.proacl IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(ip.initprivs, pg_catalog.acldefault('f', p.proowner))) y
+                                                      WHERE y.grantee = 0 AND y.privilege_type = 'EXECUTE') END
+UNION ALL
+SELECT 'descendant', r.name, pn.nspname::pg_catalog.text, pc.relname::pg_catalog.text, cn.nspname::pg_catalog.text, cc.relname::pg_catalog.text, NULL
+  FROM inherited h
+  JOIN pg_catalog.pg_class pc ON pc.oid = h.parent AND pc.relnamespace = ANY (SELECT oid FROM usable)
+  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
+  JOIN pg_catalog.pg_class cc ON cc.oid = h.child
+  JOIN pg_catalog.pg_namespace cn ON cn.oid = cc.relnamespace
+  JOIN roles r ON r.oid IS NOT NULL AND pg_catalog.has_any_column_privilege(r.oid, h.parent, 'SELECT, UPDATE')
+UNION ALL
+SELECT 'public large objects', NULL, pg_catalog.count(*)::pg_catalog.text, ((pg_catalog.array_agg(m.oid ORDER BY m.oid))[1:10])::pg_catalog.text,
+       pg_catalog.current_setting('lo_compat_privileges'), NULL, NULL
+  FROM pg_catalog.pg_largeobject_metadata m
+ WHERE pg_catalog.current_setting('lo_compat_privileges') = 'on'
+    OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(m.lomacl) y WHERE y.grantee = 0)
+HAVING pg_catalog.count(*) > 0
+@parameters
+ORDER BY 1, 2, 3, 4, 5, 6";
+
+/// Who Chopmark's roles are and which tables they were given: what the check compares with.
+#[derive(Clone, Debug)]
+pub struct Expected {
+    pub reader: String,
+    pub writer: String,
+    pub chosen: Vec<(String, String)>,
+}
+
+impl Expected {
+    pub async fn check(&self, conn: &mut Conn) -> Result<Access, PgError> {
+        check(conn, &self.reader, &self.writer, &self.chosen).await
+    }
+}
+
+/// The query for a server of this major version.
+pub fn query_for(major: u32) -> String {
+    QUERY.replace("@parameters", if major >= 15 { PARAMETERS } else { "" })
+}
+
+/// Asks Postgres, in one query, what the reader and the writer can reach, and
+/// sorts it into problems (refused) and what everyone may reach (reported).
+pub async fn check(conn: &mut Conn, reader: &str, writer: &str, chosen: &[(String, String)]) -> Result<Access, PgError> {
+    let sql = query_for(conn.server_major());
+    let rows = conn.catalog_query(&sql, &[Some(reader), Some(writer)]).await?.rows;
+    Ok(classify(&rows, (reader, writer), chosen))
+}
+
+/// Column grants to a role on one table: the columns, the privileges held
+/// beyond what Chopmark granted, and whether Chopmark granted anything there.
+type ColumnGrants = (Vec<String>, BTreeSet<String>, bool);
+
+/// The rows of the query, sorted into an Access.
+pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), chosen: &[(String, String)]) -> Access {
+    let mut access = Access::default();
+    let mut owned: Vec<Problem> = Vec::new();
+    // Column grants to a role, gathered per table: (role, schema, table, relkind) -> columns and privileges held beyond the allowed.
+    let mut columns: BTreeMap<(String, String, String, String), ColumnGrants> = BTreeMap::new();
+    let mut public_tables: BTreeMap<(String, bool), PublicTable> = BTreeMap::new();
+    let mut extensions: BTreeMap<String, usize> = BTreeMap::new();
+    // Inheritance children reached through a table the roles may read, by parent.
+    let mut children: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for r in rows {
+        let cell = |i: usize| s(&r[i]);
+        let (kind, role) = (cell(0), cell(1));
+        let role_name = || quote_ident(&ident(role.clone()));
+        match kind.as_str() {
+            "attributes" => match cell(2).as_str() {
+                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None }),
+                "" => {}
+                attributes => access.problems.push(Problem {
+                    text: format!("{role} has {attributes}; Chopmark will not run as such a role"),
+                    fix: Some(format!("ALTER ROLE {} NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;", role_name())),
+                }),
+            },
+            "member" => {
+                let granted = cell(2);
+                access.problems.push(Problem {
+                    text: format!(
+                        "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
+                    ),
+                    fix: Some(format!("REVOKE {} FROM {};", quote_ident(&ident(granted)), role_name())),
+                });
+            }
+            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None }),
+            "relation" => {
+                let (schema, table, relkind, column) = (cell(2), cell(3), cell(4), r[5].clone());
+                let held = privileges_of(&r[6]);
+                let allowed = expected(&role, roles, &schema, &table, chosen);
+                let (extra, options) = beyond(&held, &allowed);
+                let label = format!("{schema}.{table}");
+                let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
+                let target = qualified(&ident(schema.clone()), &ident(table.clone()));
+                match column {
+                    Some(column) => {
+                        if !extra.is_empty() || !options.is_empty() {
+                            let entry = columns.entry((role.clone(), schema, table, relkind)).or_default();
+                            entry.0.push(column);
+                            entry.1.extend(extra.iter().chain(options.iter()).cloned());
+                            entry.2 |= !allowed.is_empty();
+                        }
+                    }
+                    None => {
+                        if !extra.is_empty() {
+                            let revoke = if allowed.is_empty() { "ALL".to_string() } else { extra.join(", ") };
+                            access.problems.push(Problem {
+                                text: format!("{role} can {} on {label} through a grant Chopmark did not make", extra.join(", ")),
+                                fix: Some(format!("REVOKE {revoke} ON {what} {target} FROM {};", role_name())),
+                            });
+                        }
+                        if !options.is_empty() {
+                            access.problems.push(Problem {
+                                text: format!("{role} holds {} on {label} WITH GRANT OPTION, which Chopmark did not give", options.join(", ")),
+                                fix: Some(format!("REVOKE GRANT OPTION FOR {} ON {what} {target} FROM {};", options.join(", "), role_name())),
+                            });
+                        }
+                    }
+                }
+            }
+            "function" => {
+                let (schema, name, arguments, flags) = (cell(2), cell(3), cell(4), cell(5));
+                let held = privileges_of(&r[6]);
+                let allowed = expected_function(&role, roles, &schema, &name, &arguments);
+                let (extra, options) = beyond(&held, &allowed);
+                if extra.is_empty() && options.is_empty() {
+                    continue;
+                }
+                let what = if flags.starts_with('p') { "PROCEDURE" } else { "FUNCTION" };
+                let owner_rights = if flags.ends_with("definer") { ", which runs with its owner's rights," } else { "" };
+                access.problems.push(Problem {
+                    text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
+                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified(&ident(schema.clone()), &ident(name.clone())), role_name())),
+                });
+            }
+            "schema" | "database" => {
+                let name = cell(2);
+                let held = privileges_of(&r[6]);
+                let allowed = if kind == "schema" {
+                    expected_schema(&role, roles, &name, chosen)
+                } else {
+                    ["CONNECT"].into_iter().collect()
+                };
+                let (extra, options) = beyond(&held, &allowed);
+                let all: Vec<String> = extra.iter().chain(options.iter()).cloned().collect();
+                if !all.is_empty() {
+                    let what = kind.to_uppercase();
+                    access.problems.push(Problem {
+                        text: format!("{role} holds {} on {kind} {name} through a grant Chopmark did not make", all.join(", ")),
+                        fix: Some(if extra.is_empty() {
+                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_ident(&ident(name.clone())), role_name())
+                        } else {
+                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_ident(&ident(name.clone())), role_name())
+                        }),
+                    });
+                }
+            }
+            "large object" => {
+                let oid = cell(2);
+                let held: Vec<String> = privileges_of(&r[6]).into_iter().map(|(p, _)| p).collect();
+                access.problems.push(Problem {
+                    text: format!("{role} can {} large object {oid} through a grant Chopmark did not make", held.join(", ")),
+                    fix: Some(format!("REVOKE ALL ON LARGE OBJECT {oid} FROM {};", role_name())),
+                });
+            }
+            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None }),
+            "public relation" => {
+                let label = format!("{}.{}", cell(2), cell(3));
+                let column = r[5].clone();
+                let entry = public_tables.entry((label.clone(), column.is_some())).or_insert_with(|| PublicTable {
+                    table: label,
+                    columns: column.as_ref().map(|_| Vec::new()),
+                    privileges: Vec::new(),
+                    inheritance_children: Vec::new(),
+                });
+                if let (Some(list), Some(c)) = (entry.columns.as_mut(), column) {
+                    list.push(c);
+                }
+                for (p, _) in privileges_of(&r[6]) {
+                    if !entry.privileges.contains(&p) {
+                        entry.privileges.push(p);
+                    }
+                }
+                entry.privileges.sort();
+            }
+            "public function" => {
+                let (label, category, language, extension) = (cell(2), cell(3), cell(4), cell(5));
+                match category.as_str() {
+                    "definer" => access.definer_functions.push(label),
+                    "extension" => *extensions.entry(extension).or_default() += 1,
+                    "language" => access.unsandboxed_functions.push(format!("{label} ({language})")),
+                    _ => access.catalog_functions.push(label),
+                }
+            }
+            "public large objects" => {
+                let count = cell(2).parse().unwrap_or(0);
+                let first = cell(3).trim_matches(|c| c == '{' || c == '}').split(',').filter(|o| !o.is_empty()).map(str::to_string).collect();
+                access.large_objects = Some(LargeObjects { count, first });
+            }
+            "public setting" => access.settings.push(format!("{} ({})", cell(2), cell(6))),
+            "descendant" => {
+                let entry = children.entry(format!("{}.{}", cell(2), cell(3))).or_default();
+                entry.0.insert(role.clone());
+                entry.1.insert(format!("{}.{}", cell(4), cell(5)));
+            }
+            _ => {}
+        }
+    }
+    for ((role, schema, table, relkind), (names, held, table_allowed)) in columns {
+        let label = format!("{schema}.{table}");
+        let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
+        let held: Vec<String> = held.into_iter().collect();
+        let quoted: Vec<String> = names.iter().map(|c| quote_ident(&ident(c.clone()))).collect();
+        let revoke = if table_allowed { held.join(", ") } else { "ALL".into() };
+        access.problems.push(Problem {
+            text: format!("{role} holds a column grant on {label} ({}: {}), which Chopmark did not make", names.join(", "), held.join(", ")),
+            fix: Some(format!(
+                "REVOKE {revoke} ({}) ON {what} {} FROM {};",
+                quoted.join(", "),
+                qualified(&ident(schema.clone()), &ident(table.clone())),
+                quote_ident(&ident(role.clone()))
+            )),
+        });
+    }
+    // A query on a parent also reads its children's rows, and Postgres checks only the
+    // parent's privileges. A chosen table's children must be chosen too; a table everyone
+    // may read is listed with its children (design section 18, finding 3).
+    let is_chosen = |label: &str| chosen.iter().any(|(sc, tb)| format!("{sc}.{tb}") == label);
+    for (parent, (roles_reaching, kids)) in &children {
+        if is_chosen(parent) {
+            for kid in kids.iter().filter(|k| !is_chosen(k)) {
+                access.problems.push(Problem {
+                    text: format!(
+                        "{parent} has the inheritance child {kid}, which Chopmark was not given: a query on {parent} also returns the rows of {kid}, and Postgres checks only {parent}'s privileges, so {} can read them. Give Chopmark {kid} too, or do not give it {parent}",
+                        roles_reaching.iter().cloned().collect::<Vec<_>>().join(" and ")
+                    ),
+                    fix: None,
+                });
+            }
+        } else {
+            for entry in public_tables.values_mut().filter(|t| t.table == *parent) {
+                entry.inheritance_children = kids.iter().cloned().collect();
+            }
+        }
+    }
+    // Ownership first: it is refused whatever else the role holds.
+    owned.append(&mut access.problems);
+    access.problems = owned;
+    access.public_tables = public_tables.into_values().collect();
+    access.extension_functions = extensions.into_iter().map(|(extension, functions)| ExtensionFunctions { extension, functions }).collect();
+    access
+}
+
+/// The problems as lines for a person, then the SQL that removes those it can.
+pub fn problem_lines(problems: &[Problem]) -> Vec<String> {
+    let mut out: Vec<String> = problems.iter().map(|p| format!("  NO:  {}.", p.text)).collect();
+    let fixes: Vec<&String> = problems.iter().filter_map(|p| p.fix.as_ref()).collect();
+    if !fixes.is_empty() {
+        out.push("To remove them, an administrator can run:".into());
+        out.extend(fixes.iter().map(|f| format!("  {f}")));
+    }
+    out
+}
+
+/// The problems in one paragraph, for a refusal sent to the agent or kept with a change.
+pub fn problems_sentence(problems: &[Problem]) -> String {
+    let texts: Vec<&str> = problems.iter().map(|p| p.text.as_str()).collect();
+    let fixes: Vec<&str> = problems.iter().filter_map(|p| p.fix.as_deref()).collect();
+    let mut out = format!("Chopmark's roles can now reach more than the tables they were given, so Chopmark refuses: {}.", texts.join("; "));
+    if !fixes.is_empty() {
+        out.push_str(&format!(" An administrator can remove that with: {}", fixes.join(" ")));
+    }
+    out
+}
+
+/// The lines that say what everyone may reach, or nothing when there is nothing.
+pub fn public_lines(access: &Access) -> Vec<String> {
+    let mut out = Vec::new();
+    if !access.public_tables.is_empty() {
+        out.push("Chopmark's roles can also reach these, because they are granted to everyone (Chopmark cannot revoke it):".into());
+        for t in &access.public_tables {
+            let children = if t.inheritance_children.is_empty() {
+                String::new()
+            } else {
+                format!(" (and through it the rows of its inheritance children: {})", t.inheritance_children.join(", "))
+            };
+            match &t.columns {
+                Some(c) => out.push(format!("  {} ({}): {}{children}", t.table, c.join(", "), t.privileges.join(", "))),
+                None => out.push(format!("  {}: {}{children}", t.table, t.privileges.join(", "))),
+            }
+        }
+    }
+    if !access.definer_functions.is_empty() {
+        out.push("Functions anyone can run that run with their owner's rights (read can call them, and they are granted to everyone):".into());
+        out.extend(access.definer_functions.iter().map(|f| format!("  {f}")));
+    }
+    if !access.unsandboxed_functions.is_empty() {
+        out.push("Functions anyone can run that are written in a language that is not sandboxed (read can call them; they can do what the server can):".into());
+        out.extend(access.unsandboxed_functions.iter().map(|f| format!("  {f}")));
+    }
+    if !access.extension_functions.is_empty() {
+        out.push("Extensions whose functions anyone can run (read can call them):".into());
+        out.extend(access.extension_functions.iter().map(|e| format!("  {}: {} function(s)", e.extension, e.functions)));
+    }
+    if !access.catalog_functions.is_empty() {
+        out.push("Functions of the system catalogs that anyone can run, beyond what Postgres grants by default:".into());
+        out.extend(access.catalog_functions.iter().map(|f| format!("  {f}")));
+    }
+    if let Some(lo) = &access.large_objects {
+        out.push(format!(
+            "Large objects anyone can read or write (read can reach them with lo_get): {} ({}{})",
+            lo.count,
+            lo.first.join(", "),
+            if lo.count as usize > lo.first.len() { ", ..." } else { "" }
+        ));
+    }
+    if !access.settings.is_empty() {
+        out.push("Settings anyone may change:".into());
+        out.extend(access.settings.iter().map(|p| format!("  {p}")));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(cells: &[Option<&str>]) -> Vec<Cell> {
+        cells.iter().map(|c| c.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn the_reader_may_only_read_the_chosen_tables_and_the_writer_also_update_them_and_mark() {
+        let chosen = vec![("public".to_string(), "items".to_string())];
+        let roles = ("r", "w");
+        assert_eq!(expected("r", roles, "public", "items", &chosen), BTreeSet::from(["SELECT"]));
+        assert_eq!(expected("r", roles, "public", "other", &chosen), BTreeSet::new());
+        assert_eq!(expected("r", roles, "chopmark", "applied", &chosen), BTreeSet::new());
+        assert_eq!(expected("w", roles, "public", "items", &chosen), BTreeSet::from(["SELECT", "UPDATE"]));
+        assert_eq!(expected("w", roles, "chopmark", "applied", &chosen), BTreeSet::from(["INSERT", "SELECT"]));
+        assert_eq!(expected("w", roles, "chopmark", "installation", &chosen), BTreeSet::from(["SELECT"]));
+        assert_eq!(expected_schema("r", roles, "chopmark", &chosen), BTreeSet::new());
+        assert_eq!(expected_schema("w", roles, "chopmark", &chosen), BTreeSet::from(["USAGE"]));
+        assert_eq!(expected_function("w", roles, "pg_catalog", "pg_control_system", ""), BTreeSet::from(["EXECUTE"]));
+        assert_eq!(expected_function("r", roles, "pg_catalog", "pg_control_system", ""), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_grant_to_everyone_never_hides_a_grant_to_the_role() {
+        // Second review, new defect 2: each grant is its own entry; PUBLIC's are reported apart.
+        let chosen = vec![("public".to_string(), "chosen".to_string())];
+        let rows = vec![
+            row(&[Some("attributes"), Some("r"), Some(""), None, None, None, None]),
+            row(&[Some("attributes"), Some("w"), Some(""), None, None, None, None]),
+            row(&[Some("owns"), Some("r"), Some("table public.open_all"), None, None, None, None]),
+            row(&[Some("relation"), Some("r"), Some("public"), Some("chosen"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("relation"), Some("r"), Some("public"), Some("users"), Some("r"), Some("password_hash"), Some("SELECT")]),
+            row(&[Some("relation"), Some("r"), Some("public"), Some("notes"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("relation"), Some("w"), Some("public"), Some("chosen"), Some("r"), None, Some("SELECT,UPDATE+")]),
+            row(&[Some("function"), Some("r"), Some("public"), Some("peek"), Some(""), Some("f definer"), Some("EXECUTE")]),
+            row(&[Some("function"), Some("w"), Some("pg_catalog"), Some("pg_control_system"), Some(""), Some("f"), Some("EXECUTE")]),
+            row(&[Some("schema"), Some("w"), Some("chopmark"), None, None, None, Some("USAGE")]),
+            row(&[Some("schema"), Some("r"), Some("public"), None, None, None, Some("CREATE,USAGE")]),
+            row(&[Some("database"), Some("r"), Some("app"), None, None, None, Some("CONNECT,TEMPORARY")]),
+            row(&[Some("large object"), Some("r"), Some("16430"), None, None, None, Some("SELECT")]),
+            row(&[Some("other"), Some("r"), Some("type public.mood"), None, None, None, None]),
+            row(&[Some("public relation"), None, Some("public"), Some("users"), Some("r"), Some("id"), Some("SELECT")]),
+            row(&[Some("public relation"), None, Some("public"), Some("open_all"), Some("r"), None, Some("SELECT,UPDATE")]),
+            row(&[Some("public function"), None, Some("public.peek()"), Some("definer"), Some("sql"), None, None]),
+            row(&[Some("public function"), None, Some("public.raw_lo(oid)"), Some("language"), Some("internal"), None, None]),
+            row(&[Some("public function"), None, Some("public.digest(text,text)"), Some("extension"), Some("c"), Some("pgcrypto"), None]),
+            row(&[Some("public function"), None, Some("public.armor(bytea)"), Some("extension"), Some("c"), Some("pgcrypto"), None]),
+            row(&[Some("public function"), None, Some("pg_catalog.pg_read_file(text)"), Some("beyond the defaults"), Some("internal"), None, None]),
+            row(&[Some("public large objects"), None, Some("1"), Some("{16430}"), Some("off"), None, None]),
+        ];
+        let access = classify(&rows, ("r", "w"), &chosen);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts[0], "r owns table public.open_all, so it can do anything with it; Chopmark's roles must own nothing", "ownership comes first");
+        for expected in [
+            "r can SELECT on public.notes through a grant Chopmark did not make",
+            "w holds UPDATE on public.chosen WITH GRANT OPTION, which Chopmark did not give",
+            "r can run public.peek(), which runs with its owner's rights, through a grant Chopmark did not make",
+            "r holds CREATE on schema public through a grant Chopmark did not make",
+            "r holds TEMPORARY on database app through a grant Chopmark did not make",
+            "r can SELECT large object 16430 through a grant Chopmark did not make",
+            "r holds a grant on type public.mood that Chopmark did not make",
+            "r holds a column grant on public.users (password_hash: SELECT), which Chopmark did not make",
+        ] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:#?}");
+        }
+        assert_eq!(texts.len(), 9, "{texts:#?}");
+        let fixes: Vec<&str> = access.problems.iter().filter_map(|p| p.fix.as_deref()).collect();
+        assert!(fixes.contains(&"REVOKE ALL (\"password_hash\") ON TABLE \"public\".\"users\" FROM \"r\";"), "{fixes:#?}");
+        assert!(fixes.contains(&"REVOKE CREATE ON SCHEMA \"public\" FROM \"r\";"), "the expected USAGE stays: {fixes:#?}");
+        assert!(fixes.contains(&"REVOKE GRANT OPTION FOR UPDATE ON TABLE \"public\".\"chosen\" FROM \"w\";"), "{fixes:#?}");
+        assert_eq!(
+            access.public_tables,
+            vec![
+                PublicTable { table: "public.open_all".into(), columns: None, privileges: vec!["SELECT".into(), "UPDATE".into()], inheritance_children: vec![] },
+                PublicTable { table: "public.users".into(), columns: Some(vec!["id".into()]), privileges: vec!["SELECT".into()], inheritance_children: vec![] },
+            ]
+        );
+        assert_eq!(access.definer_functions, vec!["public.peek()"]);
+        assert_eq!(access.unsandboxed_functions, vec!["public.raw_lo(oid) (internal)"]);
+        assert_eq!(access.extension_functions, vec![ExtensionFunctions { extension: "pgcrypto".into(), functions: 2 }]);
+        assert_eq!(access.catalog_functions, vec!["pg_catalog.pg_read_file(text)"]);
+        assert_eq!(access.large_objects, Some(LargeObjects { count: 1, first: vec!["16430".into()] }));
+    }
+
+    #[test]
+    fn a_table_granted_to_everyone_is_listed_whole_beside_its_column_grants() {
+        // Design section 17, finding 1: the query reads the table's access list and each
+        // column's separately; both kinds of row for one table are both kept.
+        let rows = vec![
+            row(&[Some("public relation"), None, Some("public"), Some("tokens"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("public relation"), None, Some("public"), Some("tokens"), Some("r"), Some("id"), Some("SELECT")]),
+            row(&[Some("public relation"), None, Some("public"), Some("tokens"), Some("r"), Some("token"), Some("UPDATE")]),
+        ];
+        let access = classify(&rows, ("r", "w"), &[]);
+        assert_eq!(
+            access.public_tables,
+            vec![
+                PublicTable { table: "public.tokens".into(), columns: None, privileges: vec!["SELECT".into()], inheritance_children: vec![] },
+                PublicTable { table: "public.tokens".into(), columns: Some(vec!["id".into(), "token".into()]), privileges: vec!["SELECT".into(), "UPDATE".into()], inheritance_children: vec![] },
+            ]
+        );
+        assert_eq!(
+            public_lines(&access)[1..],
+            ["  public.tokens: SELECT".to_string(), "  public.tokens (id, token): SELECT, UPDATE".to_string()]
+        );
+        // The query has a part for each access list, and neither joins the other's.
+        let query = query_for(16);
+        assert_eq!(query.matches("'public relation'").count(), 2);
+        assert!(query.contains("aclexplode(c.relacl) x") && query.contains("aclexplode(att.attacl) x"));
+    }
+
+    #[test]
+    fn a_chosen_table_with_children_not_chosen_is_a_problem_and_a_public_one_lists_them() {
+        // Design section 18, finding 3.
+        let chosen = vec![("public".to_string(), "parent".to_string()), ("public".to_string(), "kid_chosen".to_string())];
+        let rows = vec![
+            row(&[Some("descendant"), Some("r"), Some("public"), Some("parent"), Some("public"), Some("kid"), None]),
+            row(&[Some("descendant"), Some("w"), Some("public"), Some("parent"), Some("public"), Some("kid"), None]),
+            row(&[Some("descendant"), Some("r"), Some("public"), Some("parent"), Some("public"), Some("kid_chosen"), None]),
+            row(&[Some("public relation"), None, Some("public"), Some("open"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("descendant"), Some("r"), Some("public"), Some("open"), Some("public"), Some("open_kid"), None]),
+        ];
+        let access = classify(&rows, ("r", "w"), &chosen);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        assert!(
+            texts[0].starts_with("public.parent has the inheritance child public.kid, which Chopmark was not given: a query on public.parent also returns the rows of public.kid, and Postgres checks only public.parent's privileges, so r and w can read them"),
+            "{}",
+            texts[0]
+        );
+        assert_eq!(access.public_tables[0].inheritance_children, vec!["public.open_kid"]);
+        assert_eq!(public_lines(&access)[1], "  public.open: SELECT (and through it the rows of its inheritance children: public.open_kid)");
+        assert!(query_for(16).contains("'descendant'") && query_for(16).contains("WITH RECURSIVE"));
+    }
+
+    #[test]
+    fn a_missing_role_and_elevated_attributes_are_problems() {
+        let rows = vec![
+            row(&[Some("attributes"), Some("r"), Some("missing"), None, None, None, None]),
+            row(&[Some("attributes"), Some("w"), Some("SUPERUSER, BYPASSRLS"), None, None, None, None]),
+            row(&[Some("member"), Some("r"), Some("club"), None, None, None, None]),
+        ];
+        let access = classify(&rows, ("r", "w"), &[]);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts[0], "the role r does not exist");
+        assert!(texts[1].starts_with("w has SUPERUSER, BYPASSRLS"));
+        assert!(texts[2].starts_with("r is a member of club"));
+    }
+
+    #[test]
+    fn the_settings_part_is_asked_only_of_postgres_15_and_later() {
+        assert!(query_for(15).contains("pg_parameter_acl"));
+        assert!(!query_for(14).contains("pg_parameter_acl"));
+        assert!(!query_for(16).contains("@parameters"));
+    }
+
+    #[test]
+    fn problems_are_followed_by_the_sql_that_removes_them() {
+        let lines = problem_lines(&[
+            Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()) },
+            Problem { text: "r owns public.t".into(), fix: None },
+        ]);
+        assert_eq!(
+            lines,
+            vec!["  NO:  r is a member of club.", "  NO:  r owns public.t.", "To remove them, an administrator can run:", "  REVOKE \"club\" FROM \"r\";"]
+        );
+    }
+}
