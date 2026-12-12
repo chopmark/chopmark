@@ -8,7 +8,7 @@
 // SELECT the chosen tables.
 
 use crate::config::Limits;
-use crate::pg::{Cell, Conn, ConnInfo, Field, OverBudget, PgError, RowBudget, reply_deadline, row_size};
+use crate::pg::{CancelGuard, Cell, Conn, ConnInfo, Field, OverBudget, PgError, RowBudget, reply_deadline, row_size};
 use crate::preview::Refusal;
 use crate::privileges::{Access, Expected, problems_sentence};
 use crate::rows::set_local_timeouts;
@@ -17,6 +17,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 pub const MAX_SQL_LENGTH: usize = 100_000;
+
+/// How long past a read's time limit Chopmark's own clock waits (design section 22.4).
+/// The server's own timeout, set again before every FETCH, should fire first and say
+/// why; this clock is for when it does not.
+pub const READ_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 pub struct ReadColumn {
@@ -106,11 +111,18 @@ const SEARCH_PATH_HINT: &str = " read runs with search_path set to pg_catalog, p
 /// Runs the agent's query. With `privileges`, first asks again what the roles
 /// can reach, in the same transaction, and refuses on anything Chopmark did not
 /// grant; what it found is returned for the caller to keep.
+///
+/// One deadline on Chopmark's own clock covers the whole read (design section
+/// 22.4). When Chopmark stops waiting, because the deadline passed, the
+/// conversation was lost, or the request was dropped, it sends Postgres a cancel
+/// request for the read's backend and closes the connection; `permit`, the read's
+/// slot of maxConcurrentDatabaseWork, is given back only after that.
 pub async fn run_read(
     reader: &ConnInfo,
     limits: &Limits,
     sql: Option<&serde_json::Value>,
     privileges: Option<&Expected>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(ReadResult, Option<Access>), Refusal> {
     let sql = match sql {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
@@ -132,15 +144,51 @@ pub async fn run_read(
         Conn::connect(reader, "read", Duration::from_secs(10)).await.map_err(|e| Refusal(format!("Chopmark could not connect to the database: {e}")))?;
     conn.set_reply_timeout(Some(reply_deadline(limits.read_timeout_ms.max(limits.lock_timeout_ms))));
     conn.set_catalog_budget(limits.catalog_max_bytes);
-    let result = read_in(&mut conn, limits, query, privileges).await;
+    let guard = CancelGuard::new(conn.cancel_key(), permit);
+    let ends = tokio::time::Instant::now() + Duration::from_millis(limits.read_timeout_ms);
+    let (result, timed_out) = match tokio::time::timeout_at(ends + READ_GRACE, read_in(&mut conn, limits, query, privileges, ends)).await {
+        Ok(result) => (result, false),
+        Err(_) => (
+            Err(Refusal(format!(
+                "The read did not finish within its time limit of {} ms (readTimeoutMs). Chopmark cancelled it and closed the connection.",
+                limits.read_timeout_ms
+            ))),
+            true,
+        ),
+    };
+    if timed_out || !conn.is_open() {
+        // The statement may still be running: cancel it, then give the slot back.
+        conn.destroy();
+        guard.cancel().await;
+        return result;
+    }
     if conn.transaction_status() != b'I' {
         let _ = conn.execute("ROLLBACK").await;
     }
-    conn.close().await;
+    if conn.is_open() {
+        conn.close().await;
+        guard.done();
+    } else {
+        conn.destroy();
+        guard.cancel().await;
+    }
     result
 }
 
-async fn read_in(conn: &mut Conn, limits: &Limits, query: &str, privileges: Option<&Expected>) -> Result<(ReadResult, Option<Access>), Refusal> {
+/// Sets the read's time limits to what is left of it, so that SQL in the read cannot
+/// lift them for the statements that follow (design section 22.4).
+async fn limit_to_what_is_left(conn: &mut Conn, limits: &Limits, ends: tokio::time::Instant) -> Result<(), PgError> {
+    let left = (ends.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64).max(1);
+    set_local_timeouts(conn, limits.lock_timeout_ms.min(left), left).await
+}
+
+async fn read_in(
+    conn: &mut Conn,
+    limits: &Limits,
+    query: &str,
+    privileges: Option<&Expected>,
+    ends: tokio::time::Instant,
+) -> Result<(ReadResult, Option<Access>), Refusal> {
     let failed = |e: PgError| Refusal(format!("The read failed: {e}"));
     conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(failed)?;
     set_local_timeouts(conn, limits.lock_timeout_ms, limits.read_timeout_ms).await.map_err(failed)?;
@@ -172,6 +220,7 @@ async fn read_in(conn: &mut Conn, limits: &Limits, query: &str, privileges: Opti
         // At most one row more than can be shown (to know whether there are more), and
         // only as many bytes as are left: larger rows are read past, never held in memory.
         let wanted = (limits.read_max_rows - rows.len() as u64 + 1).min(200);
+        limit_to_what_is_left(conn, limits, ends).await.map_err(failed)?;
         conn.set_row_budget(Some(RowBudget { bytes: limits.read_max_bytes - bytes, over: OverBudget::Drop }));
         let fetched = conn.query(&format!("FETCH FORWARD {wanted} FROM chopmark_read"), &[]).await;
         conn.set_row_budget(None);
@@ -199,6 +248,7 @@ async fn read_in(conn: &mut Conn, limits: &Limits, query: &str, privileges: Opti
     }
     let fields = fields.unwrap_or_default();
     // The columns' type names, in one query (design section 20, item 6).
+    limit_to_what_is_left(conn, limits, ends).await.map_err(failed)?;
     let (pairs, oids, typmods) = type_arrays(fields.iter().map(|f| (f.type_oid, f.type_modifier)));
     let mut type_names: HashMap<(u32, i32), String> = HashMap::new();
     if !pairs.is_empty() {

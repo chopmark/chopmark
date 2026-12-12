@@ -66,6 +66,19 @@ pub struct ReferenceInfo {
     pub action: String,
 }
 
+/// A foreign key that involves the table, either way, with this table's columns in it
+/// and the table at the other end (design section 22.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyReach {
+    pub constraint: String,
+    /// True: another table's key points at this one. False: this table's key points out.
+    pub incoming: bool,
+    pub other_schema: String,
+    pub other_name: String,
+    /// This table's columns in the key.
+    pub columns: Vec<String>,
+}
+
 /// A foreign key that involves the table, either way: another table referencing
 /// it ("incoming"), or it referencing another table ("outgoing").
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,8 +93,9 @@ pub struct ShapeForeignKey {
 }
 
 /// A function that runs when a row of the table is written, other than through a
-/// trigger, and that is not built into Postgres, or is built in and marked volatile
-/// (design section 18, finding 1). `origin` is where it is attached (a check
+/// trigger, and that is not built into Postgres, or is built in, called directly, and
+/// neither IMMUTABLE nor STABLE with only plain types (design sections 18, finding 1,
+/// and 22.3). `origin` is where it is attached (a check
 /// constraint, a column's domain, a generated column, an index, a foreign key, the
 /// table's access method); `via` the steps from there to the function (a domain and
 /// its check constraint, an operator class, an operator), or empty.
@@ -92,7 +106,7 @@ pub struct ShapeCode {
     pub via: String,
     /// schema.name(argument types)
     pub function: String,
-    /// True: not built into Postgres. False: built in, and marked volatile.
+    /// True: not built into Postgres. False: built in, and counted by its mark (volatility).
     pub not_built_in: bool,
     /// The function's digest (function_digest_sql): its full definition, owner, access
     /// list and row version, so a function replaced or altered in place is seen.
@@ -100,18 +114,25 @@ pub struct ShapeCode {
     /// The extension the function belongs to, if any. Absent from records made before slice 7.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extension: String,
+    /// For a built-in function that counts: its mark, "v" (VOLATILE) or "s" (STABLE).
+    /// Empty otherwise, and in records made before design section 22.3.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub volatility: String,
 }
 
 impl ShapeCode {
     /// "check constraint c runs public.f(), which is not built into Postgres".
     pub fn sentence(&self) -> String {
         let via = if self.via.is_empty() { String::new() } else { format!(" ({})", self.via) };
+        let kind = if self.extension.is_empty() { "a built-in function".to_string() } else { format!("a function of the extension {},", self.extension) };
         let why = if self.not_built_in {
             "which is not built into Postgres".to_string()
-        } else if !self.extension.is_empty() {
-            format!("a function of the extension {}, marked volatile (Postgres marks the functions that can change things so)", self.extension)
+        } else if self.volatility == "s" {
+            format!(
+                "{kind} marked stable whose result or arguments are not all plain numbers, dates, times or booleans (such a function can run code that a value names when it runs)"
+            )
         } else {
-            "a built-in function marked volatile (Postgres marks the functions that can change things so)".to_string()
+            format!("{kind} marked volatile (Postgres marks the functions that can change things so)")
         };
         format!("{}{via} runs {}, {why}", self.origin, self.function)
     }
@@ -139,6 +160,8 @@ pub struct TableInfo {
     pub triggers: Vec<TriggerInfo>,
     pub referenced_by: Vec<ReferenceInfo>,
     pub foreign_keys: Vec<ShapeForeignKey>,
+    /// Every foreign key either way, with this table's columns in it (design section 22.5).
+    pub key_reach: Vec<KeyReach>,
     /// Code that runs when a row is written and that the preview cannot show (finding 1).
     pub code: Vec<ShapeCode>,
     /// Functions of extensions that run when a row is written and are treated as built
@@ -332,6 +355,29 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         .await?;
     let foreign_keys =
         fk_rows.rows.iter().map(|r| ShapeForeignKey { direction: s(&r[0]), table: s(&r[1]), constraint: s(&r[2]), definition: s(&r[3]) }).collect();
+    // This table's columns in each foreign key, either way, and the table at the other end
+    // (design section 22.5). A key of the table onto itself counts as incoming.
+    let reach_rows = conn
+        .catalog_query(
+            "SELECT con.conname, con.confrelid = $1::pg_catalog.oid, on_.nspname, oc.relname, a.attname
+               FROM pg_catalog.pg_constraint con
+               JOIN pg_catalog.pg_class oc ON oc.oid = CASE WHEN con.confrelid = $1::pg_catalog.oid THEN con.conrelid ELSE con.confrelid END
+               JOIN pg_catalog.pg_namespace on_ ON on_.oid = oc.relnamespace
+              CROSS JOIN LATERAL pg_catalog.unnest(CASE WHEN con.confrelid = $1::pg_catalog.oid THEN con.confkey ELSE con.conkey END) WITH ORDINALITY AS k(attnum, n)
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = $1::pg_catalog.oid AND a.attnum = k.attnum
+              WHERE con.contype = 'f' AND (con.confrelid = $1::pg_catalog.oid OR con.conrelid = $1::pg_catalog.oid)
+              ORDER BY 1, 2, k.n",
+            &[Some(&oid)],
+        )
+        .await?;
+    let mut key_reach: Vec<KeyReach> = Vec::new();
+    for r in &reach_rows.rows {
+        let (constraint, incoming, other_schema, other_name) = (s(&r[0]), t(&r[1]), s(&r[2]), s(&r[3]));
+        match key_reach.last_mut() {
+            Some(last) if last.constraint == constraint && last.incoming == incoming => last.columns.push(s(&r[4])),
+            _ => key_reach.push(KeyReach { constraint, incoming, other_schema, other_name, columns: vec![s(&r[4])] }),
+        }
+    }
     let mut referenced_by: Vec<(String, ReferenceInfo)> = Vec::new();
     for r2 in &ref_rows.rows {
         let key = format!("{}.{}.{}", s(&r2[1]), s(&r2[2]), s(&r2[0]));
@@ -350,8 +396,17 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
             code_search_stopped.push(s(&r[0]));
             continue;
         }
-        let found = ShapeCode { origin: s(&r[0]), via: s(&r[1]), function: s(&r[2]), not_built_in: t(&r[3]), digest: s(&r[4]), extension: s(&r[5]) };
-        // Counted: not built in, or built in and called directly while marked volatile.
+        let found = ShapeCode {
+            origin: s(&r[0]),
+            via: s(&r[1]),
+            function: s(&r[2]),
+            not_built_in: t(&r[3]),
+            digest: s(&r[4]),
+            extension: s(&r[5]),
+            volatility: s(&r[7]),
+        };
+        // Counted: not built in, or built in, called directly, and not accepted by the rule
+        // of design section 22.3 (IMMUTABLE, or STABLE with plain types only).
         // The rest are functions of extensions treated as built in (design section 19).
         if t(&r[6]) { code.push(found) } else { extension_code.push(found) }
     }
@@ -372,6 +427,7 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         triggers,
         referenced_by: referenced_by.into_iter().map(|(_, r)| r).collect(),
         foreign_keys,
+        key_reach,
         code,
         extension_code,
         code_search_stopped,
@@ -559,8 +615,15 @@ found(origin, via, proc, called) AS (
   UNION ALL
   SELECT t.origin, t.via, m.m[1]::pg_catalog.oid, true
     FROM tree t CROSS JOIN LATERAL pg_catalog.regexp_matches(t.body, ':(?:funcid|opfuncid|hashfuncid|negfuncid) ([0-9]+)', 'g') AS m(m)
+),
+-- The types a STABLE built-in function called directly may take and return (design
+-- section 22.3): values that cannot name a table, a type or other code.
+plain(types) AS (
+  SELECT '{pg_catalog.bool, pg_catalog.int2, pg_catalog.int4, pg_catalog.int8, pg_catalog.numeric,
+           pg_catalog.float4, pg_catalog.float8, pg_catalog.date, pg_catalog.time, pg_catalog.timetz,
+           pg_catalog.timestamp, pg_catalog.timestamptz, pg_catalog.interval}'::pg_catalog.regtype[]::pg_catalog.oid[]
 )
-SELECT origin, via, function, not_built_in, digest, extension, counts FROM (
+SELECT origin, via, function, not_built_in, digest, extension, counts, volatility FROM (
   SELECT DISTINCT ON (f.origin, p.oid) f.origin, f.via,
          pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.proname) || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' AS function,
          NOT k.built_in AS not_built_in,
@@ -568,7 +631,8 @@ SELECT origin, via, function, not_built_in, digest, extension, counts FROM (
     function_digest_sql!(),
     r#" AS digest,
          COALESCE(a.extension, '') AS extension,
-         (NOT k.built_in OR (f.called AND p.provolatile = 'v')) AS counts
+         j.counts,
+         CASE WHEN j.counts AND k.built_in THEN p.provolatile::pg_catalog.text ELSE '' END AS volatility
     FROM found f JOIN pg_catalog.pg_proc p ON p.oid = f.proc
     JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
    CROSS JOIN LATERAL (
@@ -592,12 +656,23 @@ SELECT origin, via, function, not_built_in, digest, extension, counts FROM (
                      AND CASE WHEN rd.refobjid = rg.rngtypid THEN p.prosrc IN ('range_constructor2', 'range_constructor3')
                               ELSE p.prosrc IN ('multirange_constructor0', 'multirange_constructor1', 'multirange_constructor2') END)) AS built_in
    ) k
-   WHERE NOT k.built_in OR (f.called AND p.provolatile = 'v') OR a.extension IS NOT NULL
-   ORDER BY f.origin, p.oid, (NOT k.built_in OR (f.called AND p.provolatile = 'v')) DESC, pg_catalog.length(f.via), f.via
+   -- Counted: not built in; or built in, called directly, and neither IMMUTABLE nor STABLE
+   -- with only plain types for its result and every argument (design section 22.3).
+   CROSS JOIN LATERAL (
+     SELECT NOT k.built_in
+            OR (f.called AND NOT (p.provolatile = 'i'
+                                  OR (p.provolatile = 's'
+                                      AND p.prorettype = ANY (pl.types)
+                                      AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[])) AS arg(t)
+                                                       WHERE arg.t <> ALL (pl.types))))) AS counts
+       FROM plain pl
+   ) j
+   WHERE j.counts OR a.extension IS NOT NULL
+   ORDER BY f.origin, p.oid, j.counts DESC, pg_catalog.length(f.via), f.via
 ) found_code
 UNION ALL
 -- Where the search stopped at its limit: one row per origin, with no function.
-SELECT n.origin, pg_catalog.min(n.via), '', false, '', '', true FROM node n WHERE n.depth = 13 GROUP BY n.origin
+SELECT n.origin, pg_catalog.min(n.via), '', false, '', '', true, '' FROM node n WHERE n.depth = 13 GROUP BY n.origin
 ORDER BY origin, function, via"#
 );
 
@@ -720,8 +795,10 @@ pub fn unseen_code_reason(code: &ShapeCode) -> String {
 
 /// Decides whether Chopmark can change the table exactly, with every reason if not.
 /// Nothing overrides a reason (design section 21.1): the same rules hold at init,
-/// at serve start, at propose, in the preview and at apply.
-pub fn compatibility(info: Option<&TableInfo>) -> Compatibility {
+/// at serve start, at propose, in the preview and at apply. `chosen` are the tables
+/// given to Chopmark, as (schema, name): a column in a foreign key whose other end is
+/// not one of them is locked (design section 22.5).
+pub fn compatibility(info: Option<&TableInfo>, chosen: &[(String, String)]) -> Compatibility {
     let mut out = Compatibility { supported: false, reasons: Vec::new(), locked_columns: Vec::new() };
     let Some(info) = info else {
         out.reasons.push("the table was not found".into());
@@ -799,6 +876,30 @@ pub fn compatibility(info: Option<&TableInfo>) -> Compatibility {
                 Some(entry) => entry.1 = why,
                 None => out.locked_columns.push((column.clone(), why)),
             }
+        }
+    }
+    // A foreign key's check runs as the other table's owner, so whether it passes tells
+    // the agent about rows of that table. A column in a key whose other end is a table
+    // the agent was not given is locked, either way and whatever the key's action
+    // (design section 22.5). The same table, or a chosen one, changes nothing.
+    for key in &info.key_reach {
+        let same = key.other_schema == info.schema.as_str() && key.other_name == info.name.as_str();
+        if same || chosen.iter().any(|(schema, name)| *schema == key.other_schema && *name == key.other_name) {
+            continue;
+        }
+        let way = if key.incoming { "which points at it from" } else { "which points to" };
+        for column in &key.columns {
+            if out.locked(column).is_some() {
+                continue;
+            }
+            out.locked_columns.push((
+                column.clone(),
+                format!(
+                    "part of the foreign key \"{}\", {way} {}, a table the agent was not given; the key's check runs as that table's owner, so its result would tell the agent about rows it cannot read",
+                    key.constraint,
+                    table_label(&key.other_schema, &key.other_name)
+                ),
+            ));
         }
     }
     out.supported = out.reasons.is_empty();
@@ -1015,13 +1116,16 @@ pub async fn read_installation_id(conn: &mut Conn) -> Result<Option<String>, PgE
 }
 
 /// The database Chopmark is connected to, and the server's version number.
-pub async fn read_identity(conn: &mut Conn, info: &ConnInfo) -> Result<(DatabaseIdentity, u32), PgError> {
+/// Also says whether the server is a standby (in recovery), asked in the same query
+/// (design section 22.6): a standby is never the judge of a change.
+pub async fn read_identity(conn: &mut Conn, info: &ConnInfo) -> Result<(DatabaseIdentity, u32, bool), PgError> {
     let result = conn
         .catalog_query(
             "SELECT pg_catalog.current_database(),
                     (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()),
                     pg_catalog.current_setting('server_version_num'),
-                    pg_catalog.current_setting('server_version')",
+                    pg_catalog.current_setting('server_version'),
+                    pg_catalog.pg_is_in_recovery()",
             &[],
         )
         .await?;
@@ -1049,7 +1153,15 @@ pub async fn read_identity(conn: &mut Conn, info: &ConnInfo) -> Result<(Database
             installation_id: None,
         },
         s(&row[2]).parse().unwrap_or(0),
+        t(&row[4]),
     ))
+}
+
+/// Why Chopmark will not use a standby server (design section 22.6).
+pub fn standby_sentence(label: &str) -> String {
+    format!(
+        "{label} is a standby server (Postgres says it is in recovery). A standby cannot be written, and its data can lag behind the primary's, so Chopmark previews, applies and decides outcomes only on the primary"
+    )
 }
 
 /// Describes how two identities differ, or returns None when they name the same database.
@@ -1134,6 +1246,7 @@ mod tests {
             triggers: vec![],
             referenced_by: vec![],
             foreign_keys: vec![],
+            key_reach: vec![],
             code: vec![],
             extension_code: vec![],
             relatives: vec![],
@@ -1159,8 +1272,8 @@ mod tests {
 
     #[test]
     fn plain_table_is_supported() {
-        assert!(compatibility(Some(&table())).supported);
-        let missing = compatibility(None);
+        assert!(compatibility(Some(&table()), &[]).supported);
+        let missing = compatibility(None, &[]);
         assert_eq!(missing.reasons, vec!["the table was not found"]);
     }
 
@@ -1174,7 +1287,7 @@ mod tests {
         info.triggers.push(trigger("deferred", true, true, true, "O"));
         info.triggers.push(trigger("asleep", true, false, true, "D"));
         info.triggers.push(trigger("on_insert", true, false, false, "O"));
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert!(!c.supported);
         assert_eq!(
             c.reasons,
@@ -1186,7 +1299,7 @@ mod tests {
             ]
         );
         info.triggers.retain(|t| t.name == "on_insert");
-        assert!(compatibility(Some(&info)).supported);
+        assert!(compatibility(Some(&info), &[]).supported);
     }
 
     #[test]
@@ -1194,7 +1307,7 @@ mod tests {
         let mut info = table();
         info.primary_key.clear();
         info.columns.push(column("ratio", false));
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert_eq!(c.reasons, vec!["it has no primary key", "column \"ratio\": type double precision is not one whose text form Chopmark has validated"]);
     }
 
@@ -1235,7 +1348,15 @@ mod tests {
     }
 
     fn code(origin: &str, function: &str, not_built_in: bool) -> ShapeCode {
-        ShapeCode { origin: origin.into(), via: String::new(), function: function.into(), not_built_in, digest: "d1".into(), extension: String::new() }
+        ShapeCode {
+            origin: origin.into(),
+            via: String::new(),
+            function: function.into(),
+            not_built_in,
+            digest: "d1".into(),
+            extension: String::new(),
+            volatility: if not_built_in { String::new() } else { "v".into() },
+        }
     }
 
     #[test]
@@ -1244,7 +1365,7 @@ mod tests {
         let mut info = table();
         info.code.push(code("check constraint bumps", "public.bump_side()", true));
         info.code.push(ShapeCode { via: "domain public.d, check constraint d_check".into(), ..code("column v", "pg_catalog.nextval(regclass)", false) });
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert!(!c.supported);
         assert_eq!(
             c.reasons,
@@ -1256,11 +1377,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stable_built_in_that_counts_is_named_with_its_reason() {
+        // Design section 22.3: the catalog query decides what counts; the reason names it.
+        let mut info = table();
+        info.code.push(ShapeCode { volatility: "s".into(), ..code("check constraint shown", "pg_catalog.to_char(timestamp with time zone, text)", false) });
+        let c = compatibility(Some(&info), &[]);
+        assert!(!c.supported);
+        assert_eq!(
+            c.reasons,
+            vec![
+                "check constraint shown runs pg_catalog.to_char(timestamp with time zone, text), a built-in function marked stable whose result or arguments are not all plain numbers, dates, times or booleans (such a function can run code that a value names when it runs); what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release"
+            ]
+        );
+        let ext = ShapeCode { volatility: "s".into(), extension: "pg_trgm".into(), ..code("check constraint c", "public.show_trgm(text)", false) };
+        assert!(ext.sentence().contains("a function of the extension pg_trgm, marked stable"), "{}", ext.sentence());
+    }
+
+    #[test]
     fn an_unlogged_table_is_unsupported_and_a_change_of_persistence_is_a_shape_difference() {
         // Design sections 19 and 21.1: a crash empties an unlogged table after a change was reported applied.
         let mut info = table();
         info.persistence = "u".into();
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert!(!c.supported);
         assert_eq!(
             c.reasons,
@@ -1280,7 +1418,7 @@ mod tests {
         let ext = |origin: &str, function: &str| ShapeCode { extension: "pg_trgm".into(), ..code(origin, function, false) };
         info.extension_code = vec![ext("index docs_trgm", "public.gin_extract_value_trgm(text, internal)"), ext("index docs_trgm", "public.similarity_op(text, text)")];
         info.code = vec![ShapeCode { extension: "pg_trgm".into(), ..code("check constraint c", "public.ext_check(text)", true) }];
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert_eq!(c.reasons.len(), 1, "only the function that is not built in counts: {:?}", c.reasons);
         assert_eq!(extension_places(&info), vec!["pg_trgm (check constraint c, index docs_trgm)"]);
         let a = table_shape(&info);
@@ -1305,7 +1443,7 @@ mod tests {
         // Design sections 18, finding 3, and 21.1: no inheritance parent and no inheritance child.
         let mut info = table();
         info.relatives = vec!["public.kid".into(), "public.grandkid".into()];
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert!(!c.supported);
         assert_eq!(
             c.reasons,
@@ -1362,7 +1500,13 @@ mod tests {
             "'range_constructor2', 'range_constructor3'",
             "'multirange_constructor0', 'multirange_constructor1', 'multirange_constructor2'",
             "pg_catalog.pg_get_functiondef(p.oid)",
-            "f.called AND p.provolatile = 'v'",
+            "f.called AND NOT (p.provolatile = 'i'",
+            "p.provolatile = 's'",
+            "p.prorettype = ANY (pl.types)",
+            "COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[])",
+            "'{pg_catalog.bool, pg_catalog.int2, pg_catalog.int4, pg_catalog.int8, pg_catalog.numeric,",
+            "pg_catalog.float4, pg_catalog.float8, pg_catalog.date, pg_catalog.time, pg_catalog.timetz,",
+            "pg_catalog.timestamp, pg_catalog.timestamptz, pg_catalog.interval}'::pg_catalog.regtype[]::pg_catalog.oid[]",
             "r.rngmultitypid = n.obj",
             "n.kind = 'call' AND p.oid = n.obj",
             "n.kind = 'index' AND a.attrelid = n.obj",
@@ -1382,10 +1526,42 @@ mod tests {
     fn a_column_another_table_references_with_an_action_is_locked_but_the_table_stays_supported() {
         let mut info = table();
         info.referenced_by.push(ReferenceInfo { constraint: "c".into(), table: "public.child".into(), columns: vec!["updated_at".into()], action: "c".into() });
-        let c = compatibility(Some(&info));
+        let c = compatibility(Some(&info), &[]);
         assert!(c.supported, "{:?}", c.reasons);
         assert!(c.locked("updated_at").unwrap().starts_with("referenced by public.child (constraint \"c\") with ON UPDATE CASCADE"));
         assert_eq!(c.locked("v"), None);
+    }
+
+    #[test]
+    fn a_key_to_a_table_the_agent_was_not_given_locks_its_columns_either_way() {
+        // Design section 22.5.
+        let reach = |constraint: &str, incoming: bool, other: &str, column: &str| KeyReach {
+            constraint: constraint.into(),
+            incoming,
+            other_schema: "public".into(),
+            other_name: other.into(),
+            columns: vec![column.into()],
+        };
+        let mut info = table();
+        info.key_reach = vec![
+            reach("out_fk", false, "secrets", "code"),
+            reach("in_fk", true, "audit", "handle"),
+            reach("kid_fk", false, "parents", "parent_id"),
+            reach("self_fk", true, "t", "id"),
+        ];
+        let c = compatibility(Some(&info), &[("public".into(), "parents".into())]);
+        assert!(c.supported, "{:?}", c.reasons);
+        assert_eq!(
+            c.locked("code"),
+            Some(
+                "part of the foreign key \"out_fk\", which points to public.secrets, a table the agent was not given; the key's check runs as that table's owner, so its result would tell the agent about rows it cannot read"
+            )
+        );
+        assert!(c.locked("handle").unwrap().starts_with("part of the foreign key \"in_fk\", which points at it from public.audit, a table the agent was not given"));
+        assert_eq!(c.locked("parent_id"), None, "the other end is a chosen table");
+        assert_eq!(c.locked("id"), None, "the same table");
+        // Not chosen any more: locked.
+        assert!(compatibility(Some(&info), &[]).locked("parent_id").is_some());
     }
 
     #[test]

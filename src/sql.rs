@@ -55,6 +55,19 @@ pub fn quote_ident(name: &Ident) -> String {
     format!("\"{}\"", name.0.replace('"', "\"\""))
 }
 
+/// A name from the database as a message shows it: quoted as an identifier, with
+/// every control character replaced by U+FFFD, so that a name cannot move the
+/// terminal's cursor or start a line of its own (design section 22.2).
+pub fn quote_shown(name: &str) -> String {
+    let visible: String = name.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect();
+    format!("\"{}\"", visible.replace('"', "\"\""))
+}
+
+/// True when a name has a control character, so SQL that names it cannot be shown as it is.
+pub fn has_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
+}
+
 pub fn qualified(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(name))
 }

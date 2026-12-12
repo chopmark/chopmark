@@ -172,6 +172,11 @@ pub struct Config {
     /// configuration from before slice 5 has none until serve makes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_secret: Option<String>,
+    /// The role init connected as (design section 22.2): the only role that may be a
+    /// member of the reader or the writer, and the owner of the marker tables. A
+    /// configuration an earlier build wrote has none, and serve refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
 }
 
 impl Config {

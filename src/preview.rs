@@ -150,18 +150,34 @@ pub fn json_string(s: &str) -> String {
     out
 }
 
-pub async fn preview_change(ctx: &PreviewContext<'_>, input: PreviewInput, options: PreviewOptions) -> Result<Change, Refusal> {
+/// `permit` is the preview's slot of maxConcurrentDatabaseWork. When Chopmark stops
+/// waiting (the conversation was lost, or the request was dropped), it cancels the
+/// preview's statement before the slot is given back, as for a read (design section 22.4).
+pub async fn preview_change(
+    ctx: &PreviewContext<'_>,
+    input: PreviewInput,
+    options: PreviewOptions,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Change, Refusal> {
     let settings = resolve_table(ctx.tables, &input.table)?;
     let mut conn = Conn::connect(ctx.writer, "preview", Duration::from_secs(10))
         .await
         .map_err(|e| Refusal(format!("Chopmark could not connect to the database to preview the change: {e}")))?;
     conn.set_reply_timeout(Some(crate::pg::reply_deadline(ctx.limits.statement_timeout_ms.max(ctx.limits.lock_timeout_ms))));
     conn.set_catalog_budget(ctx.limits.catalog_max_bytes);
+    let guard = crate::pg::CancelGuard::new(conn.cancel_key(), permit);
     let result = preview_in(&mut conn, ctx, settings, input, &options).await;
-    if conn.transaction_status() != b'I' {
+    if conn.is_open() && conn.transaction_status() != b'I' {
         let _ = conn.execute("ROLLBACK").await;
     }
-    conn.close().await;
+    if conn.is_open() {
+        conn.close().await;
+        guard.done();
+    } else {
+        // A lost conversation may leave the statement running: cancel it first.
+        conn.destroy();
+        guard.cancel().await;
+    }
     result.map_err(|e| match e {
         Step::Refused(r) => r,
         Step::Db(e) if e.code() == Some("55P03") => Refusal("The target rows are locked by another session. Try again shortly.".into()),
@@ -219,7 +235,10 @@ async fn preview_in(
     }
 
     // The database this connection reaches, read here, not taken on trust (design section 16.1).
-    let (mut identity, _) = read_identity(conn, ctx.writer).await?;
+    let (mut identity, _, standby) = read_identity(conn, ctx.writer).await?;
+    if standby {
+        return Err(refuse(format!("{}. Nothing was proposed.", crate::catalog::standby_sentence(&identity.label))));
+    }
     identity.installation_id = read_installation_id(conn).await?;
     if let Some(difference) = identity_difference(ctx.database, &identity) {
         return Err(refuse(format!(
@@ -236,7 +255,7 @@ async fn preview_in(
     }
 
     let info = read_table(conn, &settings.schema, &settings.name).await?;
-    let compat = compatibility(info.as_ref());
+    let compat = compatibility(info.as_ref(), &ctx.expected.chosen);
     let info = match info {
         Some(info) if compat.supported => info,
         _ => return Err(refuse(format!("Table {label} is not supported: {}.", compat.reasons.join("; ")))),

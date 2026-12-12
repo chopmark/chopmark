@@ -38,6 +38,8 @@ export interface FakeOptions {
   host?: string;
   /** How many parameter messages parameter-flood sends (default 5000). */
   parameters?: number;
+  /** The SCRAM iteration count the server asks for (default 4096). */
+  iterations?: number;
 }
 
 function message(type: string, body: Buffer): Buffer {
@@ -174,7 +176,7 @@ export class FakePostgres {
     let clientFirstBare = '';
     let serverFirst = '';
     let salt = Buffer.alloc(0);
-    const iterations = 4096;
+    const iterations = this.options.iterations ?? 4096;
     const write = (data: Buffer | string) => {
       if (!stream.destroyed) stream.write(data);
     };

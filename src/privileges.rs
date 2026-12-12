@@ -31,7 +31,7 @@
 // is held to catalogMaxBytes.
 
 use crate::pg::{Cell, Conn, PgError};
-use crate::sql::{Ident, qualified, quote_ident};
+use crate::sql::{Ident, has_control, qualified, quote_ident, quote_shown};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -201,6 +201,22 @@ SELECT 'member', m.rolname, g.rolname, NULL, NULL, NULL, NULL
   JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
  WHERE m.oid = ANY (SELECT oid FROM roles WHERE oid IS NOT NULL)
 UNION ALL
+SELECT 'granted', g.rolname::pg_catalog.text, m.rolname::pg_catalog.text, NULL, NULL, NULL, NULL
+  FROM pg_catalog.pg_auth_members am
+  JOIN pg_catalog.pg_roles m ON m.oid = am.member
+  JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+ WHERE am.roleid = ANY (SELECT oid FROM roles WHERE oid IS NOT NULL)
+   AND am.member <> ALL (SELECT oid FROM roles WHERE oid IS NOT NULL)
+UNION ALL
+SELECT 'marker owner', NULL, 'schema', n.nspname::pg_catalog.text, NULL, pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text, NULL
+  FROM pg_catalog.pg_namespace n
+ WHERE n.nspname = 'chopmark'
+UNION ALL
+SELECT 'marker owner', NULL, 'table', n.nspname::pg_catalog.text, c.relname::pg_catalog.text, pg_catalog.pg_get_userbyid(c.relowner)::pg_catalog.text, NULL
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
+UNION ALL
 SELECT 'owns', role, pg_catalog.pg_describe_object(classid, objid, objsubid), NULL, NULL, NULL, NULL FROM dep WHERE deptype = 'o'
 UNION ALL
 SELECT 'relation', dep.role, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind::pg_catalog.text, att.attname::pg_catalog.text,
@@ -314,17 +330,19 @@ HAVING pg_catalog.count(*) > 0
 @parameters
 ORDER BY 1, 2, 3, 4, 5, 6";
 
-/// Who Chopmark's roles are and which tables they were given: what the check compares with.
+/// Who Chopmark's roles are, which role ran init (the operator), and which tables
+/// the roles were given: what the check compares with.
 #[derive(Clone, Debug)]
 pub struct Expected {
     pub reader: String,
     pub writer: String,
+    pub operator: String,
     pub chosen: Vec<(String, String)>,
 }
 
 impl Expected {
     pub async fn check(&self, conn: &mut Conn) -> Result<Access, PgError> {
-        check(conn, &self.reader, &self.writer, &self.chosen).await
+        check(conn, &self.reader, &self.writer, &self.operator, &self.chosen).await
     }
 }
 
@@ -335,10 +353,10 @@ pub fn query_for(major: u32) -> String {
 
 /// Asks Postgres, in one query, what the reader and the writer can reach, and
 /// sorts it into problems (refused) and what everyone may reach (reported).
-pub async fn check(conn: &mut Conn, reader: &str, writer: &str, chosen: &[(String, String)]) -> Result<Access, PgError> {
+pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, chosen: &[(String, String)]) -> Result<Access, PgError> {
     let sql = query_for(conn.server_major());
     let rows = conn.catalog_query(&sql, &[Some(reader), Some(writer)]).await?.rows;
-    Ok(classify(&rows, (reader, writer), chosen))
+    Ok(classify(&rows, (reader, writer), operator, chosen))
 }
 
 /// Column grants to a role on one table: the columns, the privileges held
@@ -346,7 +364,7 @@ pub async fn check(conn: &mut Conn, reader: &str, writer: &str, chosen: &[(Strin
 type ColumnGrants = (Vec<String>, BTreeSet<String>, bool);
 
 /// The rows of the query, sorted into an Access.
-pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), chosen: &[(String, String)]) -> Access {
+pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen: &[(String, String)]) -> Access {
     let mut access = Access::default();
     let mut owned: Vec<Problem> = Vec::new();
     // Column grants to a role, gathered per table: (role, schema, table, relkind) -> columns and privileges held beyond the allowed.
@@ -375,6 +393,42 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), chosen: &[(String, Stri
                         "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
                     ),
                     fix: Some(format!("REVOKE {} FROM {};", quote_ident(&ident(granted)), role_name())),
+                });
+            }
+            // Design section 22.2: a role that is a member of the reader or the writer can act
+            // as it. Only the role that ran init may be one (Postgres makes it a member when it
+            // creates a role).
+            "granted" => {
+                let member = cell(2);
+                if member == operator {
+                    continue;
+                }
+                let (shown_member, shown_role) = (quote_shown(&member), quote_shown(&role));
+                access.problems.push(Problem {
+                    text: format!(
+                        "{shown_member} is a member of {shown_role}, so it can act as {shown_role} (SET ROLE) and reach or write what only Chopmark should. Only the role that ran init ({}) may be a member. Revoke the membership, or drop {shown_role} and run init again, or run init with another --role-prefix",
+                        quote_shown(operator)
+                    ),
+                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_ident(&ident(role.clone())), quote_ident(&ident(member.clone())))),
+                });
+            }
+            "marker owner" => {
+                let (what, schema, table, owner) = (cell(2), cell(3), r[4].clone(), cell(5));
+                if owner == operator {
+                    continue;
+                }
+                let object = match &table {
+                    Some(table) => format!("the table {}.{}", quote_shown(&schema), quote_shown(table)),
+                    None => format!("the {what} {}", quote_shown(&schema)),
+                };
+                access.problems.push(Problem {
+                    text: format!(
+                        "{object} is owned by {}, not by {}, the role that ran init. Its owner can change the records that say whether a change was applied. Drop it and run init again, or give it back to {} after checking that nobody else changed it",
+                        quote_shown(&owner),
+                        quote_shown(operator),
+                        quote_shown(operator)
+                    ),
+                    fix: None,
                 });
             }
             "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None }),
@@ -667,7 +721,7 @@ mod tests {
             row(&[Some("public function"), None, Some("pg_catalog.pg_read_file(text)"), Some("beyond the defaults"), Some("internal"), None, None]),
             row(&[Some("public large objects"), None, Some("1"), Some("{16430}"), Some("off"), None, None]),
         ];
-        let access = classify(&rows, ("r", "w"), &chosen);
+        let access = classify(&rows, ("r", "w"), "op", &chosen);
         let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts[0], "r owns table public.open_all, so it can do anything with it; Chopmark's roles must own nothing", "ownership comes first");
         for expected in [
@@ -710,7 +764,7 @@ mod tests {
             row(&[Some("public relation"), None, Some("public"), Some("tokens"), Some("r"), Some("id"), Some("SELECT")]),
             row(&[Some("public relation"), None, Some("public"), Some("tokens"), Some("r"), Some("token"), Some("UPDATE")]),
         ];
-        let access = classify(&rows, ("r", "w"), &[]);
+        let access = classify(&rows, ("r", "w"), "op", &[]);
         assert_eq!(
             access.public_tables,
             vec![
@@ -739,7 +793,7 @@ mod tests {
             row(&[Some("public relation"), None, Some("public"), Some("open"), Some("r"), None, Some("SELECT")]),
             row(&[Some("descendant"), Some("r"), Some("public"), Some("open"), Some("public"), Some("open_kid"), None]),
         ];
-        let access = classify(&rows, ("r", "w"), &chosen);
+        let access = classify(&rows, ("r", "w"), "op", &chosen);
         let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts.len(), 1, "{texts:#?}");
         assert!(
@@ -759,11 +813,48 @@ mod tests {
             row(&[Some("attributes"), Some("w"), Some("SUPERUSER, BYPASSRLS"), None, None, None, None]),
             row(&[Some("member"), Some("r"), Some("club"), None, None, None, None]),
         ];
-        let access = classify(&rows, ("r", "w"), &[]);
+        let access = classify(&rows, ("r", "w"), "op", &[]);
         let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts[0], "the role r does not exist");
         assert!(texts[1].starts_with("w has SUPERUSER, BYPASSRLS"));
         assert!(texts[2].starts_with("r is a member of club"));
+    }
+
+    #[test]
+    fn a_member_of_the_reader_or_writer_other_than_the_operator_is_a_problem() {
+        // Design section 22.2.
+        let rows = vec![
+            row(&[Some("granted"), Some("w"), Some("op"), None, None, None, None]),
+            row(&[Some("granted"), Some("w"), Some("spy"), None, None, None, None]),
+            row(&[Some("granted"), Some("r"), Some("odd\nname\u{1b}[2J"), None, None, None, None]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:#?}");
+        assert!(texts[0].starts_with("\"spy\" is a member of \"w\", so it can act as \"w\""), "{}", texts[0]);
+        assert!(texts[0].contains("Only the role that ran init (\"op\")") && texts[0].contains("--role-prefix"), "{}", texts[0]);
+        assert_eq!(access.problems[0].fix.as_deref(), Some("REVOKE \"w\" FROM \"spy\";"));
+        assert!(texts[1].starts_with("\"odd\u{FFFD}name\u{FFFD}[2J\" is a member of \"r\""), "{}", texts[1]);
+        assert!(!texts[1].chars().any(char::is_control));
+        assert_eq!(access.problems[1].fix, None, "no SQL is shown for a name with control characters");
+    }
+
+    #[test]
+    fn the_marker_schema_and_tables_must_be_owned_by_the_operator() {
+        // Design section 22.2.
+        let rows = vec![
+            row(&[Some("marker owner"), None, Some("schema"), Some("chopmark"), None, Some("op"), None]),
+            row(&[Some("marker owner"), None, Some("table"), Some("chopmark"), Some("applied"), Some("squatter"), None]),
+            row(&[Some("marker owner"), None, Some("table"), Some("chopmark"), Some("installation"), Some("op"), None]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        assert!(texts[0].starts_with("the table \"chopmark\".\"applied\" is owned by \"squatter\", not by \"op\", the role that ran init"), "{}", texts[0]);
+        let access = classify(&rows[..1], ("r", "w"), "someone", &[]);
+        assert!(access.problems[0].text.starts_with("the schema \"chopmark\" is owned by \"op\", not by \"someone\""), "{}", access.problems[0].text);
+        let query = query_for(16);
+        assert!(query.contains("'granted'") && query.contains("'marker owner'"));
     }
 
     #[test]

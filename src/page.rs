@@ -168,34 +168,77 @@ pub fn cell_markup(value: &Cell) -> String {
                     names.join(", ")
                 ));
             }
+            let mixed = mixed_alphabet_letters(t);
+            if !mixed.is_empty() {
+                let names: Vec<String> = mixed.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
+                out.push_str(&format!(
+                    "<span class=\"note flag\" data-mixed=\"{}\">This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): {}.</span>",
+                    names.join(" "),
+                    names.join(", ")
+                ));
+            }
             out
         }
     }
 }
 
-/// Characters a person cannot see on the page, or would take for others: control and
-/// format characters (zero-width, direction overrides, soft hyphen, byte order mark),
-/// line and paragraph separators, variation selectors and fillers, and spaces other
-/// than the plain space. Tab and line feed show as themselves and are not listed.
+/// Whether a code point is in one of the generated tables (sorted, inclusive ranges).
+fn in_table(table: &[(u32, u32)], c: char) -> bool {
+    let u = c as u32;
+    table
+        .binary_search_by(|&(a, b)| {
+            if b < u {
+                std::cmp::Ordering::Less
+            } else if a > u {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Characters a person cannot see on the page, or would take for others, from
+/// Unicode's own data (design section 22.7, `unicode_tables.rs`): every
+/// Default_Ignorable code point; every control and format character; line and
+/// paragraph separators and every space but the plain one; private use; and the
+/// blank symbols U+2800 and U+3164. Tab and line feed show as themselves on the page
+/// and are not listed.
 pub fn unseen_characters(text: &str) -> Vec<char> {
     let mut out: Vec<char> = Vec::new();
     for c in text.chars() {
-        let u = c as u32;
-        let unseen = (u < 0x20 && c != '\t' && c != '\n')
-            || (0x7f..=0x9f).contains(&u)
-            || matches!(u, 0xa0 | 0xad | 0x34f | 0x61c | 0x115f | 0x1160 | 0x1680 | 0x17b4 | 0x17b5 | 0x202f | 0x205f | 0x3000 | 0x3164 | 0xfeff | 0xffa0)
-            || (0x180b..=0x180f).contains(&u)
-            || (0x2000..=0x200f).contains(&u)
-            || (0x2028..=0x202e).contains(&u)
-            || (0x2060..=0x206f).contains(&u)
-            || (0xfe00..=0xfe0f).contains(&u)
-            || (0xfff9..=0xfffb).contains(&u)
-            || (0x1d173..=0x1d17a).contains(&u)
-            || (0xe0000..=0xe0fff).contains(&u);
-        if unseen && !out.contains(&c) {
+        if c != '\t' && c != '\n' && in_table(crate::unicode_tables::UNSEEN, c) && !out.contains(&c) {
             out.push(c);
         }
     }
+    out
+}
+
+/// The Cyrillic and Greek letters of every word (a run of letters and marks) that also
+/// holds a Latin letter (design section 22.7). A word wholly in one alphabet is not
+/// listed, even when it looks like a Latin word.
+pub fn mixed_alphabet_letters(text: &str) -> Vec<char> {
+    use crate::unicode_tables::{CYRILLIC, GREEK, LATIN, WORD};
+    let mut out: Vec<char> = Vec::new();
+    let mut word: Vec<char> = Vec::new();
+    let finish = |word: &mut Vec<char>, out: &mut Vec<char>| {
+        if word.iter().any(|c| in_table(LATIN, *c)) {
+            for c in word.iter().filter(|c| in_table(CYRILLIC, **c) || in_table(GREEK, **c)) {
+                if !out.contains(c) {
+                    out.push(*c);
+                }
+            }
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if in_table(WORD, c) {
+            word.push(c);
+        } else {
+            finish(&mut word, &mut out);
+        }
+    }
+    finish(&mut word, &mut out);
     out
 }
 
@@ -442,6 +485,48 @@ mod tests {
         assert_eq!(
             cell_markup(&Some("pro\u{200b}".into())),
             "<code data-text=\"\">pro\u{200b}</code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds characters that do not show, or look like others: U+200B.</span>"
+        );
+    }
+
+    #[test]
+    fn what_does_not_show_comes_from_unicode_data() {
+        // Design section 22.7: samples that must be flagged.
+        let mut flagged: Vec<u32> = (0xFFF0..=0xFFF8).chain(0x1BCA0..=0x1BCA3).chain([0x2800, 0x3164]).collect();
+        // Each entry of the hand-kept list these tables replaced.
+        flagged.extend((0..0x20).filter(|u| *u != 0x09 && *u != 0x0A));
+        flagged.extend(0x7F..=0x9F);
+        flagged.extend([0xA0, 0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x1680, 0x17B4, 0x17B5, 0x202F, 0x205F, 0x3000, 0x3164, 0xFEFF, 0xFFA0]);
+        for (a, b) in [(0x180B, 0x180F), (0x2000, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0xFE00, 0xFE0F), (0xFFF9, 0xFFFB), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF)] {
+            flagged.extend(a..=b);
+        }
+        // Private use, and line and paragraph separators.
+        flagged.extend([0xE000, 0xF8FF, 0xF0000, 0x10FFFD, 0x2028, 0x2029]);
+        for u in flagged {
+            let c = char::from_u32(u).unwrap();
+            assert_eq!(unseen_characters(&format!("a{c}b")), vec![c], "U+{u:04X} must be flagged");
+        }
+        // Samples that must not be: ASCII (tab and line feed show as themselves), accented
+        // Latin, a wholly Cyrillic word, CJK text.
+        let ascii: String = (0x20..0x7F).map(|u| char::from_u32(u).unwrap()).chain(['\t', '\n']).collect();
+        for text in [ascii.as_str(), "Zürich, São Paulo, Ærøskøbing, naïve café", "привет мир", "東京都 漢字 かな カナ 한국어"] {
+            assert_eq!(unseen_characters(text), Vec::<char>::new(), "{text:?}");
+            assert_eq!(mixed_alphabet_letters(text), Vec::<char>::new(), "{text:?}");
+        }
+        assert!(include_str!("unicode_tables.rs").starts_with("// Generated by tools/unicode-tables.py from Unicode 17.0 "));
+    }
+
+    #[test]
+    fn a_word_that_mixes_latin_with_cyrillic_or_greek_is_flagged() {
+        // "pаypal" with a Cyrillic а (U+0430); "Αdmin" with a Greek Alpha (U+0391).
+        assert_eq!(mixed_alphabet_letters("p\u{430}ypal"), vec!['\u{430}']);
+        assert_eq!(mixed_alphabet_letters("\u{391}dmin and admin"), vec!['\u{391}']);
+        // Two alphabets in two words is not a mixed word.
+        assert_eq!(mixed_alphabet_letters("admin привет"), Vec::<char>::new());
+        // A combining mark does not end the word.
+        assert_eq!(mixed_alphabet_letters("e\u{301}\u{435}"), vec!['\u{435}']);
+        assert_eq!(
+            cell_markup(&Some("p\u{430}ypal".into())),
+            "<code data-text=\"\">p\u{430}ypal</code><span class=\"note flag\" data-mixed=\"U+0430\">This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): U+0430.</span>"
         );
     }
 

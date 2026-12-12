@@ -36,6 +36,14 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     }
     // Read again, under the lock.
     let (mut config, limits) = load_config(dir)?;
+    // Design section 22.2: the role that ran init is the only one that may be a member of
+    // Chopmark's roles and own the marker tables. An earlier build did not record it.
+    let Some(operator) = config.operator.clone() else {
+        return Err(format!(
+            "{} does not name the role that ran init (it was written by an earlier version of Chopmark), so Chopmark cannot tell which role may be a member of its roles and own its marker tables. Chopmark will not start with it. Set Chopmark up again with chopmark init --replace (with the same --dir).",
+            config_path(dir).display()
+        ));
+    };
     // A configuration from before slice 5 has no secret for apply's lock keys (design
     // section 17): one is made now, saved with the configuration, and never shown.
     if config.lock_secret.is_none() {
@@ -64,10 +72,11 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
         Conn::connect(&reader_info, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
     reader.set_catalog_budget(limits.catalog_max_bytes);
     let mut summary = Vec::new();
+    let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     let checked: Result<(), String> = async {
         for settings in &config.tables {
             let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
-            let compat = compatibility(info.as_ref());
+            let compat = compatibility(info.as_ref(), &chosen);
             let label = table_label(&settings.schema, &settings.name);
             summary.push(if compat.supported { label } else { format!("{label} (unsupported: {})", compat.reasons.join("; ")) });
         }
@@ -84,18 +93,23 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     let expected = Expected {
         reader: config.roles.reader.clone(),
         writer: config.roles.writer.clone(),
-        chosen: config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect(),
+        operator,
+        chosen,
     };
     let checked = async {
-        let (mut identity, _) = read_identity(&mut writer, &writer_info).await?;
+        let (mut identity, _, standby) = read_identity(&mut writer, &writer_info).await?;
+        if standby {
+            return Ok(Err(crate::catalog::standby_sentence(&identity.label)));
+        }
         identity.installation_id = read_installation_id(&mut writer).await?;
         let access = expected.check(&mut writer).await?;
         let marker = crate::marker::check(&mut writer).await?;
-        Ok::<_, crate::pg::PgError>((identity, access, marker))
+        Ok::<_, crate::pg::PgError>(Ok((identity, access, marker)))
     }
     .await;
     writer.close().await;
-    let (identity, access, marker) = checked.map_err(|e| e.to_string())?;
+    // A standby is never the judge (design section 22.6).
+    let (identity, access, marker) = checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
     if let Some(difference) = identity_difference(&config.database, &identity) {
         return Err(format!("This is not the database Chopmark was set up for: {difference}."));
     }

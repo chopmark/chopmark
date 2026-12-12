@@ -66,7 +66,7 @@ pub struct ChangeService {
     /// When read last asked what the roles can reach, without finding a problem.
     last_read_check: Mutex<Option<Instant>>,
     /// Database work for the agent at one time.
-    agent_work: tokio::sync::Semaphore,
+    agent_work: std::sync::Arc<tokio::sync::Semaphore>,
     /// Taken while a new change is checked against the pending limits and saved.
     creating: Mutex<()>,
     /// Outcomes decided but not yet saved, by change id.
@@ -171,6 +171,9 @@ impl ChangeService {
         let expected = Expected {
             reader: config.roles.reader.clone(),
             writer: config.roles.writer.clone(),
+            // serve refuses a configuration without it before this is made; an empty name
+            // matches no role, so every membership and every marker owner would be refused.
+            operator: config.operator.clone().unwrap_or_default(),
             chosen: config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect(),
         };
         Ok(ChangeService {
@@ -185,15 +188,16 @@ impl ChangeService {
             expected,
             granted: Mutex::new(granted),
             last_read_check: Mutex::new(Some(Instant::now())),
-            agent_work: tokio::sync::Semaphore::new(work),
+            agent_work: std::sync::Arc::new(tokio::sync::Semaphore::new(work)),
             creating: Mutex::new(()),
             unsaved: Mutex::new(HashMap::new()),
         })
     }
 
     /// A permit for one piece of database work for the agent, or a plain refusal when all are taken.
-    fn agent_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Refusal> {
-        self.agent_work.try_acquire().map_err(|_| {
+    /// Owned, so that work stopped early can hold it until its statement is cancelled (design section 22.4).
+    fn agent_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Refusal> {
+        self.agent_work.clone().try_acquire_owned().map_err(|_| {
             Refusal(format!(
                 "Chopmark is already doing {} things in the database for the agent, the most it does at once. Try again when one has finished.",
                 self.limits.max_concurrent_database_work
@@ -274,7 +278,7 @@ impl ChangeService {
                     return Err(Refusal(format!("Could not read the catalogs: {e}")));
                 }
             };
-            let compat = compatibility(info.as_ref());
+            let compat = compatibility(info.as_ref(), &self.expected.chosen);
             let columns = info
                 .as_ref()
                 .map(|info| {
@@ -329,10 +333,10 @@ impl ChangeService {
     /// One read. What the roles can reach is asked again first when the last
     /// check is older than privilegeCheckIntervalMs (design section 16.1).
     pub async fn read(&self, sql: Option<&Value>) -> Result<ReadResult, Refusal> {
-        let _permit = self.agent_permit()?;
+        let permit = self.agent_permit()?;
         let interval = Duration::from_millis(self.limits.privilege_check_interval_ms);
         let due = self.last_read_check.lock().expect("last check").is_none_or(|at| at.elapsed() >= interval);
-        let (result, access) = run_read(&self.reader, &self.limits, sql, due.then_some(&self.expected)).await?;
+        let (result, access) = run_read(&self.reader, &self.limits, sql, due.then_some(&self.expected), Some(permit)).await?;
         if let Some(access) = access {
             self.note_access(&access);
             *self.last_read_check.lock().expect("last check") = Some(Instant::now());
@@ -376,12 +380,13 @@ impl ChangeService {
     pub async fn propose(&self, args: &Value) -> Result<ProposalResult, Refusal> {
         let input = parse_input(args.get("table"), args.get("reason"), args.get("operations"), &self.limits)?;
         self.room_for_one_more()?;
-        let _permit = self.agent_permit()?;
+        let permit = self.agent_permit()?;
         let note = |access: &Access| self.note_access(access);
         let content = preview_change(
             &self.preview_context(&note),
             input,
             PreviewOptions { kind: "change", undo_of: None, expected_before: None, expected_shape: None },
+            Some(permit),
         )
         .await?;
         let change = self.create(content)?;
@@ -394,7 +399,7 @@ impl ChangeService {
         let text = parse_reason(reason)?;
         let original = self.store.get(id).map_err(Refusal)?.ok_or_else(|| Refusal("No such change.".into()))?;
         self.room_for_one_more()?;
-        let _permit = self.agent_permit()?;
+        let permit = self.agent_permit()?;
         if original.status != Status::Applied {
             return Err(Refusal(format!("Only an applied change can be undone; this one is {}.", original.status.as_str())));
         }
@@ -428,6 +433,7 @@ impl ChangeService {
                 expected_before: Some(expected_before),
                 expected_shape: Some(original.shape.clone()),
             },
+            Some(permit),
         )
         .await?;
         let change = self.create(content)?;

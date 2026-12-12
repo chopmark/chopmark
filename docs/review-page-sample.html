@@ -106,21 +106,21 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
  .sheet{padding:var(--s7)}
  .sheet>section{margin-top:var(--s7)}
 }
-</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:61500</span></div><div class="sheet"><h1>Change to public.customers</h1>
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:50353</span></div><div class="sheet"><h1>Change to public.customers</h1>
 <p class="status status-pending" data-status="pending"><span class="badge badge-pending">Pending</span><span>Waiting for a person to review it.</span></p>
 
 <p class="reason">Customer 42 moved to the pro plan after paying the December invoice.</p>
 
 
 <dl class="facts">
-<dt>Database</dt><dd>app on 127.0.0.1:61500<span class="note">system identifier 7718371412523994466 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Database</dt><dd>app on 127.0.0.1:50353<span class="note">system identifier 7718464173024889788 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
 <dt>Table</dt><dd>public.customers</dd>
 <dt>Rows</dt><dd>1</dd>
 <dt>Cells asked</dt><dd>2</dd>
 <dt>Stored differently than asked</dt><dd>0</dd>
 <dt>Changed by the database</dt><dd>0</dd>
-<dt>Change id</dt><dd><code>ca5114b6-b3b4-49c7-b2d8-e387249509ba</code></dd>
-<dt>Digest</dt><dd><code>0d0653fe773540e1a7d188bde500498d73cec7d16ec6ce58fc41bee2492c1e9d</code></dd>
+<dt>Change id</dt><dd><code>1728237a-4ce9-4390-99ac-2f386a804b7a</code></dd>
+<dt>Digest</dt><dd><code>913813e50fb7b5797ecdd6d293e898e1df14c1aeeff13283139f4eecba4bc82d</code></dd>
 </dl>
 <section class="row" data-row="0">
 <h2>Row id = <code data-text="">42</code></h2>
@@ -138,13 +138,13 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
 <details><summary>4 untouched cells</summary>
 <table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">42</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col">name<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Hill Road Garage</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">desk@hill-road.example</code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col">updated_at<span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-01 10:00:00+00</code></td></tr></tbody></table></details>
 </section>
-<form class="decide" method="post" action="../changes/ca5114b6-b3b4-49c7-b2d8-e387249509ba/approve">
+<form class="decide" method="post" action="../changes/1728237a-4ce9-4390-99ac-2f386a804b7a/approve">
 <h2>Decide</h2>
 <input type="hidden" name="csrf" value="SAMPLE-ANTI-FORGERY-TOKEN">
-<input type="hidden" name="digest" value="0d0653fe773540e1a7d188bde500498d73cec7d16ec6ce58fc41bee2492c1e9d">
+<input type="hidden" name="digest" value="913813e50fb7b5797ecdd6d293e898e1df14c1aeeff13283139f4eecba4bc82d">
 <label for="passphrase">Passphrase</label>
 <input type="password" id="passphrase" name="passphrase" autocomplete="current-password" required>
 <p class="note">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>
-<div class="actions"><button class="approve" type="submit">Approve and apply</button><button type="submit" formaction="../changes/ca5114b6-b3b4-49c7-b2d8-e387249509ba/reject">Reject</button></div>
+<div class="actions"><button class="approve" type="submit">Approve and apply</button><button type="submit" formaction="../changes/1728237a-4ce9-4390-99ac-2f386a804b7a/reject">Reject</button></div>
 </form>
 </div></main></body></html>

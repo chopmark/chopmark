@@ -87,6 +87,8 @@ pub fn lock_key(secret: &str, change: &Change) -> String {
 enum Stop {
     Stale(String),
     NotApplied(String),
+    /// Whether an earlier attempt applied the change could not be read (design section 22.8).
+    Unknown(String),
     Db(PgError),
 }
 
@@ -126,6 +128,32 @@ async fn read_marker(conn: &mut Conn, change_id: &str) -> Result<Option<Marker>,
     }))
 }
 
+/// What a marker row found by apply says: applied by an earlier attempt, when its digest
+/// is this change's.
+fn outcome_of_marker(change: &Change, marker: Marker) -> ApplyOutcome {
+    if marker.digest != change.digest {
+        return ApplyOutcome::NotApplied("chopmark.applied holds a different record for this change id. Nothing was written.".into());
+    }
+    let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
+    ApplyOutcome::Applied {
+        execution: Execution {
+            outcome: "applied".into(),
+            transaction_id: marker.transaction_id,
+            transaction_time: marker.transaction_time,
+            row_digests: row_digests_of(change, read_back.as_ref()),
+            learned_from: "marker from an earlier attempt".into(),
+        },
+        applied_rows: read_back,
+    }
+}
+
+/// Why the outcome is unknown when the marker row could not be read (design section 22.8).
+fn marker_unreadable(e: &PgError) -> String {
+    format!(
+        "Chopmark could not read chopmark.applied to see whether an earlier attempt applied this change ({e}). Nothing was written by this attempt; Chopmark will find out from the marker table"
+    )
+}
+
 pub fn row_digests_of(change: &Change, read_back: Option<&Vec<Vec<Cell>>>) -> Vec<RowDigest> {
     let Some(read_back) = read_back else { return Vec::new() };
     change
@@ -151,7 +179,12 @@ enum Before {
 
 /// The database this connection reaches, against the one the change was reviewed on.
 async fn other_database(conn: &mut Conn, info: &ConnInfo, change: &Change) -> Result<Option<String>, PgError> {
-    let (mut now, _) = read_identity(conn, info).await?;
+    let (mut now, _, standby) = read_identity(conn, info).await?;
+    // A standby is never the judge (design section 22.6): apply refuses, and recovery
+    // leaves the change unknown, whatever its marker table says.
+    if standby {
+        return Ok(Some(crate::catalog::standby_sentence(&now.label)));
+    }
     now.installation_id = read_installation_id(conn).await?;
     Ok(identity_difference(&change.database, &now).map(|difference| {
         format!(
@@ -188,6 +221,27 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
         return Err(Stop::NotApplied(why));
     }
 
+    // 0a. The marker row, before any check that can end the change as stale or not
+    // applied (design section 22.8): a marker that is there means an earlier attempt
+    // applied this change, whatever the table is like now. An error while reading it
+    // leaves the outcome unknown, for recovery to decide. With no marker table (or no
+    // schema) there is no marker: asked with to_regclass, which never errs on a missing
+    // name, so the transaction stays usable and the marker table check below ends the
+    // change as not applied, as before.
+    let exists = match conn.query("SELECT pg_catalog.to_regclass('chopmark.applied') IS NOT NULL", &[]).await {
+        Ok(result) => result.rows.first().and_then(|r| r[0].as_deref()) == Some("t"),
+        Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
+    };
+    let found = if exists { read_marker(conn, &change.id).await } else { Ok(None) };
+    match found {
+        Ok(None) => {}
+        Ok(Some(marker)) => {
+            let _ = conn.execute("ROLLBACK").await;
+            return Ok(Before::AlreadyApplied(outcome_of_marker(change, marker)));
+        }
+        Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
+    }
+
     // 0b. What the roles can reach, again (design section 16.1): a grant made since the
     // review must not stand next to a write.
     let access = reach.expected.check(conn).await?;
@@ -206,7 +260,7 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     if let Some(difference) = shape_difference(&change.shape, &table_shape(&info)) {
         return Err(Stop::Stale(format!("the table changed since the review: {difference}")));
     }
-    let compat = compatibility(Some(&info));
+    let compat = compatibility(Some(&info), &reach.expected.chosen);
     if !compat.supported {
         return Err(Stop::Stale(format!("table {label} is no longer supported: {}", compat.reasons.join("; "))));
     }
@@ -237,24 +291,14 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
         )
         .await?;
     let Some(marker_row) = inserted.rows.first() else {
-        let marker = read_marker(conn, &change.id).await?;
-        conn.execute("ROLLBACK").await?;
-        return Ok(Before::AlreadyApplied(match marker {
-            Some(m) if m.digest == change.digest => {
-                let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
-                ApplyOutcome::Applied {
-                    execution: Execution {
-                        outcome: "applied".into(),
-                        transaction_id: m.transaction_id,
-                        transaction_time: m.transaction_time,
-                        row_digests: row_digests_of(change, read_back.as_ref()),
-                        learned_from: "marker from an earlier attempt".into(),
-                    },
-                    applied_rows: read_back,
-                }
-            }
-            _ => ApplyOutcome::NotApplied("chopmark.applied holds a different record for this change id. Nothing was written.".into()),
-        }));
+        // The marker was committed while this transaction waited for the change's lock.
+        let marker = match read_marker(conn, &change.id).await {
+            Ok(Some(marker)) => marker,
+            Ok(None) => return Err(Stop::Unknown("the marker row for this change was there and then was not".into())),
+            Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
+        };
+        let _ = conn.execute("ROLLBACK").await;
+        return Ok(Before::AlreadyApplied(outcome_of_marker(change, marker)));
     };
     let transaction_id = marker_row[0].clone().unwrap_or_default();
     let transaction_time = marker_row[1].clone().unwrap_or_default();
@@ -400,6 +444,7 @@ pub async fn apply_change(
             let outcome = match stop {
                 Stop::Stale(reason) => ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&reason))),
                 Stop::NotApplied(reason) => ApplyOutcome::NotApplied(format!("{}. Nothing was written.", capitalise(&reason))),
+                Stop::Unknown(reason) => ApplyOutcome::Unknown(format!("{}.", capitalise(&reason))),
                 Stop::Db(e) if e.conversation_lost() => ApplyOutcome::NotApplied(format!(
                     "The connection was lost before COMMIT was sent ({e}). The transaction cannot have committed. Nothing was written."
                 )),

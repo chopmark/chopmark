@@ -124,7 +124,11 @@ async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
 }
 
 async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, roles: &Roles, limits: &Limits, io: &Io) -> Result<i32, String> {
-    let (database, version_num) = read_identity(admin, info).await.map_err(|e| e.to_string())?;
+    let (database, version_num, standby) = read_identity(admin, info).await.map_err(|e| e.to_string())?;
+    // A standby cannot take init's SQL, and is never the judge of a change (design section 22.6).
+    if standby {
+        return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&database.label)));
+    }
     if version_num < 130000 {
         return Err(format!("Postgres {} is too old; Chopmark needs 13 or later.", database.server_version));
     }
@@ -299,7 +303,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     let mut entries: Vec<(TableSettings, Option<TableInfo>, Compatibility)> = Vec::new();
     for (schema, name) in &unique {
         let info = read_table(admin, schema, name).await.map_err(|e| e.to_string())?;
-        let compat = compatibility(info.as_ref());
+        let compat = compatibility(info.as_ref(), &unique);
         entries.push((TableSettings { schema: schema.clone(), name: name.clone() }, info, compat));
     }
 
@@ -452,7 +456,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             admin.execute("ROLLBACK").await.map_err(sql)?;
             return Err(crate::marker::init_refusal(&marker));
         }
-        let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &chosen).await.map_err(sql)?;
+        let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &chosen).await.map_err(sql)?;
         if !access.problems.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
             return Ok((access, None));
@@ -505,7 +509,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     c.set_catalog_budget(limits.catalog_max_bytes);
                     let seen = read_identity(&mut c, role_info).await.map_err(|e| e.to_string());
                     c.close().await;
-                    let (seen, _) = seen?;
+                    let (seen, _, _) = seen?;
                     if seen.system_identifier.is_none() {
                         return Err(format!(
                             "The role {role} cannot read the server's system identifier, which Chopmark needs to tell this server from another. Give it EXECUTE on pg_catalog.pg_control_system(), then run init again with --replace."
@@ -551,6 +555,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         retention_days: options.retention_days,
         limits: Some(serde_json::to_value(limits).map_err(|e| e.to_string())?),
         lock_secret: Some(lock_secret),
+        operator: Some(me_name.clone()),
     };
     // The last two steps on the data directory: the records of another database are
     // moved aside and the new configuration saved, together (replace.rs).
@@ -575,7 +580,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         write_client_config(&path, &mcp_url, &token)?;
         io.out(&format!("Claude Code configuration written to {} (server \"chopmark\").", path.display()));
         io.out("  It contains the agent token, which allows reading and proposing on this machine. Do not commit it.");
-        io.out(&format!("  {}", ignore_in_git(&path)?));
+        for line in ignore_in_git(&path)? {
+            io.out(&format!("  {line}"));
+        }
     } else {
         io.out("");
         io.out("MCP client settings (shown once):");
@@ -759,8 +766,73 @@ fn write_client_config(path: &Path, mcp_url: &str, token: &str) -> Result<(), St
     written.map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
-/// Adds the client file to the .gitignore beside it (creating it if absent), so the token is not committed.
-pub fn ignore_in_git(path: &Path) -> Result<String, String> {
+/// What git says about the client file (design section 22.8).
+#[derive(Debug, PartialEq)]
+enum GitSays {
+    Tracked,
+    Ignored,
+    NotIgnored,
+    NoAnswer(String),
+}
+
+/// Asks git, in the client file's directory, whether it tracks the file and whether it
+/// ignores it. Nothing is changed; no hook runs for these questions.
+fn ask_git(path: &Path) -> GitSays {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let ask = |question: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(question)
+            .arg("--")
+            .arg(&name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    };
+    match ask(&["ls-files", "--error-unmatch"]) {
+        Ok(status) if status.success() => return GitSays::Tracked,
+        Ok(status) if status.code() == Some(1) => {}
+        Ok(_) => return GitSays::NoAnswer("the directory is not in a git repository, or git refused the question".into()),
+        Err(e) => return GitSays::NoAnswer(format!("git could not be run: {e}")),
+    }
+    match ask(&["check-ignore", "-q"]) {
+        Ok(status) if status.success() => GitSays::Ignored,
+        Ok(status) if status.code() == Some(1) => GitSays::NotIgnored,
+        Ok(_) => GitSays::NoAnswer("git refused the question".into()),
+        Err(e) => GitSays::NoAnswer(format!("git could not be run: {e}")),
+    }
+}
+
+/// Adds the client file to the .gitignore beside it (creating it if absent), so the
+/// token is not committed, then asks git what it makes of the file (design section
+/// 22.8). Says that git will not pick the file up only when git says so; warns when
+/// git tracks it already, since a .gitignore entry does not apply to a tracked file.
+pub fn ignore_in_git(path: &Path) -> Result<Vec<String>, String> {
+    let done = add_to_gitignore(path)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(match ask_git(path) {
+        GitSays::Ignored => vec![format!("{done}, so git will not pick it up.")],
+        GitSays::Tracked => vec![
+            format!("{done}."),
+            format!(
+                "WARNING: git already tracks {}, so the agent token is now in a tracked file, and the next commit of it would record the token. A .gitignore entry does not apply to a tracked file. Stop tracking it (git rm --cached {name}) before you commit, or move the client file with --client-config.",
+                path.display()
+            ),
+        ],
+        GitSays::NotIgnored => vec![
+            format!("{done}."),
+            format!("git does not ignore {name} all the same (another rule may undo the entry), so it could be committed. Do not commit it."),
+        ],
+        GitSays::NoAnswer(why) => vec![format!("{done}. git gave no answer about the file ({why}).")],
+    })
+}
+
+/// Adds `/<name>` to the .gitignore beside the file, and says what it did.
+fn add_to_gitignore(path: &Path) -> Result<String, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let entry = format!("/{name}");
@@ -773,7 +845,7 @@ pub fn ignore_in_git(path: &Path) -> Result<String, String> {
     if let Some(text) = &existing
         && text.lines().map(str::trim).any(|l| l == name || l == entry)
     {
-        return Ok(format!("{} already lists {name}, so git will not pick it up.", ignore.display()));
+        return Ok(format!("{} already lists {name}", ignore.display()));
     }
     let mut text = existing.clone().unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
@@ -783,11 +855,7 @@ pub fn ignore_in_git(path: &Path) -> Result<String, String> {
     text.push_str(&entry);
     text.push('\n');
     std::fs::write(&ignore, text).map_err(|e| format!("Could not write {}: {e}", ignore.display()))?;
-    Ok(if existing.is_some() {
-        format!("Added {entry} to {}, so git will not pick it up.", ignore.display())
-    } else {
-        format!("Created {} with {entry}, so git will not pick it up.", ignore.display())
-    })
+    Ok(if existing.is_some() { format!("Added {entry} to {}", ignore.display()) } else { format!("Created {} with {entry}", ignore.display()) })
 }
 
 #[cfg(test)]
@@ -822,6 +890,7 @@ mod tests {
             triggers,
             referenced_by: vec![],
             foreign_keys: vec![],
+            key_reach: vec![],
             code: vec![],
             extension_code: vec![],
             relatives: vec![],
@@ -837,7 +906,7 @@ mod tests {
             function_digest: String::new(),
         };
         let entry = |info: TableInfo| {
-            let compat = compatibility(Some(&info));
+            let compat = compatibility(Some(&info), &[]);
             (TableSettings { schema: "public".into(), name: info.name.to_string() }, Some(info), compat)
         };
         let entries = vec![entry(table("audited", true, vec![touch])), entry(table("loose", false, vec![])), entry(table("plain", true, vec![]))];
@@ -863,10 +932,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".mcp.json");
-        assert!(ignore_in_git(&file).unwrap().starts_with("Created"));
-        assert!(ignore_in_git(&file).unwrap().contains("already lists"));
+        assert!(ignore_in_git(&file).unwrap()[0].starts_with("Created"));
+        assert!(ignore_in_git(&file).unwrap()[0].contains("already lists"));
         std::fs::write(dir.join(".gitignore"), "node_modules/").unwrap();
-        assert!(ignore_in_git(&file).unwrap().starts_with("Added"));
+        assert!(ignore_in_git(&file).unwrap()[0].starts_with("Added"));
         assert_eq!(
             std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
             "node_modules/\n# The agent token for Chopmark (written by chopmark init)\n/.mcp.json\n"

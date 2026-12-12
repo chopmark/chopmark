@@ -198,6 +198,37 @@ pub fn is_socket(host: &str) -> bool {
     host.starts_with('/')
 }
 
+/// The one address a host names without asking the system resolver: "localhost"
+/// is 127.0.0.1 and nothing else, and a literal address is itself (design
+/// section 22.1). None for another machine's name.
+pub fn fixed_address(host: &str) -> Option<std::net::IpAddr> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    host.parse().ok()
+}
+
+/// SCRAM's iteration count from the server's first message ("r=..,s=..,i=4096").
+fn scram_iterations(server_first: &[u8]) -> Option<u32> {
+    std::str::from_utf8(server_first).ok()?.split(',').find_map(|part| part.strip_prefix("i=")).and_then(|n| n.parse().ok())
+}
+
+/// The fewest SCRAM iterations Chopmark accepts: Postgres's own default, and
+/// the least RFC 7677 allows (design section 22.1).
+pub const LEAST_SCRAM_ITERATIONS: u32 = 4096;
+
+/// Refuses a server's first SCRAM message whose iteration count is missing or
+/// below the floor, before any proof is computed or sent.
+fn scram_iterations_allowed(server_first: &[u8]) -> Result<(), String> {
+    match scram_iterations(server_first) {
+        Some(n) if n >= LEAST_SCRAM_ITERATIONS => Ok(()),
+        Some(n) => Err(format!(
+            "The server asks for a SCRAM login with {n} iterations, fewer than {LEAST_SCRAM_ITERATIONS}, which is Postgres's own default and the least the standard allows. A server that asks for so few may be trying to learn the password. Chopmark sent no proof and closed the connection."
+        )),
+        None => Err("The server's SCRAM message gives no iteration count Chopmark can read. Chopmark sent no proof and closed the connection.".into()),
+    }
+}
+
 /// This machine: a Unix socket, "localhost", or a loopback address.
 pub fn is_loopback(host: &str) -> bool {
     is_socket(host) || host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -855,6 +886,105 @@ pub struct Conn {
     row_budget: Option<RowBudget>,
     /// The most a catalog query's answer may hold (catalogMaxBytes; design section 16.1, "Limits").
     catalog_budget: u64,
+    /// The process id and secret key the server sent at login, to cancel a statement.
+    cancel: Option<(i32, i32)>,
+    /// Where the connection goes, for a cancel request (design section 22.4).
+    info: ConnInfo,
+}
+
+/// What cancels the statement a connection is running: the process id and secret
+/// key Postgres sent at login, and where to send them. The request goes to the same
+/// address, under the same encryption rule, as the connection (design section 22.4).
+#[derive(Clone)]
+pub struct CancelKey {
+    info: ConnInfo,
+    process_id: i32,
+    secret_key: i32,
+}
+
+/// The longest a cancel request may take, from connecting to sending it.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(10);
+
+/// Holds a permit for database work until the work's statement is known to be stopped
+/// (design section 22.4). When the work ends normally, `done` gives the permit back.
+/// When Chopmark stops waiting while its task still runs, `cancel` sends the cancel
+/// request first. When the task itself is dropped (the request was dropped), the
+/// guard sends the cancel request in the background and gives the permit back only
+/// once that is done, or CANCEL_WAIT has passed.
+pub struct CancelGuard {
+    key: Option<CancelKey>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl CancelGuard {
+    pub fn new(key: Option<CancelKey>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> CancelGuard {
+        CancelGuard { key, permit }
+    }
+
+    /// The work ended and its connection is closed: nothing is left to cancel.
+    pub fn done(mut self) {
+        self.key = None;
+    }
+
+    /// Chopmark stopped waiting: cancel the statement, then give the permit back.
+    pub async fn cancel(mut self) {
+        if let Some(key) = self.key.take() {
+            let _ = key.send().await;
+        }
+        self.permit = None;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let permit = self.permit.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = key.send().await;
+                drop(permit);
+            });
+        }
+    }
+}
+
+impl CancelKey {
+    /// Sends Postgres's cancel request (length 16, code 80877102, process id, secret
+    /// key) on a new connection, within CANCEL_WAIT. Postgres answers nothing; it
+    /// closes the connection once it has read the request.
+    pub async fn send(&self) -> Result<(), PgError> {
+        let send = async {
+            let (mut stream, _) = Conn::stream(&self.info).await?;
+            let mut request = Vec::with_capacity(16);
+            request.extend_from_slice(&16i32.to_be_bytes());
+            request.extend_from_slice(&80877102i32.to_be_bytes());
+            request.extend_from_slice(&self.process_id.to_be_bytes());
+            request.extend_from_slice(&self.secret_key.to_be_bytes());
+            let written = match &mut stream {
+                Stream::Tcp(s) => s.write_all(&request).await,
+                Stream::Tls(s) => match s.write_all(&request).await {
+                    Ok(()) => s.flush().await,
+                    Err(e) => Err(e),
+                },
+                #[cfg(unix)]
+                Stream::Unix(s) => s.write_all(&request).await,
+            };
+            written.map_err(lost)?;
+            // Wait for the server to close its end, so the request is known to be read.
+            let mut rest = [0u8; 1];
+            let _ = match &mut stream {
+                Stream::Tcp(s) => s.read(&mut rest).await,
+                Stream::Tls(s) => s.read(&mut rest).await,
+                #[cfg(unix)]
+                Stream::Unix(s) => s.read(&mut rest).await,
+            };
+            Ok(())
+        };
+        match tokio::time::timeout(CANCEL_WAIT, send).await {
+            Ok(result) => result,
+            Err(_) => Err(PgError::Lost(format!("The cancel request was not sent within {} seconds.", CANCEL_WAIT.as_secs()))),
+        }
+    }
 }
 
 /// The default for catalogMaxBytes.
@@ -902,9 +1032,25 @@ impl Conn {
     }
 
     /// A TCP connection to the first address of the host that answers, with
-    /// keepalives on unless the connection string turned them off.
+    /// keepalives on unless the connection string turned them off. "localhost"
+    /// is 127.0.0.1 and nothing else, and a literal address is used as written
+    /// (design section 22.1); only another machine's name is asked of the resolver.
     async fn tcp(info: &ConnInfo) -> Result<TcpStream, PgError> {
+        let fixed = fixed_address(&info.host);
         let failed = |e: std::io::Error| {
+            if let Some(address) = fixed.filter(|_| info.host.eq_ignore_ascii_case("localhost")) {
+                return PgError::Lost(format!(
+                    "Could not connect to {}:{}: nothing answers at {address}:{} ({}). Chopmark takes localhost to mean {address} and nothing else. If Postgres listens only on ::1, write [::1] as the host.",
+                    info.host,
+                    info.port,
+                    info.port,
+                    match e.kind() {
+                        std::io::ErrorKind::ConnectionRefused => "the connection was refused".to_string(),
+                        std::io::ErrorKind::TimedOut => "the connection timed out".to_string(),
+                        _ => e.to_string(),
+                    }
+                ));
+            }
             let why = match e.kind() {
                 std::io::ErrorKind::ConnectionRefused => "nothing is listening there; is Postgres running on that host and port?".to_string(),
                 std::io::ErrorKind::TimedOut => "the connection timed out".to_string(),
@@ -912,7 +1058,10 @@ impl Conn {
             };
             PgError::Lost(format!("Could not connect to {}:{}: {why}", info.host, info.port))
         };
-        let addresses = tokio::net::lookup_host((info.host.as_str(), info.port)).await.map_err(failed)?;
+        let addresses: Vec<std::net::SocketAddr> = match fixed {
+            Some(ip) => vec![std::net::SocketAddr::new(ip, info.port)],
+            None => tokio::net::lookup_host((info.host.as_str(), info.port)).await.map_err(failed)?.collect(),
+        };
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the host name has no address");
         for address in addresses {
             let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
@@ -930,8 +1079,11 @@ impl Conn {
         Err(failed(last))
     }
 
-    async fn open(info: &ConnInfo, application_name: &str) -> Result<Conn, PgError> {
-        let (stream, verified) = if is_socket(&info.host) {
+    /// The stream to the server, encrypted as the connection string's mode says, and
+    /// whether the server's certificate was verified. Both a connection and a cancel
+    /// request (design section 22.4) go this way.
+    async fn stream(info: &ConnInfo) -> Result<(Stream, bool), PgError> {
+        Ok(if is_socket(&info.host) {
             #[cfg(unix)]
             {
                 let path = format!("{}/.s.PGSQL.{}", info.host.trim_end_matches('/'), info.port);
@@ -965,7 +1117,11 @@ impl Conn {
                     false => (Stream::Tcp(tcp), false),
                 },
             }
-        };
+        })
+    }
+
+    async fn open(info: &ConnInfo, application_name: &str) -> Result<Conn, PgError> {
+        let (stream, verified) = Self::stream(info).await?;
         let mut conn = Conn {
             stream: Some(stream),
             rbuf: BytesMut::with_capacity(16 * 1024),
@@ -975,6 +1131,8 @@ impl Conn {
             reply_timeout: Some(DEFAULT_REPLY_TIMEOUT),
             row_budget: None,
             catalog_budget: DEFAULT_CATALOG_BUDGET,
+            cancel: None,
+            info: info.clone(),
         };
         let startup = [("user", info.user.as_str()), ("database", info.database.as_str()), ("application_name", application_name), ("client_encoding", "UTF8")];
         frontend::startup_message(startup, &mut conn.wbuf).map_err(|e| PgError::Refused(format!("Could not encode the startup message: {e}")))?;
@@ -1111,6 +1269,7 @@ impl Conn {
                     Stage::ScramStarted(Box::new(s))
                 }
                 (Stage::ScramStarted(mut s), Message::AuthenticationSaslContinue(body)) => {
+                    scram_iterations_allowed(body.data()).map_err(|why| refuse(self, why))?;
                     if let Err(e) = s.update(body.data()) {
                         self.stream = None;
                         return Err(PgError::Refused(format!("The server's SCRAM message was not valid: {e}. Chopmark closed the connection.")));
@@ -1128,7 +1287,10 @@ impl Conn {
                     }
                     Stage::ScramVerified
                 }
-                (Stage::In, Message::BackendKeyData(_)) => Stage::In,
+                (Stage::In, Message::BackendKeyData(body)) => {
+                    self.cancel = Some((body.process_id(), body.secret_key()));
+                    Stage::In
+                }
                 (Stage::In, Message::ReadyForQuery(body)) => {
                     self.tx_status = body.status();
                     return Ok(());
@@ -1655,6 +1817,16 @@ impl Conn {
         self.stream = None;
     }
 
+    /// False once the conversation was lost or ended: the socket is gone.
+    pub fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// What cancels this connection's statement, when the server sent a key at login.
+    pub fn cancel_key(&self) -> Option<CancelKey> {
+        self.cancel.map(|(process_id, secret_key)| CancelKey { info: self.info.clone(), process_id, secret_key })
+    }
+
     /// Drops the socket at once, without telling the server.
     pub fn destroy(mut self) {
         self.stream = None;
@@ -1915,6 +2087,32 @@ mod tests {
             let error = ConnInfo::parse(&format!("postgres://u:p@127.0.0.1/db?sslrootcert=system&sslmode={weak}")).unwrap_err();
             assert!(error.contains("sslrootcert=system") && error.contains("verify-full"), "{weak}: {error}");
         }
+    }
+
+    #[test]
+    fn localhost_is_127_0_0_1_and_nothing_else_and_a_literal_address_is_itself() {
+        use std::net::IpAddr;
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(fixed_address("localhost"), Some(v4));
+        assert_eq!(fixed_address("LocalHost"), Some(v4));
+        // An empty host becomes localhost when the string is read.
+        let empty = ConnInfo::parse("postgres://u:p@/db?port=5433").unwrap();
+        assert_eq!(fixed_address(&empty.host), Some(v4));
+        assert_eq!(fixed_address("::1"), Some("::1".parse().unwrap()));
+        assert_eq!(fixed_address("127.0.0.2"), Some("127.0.0.2".parse().unwrap()));
+        assert_eq!(fixed_address("db.example.com"), None);
+    }
+
+    #[test]
+    fn a_scram_login_asking_for_fewer_than_4096_iterations_is_refused() {
+        assert_eq!(scram_iterations(b"r=abc,s=c2FsdA==,i=4096"), Some(4096));
+        assert!(scram_iterations_allowed(b"r=abc,s=c2FsdA==,i=4096").is_ok());
+        assert!(scram_iterations_allowed(b"r=abc,s=c2FsdA==,i=600000").is_ok());
+        let error = scram_iterations_allowed(b"r=abc,s=c2FsdA==,i=4095").unwrap_err();
+        assert!(error.contains("4095 iterations") && error.contains("sent no proof"), "{error}");
+        assert!(scram_iterations_allowed(b"r=abc,s=c2FsdA==,i=1").is_err());
+        assert!(scram_iterations_allowed(b"r=abc,s=c2FsdA==").is_err());
+        assert!(scram_iterations_allowed(b"r=abc,s=c2FsdA==,i=-5").is_err());
     }
 
     #[test]

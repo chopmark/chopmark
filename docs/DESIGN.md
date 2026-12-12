@@ -378,3 +378,120 @@ Conformance: 292 before, 292 after. Before the change 291 passed; one (`web-limi
 ### 21.7 The bar
 
 Section 16.2 stands, with one change the owner made on 2026-12-12: for the first release, a structured automated security audit takes the place of the human security review. The README must say the audit was automated and must not say a person reviewed the code.
+
+## 22. After the automated security audit (2026-12-12)
+
+A structured automated security audit read the source of the 0.1 build. It could not run anything, so it confirmed nothing: it left 20 leads, each traced in the source and checked twice. This section decides what the first release fixes and what it states as a known limit. Each fix has a test that fails before the change. Nothing here widens the scope of section 21.
+
+### 22.1 Which local address is used, and the login
+
+A plain TCP port on this machine cannot be proved to belong to Postgres. Chopmark can still stop choosing the address by accident.
+
+- The name `localhost`, and an empty host that becomes it, mean `127.0.0.1` and nothing else. The system resolver is not asked. Chopmark never tries `::1` unless the person writes `::1`. There is no second address to fall back to.
+- When nothing answers at `127.0.0.1`, the message says so and says to write `::1` if Postgres listens only there.
+- A literal address is used as written. Unix sockets and connections to another machine do not change.
+- SCRAM: a server that asks for fewer than 4096 iterations is refused before any proof is sent. 4096 is Postgres's own default and the least RFC 7677 allows.
+
+What stays true, and the README says it: on a machine where other people have accounts, another user who takes Postgres's port while Postgres is not running can pass a login through to it. A Unix socket, or `sslmode=verify-full` with a root certificate, closes that.
+
+### 22.2 Roles and marker tables that existed before init
+
+init may still use roles and a `chopmark` schema that already exist, so that running init again works. It no longer trusts them blindly.
+
+- init records the name of the role it connected as (the operator) in the configuration. A configuration without it is refused at serve start: run `init --replace`.
+- The standing privilege check (init, serve start, propose, apply) gains one arm: every `pg_auth_members` row in which the reader or the writer is the granted role. Each such row is a reason to refuse, unless the member is the operator. The message names the member and says to revoke the membership, or to drop the role and run init again, or to use another prefix.
+- The `chopmark` schema, `chopmark.applied` and `chopmark.installation` must be owned by the operator. Another owner is a reason to refuse, at init and in the standing check.
+- Names from the database that these new messages print are quoted as identifiers and have control characters replaced.
+
+Not covered: before Postgres 16, a role with CREATEROLE can change any role that is not a superuser. That is Postgres's rule, and the README names it.
+
+### 22.3 Built-in functions that are not immutable
+
+The search for code an update can run accepted any built-in function not marked VOLATILE. Some STABLE built-ins run code that an argument names at run time (a table's rows through a view, a type's input function, a domain's checks).
+
+New rule, read from the catalog, with no list of function names. A built-in function called directly in such an expression is accepted only when:
+
+- it is IMMUTABLE; or
+- it is STABLE, and its result and every argument have one of these types: `bool`, `int2`, `int4`, `int8`, `numeric`, `float4`, `float8`, `date`, `time`, `timetz`, `timestamp`, `timestamptz`, `interval`.
+
+Any other built-in counts exactly as code that is not built in: the table is not supported, and the reason names the function. The same holds for the function behind an operator or a cast. A STABLE function that takes text, a name, an oid, a `reg*` type, `cstring` or a polymorphic type is therefore refused; `now()` and comparisons between date and time types are not.
+
+A wrong refusal is possible (a CHECK that calls `to_char`, say) and is the safe direction. The reason ends "not supported in this release".
+
+### 22.4 A read ends when its time is up
+
+- Chopmark keeps the cancel key Postgres sends at login. When it stops waiting for a read (the deadline passes, or the request is dropped), it sends a cancel request for that backend and closes the connection. The cancel goes to the same address under the same encryption rule as the connection.
+- The slot counted against `maxConcurrentDatabaseWork` is held until the cancel has been sent and the connection is closed. The wait for that is bounded.
+- The time limit is set again before every FETCH, so SQL in the read cannot lift it for later statements. One deadline on Chopmark's own clock covers the whole read.
+- Writer connections (preview and apply) keep their own rules. If the same gap exists there, fix it the same way and record it in 22.9.
+
+### 22.5 Foreign keys to tables the agent was not given
+
+A foreign-key check runs as the other table's owner, so its pass or fail tells the agent about rows it cannot read.
+
+- A column is locked when it is part of a foreign key and the table at the other end is not a chosen table. This holds in both directions: a key that points out of the table, and a key in another table that points at it, whatever its ON UPDATE action.
+- A locked column cannot be asked for in propose. The reason says the key reaches a table the agent was not given.
+- A key whose other end is a chosen table, or the same table, changes nothing.
+- Locked columns are already part of the table's shape, so a key added after the review stops the apply, as today.
+
+### 22.6 A standby server is never the judge
+
+Every connection that can write, and every recovery connection, asks `pg_is_in_recovery()` together with the identity check. On a standby:
+
+- serve start, preview and apply refuse, and say the server is a standby;
+- recovery leaves the change unknown and tries again later. It never records "not applied" from a standby's answer.
+
+Not covered: a failover that loses committed transactions. The new primary's data is then the truth.
+
+### 22.7 Characters that do not show, and mixed scripts
+
+The hand-kept list is replaced by tables made from Unicode's own data. A script in `tools/` writes them, and the file states the Unicode version used.
+
+- "Does not show": every Default_Ignorable code point; every Cc and Cf character; Zl, Zp and every Zs except U+0020; private use; and the blank symbols U+2800 and U+3164.
+- New flag: a run of letters that mixes Latin with Cyrillic or Greek letters. The words on the page say that letters from two alphabets are mixed in one word.
+- Tests pin samples that must be flagged (U+FFF0 to U+FFF8, U+1BCA0 to U+1BCA3, U+2800, and each entry of the old list) and samples that must not (ASCII, accented Latin, a wholly Cyrillic word, CJK text).
+
+Not covered, and the README says it: a word written wholly in another alphabet that looks like a Latin word.
+
+### 22.8 Two small corrections
+
+- Apply reads the marker row straight after the identity check and before the checks that can end a change as stale or not applied. A marker that is there means applied. An error while reading it means unknown, not "not applied". With no marker table, or no `chopmark` schema, there is no marker: apply goes on, and the marker table check ends the change as not applied, as before. The interface document's order changes to match.
+- When init writes the client file, it asks git whether that file is tracked. If it is, init says so and warns that the token is now in a tracked file. It says git will ignore the file only when that is true.
+
+### 22.9 What was done
+
+Every new conformance test below was run first against the build of commit 2e51323, before any of this section was built; the ones marked "control" passed there, and every other one failed.
+
+**22.1, done.** `pg.rs`: `fixed_address` gives `127.0.0.1` for `localhost` (in any case, and for an empty host, which becomes `localhost`) and a literal address as itself; only another machine's name is asked of the resolver. When nothing answers for `localhost`, the message says that nothing answers at `127.0.0.1:<port>` and to write `[::1]`. `scram_iterations_allowed` reads the iteration count from the server's first SCRAM message and refuses fewer than 4096 (or none) before the proof is computed or sent. Unit tests: two. Conformance, `local-address.test.ts`: `localhost`, `LOCALHOST` and an empty host against a listener on `[::1]` only, which counts its connections (zero, and the message); `[::1]` used as written (control); 4095 iterations refused with no proof sent; 4096 accepted (control). The fake server takes an iteration count. Differs: the advice to write `[::1]` is given for `localhost` and an empty host, not for a `127.0.0.1` the person wrote.
+
+**22.2, done.** `config.rs`: `operator`. `init.rs` records `CURRENT_USER` there and checks with it inside its transaction. `serve.rs` refuses a configuration without it, saying to run `init --replace`. `privileges.rs`: the one query gains two parts, every `pg_auth_members` row whose granted role is the reader or the writer (`granted`), and the owners of the `chopmark` schema and the two marker tables (`marker owner`); `classify` refuses a member other than the operator and an owner other than the operator. `sql.rs`: `quote_shown` quotes a name as an identifier with control characters replaced by U+FFFD. Unit tests: two. Conformance, `role-members.test.ts`: the operator is recorded; a member of the writer stops propose, apply and serve start, named with its newline replaced; the operator's own memberships, made by Postgres 16, are allowed (control); `chopmark.applied` given to another owner stops apply and serve start; a configuration without the operator is refused at serve start; init refuses a reused role with another member, and a `chopmark` schema owned by another role; with everything as init made it, a change applies (control). Differs: a member that is itself the reader or the writer is left to the existing membership arm, so it is not said twice. The REVOKE line is left out when a name holds a control character, since the name shown is not the real one. The owner problem has no SQL fix: another owner may have written marker rows, so the message says to drop and run init again, or to give it back after checking. Because the owner check is part of the standing query, it also runs before a read, at most once a minute.
+
+**22.3, done.** `catalog.rs`, `CODE_QUERY`: a `plain` list of the thirteen types, as `regtype` names cast to OIDs, and one rule for every built-in function an expression calls directly (the functions behind operators and casts included): accepted when IMMUTABLE, or STABLE with `prorettype` and every type of `proallargtypes` (else `proargtypes`) in the list. `ShapeCode` gains `volatility`, set only for a built-in that counts, so the reason can say "marked stable"; tables that can be changed store the same shape as before. Unit test: one, and the query test names the new parts. Conformance, `stable-built-ins.test.ts`: `table_to_xml(regclass, ...)`, `pg_input_is_valid(text, text)` and `to_char(timestamptz, text)` in CHECK constraints are refused at init, in describe and at propose, with the function named; `now()`, date and timestamp comparisons and interval arithmetic are accepted and a change applies (control); such a CHECK added after the review stops the apply. The whole suite was run with the new rule before any other change of this section: no table that an existing test changes became unsupported, so no existing test had to become a refusal test. Differs: the rule covers the functions of extensions treated as built in too, as the volatile rule did ("a built-in function, of either kind").
+
+**22.4, done.** `pg.rs`: the stream is opened by one function, used by a connection and by a cancel request, so a cancel goes to the same address under the same encryption rule. The key from `BackendKeyData` is kept; `CancelKey::send` sends Postgres's cancel request within 10 seconds; `CancelGuard` holds the work's permit until the cancel is sent, in the background when the request was dropped. `read.rs`: one deadline, `readTimeoutMs` from the start of the read's transaction; `statement_timeout` and `lock_timeout` are set to what is left before every FETCH and before the type-name query; 5 seconds past the deadline Chopmark stops waiting, cancels, closes the connection and refuses. `service.rs`: the agent's permits are owned, so they can wait for the cancel. Conformance, `read-cancel.test.ts`: SQL that sets `statement_timeout` to 0 in its first FETCH does not lift it for the next; a backend stopped with SIGSTOP (so its own timeout cannot fire) gets Chopmark's refusal at the deadline; a request dropped while the read runs is cancelled in the database, and the next read gets the slot. Writer connections: the first gap does not exist there (the agent sends no SQL; a table that can be changed runs no code but built-in code, and Chopmark's settings checks stay). The second does in the preview: a dropped propose left its statement running and gave its slot back. The preview now uses the same guard. Apply is not changed: it runs in its own task, not dropped with the request, its statements run under server-side limits nothing can lift, and a lost conversation there is decided by recovery. Differs: the 5 seconds of grace, so that the server's own timeout fires first and says why; the clock starts after the connection is made, which has its own limit of 10 seconds.
+
+**22.5, done.** `catalog.rs`: `read_table` reads every foreign key either way with this table's columns in it and the table at the other end (`KeyReach`); `compatibility` takes the chosen tables and locks such a column when the other end is not one of them and is not the same table. Its callers pass the chosen tables (`init.rs`, `serve.rs`, `service.rs` for describe, `preview.rs`, `apply.rs`). Unit test: one. Conformance, `foreign-key-reach.test.ts`: a column of a key to a table not given is refused whatever value is guessed, with no foreign key error, and describe marks it; a column another table's key points at is locked with no ON UPDATE action; keys to a chosen table and to the same table change nothing (control); a key to a table not given, added after the review, makes the change stale (control: the shape already covered it). Differs: a column locked for both reasons keeps the ON UPDATE reason, which was found first.
+
+**22.6, done, with a real standby.** `catalog.rs`: `read_identity` asks `pg_is_in_recovery()` in the same query and returns it; `standby_sentence` says why. serve start, the preview and init refuse; apply ends not applied (nothing was written by it); recovery stays unknown and tries again. Conformance, `standby.test.ts`: `pg_basebackup -R -X stream` of the scenario's cluster, started on its own port; it has the primary's system identifier, database and installation id, so only the new check tells them apart. Chopmark reaches the database through the test proxy, pointed at one or the other. The tests: it really is a standby with the primary's data (control); propose refuses; apply refuses and writes nothing; with the COMMIT held on its way to the primary, recovery against the standby stays unknown, and after the primary commits and the proxy points back, recovery says applied (before this section, recovery recorded "not applied" from the standby, and the primary then committed); serve start refuses; init refuses. Differs: init refuses a standby too; its connection is one that can write.
+
+**22.7, done.** `tools/unicode-tables.py` writes `src/unicode_tables.rs`: what does not show, as listed above; letters and marks; and the Latin, Cyrillic and Greek letters. `page.rs` reads the tables (`unseen_characters`, `mixed_alphabet_letters`) and adds a second flag, `data-mixed`, with the words "This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): ...", naming the Cyrillic and Greek letters of such words. Unit tests: two (the samples of 22.7 that must and must not be flagged, every entry of the old list, and mixed words). Conformance, `page-flags.test.ts`. The three sample pages were made again with `tools/review-page-snapshots.ts`; they hold no flagged value, so only their ids and times changed. Differs: (a) the data comes from ICU 78.3's `icuexportdata`, installed on this machine, Unicode 17.0, offline. The system perl has Unicode 13.0, which does not count U+180F, an entry of the old list, as ignorable (it became so in 14.0); the installed Python's `unicodedata` is 17.0 but has neither Default_Ignorable_Code_Point nor Script. Regenerating needs ICU on that machine; building does not, and no crate was added. (b) Tab and line feed are still not flagged, although they are Cc: the page shows them as themselves, as the interface said before, and flagging every value of more than one line would bury the flags that matter. (c) A run of letters is a run of L* and M* characters, so a combining accent does not split a word.
+
+**22.8, done.** `apply.rs`: the marker row is read straight after the identity check. A row with the change's digest means applied by an earlier attempt, a row with another digest means not applied, as before, and an error means unknown (`Stop::Unknown`). The read after a conflicting INSERT also gives unknown on an error, and an error in the ROLLBACK that follows a found marker no longer decides anything. Before the read, `to_regclass('chopmark.applied')` says whether the table exists; it never errs on a missing name, so the transaction stays usable. Without the table there is no marker, and the marker table check ends the change as not applied (final), as before section 22; otherwise such a change would stay unknown for good. The read after a conflicting INSERT cannot meet a missing table, since the INSERT found it. `init.rs`: `ask_git` asks `git ls-files --error-unmatch` and `git check-ignore -q`, in the client file's directory, with `core.fsmonitor` off; init says git will not pick the file up only when git says it ignores it, warns when git tracks it, and says so when git gives no answer. Conformance, `marker-first.test.ts`: a copy of the data directory made while the change waited approves a change the original applied, after the table's shape changed, and gets applied (before: stale); with SELECT on `chopmark.applied` revoked, the change is unknown, then not applied once recovery can read the table (before: not applied at once); with `chopmark.applied` dropped, apply ends not applied, not unknown (this one failed on the first build of this section, not on 2e51323). `client-file.test.ts`: a tracked `.mcp.json` gets the warning and no claim; an untracked one git ignores is said to be ignored (control); a `.gitignore` whose later rule undoes the entry is not taken at its word. Differs: init now runs a program outside Chopmark, `git` from the PATH; the two questions run no hook.
+
+**Docs.** INTERFACE.md, sections 1, 3, 4, 5, 6, 7 and 8. MAP.md: the new file and checks. README: what changed, the limits of 22.10, and that the code has had a structured automated security audit, which could not run the code, and has not had a security review by a person.
+
+**Tests.** Unit tests: 110 before, 118 after, all passing; none removed. The gitignore unit test reads the first of the lines `ignore_in_git` now returns; its assertions are the same. Conformance: 292 before, 331 after (39 added in nine files), all passing on the release build; none removed or weakened. The fake Postgres server of the tests takes an iteration count.
+
+### 22.10 Known limits the README states
+
+These leads are not fixed in the first release. The README lists them in "What this stops and what it does not", in plain words:
+
+- A local TCP port is not proved to be Postgres (22.1). Use a Unix socket or `verify-full` on a shared machine.
+- While Chopmark is not running, another program on this machine can take its port and receive the agent's token. The token only reads and proposes.
+- Anyone who can send requests to the review page's port can use up the passphrase attempts and lock you out for a while, or push out a session that is not unlocked yet. They cannot approve.
+- Browsers share cookies between all ports on localhost. Another local site open in the same browser can log you out of the review page or disturb your session. It cannot approve.
+- A database user who can grant privileges to Chopmark's roles can stop Chopmark. It refuses to run while its roles can reach more than they should.
+- Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
+- Names that come from the database are printed in the terminal as they are.
+- Before Postgres 16, CREATEROLE can change Chopmark's roles (22.2).
+- A word wholly in another alphabet can look like a Latin word (22.7).

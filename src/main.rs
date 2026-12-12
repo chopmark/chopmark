@@ -23,6 +23,7 @@ mod service;
 mod sql;
 mod store;
 mod tls;
+mod unicode_tables;
 mod util;
 mod view;
 mod web;
