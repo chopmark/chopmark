@@ -15,9 +15,6 @@ Common options:
 
 init options:
   --tables <schema.table,...>        tables to give Chopmark (otherwise asked)
-  --automatic <schema.table.column>  a column the database sets on every update (repeatable, or comma-separated)
-  --acknowledge-trigger <schema.table.trigger>   acknowledge a row trigger by name (repeatable)
-  --accept-unseen-effects <schema.table>         allow statement-level and constraint triggers (repeatable)
   --role-prefix <name>               names the roles <name>_reader and <name>_writer (default chopmark)
   --port <n>                         port for serve (default 7420)
   --approver <label>                 name recorded on receipts (default: your user name)
@@ -26,8 +23,6 @@ init options:
   --client-config <path>             where to write it (default ./.mcp.json)
   --apply                            run the SQL without asking you to type \"apply\"
   --replace                          set up again over an existing configuration
-  --allow-unencrypted-remote-database
-                                     accept sslmode=disable for a database on another machine
 
 serve options:
   --port <n>                         port (default: the one chosen at init, or CHOPMARK_PORT)
@@ -38,25 +33,30 @@ Environment:
   CHOPMARK_DIR            data directory
   CHOPMARK_PORT           port for serve
   CHOPMARK_LIMIT_*        override a limit, for example CHOPMARK_LIMIT_MAX_ROWS=100
+
+In this release Chopmark changes only plain tables. A table with a trigger that runs
+on update, an unlogged table, a table in an inheritance tree, or a table where code
+Chopmark cannot show runs on update can be read but not changed. A database on another
+machine is reached only with sslmode=verify-full.
 ";
 
 #[derive(Debug, PartialEq)]
 pub struct UsageError(pub String);
 
-const VALUE_OPTIONS: [&str; 11] = [
-    "dir",
-    "tables",
-    "automatic",
-    "acknowledge-trigger",
-    "accept-unseen-effects",
-    "role-prefix",
-    "port",
-    "approver",
-    "retention-days",
-    "client",
-    "client-config",
+const VALUE_OPTIONS: [&str; 8] = ["dir", "tables", "role-prefix", "port", "approver", "retention-days", "client", "client-config"];
+const FLAG_OPTIONS: [&str; 2] = ["apply", "replace"];
+
+/// Options of earlier builds that this release refuses by name, each with the reason
+/// (design section 21.2). They are not parsed: nothing they asked for exists any more.
+const REMOVED_OPTIONS: [(&str, &str); 4] = [
+    ("acknowledge-trigger", "changing a table with a trigger that runs on update is"),
+    ("automatic", "changing a table whose columns a trigger sets on update is"),
+    ("accept-unseen-effects", "changing a table where code Chopmark cannot show runs on update is"),
+    (
+        "allow-unencrypted-remote-database",
+        "a database on another machine is reached only with sslmode=verify-full, and an unencrypted connection to one is",
+    ),
 ];
-const FLAG_OPTIONS: [&str; 3] = ["apply", "replace", "allow-unencrypted-remote-database"];
 
 #[derive(Debug, Default)]
 pub struct Parsed {
@@ -79,6 +79,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
             None => (option.to_string(), None),
         };
+        if let Some((_, why)) = REMOVED_OPTIONS.iter().find(|(removed, _)| *removed == name) {
+            return Err(UsageError(format!("The option --{name} was removed: {why} not supported in this release.")));
+        }
         if FLAG_OPTIONS.contains(&name.as_str()) {
             if inline.is_some() {
                 return Err(UsageError(format!("--{name} takes no value.")));
@@ -155,13 +158,12 @@ mod tests {
 
     #[test]
     fn values_take_both_forms_and_lists_repeat() {
-        let p = parse(&args(&["init", "--tables", "public.a, public.b", "--tables=public.c", "--port=7999", "--apply", "--automatic", "public.a.updated_at"]))
-            .unwrap();
+        let p = parse(&args(&["init", "--tables", "public.a, public.b", "--tables=public.c", "--port=7999", "--apply"])).unwrap();
         assert_eq!(p.command, "init");
         assert_eq!(p.list("tables"), vec!["public.a", "public.b", "public.c"]);
         assert_eq!(p.single("port").unwrap().as_deref(), Some("7999"));
         assert!(p.flag("apply") && !p.flag("replace"));
-        assert_eq!(p.list("acknowledge-trigger"), Vec::<String>::new());
+        assert_eq!(p.list("approver"), Vec::<String>::new());
     }
 
     #[test]
@@ -172,6 +174,30 @@ mod tests {
         assert_eq!(parse(&args(&["init", "stray"])).unwrap_err().0, "Unexpected argument \"stray\".");
         let twice = parse(&args(&["serve", "--port", "1", "--port", "2"])).unwrap();
         assert_eq!(twice.single("port").unwrap_err().0, "--port was given more than once.");
+    }
+
+    #[test]
+    fn removed_options_are_refused_by_name_with_the_reason() {
+        // Design section 21.2: each is refused by name, in either form, and the
+        // message says it is not supported in this release.
+        for (option, reason) in [
+            ("--acknowledge-trigger", "a trigger that runs on update"),
+            ("--automatic", "a trigger sets"),
+            ("--accept-unseen-effects", "code Chopmark cannot show"),
+            ("--allow-unencrypted-remote-database", "sslmode=verify-full"),
+        ] {
+            let inline = format!("{option}=public.t.x");
+            for argv in [vec!["init", option, "public.t.x"], vec!["init", "--tables", "public.t", inline.as_str()], vec!["serve", option]] {
+                let message = parse(&args(&argv)).unwrap_err().0;
+                assert!(message.starts_with(&format!("The option {option} was removed: ")), "{argv:?}: {message}");
+                assert!(message.contains(reason), "{argv:?}: {message}");
+                assert!(message.ends_with("not supported in this release."), "{argv:?}: {message}");
+            }
+        }
+        // The help text no longer offers them.
+        for option in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "--allow-unencrypted-remote-database"] {
+            assert!(!USAGE.contains(option), "{option}");
+        }
     }
 
     #[test]

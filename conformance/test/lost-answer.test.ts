@@ -9,26 +9,33 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { connectAgent, sleep, startServer, waitFor } from './helpers/chopmark.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
+// A row's xmin names the transaction that last wrote it. "version" below is 0 while
+// that is still the transaction that inserted the rows, and 1 when it is the one
+// that recorded the change's marker: written once, by the apply that committed.
+// (Until design section 21 a trigger counted the updates; a table with one can no
+// longer be changed.)
 const SCHEMA = `
-CREATE TABLE counters (id integer PRIMARY KEY, label text NOT NULL, version integer NOT NULL DEFAULT 0);
-CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.version := OLD.version + 1; RETURN NEW; END $$;
-CREATE TRIGGER bump_version BEFORE UPDATE ON counters FOR EACH ROW EXECUTE FUNCTION bump();
-INSERT INTO counters SELECT g, 'label ' || g, 0 FROM generate_series(1, 8) g;
+CREATE TABLE counters (id integer PRIMARY KEY, label text NOT NULL);
+INSERT INTO counters SELECT g, 'label ' || g FROM generate_series(1, 8) g;
 `;
 
 let s: Scenario;
+/** The transaction that inserted every row. */
+let inserted: string;
 const SERVE_ENV = { CHOPMARK_LIMIT_RECOVERY_INTERVAL_MS: '300', CHOPMARK_LIMIT_RECOVERY_LOCK_TIMEOUT_MS: '200', CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '60000' };
 
 before(async () => {
   s = await startScenario({
     schema: SCHEMA,
     tables: ['public.counters'],
-    initArgs: ['--acknowledge-trigger', 'public.counters.bump_version', '--automatic', 'public.counters.version'],
     viaProxy: true,
     serveEnv: SERVE_ENV,
   });
+  const writers = (await s.db.query('SELECT DISTINCT xmin::text AS x FROM counters')).rows;
+  assert.equal(writers.length, 1, 'one transaction inserted every row');
+  inserted = writers[0].x;
 });
 
 after(async () => {
@@ -40,10 +47,12 @@ async function propose(id: string, label: string): Promise<string> {
   return proposal.change_id;
 }
 
+/** The row's label, and which transaction last wrote it: "0" the one that inserted it, "1" the one that recorded a marker, "other" any other. */
 async function row(id: number): Promise<{ label: string; version: string }> {
-  const rows = await rowsAsText(s.db, 'counters');
-  const r = rows.find((x) => x.id === String(id))!;
-  return { label: r.label!, version: r.version! };
+  const r = (await s.db.query('SELECT label, xmin::text AS x FROM counters WHERE id = $1', [id])).rows[0];
+  const markers = (await s.db.query('SELECT (xact_id::text::numeric % 4294967296)::text AS x FROM chopmark.applied')).rows.map((m: { x: string }) => m.x);
+  const version = r.x === inserted ? '0' : markers.includes(r.x) ? '1' : 'other';
+  return { label: r.label, version };
 }
 
 async function markers(changeId: string): Promise<{ xact_id: string; applied_at: string }[]> {

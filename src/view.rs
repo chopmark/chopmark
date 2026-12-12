@@ -18,9 +18,6 @@ pub struct CellView {
     /// Present only for asked cells: the text the agent asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<Cell>,
-    /// Present only for automatic cells of an applied change: the text actually written.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub written: Option<Cell>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -75,7 +72,6 @@ pub struct Counts {
     pub asked_cells: usize,
     pub stored_differently: usize,
     pub changed_by_database: usize,
-    pub set_at_write_time: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -100,14 +96,6 @@ pub struct ChangeView {
     pub table: String,
     pub reason: String,
     pub digest: String,
-    pub accept_unseen_effects: bool,
-    /// Code other than triggers that runs when a row is updated and that the review
-    /// cannot show, accepted at init (design section 18, finding 1).
-    pub unseen_code: Vec<String>,
-    /// The table is unlogged (design section 19): a crash can empty it after the change is applied.
-    pub unlogged: bool,
-    pub automatic_columns: Vec<String>,
-    pub acknowledged_triggers: Vec<String>,
     pub counts: Counts,
     pub rows: Vec<RowView>,
     pub receipt: Option<ReceiptView>,
@@ -145,10 +133,8 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
     let rows = change
         .rows
         .iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            let applied = if change.status == Status::Applied { change.applied_rows.as_ref().and_then(|a| a.get(row_index)) } else { None };
-            let kinds = classify_row(&change.columns, row, &change.automatic_columns);
+        .map(|row| {
+            let kinds = classify_row(&change.columns, row);
             let mut changed = Vec::new();
             let mut untouched = Vec::new();
             for (i, column) in change.columns.iter().enumerate() {
@@ -161,15 +147,9 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                     before: row.before.get(i).cloned().flatten(),
                     after: row.after.get(i).cloned().flatten(),
                     asked: None,
-                    written: None,
                 };
                 if matches!(kind, CellKind::Asked | CellKind::AskedDiffers) {
                     cell.asked = Some(row.asked.get(&column.name).cloned().flatten());
-                }
-                if kind == CellKind::Automatic
-                    && let Some(applied) = applied
-                {
-                    cell.written = Some(applied.get(i).cloned().flatten());
                 }
                 match kind {
                     CellKind::Unchanged => untouched.push(cell),
@@ -182,7 +162,6 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                                 counts.stored_differently += 1;
                             }
                             CellKind::Database => counts.changed_by_database += 1,
-                            CellKind::Automatic => counts.set_at_write_time += 1,
                             CellKind::Unchanged => {}
                         }
                     }
@@ -209,11 +188,6 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         table: format!("{}.{}", change.table.schema, change.table.name),
         reason: change.reason.clone(),
         digest: change.digest.clone(),
-        accept_unseen_effects: change.accept_unseen_effects,
-        unseen_code: change.shape.code.iter().map(|c| c.sentence()).collect(),
-        unlogged: change.shape.unlogged,
-        automatic_columns: change.automatic_columns.clone(),
-        acknowledged_triggers: change.acknowledged_triggers.clone(),
         counts,
         rows,
         receipt: receipt_view(change),
@@ -226,10 +200,6 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         review_url,
     }
 }
-
-/// What the review and propose say about a change to an unlogged table (design section 19).
-pub const UNLOGGED_NOTICE: &str =
-    "the table is unlogged: Postgres empties an unlogged table after a crash, so this change can vanish after Chopmark reports it applied";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct StatusView {
@@ -276,7 +246,6 @@ pub struct ProposalResult {
     pub reason: String,
     pub digest: String,
     pub counts: Counts,
-    pub warnings: Vec<String>,
     pub rows: Vec<ProposalRow>,
 }
 
@@ -290,16 +259,6 @@ pub fn proposal_result(change: &Change, view: ChangeView) -> ProposalResult {
         reason: view.reason,
         digest: view.digest,
         counts: view.counts,
-        warnings: if change.accept_unseen_effects {
-            let mut warnings = vec!["accept unseen effects is on for this table: the change may have effects the review does not show".to_string()];
-            warnings.extend(view.unseen_code.iter().map(|c| format!("{c}: what it does is not shown")));
-            if view.unlogged {
-                warnings.push(UNLOGGED_NOTICE.to_string());
-            }
-            warnings
-        } else {
-            vec![]
-        },
         rows: view.rows.into_iter().map(|r| ProposalRow { key: r.key, cells: r.changed }).collect(),
     }
 }

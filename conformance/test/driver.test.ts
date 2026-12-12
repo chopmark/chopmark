@@ -3,32 +3,28 @@
 // every type reach the agent as strings or null, in the type's own output text
 // (design section 14), and every connection Chopmark opens (read, preview,
 // apply) fixes the same session settings first.
+//
+// The preview's and apply's settings are seen in the texts they produce: with
+// the database's own defaults set to another time zone and other date, interval
+// and bytea styles, a connection that did not fix its settings would show other
+// texts in the preview, and read back other texts at apply. (Until design
+// section 21 a trigger recorded the settings; a table with one can no longer be
+// changed.)
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
+import { waitFor } from './helpers/chopmark.ts';
+import { changeFiles, PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
-const SCHEMA = `
-CREATE TABLE probe (id integer PRIMARY KEY, v text, settings text NOT NULL DEFAULT '');
-INSERT INTO probe VALUES (1, 'x', '');
-CREATE FUNCTION capture_settings() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  NEW.settings := concat_ws('|', current_setting('TimeZone'), current_setting('DateStyle'), current_setting('IntervalStyle'),
-    current_setting('bytea_output'), current_setting('extra_float_digits'), current_setting('lc_monetary'),
-    current_setting('client_encoding'), current_setting('application_name'));
-  RETURN NEW;
-END $$;
-CREATE TRIGGER capture_settings BEFORE UPDATE ON probe FOR EACH ROW EXECUTE FUNCTION capture_settings();
+const SCHEMA = String.raw`
+CREATE TABLE probe (id integer PRIMARY KEY, v text, at timestamptz, span interval, day date, bytes bytea);
+INSERT INTO probe VALUES (1, 'x', '2026-01-01 00:00:00+00', '1 day', '2026-01-01', '\x00'), (2, 'x', NULL, NULL, NULL, NULL);
 `;
 
 let s: Scenario;
 
 before(async () => {
-  s = await startScenario({
-    schema: SCHEMA,
-    tables: ['public.probe'],
-    initArgs: ['--acknowledge-trigger', 'public.probe.capture_settings', '--automatic', 'public.probe.settings'],
-  });
+  s = await startScenario({ schema: SCHEMA, tables: ['public.probe'], serveEnv: { CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '20000' } });
 });
 
 after(async () => {
@@ -74,12 +70,54 @@ test('session settings: every connection Chopmark opens (read, preview and apply
     sql: "SELECT current_setting('TimeZone'), current_setting('DateStyle'), current_setting('IntervalStyle'), current_setting('bytea_output'), current_setting('extra_float_digits'), current_setting('lc_monetary'), current_setting('client_encoding'), current_setting('application_name')",
   });
   assert.deepEqual(settings.rows[0], ['UTC', 'ISO, YMD', 'iso_8601', 'hex', '3', 'C', 'UTF8', 'chopmark read']);
-  // A trigger records the settings of the connection that runs the update: the preview's, then apply's.
-  const proposal = await s.agent.call('propose', { table: 'public.probe', reason: 'Record the settings.', operations: [{ key: { id: '1' }, set: { v: 'y' } }] });
-  const seen = proposal.rows[0].cells.find((c: { column: string }) => c.column === 'settings');
-  assert.equal(seen.after, 'UTC|ISO, YMD|iso_8601|hex|3|C|UTF8|chopmark preview');
-  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  const applied = await s.browser.changeJson(proposal.change_id);
-  assert.equal(applied.status, 'applied');
-  assert.equal(applied.rows[0].changed.find((c: { column: string }) => c.column === 'settings').written, 'UTC|ISO, YMD|iso_8601|hex|3|C|UTF8|chopmark apply');
+  // New connections to this database now start in another time zone and other styles.
+  for (const sql of ["SET TimeZone = 'Asia/Kolkata'", "SET DateStyle = 'SQL, DMY'", "SET IntervalStyle = 'postgres_verbose'", "SET bytea_output = 'escape'"]) {
+    await s.db.query(`ALTER DATABASE app ${sql}`);
+  }
+  try {
+    // The preview's texts: a time without a zone is read in UTC and every value is written in the fixed styles.
+    const proposal = await s.agent.call('propose', {
+      table: 'public.probe',
+      reason: 'Texts that depend on the settings.',
+      operations: [{ key: { id: '1' }, set: { at: '2026-03-04 05:06:07', span: 'P1DT2H', day: '2026-03-04', bytes: '\\x01ff' } }],
+    });
+    const after = (column: string) => proposal.rows[0].cells.find((c: { column: string }) => c.column === column).after;
+    assert.deepEqual(['at', 'span', 'day', 'bytes'].map(after), ['2026-03-04 05:06:07+00', 'P1DT2H', '2026-03-04', '\\x01ff']);
+    // Apply reads the rows back and compares every text byte for byte with the preview's:
+    // a connection in other settings would read other texts and write nothing.
+    assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
+    const applied = await s.browser.changeJson(proposal.change_id);
+    assert.equal(applied.status, 'applied', applied.status_reason);
+    const record = changeFiles(s.dataDir).find((c) => c.id === proposal.change_id);
+    assert.deepEqual(record.appliedRows, [['1', 'x', '2026-03-04 05:06:07+00', 'P1DT2H', '2026-03-04', '\\x01ff']]);
+    // And each names its session, as pg_stat_activity shows while it waits for a row the test holds.
+    for (const purpose of ['preview', 'apply'] as const) {
+      // For apply, a change to row 2 is proposed first, while nothing holds the row.
+      const pending =
+        purpose === 'apply'
+          ? (await s.agent.call('propose', { table: 'public.probe', reason: 'Name the session.', operations: [{ key: { id: '2' }, set: { v: 'z' } }] })).change_id
+          : '';
+      const watcher = await s.cluster.connect('app');
+      try {
+        await s.db.query('BEGIN');
+        await s.db.query('SELECT * FROM probe WHERE id = 2 FOR UPDATE');
+        const started =
+          purpose === 'preview'
+            ? s.agent.call('propose', { table: 'public.probe', reason: 'Name the session.', operations: [{ key: { id: '2' }, set: { v: 'y' } }] })
+            : s.browser.decide(pending, 'approve', PASSPHRASE);
+        await waitFor(`the ${purpose} to wait on the row`, async () => {
+          const r = await watcher.query("SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND application_name = $1", [`chopmark ${purpose}`]);
+          return r.rows[0].n === '1';
+        });
+        await s.db.query('COMMIT');
+        await started;
+        if (pending) assert.equal((await s.agent.call('status', { change_id: pending })).status, 'applied');
+      } finally {
+        await s.db.query('ROLLBACK').catch(() => {});
+        await watcher.end();
+      }
+    }
+  } finally {
+    await s.db.query('ALTER DATABASE app RESET ALL');
+  }
 });

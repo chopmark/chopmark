@@ -48,18 +48,26 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     }
     let port = port.unwrap_or(config.port);
 
-    // Both roles must log in, and the database must be the one init saw.
-    let reader_info = config.reader()?;
-    let writer_info = config.writer()?;
+    // Both roles must log in, and the database must be the one init saw. A role's
+    // connection string an earlier build wrote can ask for what this release refuses
+    // (design section 21.3: another machine with any mode but verify-full); then the
+    // advice is to set Chopmark up again. The strings themselves are never shown.
+    let refused = |why: String| {
+        format!(
+            "The connection strings of Chopmark's roles in {} would be refused: {why} Set Chopmark up again with chopmark init --replace (with the same --dir).",
+            config_path(dir).display()
+        )
+    };
+    let reader_info = config.reader().map_err(refused)?;
+    let writer_info = config.writer().map_err(refused)?;
     let mut reader =
         Conn::connect(&reader_info, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
     reader.set_catalog_budget(limits.catalog_max_bytes);
     let mut summary = Vec::new();
-    let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     let checked: Result<(), String> = async {
         for settings in &config.tables {
             let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
-            let compat = compatibility(info.as_ref(), settings, &chosen);
+            let compat = compatibility(info.as_ref());
             let label = table_label(&settings.schema, &settings.name);
             summary.push(if compat.supported { label } else { format!("{label} (unsupported: {})", compat.reasons.join("; ")) });
         }

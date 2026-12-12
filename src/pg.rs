@@ -252,15 +252,9 @@ fn is_utf8_name(value: &str) -> bool {
 }
 
 impl ConnInfo {
-    /// Reads a `postgres://` or `postgresql://` URL. Unencrypted connections are
-    /// allowed only to this machine. (The program uses `parse_with`.)
-    #[cfg(test)]
+    /// Reads a `postgres://` or `postgresql://` URL. A database that is not on this
+    /// machine is reached only with sslmode=verify-full (design section 21.3).
     pub fn parse(url: &str) -> Result<ConnInfo, String> {
-        Self::parse_with(url, false)
-    }
-
-    /// As `parse`; `allow_unencrypted_remote` lets sslmode=disable reach another machine.
-    pub fn parse_with(url: &str, allow_unencrypted_remote: bool) -> Result<ConnInfo, String> {
         let rest = url
             .strip_prefix("postgres://")
             .or_else(|| url.strip_prefix("postgresql://"))
@@ -486,17 +480,22 @@ impl ConnInfo {
         };
         // Postgres does not encrypt Unix socket connections, whatever sslmode says.
         let ssl_mode = if is_socket(&host) { SslMode::Disable } else { ssl_mode };
-        if !is_loopback(&host) {
-            if ssl_mode == SslMode::Disable && !allow_unencrypted_remote {
-                return Err(format!(
-                    "The connection string asks for sslmode=disable, but {host} is not this machine: the passwords and every value would cross the network unencrypted. Chopmark refuses that unless init is given --allow-unencrypted-remote-database."
-                ));
-            }
-            if ssl_mode == SslMode::Prefer {
-                return Err(format!(
-                    "The connection string asks for sslmode=prefer, which checks no certificate and lets anyone between Chopmark and {host} turn encryption off unseen. Use sslmode=verify-full (the default), verify-ca or require."
-                ));
-            }
+        // Another machine: only full verification (design section 21.3). Refused here,
+        // before any connection is made; the rule for this machine is the one above.
+        if !is_loopback(&host) && ssl_mode != SslMode::VerifyFull {
+            let why = match ssl_mode {
+                SslMode::Disable => "with it the passwords and every value would cross the network unencrypted".to_string(),
+                SslMode::Prefer => format!("it checks no certificate and lets anyone between Chopmark and {host} turn encryption off unseen"),
+                SslMode::Require => format!(
+                    "it does not check that the server's certificate names {host} (and without a root certificate file it checks no certificate at all)"
+                ),
+                _ => format!("it checks who issued the server's certificate, but not that it names {host}"),
+            };
+            return Err(format!(
+                "The connection string asks for sslmode={}, but {host} is not this machine, and {why}. Chopmark made no connection. For a database on another machine only sslmode=verify-full is accepted; sslmode={} is not supported in this release.",
+                ssl_mode.as_str(),
+                ssl_mode.as_str()
+            ));
         }
         Ok(ConnInfo { host, port: port.unwrap_or(5432), user, password, database, ssl_mode, root_cert, sni, keepalives, connect_timeout, login: Login::Role })
     }
@@ -601,8 +600,6 @@ pub struct DbError {
     pub code: String,
     pub message: String,
     pub detail: Option<String>,
-    /// Where it happened (a function and line, for an error inside a trigger); not shown in messages.
-    pub context: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -664,7 +661,7 @@ fn lost(e: std::io::Error) -> PgError {
 }
 
 fn db_error(fields: &mut postgres_protocol::message::backend::ErrorFields<'_>) -> Result<DbError, PgError> {
-    let mut e = DbError { severity: String::new(), code: String::new(), message: String::new(), detail: None, context: None };
+    let mut e = DbError { severity: String::new(), code: String::new(), message: String::new(), detail: None };
     let mut localized = String::new();
     while let Some(field) = fields.next().map_err(|e| PgError::Lost(format!("A garbled error message: {e}")))? {
         let value = String::from_utf8_lossy(field.value_bytes()).into_owned();
@@ -674,7 +671,6 @@ fn db_error(fields: &mut postgres_protocol::message::backend::ErrorFields<'_>) -
             b'C' => e.code = value,
             b'M' => e.message = value,
             b'D' => e.detail = Some(value),
-            b'W' => e.context = Some(value),
             _ => {}
         }
     }
@@ -1612,10 +1608,10 @@ impl Conn {
         Ok(settings_difference(results.last().and_then(|r| r.rows.first())))
     }
 
-    /// Checks that every fixed setting still has its value. A trigger can change
-    /// them (set_config), and then the same text could stand for a different
-    /// value; Chopmark checks right before it reads an image, after the last
-    /// statement that can run a trigger, and after the last read of each
+    /// Checks that every fixed setting still has its value. A function that runs
+    /// can change them (set_config), and then the same text could stand for a
+    /// different value; Chopmark checks right before it reads an image, after the
+    /// last statement that can run code, and after the last read of each
     /// transaction. Returns why, when one changed.
     pub async fn settings_changed(&mut self) -> Result<Option<String>, PgError> {
         let results = self.simple(&settings_query()).await?;
@@ -1677,7 +1673,7 @@ fn settings_difference(row: Option<&Vec<Cell>>) -> Option<String> {
         let actual = row.and_then(|r| r.get(i)).cloned().flatten().unwrap_or_default();
         if actual != s.value {
             return Some(format!(
-                "the session setting {} is now {actual:?}, not {:?}: something in the database (a trigger, most likely) changed it, so the same text could stand for a different value. Chopmark does not compare or write text whose meaning depends on a setting it did not choose",
+                "the session setting {} is now {actual:?}, not {:?}: something in the database (a function that ran, most likely) changed it, so the same text could stand for a different value. Chopmark does not compare or write text whose meaning depends on a setting it did not choose",
                 s.name, s.value
             ));
         }
@@ -1717,13 +1713,29 @@ mod tests {
         assert_eq!(mode("postgres://u:p@/db?host=/var/run/postgresql&sslmode=verify-full"), Ok(SslMode::Disable), "Postgres does not encrypt sockets");
         assert_eq!(mode("postgres://u:p@localhost/db?sslmode=prefer"), Ok(SslMode::Prefer));
         assert_eq!(mode("postgres://u:p@127.0.0.1/db?sslmode=verify-full"), Ok(SslMode::VerifyFull));
-        // Another machine: full verification unless told otherwise.
+        // Another machine: full verification, and nothing else (design section 21.3).
         assert_eq!(mode("postgres://u:p@db.example.com/db"), Ok(SslMode::VerifyFull));
-        assert_eq!(mode("postgres://u:p@10.0.0.5/db?sslmode=require"), Ok(SslMode::Require));
-        assert_eq!(mode("postgres://u:p@db.example.com/db?sslmode=verify-ca"), Ok(SslMode::VerifyCa));
-        assert!(mode("postgres://u:p@db.example.com/db?sslmode=disable").unwrap_err().contains("--allow-unencrypted-remote-database"));
-        assert_eq!(ConnInfo::parse_with("postgres://u:p@db.example.com/db?sslmode=disable", true).map(|c| c.ssl_mode), Ok(SslMode::Disable));
-        assert!(mode("postgres://u:p@db.example.com/db?sslmode=prefer").unwrap_err().contains("turn encryption off unseen"));
+        assert_eq!(mode("postgres://u:p@10.0.0.5/db?sslmode=verify-full"), Ok(SslMode::VerifyFull));
+        assert_eq!(mode("postgres://u:p@db.example.com/db?sslmode=verify-full&sslrootcert=/etc/ca.pem"), Ok(SslMode::VerifyFull));
+        for (url, why) in [
+            ("postgres://u:p@db.example.com/db?sslmode=disable", "would cross the network unencrypted"),
+            ("postgres://u:p@db.example.com/db?sslmode=prefer", "turn encryption off unseen"),
+            ("postgres://u:p@10.0.0.5/db?sslmode=require", "does not check that the server's certificate names 10.0.0.5"),
+            ("postgres://u:p@10.0.0.5/db?sslmode=require&sslrootcert=/etc/ca.pem", "does not check that the server's certificate names 10.0.0.5"),
+            ("postgres://u:p@db.example.com/db?sslmode=verify-ca&sslrootcert=/etc/ca.pem", "not that it names db.example.com"),
+            ("postgres://u:p@db.example.com/db?sslmode=verify-ca", "not that it names db.example.com"),
+        ] {
+            let refused = mode(url).unwrap_err();
+            let asked = url.split("sslmode=").nth(1).unwrap().split('&').next().unwrap();
+            assert!(refused.starts_with(&format!("The connection string asks for sslmode={asked}, but ")), "{url}: {refused}");
+            assert!(refused.contains(why), "{url}: {refused}");
+            assert!(refused.contains("Chopmark made no connection."), "{url}: {refused}");
+            assert!(refused.ends_with(&format!("only sslmode=verify-full is accepted; sslmode={asked} is not supported in this release.")), "{url}: {refused}");
+            assert!(!refused.contains("--allow-unencrypted-remote-database"), "{url}: {refused}");
+        }
+        // This machine keeps its rule.
+        assert_eq!(mode("postgres://u:p@127.0.0.1/db?sslmode=require"), Ok(SslMode::Require));
+        assert_eq!(mode("postgres://u:p@localhost/db?sslmode=verify-ca&sslrootcert=/etc/ca.pem"), Ok(SslMode::VerifyCa));
         // Unknown and unsupported modes are refused everywhere.
         assert!(mode("postgres://u:p@127.0.0.1/db?sslmode=allow").unwrap_err().contains("sslmode=allow"));
         assert!(mode("postgres://u:p@127.0.0.1/db?sslmode=sometimes").unwrap_err().contains("not a mode Postgres knows"));
@@ -1848,7 +1860,7 @@ mod tests {
         let mut wrong = Vec::new();
         for (rest, expected) in cases {
             let url = format!("postgres://u:p@{rest}");
-            let got = ConnInfo::parse_with(&url, true).map(|c| c.ssl_mode);
+            let got = ConnInfo::parse(&url).map(|c| c.ssl_mode);
             let ok = match (expected, &got) {
                 (Ok(mode), Ok(m)) => mode == m,
                 (Err(words), Err(e)) => e.contains(words),
@@ -1960,13 +1972,13 @@ mod tests {
         let url = role_url(&owner, "chopmark_reader", "abc-_DEF", None);
         assert_eq!(url, "postgresql://chopmark_reader:abc-_DEF@127.0.0.1:5432/app?sslmode=disable");
         assert!(!url.contains("secret") && !url.contains("owner"));
-        let remote = ConnInfo::parse("postgres://o:s@db.example.com:6543/my%20db?sslmode=verify-ca&sslrootcert=/etc/root.pem").unwrap();
+        let remote = ConnInfo::parse("postgres://o:s@db.example.com:6543/my%20db?sslmode=verify-full&sslrootcert=/etc/root.pem").unwrap();
         let url = role_url(&remote, "r", "p w", Some("/etc/root.pem"));
-        assert_eq!(url, "postgresql://r:p%20w@db.example.com:6543/my%20db?sslmode=verify-ca&sslrootcert=%2Fetc%2Froot.pem");
+        assert_eq!(url, "postgresql://r:p%20w@db.example.com:6543/my%20db?sslmode=verify-full&sslrootcert=%2Fetc%2Froot.pem");
         let back = ConnInfo::parse(&url).unwrap();
         assert_eq!(
             (back.host.as_str(), back.port, back.user.as_str(), back.password.as_deref(), back.database.as_str(), back.ssl_mode, back.root_cert.as_deref()),
-            ("db.example.com", 6543, "r", Some("p w"), "my db", SslMode::VerifyCa, Some("/etc/root.pem"))
+            ("db.example.com", 6543, "r", Some("p w"), "my db", SslMode::VerifyFull, Some("/etc/root.pem"))
         );
         let socket = ConnInfo::parse("postgres://o:s@/app?host=/tmp&port=5433").unwrap();
         let back = ConnInfo::parse(&role_url(&socket, "r", "p", None)).unwrap();
@@ -1993,7 +2005,7 @@ mod tests {
     fn only_a_plain_reply_to_commit_decides_its_outcome() {
         // Design section 18, finding 4.
         use CommitEvent::*;
-        let error = |severity: &str, code: &str| Error(DbError { severity: severity.into(), code: code.into(), message: "m".into(), detail: None, context: None });
+        let error = |severity: &str, code: &str| Error(DbError { severity: severity.into(), code: code.into(), message: "m".into(), detail: None });
         let complete = |tag: &str| Complete(tag.into());
         assert_eq!(judge_commit_reply(&[complete("COMMIT"), Ready(b'I')]), CommitReply::Committed);
         assert!(matches!(judge_commit_reply(&[complete("ROLLBACK"), Ready(b'I')]), CommitReply::RolledBack(_)));
@@ -2020,7 +2032,7 @@ mod tests {
 
     #[test]
     fn classifies_lost_conversations() {
-        let db = |severity: &str, code: &str| PgError::Db(DbError { severity: severity.into(), code: code.into(), message: "m".into(), detail: None, context: None });
+        let db = |severity: &str, code: &str| PgError::Db(DbError { severity: severity.into(), code: code.into(), message: "m".into(), detail: None });
         assert!(!db("ERROR", "23505").conversation_lost());
         assert!(db("FATAL", "XX000").conversation_lost());
         assert!(db("ERROR", "08006").conversation_lost());
@@ -2033,7 +2045,6 @@ mod tests {
                 code: "23505".into(),
                 message: "duplicate key".into(),
                 detail: Some("Key (a)=(1) exists.".into()),
-                context: None
             })
             .to_string(),
             "duplicate key Key (a)=(1) exists. (SQLSTATE 23505)"

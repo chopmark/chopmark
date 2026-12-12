@@ -77,7 +77,7 @@ function pageCells(html: string): Map<string, { before?: string | null; after?: 
   for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value">([\s\S]*?)<\/td><\/tr>/g)) {
     out.set(decodeHtml(m[1]!), { value: cell(m[2]!) });
   }
-  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="(asked|asked-differs|database|automatic)">[\s\S]*?<td class="before" data-label="Before">([\s\S]*?)<\/td>\s*<td class="after" data-label="After">([\s\S]*?)<\/td>/g)) {
+  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="(asked|asked-differs|database)">[\s\S]*?<td class="before" data-label="Before">([\s\S]*?)<\/td>\s*<td class="after" data-label="After">([\s\S]*?)<\/td>/g)) {
     out.set(decodeHtml(m[1]!), { before: cell(m[3]!), after: cell(m[4]!) });
   }
   return out;

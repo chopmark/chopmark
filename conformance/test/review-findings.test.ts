@@ -6,6 +6,11 @@
 //      one text could mean two different values in the preview and at apply.
 //   12. An automatic column whose text did not change in the preview must still
 //      be shown as set by the database at write time, not folded away.
+//
+// Design section 21.1: the trigger was how findings 2 (at preview time), 3 and 12
+// could happen, and a table with one can no longer be changed. Those tables are
+// now refused at propose, before any preview runs, and nothing is written; the
+// checks of findings 2 and 3 stay, and automatic columns are gone.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -63,12 +68,6 @@ before(async () => {
   s = await startScenario({
     schema: SCHEMA,
     tables: ['public.fk_parent', 'public.fk_child', 'public.fk_trig_parent', 'public.style_flip', 'public.style_at_apply', 'public.daily'],
-    initArgs: [
-      '--acknowledge-trigger',
-      'public.fk_trig_parent.shout_code,public.style_flip.flip_style,public.style_at_apply.style_at_apply,public.daily.touch_daily',
-      '--automatic',
-      'public.daily.touched_on',
-    ],
   });
 });
 
@@ -103,49 +102,26 @@ test('finding 2: a foreign key added after the preview, even without an action, 
   assert.equal((await rowsAsText(s.db, 'fk_parent'))[0]!.v, 'x');
 });
 
-test('finding 2: a trigger that changes a column another table references with ON UPDATE CASCADE is refused at the preview', async () => {
+const REFUSED = (table: string, trigger: string) =>
+  new RegExp(`Table public\\.${table} is not supported: trigger "${trigger}" runs on update \\(a row trigger\\); changing a table with a trigger that runs on update is not supported in this release`);
+
+test('finding 2: a table whose trigger changes a column another table references with ON UPDATE CASCADE is refused at propose', async () => {
   const refusal = await s.agent.refusal('propose', { table: 'public.fk_trig_parent', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'y' } }] });
-  assert.match(refusal, /"code"/);
-  assert.match(refusal, /referenced by public\.fk_trig_child/);
+  assert.match(refusal, REFUSED('fk_trig_parent', 'shout_code'));
   assert.deepEqual(await rowsAsText(s.db, 'fk_trig_child'), [{ id: '1', parent_code: 'p1' }]);
+  assert.deepEqual(await rowsAsText(s.db, 'fk_trig_parent'), [{ id: '1', code: 'p1', v: 'x' }]);
 });
 
-test('finding 3: a trigger that changes DateStyle during the preview is refused, so one text cannot mean two dates', async () => {
-  const result = await s.agent.raw('propose', { table: 'public.style_flip', reason: 'Change the note.', operations: [{ key: { id: '1' }, set: { note: 'm' } }] });
-  if (!result.isError) {
-    // What the defect allowed: the review shows "01/02/2020" (1 February under the preview's DMY)
-    // and apply writes 2 January (also "01/02/2020" under MDY), and the two texts compare equal.
-    const proposal = JSON.parse(result.text);
-    const shown = proposal.rows[0].cells.find((c: { column: string }) => c.column === 'd')?.after;
-    await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE);
-    const status = await s.agent.call('status', { change_id: proposal.change_id });
-    const written = (await rowsAsText(s.db, 'style_flip'))[0]!.d;
-    assert.fail(`the preview was accepted showing d = ${shown}; the change ended ${status.status} and the row now holds ${written}`);
+test('finding 3: tables whose trigger changes DateStyle, in the preview or at apply, are refused at propose; nothing is written', async () => {
+  for (const [table, trigger] of [['style_flip', 'flip_style'], ['style_at_apply', 'style_at_apply']]) {
+    const refusal = await s.agent.refusal('propose', { table: `public.${table}`, reason: 'Change the note.', operations: [{ key: { id: '1' }, set: { note: 'm' } }] });
+    assert.match(refusal, REFUSED(table!, trigger!));
+    assert.deepEqual(await rowsAsText(s.db, table!), [{ id: '1', d: '2020-03-04', note: 'n' }]);
   }
-  assert.match(result.text, /DateStyle/);
-  assert.deepEqual(await rowsAsText(s.db, 'style_flip'), [{ id: '1', d: '2020-03-04', note: 'n' }]);
 });
 
-test('finding 3: a trigger that changes DateStyle only at apply makes the change not applied, for that reason, and nothing is written', async () => {
-  const proposal = await s.agent.call('propose', { table: 'public.style_at_apply', reason: 'Change the note.', operations: [{ key: { id: '1' }, set: { note: 'm' } }] });
-  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  const status = await s.agent.call('status', { change_id: proposal.change_id });
-  assert.equal(status.status, 'not applied', status.status_reason);
-  assert.match(status.status_reason, /DateStyle/);
-  assert.deepEqual(await rowsAsText(s.db, 'style_at_apply'), [{ id: '1', d: '2020-03-04', note: 'n' }]);
-  assert.equal(await markers(proposal.change_id), 0);
-});
-
-test('finding 12: an automatic column whose text did not change in the preview is still shown as set by the database at write time', async () => {
-  const proposal = await s.agent.call('propose', { table: 'public.daily', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'y' } }] });
-  const cell = proposal.rows[0].cells.find((c: { column: string }) => c.column === 'touched_on');
-  assert.ok(cell, `the automatic column is not among the changed cells: ${JSON.stringify(proposal.rows[0].cells.map((c: { column: string }) => c.column))}`);
-  assert.equal(cell.kind, 'automatic');
-  assert.equal(cell.note, 'set by the database at write time');
-  assert.equal(cell.before, cell.after, 'the preview left the text as it was');
-  assert.equal(proposal.counts.set_at_write_time, 1);
-  const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<tr data-col="touched_on" data-kind="automatic">[\s\S]*?Set by the database at write time\./);
-  const data = await s.browser.changeJson(proposal.change_id);
-  assert.ok(!data.rows[0].untouched.some((c: { column: string }) => c.column === 'touched_on'), 'not folded away with the untouched cells');
+test('finding 12: a table whose trigger sets a column on every update is refused at propose; no cell is shown as set at write time', async () => {
+  const refusal = await s.agent.refusal('propose', { table: 'public.daily', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'y' } }] });
+  assert.match(refusal, REFUSED('daily', 'touch_daily'));
+  assert.doesNotMatch(refusal, /automatic|write time/);
 });

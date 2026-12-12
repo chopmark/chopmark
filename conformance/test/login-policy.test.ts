@@ -17,7 +17,7 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
-import { makeCertificates, type Certificates } from './helpers/certs.ts';
+import { issueServerCertificate, makeCertificates, type Certificates } from './helpers/certs.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
 import { FakePostgres, type FakeBehaviour, type FakeOptions } from './helpers/fake-postgres.ts';
 import { PASSPHRASE } from './helpers/scenario.ts';
@@ -128,13 +128,48 @@ test('login, owner: a server on another machine that asks nothing is refused, ev
     t.skip('this machine has no address other than loopback');
     return;
   }
-  await withFake('trust', { tls: certs.server, host: address }, async (fake, port) => {
-    const result = await initAgainst(`postgres://owner@${address}:${port}/app?sslmode=require`);
+  // Design section 21.3: another machine is reached only with sslmode=verify-full, so the
+  // server's certificate names its address.
+  const remote = issueServerCertificate(certs, 'remote', `IP:${address}`);
+  await withFake('trust', { tls: remote, host: address }, async (fake, port) => {
+    const result = await initAgainst(`postgres://owner@${address}:${port}/app?sslmode=verify-full&sslrootcert=${encodeURIComponent(certs.ca)}`);
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.some((e) => e.startsWith('tls servername')), `the connection was not encrypted: ${fake.events.join(' | ')}`);
     assert.deepEqual(fake.afterStartup(), [], `Chopmark went on with a remote server that asked nothing: ${fake.events.join(' | ')}`);
     assert.match(result.stderr, /only from a server on this machine/);
   });
+});
+
+test('encryption, design section 21.3: for a server on another machine every mode but verify-full is refused before any connection is made', async (t) => {
+  const address = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+  if (!address) {
+    t.skip('this machine has no address other than loopback');
+    return;
+  }
+  const root = encodeURIComponent(certs.ca);
+  for (const [mode, extra] of [
+    ['disable', ''],
+    ['allow', ''],
+    ['prefer', ''],
+    ['require', ''],
+    ['require', `&sslrootcert=${root}`],
+    ['verify-ca', `&sslrootcert=${root}`],
+  ] as const) {
+    await withFake('scram', { tls: certs.server, host: address }, async (fake, port) => {
+      const result = await initAgainst(`postgres://owner:${PASSWORD}@${address}:${port}/app?sslmode=${mode}${extra}`);
+      assert.equal(result.code, 1, result.stdout + result.stderr);
+      assert.deepEqual(fake.events, [], `sslmode=${mode}${extra}: Chopmark connected: ${fake.events.join(' | ')}`);
+      if (mode === 'allow') {
+        assert.match(result.stderr, /sslmode=allow/);
+      } else {
+        assert.match(result.stderr, new RegExp(`The connection string asks for sslmode=${mode}, but ${address.replaceAll('.', '\\.')} is not this machine, `));
+        assert.match(result.stderr, new RegExp(`Chopmark made no connection\\. For a database on another machine only sslmode=verify-full is accepted; sslmode=${mode} is not supported in this release\\.`));
+      }
+      assert.ok(!result.stderr.includes(PASSWORD), 'the password was printed');
+    });
+  }
 });
 
 test('login, owner: with no password in the connection string, a server that asks for one gets nothing', async () => {

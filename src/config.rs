@@ -167,9 +167,6 @@ pub struct Config {
     pub retention_days: u64,
     #[serde(default)]
     pub limits: Option<serde_json::Value>,
-    /// init was given --allow-unencrypted-remote-database (design section 15.2).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_unencrypted_remote_database: bool,
     /// The secret apply's database lock keys are derived with (design section 17): 32
     /// random bytes in base64url. Never sent to the agent, never printed. A
     /// configuration from before slice 5 has none until serve makes one.
@@ -179,12 +176,51 @@ pub struct Config {
 
 impl Config {
     pub fn reader(&self) -> Result<crate::pg::ConnInfo, String> {
-        crate::pg::ConnInfo::parse_with(&self.reader_url, self.allow_unencrypted_remote_database)
+        crate::pg::ConnInfo::parse(&self.reader_url)
     }
 
     pub fn writer(&self) -> Result<crate::pg::ConnInfo, String> {
-        crate::pg::ConnInfo::parse_with(&self.writer_url, self.allow_unencrypted_remote_database)
+        crate::pg::ConnInfo::parse(&self.writer_url)
     }
+}
+
+/// What a configuration written by an earlier build holds that this release does not
+/// support (design sections 21.2 and 21.4): automatic columns, acknowledged triggers,
+/// tables with "accept unseen effects", and --allow-unencrypted-remote-database. Empty
+/// lists and false, which earlier builds wrote for every plain table, hold nothing.
+fn earlier_settings(raw: &serde_json::Value) -> Vec<String> {
+    let mut held = Vec::new();
+    let mut automatic = Vec::new();
+    let mut acknowledged = Vec::new();
+    let mut accepted = Vec::new();
+    for table in raw.get("tables").and_then(|t| t.as_array()).into_iter().flatten() {
+        let label = format!(
+            "{}.{}",
+            table.get("schema").and_then(|v| v.as_str()).unwrap_or("?"),
+            table.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+        );
+        let names = |field: &str| -> Vec<String> {
+            table.get(field).and_then(|v| v.as_array()).into_iter().flatten().map(|n| format!("{label}.{}", n.as_str().unwrap_or("?"))).collect()
+        };
+        automatic.extend(names("automaticColumns"));
+        acknowledged.extend(names("acknowledgedTriggers"));
+        if table.get("acceptUnseenEffects").and_then(|v| v.as_bool()) == Some(true) {
+            accepted.push(label);
+        }
+    }
+    if !acknowledged.is_empty() {
+        held.push(format!("acknowledged triggers ({})", acknowledged.join(", ")));
+    }
+    if !automatic.is_empty() {
+        held.push(format!("automatic columns ({})", automatic.join(", ")));
+    }
+    if !accepted.is_empty() {
+        held.push(format!("accept unseen effects ({})", accepted.join(", ")));
+    }
+    if raw.get("allowUnencryptedRemoteDatabase").and_then(|v| v.as_bool()) == Some(true) {
+        held.push("an unencrypted connection to a database on another machine (--allow-unencrypted-remote-database)".into());
+    }
+    held
 }
 
 pub fn default_dir() -> PathBuf {
@@ -330,7 +366,17 @@ pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
         return Err(format!("No Chopmark configuration at {}. Run \"chopmark init\" first, or pass --dir.", path.display()));
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let config: Config = serde_json::from_str(&text).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    let held = earlier_settings(&raw);
+    if !held.is_empty() {
+        return Err(format!(
+            "{} was written by an earlier version of Chopmark and holds settings that are {}: {}. Chopmark will not start with it, and a change reviewed under those settings is never applied. Set Chopmark up again with chopmark init --replace (with the same --dir).",
+            path.display(),
+            crate::catalog::NOT_IN_THIS_RELEASE,
+            held.join("; ")
+        ));
+    }
+    let config: Config = serde_json::from_value(raw).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
     if config.version != 1 {
         return Err(format!("Unknown configuration version in {}.", path.display()));
     }
@@ -417,6 +463,46 @@ mod tests {
         assert_eq!(parent_of(Path::new("data")), Path::new("."));
         assert_eq!(parent_of(Path::new("/a/b")), Path::new("/a"));
         assert!(sync_dir(parent_of(Path::new("record.json"))).is_ok());
+    }
+
+    /// A configuration as an earlier build wrote it, with the given table settings and extra fields.
+    fn earlier_config(tables: &str, extra: &str) -> String {
+        format!(
+            r#"{{"version":1,"createdAt":"2026-12-12T00:00:00.000Z",
+               "database":{{"label":"app on 127.0.0.1:5432","host":"127.0.0.1","port":"5432","database":"app","databaseOid":"16384","systemIdentifier":"7","serverVersion":"16","installationId":"i"}},
+               "readerUrl":"postgresql://r:p@127.0.0.1:5432/app?sslmode=disable","writerUrl":"postgresql://w:p@127.0.0.1:5432/app?sslmode=disable",
+               "roles":{{"reader":"r","writer":"w"}},"tables":[{tables}],"port":7420,"tokenSha256":"00",
+               "passphrase":{{"algorithm":"scrypt","N":131072,"r":8,"p":1,"keyLength":32,"salt":"","hash":""}},
+               "approverLabel":"a","retentionDays":30{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_configuration_holding_a_removed_setting_is_refused_with_what_it_holds() {
+        // Design section 21.2: an acknowledged trigger, an automatic column or an accepted
+        // table; and (21.3, 21.4) an unencrypted connection to another machine.
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        fs::create_dir_all(&dir).unwrap();
+        let plain = r#"{"schema":"public","name":"plain"}"#;
+        let empty = r#"{"schema":"public","name":"old_but_plain","automaticColumns":[],"acknowledgedTriggers":[],"acceptUnseenEffects":false}"#;
+        for (tables, extra, said) in [
+            (r#"{"schema":"public","name":"t","automaticColumns":["updated_at"],"acknowledgedTriggers":[],"acceptUnseenEffects":false}"#, "", "automatic columns (public.t.updated_at)"),
+            (r#"{"schema":"public","name":"t","automaticColumns":[],"acknowledgedTriggers":["touch"],"acceptUnseenEffects":false}"#, "", "acknowledged triggers (public.t.touch)"),
+            (r#"{"schema":"public","name":"t","automaticColumns":[],"acknowledgedTriggers":[],"acceptUnseenEffects":true}"#, "", "accept unseen effects (public.t)"),
+            (plain, r#","allowUnencryptedRemoteDatabase":true"#, "an unencrypted connection to a database on another machine (--allow-unencrypted-remote-database)"),
+        ] {
+            fs::write(config_path(&dir), earlier_config(tables, extra)).unwrap();
+            let refused = load_config(&dir).expect_err(said);
+            assert!(refused.contains("was written by an earlier version of Chopmark"), "{refused}");
+            assert!(refused.contains(said), "{said}: {refused}");
+            assert!(refused.contains("not supported in this release"), "{refused}");
+            assert!(refused.contains("init --replace"), "{refused}");
+        }
+        // Empty lists and false, as earlier builds wrote them for a plain table, hold nothing.
+        fs::write(config_path(&dir), earlier_config(&format!("{plain},{empty}"), r#","allowUnencryptedRemoteDatabase":false"#)).unwrap();
+        let (config, _) = load_config(&dir).unwrap();
+        assert_eq!(config.tables.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

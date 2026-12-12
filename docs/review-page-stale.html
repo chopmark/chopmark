@@ -106,22 +106,21 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
  .sheet{padding:var(--s7)}
  .sheet>section{margin-top:var(--s7)}
 }
-</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:53427</span></div><div class="sheet"><h1>Change to public.customers</h1>
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:61500</span></div><div class="sheet"><h1>Change to public.customers</h1>
 <p class="status status-stale" data-status="stale"><span class="badge badge-stale">Stale</span><span>The rows or the table changed since the review.</span></p>
-<p class="meta">The row with primary key [&quot;43&quot;] changed since the review: column &quot;email&quot; was &quot;edsger@example.com&quot; and is now &quot;e.w.dijkstra@example.com&quot;. Nothing was written.</p>
+<p class="meta">The row with primary key [&quot;43&quot;] changed since the review: column &quot;email&quot; was &quot;office@lakeside.example&quot; and is now &quot;front-desk@lakeside.example&quot;. Nothing was written.</p>
 <p class="reason">Move customer 43 from the team plan to the pro plan.</p>
 
 
-
 <dl class="facts">
-<dt>Database</dt><dd>app on 127.0.0.1:53427<span class="note">system identifier 7718215733954372443 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Database</dt><dd>app on 127.0.0.1:61500<span class="note">system identifier 7718371412523994466 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
 <dt>Table</dt><dd>public.customers</dd>
 <dt>Rows</dt><dd>1</dd>
 <dt>Cells asked</dt><dd>1</dd>
 <dt>Stored differently than asked</dt><dd>0</dd>
-<dt>Changed by the database</dt><dd>1</dd>
-<dt>Change id</dt><dd><code>898368c3-240e-4961-85f8-072c06efcdf0</code></dd>
-<dt>Digest</dt><dd><code>f9d71d6178ce862ddc76a8cde76da667724371e9ee263659e1200763ce3fceda</code></dd>
+<dt>Changed by the database</dt><dd>0</dd>
+<dt>Change id</dt><dd><code>4d6259d1-a755-4b87-b15f-bbd52e77f3c2</code></dd>
+<dt>Digest</dt><dd><code>169bec4a605e75aa26a56653cf079825759e62049527a2de55b838bebcb8bd4f</code></dd>
 </dl>
 <section class="row" data-row="0">
 <h2>Row id = <code data-text="">43</code></h2>
@@ -130,22 +129,18 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
 <td class="col">plan<span class="type">text</span></td>
 <td class="before" data-label="Before"><code data-text="">team</code></td>
 <td class="after" data-label="After"><code data-text="">pro</code><span class="note">Stored as asked.</span></td>
-</tr><tr data-col="updated_at" data-kind="automatic">
-<td class="col">updated_at<span class="type">timestamp with time zone</span></td>
-<td class="before" data-label="Before"><code data-text="">2026-12-02 11:30:00+00</code></td>
-<td class="after" data-label="After"><code data-text="">2026-12-12 00:58:59.367726+00</code><span class="note flag">Set by the database at write time.</span></td>
 </tr>
 </tbody></table>
-<details><summary>4 untouched cells</summary>
-<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">43</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col">name<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Edsger Dijkstra</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">edsger@example.com</code></td></tr><tr data-col="note" data-kind="unchanged"><td class="col">note<span class="type">text</span></td><td class="value" data-label="Value"><code class="empty" data-text=""></code></td></tr></tbody></table></details>
+<details><summary>5 untouched cells</summary>
+<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">43</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col">name<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Lakeside Clinic</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">office@lakeside.example</code></td></tr><tr data-col="note" data-kind="unchanged"><td class="col">note<span class="type">text</span></td><td class="value" data-label="Value"><code class="empty" data-text=""></code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col">updated_at<span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-02 11:30:00+00</code></td></tr></tbody></table></details>
 </section>
 
 <section class="receipt"><h2>Receipt</h2>
 <h3>Authorisation</h3><dl class="facts">
 <dt>Approver</dt><dd>test reviewer</dd>
 <dt>Method</dt><dd>passphrase</dd>
-<dt>Digest</dt><dd><code>f9d71d6178ce862ddc76a8cde76da667724371e9ee263659e1200763ce3fceda</code></dd>
-<dt>Approved at</dt><dd>2026-12-12T00:58:59.606Z</dd>
+<dt>Digest</dt><dd><code>169bec4a605e75aa26a56653cf079825759e62049527a2de55b838bebcb8bd4f</code></dd>
+<dt>Approved at</dt><dd>2026-12-12T11:03:05.816Z</dd>
 <dt>Note</dt><dd>Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed.</dd></dl>
 <h3>Execution</h3><p class="meta">No execution record: the change did not commit, or its outcome is not yet known.</p>
 </section></div></main></body></html>

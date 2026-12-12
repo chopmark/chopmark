@@ -7,16 +7,19 @@
 // Decided: the reach is part of what the roles can reach. A chosen table with
 // an inheritance child that was not chosen is refused like any other grant
 // Chopmark did not mean (init rolls back; serve does not start; propose, apply
-// and read refuse), naming the child. A table in an inheritance tree is
-// supported for changes only when every relation of the tree is chosen. A
-// table readable by everyone that has children is listed with them.
+// and read refuse), naming the child. A table readable by everyone that has
+// children is listed with them.
+//
+// Design section 21.1: a table with an inheritance parent or an inheritance
+// child cannot be changed, even when every table of its tree was chosen. The
+// agent can still read the tree.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { Browser, connectAgent, runCli, startServer, type RunningServer } from './helpers/chopmark.ts';
+import { connectAgent, runCli, startServer, type RunningServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
 
 const PASSPHRASE = 'a passphrase long enough';
@@ -102,7 +105,7 @@ function token(prefix: string): string {
   return String(config.mcpServers.chopmark.headers.Authorization).replace(/^Bearer /, '');
 }
 
-test('inheritance: with every relation of the tree chosen, both tables are supported; a change to the parent\'s row writes only that row (ONLY)', async () => {
+test('inheritance: with every relation of the tree chosen, the agent reads the tree, but neither table can be changed, with the reason; nothing is written', async () => {
   const dir = join(project, 'family');
   const port = await freePort();
   const result = await init(dir, 'family', 'public.fam,public.fam_kid', port);
@@ -111,18 +114,20 @@ test('inheritance: with every relation of the tree chosen, both tables are suppo
   const agent = await connectAgent(server.base, token('family'));
   try {
     const described = await agent.call('describe', {});
-    for (const name of ['public.fam', 'public.fam_kid']) {
+    for (const [name, other] of [['public.fam', 'public.fam_kid'], ['public.fam_kid', 'public.fam']]) {
       const t = described.tables.find((x: { table: string }) => x.table === name);
-      assert.equal(t.supported, true, `${name}: ${JSON.stringify(t.reasons)}`);
+      assert.equal(t.supported, false, `${name} is supported`);
+      assert.deepEqual(t.reasons, [`it is part of an inheritance tree (${other}); changing a table with an inheritance parent or child is not supported in this release`]);
     }
+    assert.match(result.stdout, /public\.fam: it is part of an inheritance tree \(public\.fam_kid\); changing a table with an inheritance parent or child is not supported in this release\./);
     const read = await agent.call('read', { sql: 'SELECT id, label FROM public.fam ORDER BY id' });
     assert.deepEqual(read.rows, [['1', 'parent'], ['2', 'kid']]);
-    const proposal = await agent.call('propose', { table: 'public.fam', reason: 'Relabel.', operations: [{ key: { id: '1' }, set: { label: 'changed' } }] });
-    const browser = await Browser.unlocked(port, PASSPHRASE);
-    assert.equal((await browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-    assert.equal((await agent.call('status', { change_id: proposal.change_id })).status, 'applied');
+    for (const [name, id] of [['public.fam', '1'], ['public.fam_kid', '2']]) {
+      const refusal = await agent.refusal('propose', { table: name, reason: 'Relabel.', operations: [{ key: { id }, set: { label: 'changed' } }] });
+      assert.match(refusal, /changing a table with an inheritance parent or child is not supported in this release/);
+    }
     const rows = (await owner.query('SELECT id::text, label FROM fam ORDER BY id')).rows;
-    assert.deepEqual(rows, [{ id: '1', label: 'changed' }, { id: '2', label: 'kid' }]);
+    assert.deepEqual(rows, [{ id: '1', label: 'parent' }, { id: '2', label: 'kid' }]);
   } finally {
     await agent.close();
   }
@@ -134,12 +139,12 @@ test('inheritance: a chosen child whose parent was not chosen is unsupported for
   const result = await init(dir, 'kidonly', 'public.fam_kid', port);
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /public\.fam_kid: NOT SUPPORTED/);
-  assert.match(result.stdout, /it is part of an inheritance tree with tables not given to Chopmark \(public\.fam\)/);
+  assert.match(result.stdout, /it is part of an inheritance tree \(public\.fam\); changing a table with an inheritance parent or child is not supported in this release/);
   const server = await serve(dir, port);
   const agent = await connectAgent(server.base, token('kidonly'));
   try {
     const refusal = await agent.refusal('propose', { table: 'public.fam_kid', reason: 'Relabel.', operations: [{ key: { id: '2' }, set: { label: 'x' } }] });
-    assert.match(refusal, /inheritance tree with tables not given to Chopmark \(public\.fam\)/);
+    assert.match(refusal, /inheritance tree \(public\.fam\); changing a table with an inheritance parent or child is not supported in this release/);
   } finally {
     await agent.close();
   }

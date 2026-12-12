@@ -14,7 +14,7 @@
 //   6. SET CONSTRAINTS ALL IMMEDIATE, read the rows back, read the table's
 //      shape again (section 19, item 3: a function replaced after the first
 //      check makes the change stale), and require every cell to equal the
-//      approved after-image (automatic columns excepted);
+//      approved after-image;
 //   7. on any mismatch roll back and write nothing; otherwise save the attempt
 //      and send COMMIT.
 //
@@ -25,15 +25,17 @@
 // Section 15.1 adds, before anything is locked: the database must be the one
 // the change was reviewed on (finding 1); and inside the transaction: the
 // fixed settings are set again and checked before each image read, each
-// update and after the last statement that can run a trigger (finding 3); the
+// update and after the last statement that can run code (finding 3); the
 // foreign keys are part of the shape that must be unchanged, and a column
 // another table references with an action must come out unchanged (finding
 // 2); the rows read are held to the image size limit (finding 9). Recovery
 // checks the database too before it reads a marker.
+//
+// Section 21.2: a change an earlier version previewed under rules this release
+// does not support (acknowledged triggers, automatic columns, accept unseen
+// effects) is never applied; apply refuses it before it connects.
 
-use crate::catalog::{
-    TableSettings, compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape,
-};
+use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape};
 use crate::config::Limits;
 use crate::model::{Attempt, Change, Execution, RowDigest, key_text, row_digest};
 use crate::privileges::{Access, Expected, problems_sentence};
@@ -91,16 +93,6 @@ enum Stop {
 impl From<PgError> for Stop {
     fn from(e: PgError) -> Stop {
         Stop::Db(e)
-    }
-}
-
-fn settings_of(change: &Change) -> TableSettings {
-    TableSettings {
-        schema: change.table.schema.clone(),
-        name: change.table.name.clone(),
-        automatic_columns: change.automatic_columns.clone(),
-        acknowledged_triggers: change.acknowledged_triggers.clone(),
-        accept_unseen_effects: change.accept_unseen_effects,
     }
 }
 
@@ -214,7 +206,7 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     if let Some(difference) = shape_difference(&change.shape, &table_shape(&info)) {
         return Err(Stop::Stale(format!("the table changed since the review: {difference}")));
     }
-    let compat = compatibility(Some(&info), &settings_of(change), &reach.expected.chosen);
+    let compat = compatibility(Some(&info));
     if !compat.supported {
         return Err(Stop::Stale(format!("table {label} is no longer supported: {}", compat.reasons.join("; "))));
     }
@@ -315,7 +307,7 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
 
     // 7. Deferred constraints now; then read back and compare with the approved after-images.
     conn.execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
-    // That was the last statement that can run a trigger.
+    // That was the last statement that can run code in the database.
     settings_hold(conn).await?;
     let after_keys: Vec<_> = change.rows.iter().map(|r| r.after_key.clone()).collect();
     // Within what the before-images left of the limit; the message names the limit itself
@@ -332,8 +324,8 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     // The check follows the last read too (design section 16.1).
     settings_hold(conn).await?;
     // The code that ran must be the code that was reviewed (design section 19, item 3): a
-    // function of an acknowledged trigger or of accepted code can be replaced after the
-    // shape check above, by another session or by that code itself, and the replacement is
+    // function in the stored shape (an extension's, treated as built in) can be replaced or
+    // given another owner by another session after the shape check above, and the change is
     // visible here. So the shape is read again, after the last statement that can run code.
     let written = read_table(conn, &change.table.schema, &change.table.name).await?.ok_or_else(|| Stop::Stale(format!("table {label} no longer exists")))?;
     if let Some(difference) = shape_difference(&change.shape, &table_shape(&written)) {
@@ -349,7 +341,7 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
         let Some(now) = read_by_key.remove(&k) else {
             return Err(Stop::NotApplied(format!("the row with primary key {k} could not be read back after the update")));
         };
-        // A referenced column with an action must be as it was (an automatic one too): a change would cascade.
+        // A referenced column with an action must be as it was: a change would cascade.
         let before = current_by_key.get(&key_text(pk, &row.key)).cloned().unwrap_or_default();
         for (column, why) in &compat.locked_columns {
             if let Some(i) = info.column_index(column)
@@ -359,9 +351,6 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
             }
         }
         for (i, column) in change.columns.iter().enumerate() {
-            if change.automatic_columns.contains(&column.name) {
-                continue;
-            }
             if now.get(i) != row.after.get(i) {
                 return Err(Stop::NotApplied(format!(
                     "the database produced a different result than the review showed: row {k}, column \"{}\": reviewed {}, now {}",
@@ -388,6 +377,11 @@ pub async fn apply_change(
     key: &str,
     save_attempt: impl FnOnce(Attempt) -> Result<(), String>,
 ) -> ApplyOutcome {
+    // Previewed under rules this release does not support (design section 21.2): never
+    // applied, whatever the table is like now. Nothing is connected to or written.
+    if let Some(why) = change.earlier_rules() {
+        return ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&why)));
+    }
     let started_at = now_iso();
     let mut conn = match Conn::connect(writer, "apply", Duration::from_secs(10)).await {
         Ok(c) => c,

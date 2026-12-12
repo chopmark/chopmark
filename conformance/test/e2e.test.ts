@@ -18,19 +18,13 @@ CREATE TABLE customers (
   plan text NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := clock_timestamp(); RETURN NEW; END $$;
-CREATE TRIGGER set_updated_at BEFORE UPDATE ON customers FOR EACH ROW EXECUTE FUNCTION touch();
 INSERT INTO customers VALUES (41, 'Ada', 'free', '2026-01-01 00:00:00+00'), (42, 'Grace', 'free', '2026-01-01 00:00:00+00');
 `;
 
 let s: Scenario;
 
 before(async () => {
-  s = await startScenario({
-    schema: SCHEMA,
-    tables: ['public.customers'],
-    initArgs: ['--acknowledge-trigger', 'public.customers.set_updated_at', '--automatic', 'public.customers.updated_at'],
-  });
+  s = await startScenario({ schema: SCHEMA, tables: ['public.customers'] });
 });
 
 after(async () => {

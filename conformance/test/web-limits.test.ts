@@ -87,8 +87,11 @@ test('web: with the pending changes already over the byte limit, propose is refu
 });
 
 test('web: connections past maxHttpConnections are closed at once; the ones within it are served', async () => {
-  await restart({ CHOPMARK_LIMIT_MAX_HTTP_CONNECTIONS: '8' });
+  // Start the server without an agent: an agent's idle connections would hold some of
+  // the eight slots after it closes, and the count below would depend on timing.
   await s.agent.close();
+  await s.server.stop();
+  s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port, env: { CHOPMARK_LIMIT_MAX_HTTP_CONNECTIONS: '8' } });
   const sockets: Socket[] = [];
   const closed = new Set<number>();
   try {

@@ -4,12 +4,16 @@
 // system schema only, so nothing Chopmark names can be taken by another
 // schema's object; and the check follows the last read of each transaction
 // as well as preceding it.
+//
+// Design section 21.1: a trigger was the way code could change a setting during
+// a preview or an apply, and a table with one can no longer be changed. Those
+// tables are now refused at propose, before any preview runs; the checks stay.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { startScenario, type Scenario } from './helpers/scenario.ts';
+import { rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE knobs (id integer PRIMARY KEY, which text, value text, note text);
@@ -49,7 +53,6 @@ before(async () => {
   s = await startScenario({
     schema: SCHEMA,
     tables: ['public.knobs', 'public.codes', 'public.sneaky'],
-    initArgs: ['--acknowledge-trigger', 'public.knobs.turn_knob,public.codes.codes_normalize'],
   });
 });
 
@@ -62,27 +65,22 @@ function readConfig(): string {
   return readFileSync(join(s.dataDir, 'config.json'), 'utf8');
 }
 
-for (const [which, value] of [
-  ['timezone_abbreviations', 'India'],
-  ['lc_numeric', 'POSIX'],
-  ['lc_time', 'POSIX'],
-  ['array_nulls', 'off'],
-  ['quote_all_identifiers', 'on'],
-  ['search_path', 'public'],
-] as const) {
-  test(`settings: a trigger that changes ${which} during the preview is refused`, async () => {
+test('settings: a table whose trigger would change a setting during the preview is refused at propose, before any preview runs', async () => {
+  for (const [which, value] of [
+    ['timezone_abbreviations', 'India'],
+    ['search_path', 'public'],
+  ] as const) {
     const result = await s.agent.raw('propose', { table: 'public.knobs', reason: `Turn ${which}.`, operations: [{ key: { id: '1' }, set: { which, value } }] });
-    assert.equal(result.isError, true, `the preview was accepted after the trigger set ${which} = ${value}`);
-    assert.match(result.text, new RegExp(`session setting ${which}`));
-  });
-}
+    assert.equal(result.isError, true, `the preview was accepted, and the trigger set ${which} = ${value}`);
+    assert.match(result.text, /Table public\.knobs is not supported: trigger "turn_knob" runs on update \(a row trigger\); changing a table with a trigger that runs on update is not supported in this release/);
+  }
+  assert.deepEqual(await rowsAsText(s.db, 'knobs'), [{ id: '1', which: null, value: null, note: 'n' }]);
+});
 
-test('settings: an acknowledged trigger that names a function without its schema fails loudly at the preview, naming the trigger', async () => {
-  const result = await s.agent.raw('propose', { table: 'public.codes', reason: 'Change the code.', operations: [{ key: { id: '1' }, set: { code: 'b' } }] });
-  assert.equal(result.isError, true, `the preview went through: ${result.text.slice(0, 300)}`);
-  assert.match(result.text, /normalize_code\(text\) does not exist/);
-  assert.match(result.text, /trigger "codes_normalize"/);
-  assert.match(result.text, /search_path/);
+test('settings: a table whose trigger names a function without its schema is refused at propose, before the trigger runs', async () => {
+  const refusal = await s.agent.refusal('propose', { table: 'public.codes', reason: 'Change the code.', operations: [{ key: { id: '1' }, set: { code: 'b' } }] });
+  assert.match(refusal, /Table public\.codes is not supported: trigger "codes_normalize" runs on update \(a row trigger\); changing a table with a trigger that runs on update is not supported in this release/);
+  assert.deepEqual(await rowsAsText(s.db, 'codes'), [{ id: '1', code: 'a' }]);
 });
 
 test('settings: an operator in another schema cannot run during the read after the update (search_path is the system schema; the check follows the last read)', async () => {

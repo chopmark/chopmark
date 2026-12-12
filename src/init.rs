@@ -28,15 +28,10 @@ use std::time::Duration;
 
 pub struct InitOptions {
     pub dir: PathBuf,
-    /// --dir as typed, for printing commands.
-    pub dir_given: Option<String>,
     pub cwd: PathBuf,
     pub database_url: Option<String>,
     pub passphrase: Option<String>,
     pub tables: Option<Vec<String>>,
-    pub automatic: Vec<String>,
-    pub acknowledge_triggers: Vec<String>,
-    pub accept_unseen_effects: Vec<String>,
     pub role_prefix: String,
     pub port: u16,
     pub approver: String,
@@ -45,12 +40,8 @@ pub struct InitOptions {
     pub client_config: Option<String>,
     pub apply: bool,
     pub replace: bool,
-    /// --allow-unencrypted-remote-database (design section 15.2).
-    pub allow_unencrypted_remote: bool,
     /// The program's absolute path, for printing commands that work as printed.
     pub program: String,
-    /// Options given that a printed command should repeat: (name, value).
-    pub repeat: Vec<(String, String)>,
 }
 
 struct Statement {
@@ -58,26 +49,12 @@ struct Statement {
     run: String,
 }
 
-fn split_name(value: &str, parts: usize, flag: &str) -> Result<Vec<String>, String> {
+fn split_name(value: &str, flag: &str) -> Result<Vec<String>, String> {
     let pieces: Vec<String> = value.split('.').map(str::to_string).collect();
-    if pieces.len() != parts || pieces.iter().any(|p| p.is_empty()) {
-        return Err(format!("{flag} expects {}, got {}.", if parts == 2 { "schema.table" } else { "schema.table.name" }, crate::preview::json_string(value)));
+    if pieces.len() != 2 || pieces.iter().any(|p| p.is_empty()) {
+        return Err(format!("{flag} expects schema.table, got {}.", crate::preview::json_string(value)));
     }
     Ok(pieces)
-}
-
-fn yes(answer: &str) -> bool {
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
-/// Column names that are often set by a trigger on every update. Only a suggestion; the developer decides.
-pub fn looks_automatic(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    let stem_suffix = |stems: &[&str], suffixes: &[&str]| stems.iter().any(|s| suffixes.iter().any(|x| n == format!("{s}{x}")));
-    stem_suffix(&["updated", "modified", "changed"], &["", "_at", "_on", "_time"])
-        || stem_suffix(&["last_updated", "last_modified"], &["", "_at"])
-        || n == "version"
-        || n == "row_version"
 }
 
 fn t(cell: &Option<String>) -> bool {
@@ -124,7 +101,7 @@ async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
         }
     };
     let url = url.trim().to_string();
-    let mut info = ConnInfo::parse_with(&url, options.allow_unencrypted_remote)?;
+    let mut info = ConnInfo::parse(&url)?;
     // The owner's connection: the login rules for it are those of design section 16.1.
     info.login = Login::Owner;
     let limits = Limits::default().with_environment(&process_env)?;
@@ -165,7 +142,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .map(|r| if r == crate::tls::SYSTEM_ROOTS { r } else { crate::config::absolute(Path::new(&r)).to_string_lossy().into_owned() });
     let reader_url = role_url(info, &roles.reader, &reader_password, root_cert.as_deref());
     let writer_url = role_url(info, &roles.writer, &writer_password, root_cert.as_deref());
-    let read_back = |url: &str| ConnInfo::parse_with(url, options.allow_unencrypted_remote).map_err(|e| role_string_refused(info, root_cert.as_deref(), &e));
+    let read_back = |url: &str| ConnInfo::parse(url).map_err(|e| role_string_refused(info, root_cert.as_deref(), &e));
     let reader_info = read_back(&reader_url)?;
     let writer_info = read_back(&writer_url)?;
 
@@ -276,9 +253,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
 
     // 2. Which tables.
-    let ask_questions = io.interactive && options.tables.is_none();
     let chosen: Vec<(String, String)> = match &options.tables {
-        Some(list) => list.iter().map(|t| split_name(t, 2, "--tables").map(|p| (p[0].clone(), p[1].clone()))).collect::<Result<_, _>>()?,
+        Some(list) => list.iter().map(|t| split_name(t, "--tables").map(|p| (p[0].clone(), p[1].clone()))).collect::<Result<_, _>>()?,
         None if io.interactive => {
             let visible = list_tables(admin).await.map_err(|e| e.to_string())?;
             if visible.is_empty() {
@@ -318,65 +294,13 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
     }
 
-    // 3. Settings per table, and the compatibility report.
-    let automatic: Vec<Vec<String>> = options.automatic.iter().map(|v| split_name(v, 3, "--automatic")).collect::<Result<_, _>>()?;
-    let acknowledged: Vec<Vec<String>> = options.acknowledge_triggers.iter().map(|v| split_name(v, 3, "--acknowledge-trigger")).collect::<Result<_, _>>()?;
-    let accepted: Vec<Vec<String>> = options.accept_unseen_effects.iter().map(|v| split_name(v, 2, "--accept-unseen-effects")).collect::<Result<_, _>>()?;
+    // 3. The compatibility report. Nothing is asked per table: no option of init makes
+    // an unsupported table supported (design section 21.1).
     let mut entries: Vec<(TableSettings, Option<TableInfo>, Compatibility)> = Vec::new();
-    let mut sources: TriggerSources = BTreeMap::new();
     for (schema, name) in &unique {
-        let label = table_label(schema, name);
         let info = read_table(admin, schema, name).await.map_err(|e| e.to_string())?;
-        let table_sources = match &info {
-            Some(i) => trigger_sources(admin, i).await?,
-            None => Vec::new(),
-        };
-        let of = |list: &Vec<Vec<String>>| list.iter().filter(|p| p[0] == *schema && p[1] == *name).map(|p| p[2].clone()).collect::<Vec<_>>();
-        let mut settings = TableSettings {
-            schema: schema.clone(),
-            name: name.clone(),
-            automatic_columns: of(&automatic),
-            acknowledged_triggers: of(&acknowledged),
-            accept_unseen_effects: accepted.iter().any(|p| p[0] == *schema && p[1] == *name),
-        };
-        if ask_questions && let Some(info) = &info {
-            for trigger in info.triggers.iter().filter(|tr| tr.on_update && tr.row_level && !tr.constraint) {
-                if settings.acknowledged_triggers.contains(&trigger.name) {
-                    continue;
-                }
-                io.out("");
-                io.out(&format!("Trigger \"{}\" on {label} runs on every update:", trigger.name));
-                io.out(&format!("  {}", trigger.definition));
-                io.out("  Chopmark cannot see inside it. The preview shows what it did, and apply checks it did the same.");
-                if yes(&io.ask("  Acknowledge it? Only if it changes nothing but the row being written. [y/N] ")?) {
-                    settings.acknowledged_triggers.push(trigger.name.clone());
-                }
-            }
-            let unseen: Vec<&str> = info.triggers.iter().filter(|tr| tr.on_update && (!tr.row_level || tr.constraint)).map(|tr| tr.name.as_str()).collect();
-            let unlogged = info.persistence == "u";
-            if (!unseen.is_empty() || !info.code.is_empty() || unlogged) && !settings.accept_unseen_effects {
-                io.out("");
-                if unlogged {
-                    io.out(&format!("{label}: {}.", crate::catalog::UNLOGGED_REASON));
-                }
-                if !unseen.is_empty() {
-                    io.out(&format!("{label} has statement-level or constraint triggers ({}). Their effects are not shown in a review.", unseen.join(", ")));
-                }
-                for code in &info.code {
-                    io.out(&format!("{label}: {}. What it does is not shown in a review.", code.sentence()));
-                }
-                settings.accept_unseen_effects = yes(&io.ask("  Accept unseen effects for this table? This is printed on every review of it. [y/N] ")?);
-            }
-            if !settings.acknowledged_triggers.is_empty() && settings.automatic_columns.is_empty() {
-                let suggested = automatic_candidates(&settings, Some(info), &table_sources);
-                let hint = if suggested.is_empty() { String::new() } else { format!(" [likely: {}]", suggested.join(", ")) };
-                let answer = io.ask(&format!("  Columns of {label} the database sets by itself on every update (comma-separated, Enter for none){hint}: "))?;
-                settings.automatic_columns = answer.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
-            }
-        }
-        let compat = compatibility(info.as_ref(), &settings, &unique);
-        sources.insert(label, table_sources);
-        entries.push((settings, info, compat));
+        let compat = compatibility(info.as_ref());
+        entries.push((TableSettings { schema: schema.clone(), name: name.clone() }, info, compat));
     }
 
     io.out("");
@@ -390,19 +314,6 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         for reason in &report.reasons {
             io.out(&format!("    - {reason}"));
         }
-        for warning in &report.warnings {
-            io.out(&format!("    ! {warning}"));
-        }
-        if !settings.automatic_columns.is_empty() {
-            io.out(&format!("    automatic columns: {} (checked before writing; set by the database at write time)", settings.automatic_columns.join(", ")));
-        }
-        if !settings.acknowledged_triggers.is_empty() {
-            io.out(&format!("    acknowledged triggers: {}", settings.acknowledged_triggers.join(", ")));
-        }
-        // What an acknowledgement covers (design section 20, item 2).
-        if !settings.acknowledged_triggers.is_empty() || settings.accept_unseen_effects {
-            io.out(&format!("    {}", crate::catalog::ACKNOWLEDGEMENT_COVERS));
-        }
         // Functions of extensions, treated as built in, that run on update (design section 19).
         let places = info.as_ref().map(crate::catalog::extension_places).unwrap_or_default();
         if !places.is_empty() {
@@ -410,19 +321,6 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
         for (column, why) in &report.locked_columns {
             io.out(&format!("    column \"{column}\" cannot be changed: {why}"));
-        }
-        if !report.unacknowledged_triggers.is_empty() {
-            io.out(&format!(
-                "    to acknowledge: {}",
-                report.unacknowledged_triggers.iter().map(|n| format!("--acknowledge-trigger {label}.{n}")).collect::<Vec<_>>().join(" ")
-            ));
-        }
-        let candidates = automatic_candidates(settings, info.as_ref(), sources.get(&label).map(Vec::as_slice).unwrap_or(&[]));
-        if !candidates.is_empty() {
-            io.out(&format!(
-                "    possible automatic columns (set by a trigger on every update?): {}",
-                candidates.iter().map(|c| format!("--automatic {label}.{c}")).collect::<Vec<_>>().join(" ")
-            ));
         }
     }
 
@@ -652,7 +550,6 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         approver_label: options.approver.clone(),
         retention_days: options.retention_days,
         limits: Some(serde_json::to_value(limits).map_err(|e| e.to_string())?),
-        allow_unencrypted_remote_database: options.allow_unencrypted_remote,
         lock_secret: Some(lock_secret),
     };
     // The last two steps on the data directory: the records of another database are
@@ -687,7 +584,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
 
     // 10. What to do next, as commands that work as printed.
-    next_steps(options, &entries, &sources, io);
+    next_steps(options, &entries, io);
     Ok(0)
 }
 
@@ -706,255 +603,26 @@ fn role_string_refused(info: &ConnInfo, root_cert: Option<&str>, why: &str) -> S
     format!("The connection strings for Chopmark's roles, made from this one, would be refused: {why} Nothing was changed.")
 }
 
-/// A row trigger that runs on update, and the columns its function assigns, when
-/// Chopmark can read that from the catalog (PL/pgSQL `NEW.column := ...`).
-#[derive(Clone, Debug)]
-pub struct TriggerSource {
-    pub trigger: String,
-    pub language: String,
-    /// None: the function is not PL/pgSQL, so Chopmark cannot read it.
-    pub sets: Option<Vec<String>>,
-}
-
-pub type TriggerSources = BTreeMap<String, Vec<TriggerSource>>;
-
-async fn trigger_sources(admin: &mut Conn, info: &TableInfo) -> Result<Vec<TriggerSource>, String> {
-    let rows = admin
-        .query(
-            "SELECT tg.tgname, l.lanname, p.prosrc
-               FROM pg_catalog.pg_trigger tg
-               JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid
-               JOIN pg_catalog.pg_language l ON l.oid = p.prolang
-              WHERE tg.tgrelid = $1::pg_catalog.oid AND NOT tg.tgisinternal AND tg.tgconstraint = 0
-                AND (tg.tgtype & 1) <> 0 AND (tg.tgtype & 16) <> 0
-              ORDER BY tg.tgname",
-            &[Some(&info.oid)],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .rows
-        .iter()
-        .map(|r| {
-            let language = r[1].clone().unwrap_or_default();
-            let sets = (language == "plpgsql").then(|| {
-                assigned_new_columns(r[2].as_deref().unwrap_or("")).into_iter().filter(|c| info.column_index(c).is_some() && !info.is_primary_key(c)).collect()
-            });
-            TriggerSource { trigger: r[0].clone().unwrap_or_default(), language, sets }
-        })
-        .collect())
-}
-
-/// The text with comments and string literals blanked out, byte for byte, so positions stay the same.
-pub fn blank_comments_and_strings(source: &str) -> String {
-    let b = source.as_bytes();
-    let mut out = b.to_vec();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
-                out[i] = b' ';
-                i += 1;
-            }
-            for _ in 0..2 {
-                if i < b.len() {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-        } else if b[i] == b'\'' {
-            out[i] = b' ';
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                } else if b[i] == b'\'' {
-                    out[i] = b' ';
-                    i += 1;
-                    break;
-                } else {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// Columns a PL/pgSQL trigger function assigns with `NEW.column := ...` (or `=`)
-/// at the start of a statement. Read from the source text; a guide for the
-/// printed command, never a decision Chopmark makes on its own.
-pub fn assigned_new_columns(source: &str) -> Vec<String> {
-    let cleaned = blank_comments_and_strings(source);
-    let lower = cleaned.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
-    let mut out: Vec<String> = Vec::new();
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find("new") {
-        let at = from + pos;
-        from = at + 3;
-        if (at > 0 && word(bytes[at - 1])) || bytes.get(at + 3).is_some_and(|c| word(*c)) {
-            continue;
-        }
-        let before = lower[..at].trim_end();
-        let starts = before.is_empty()
-            || before.ends_with(';')
-            || ["begin", "then", "else", "loop"]
-                .iter()
-                .any(|w| before.ends_with(w) && !before.as_bytes()[..before.len() - w.len()].last().is_some_and(|c| word(*c)));
-        if !starts {
-            continue;
-        }
-        let Some(after_dot) = cleaned[at + 3..].trim_start().strip_prefix('.') else { continue };
-        let after_dot = after_dot.trim_start();
-        let (name, rest) = if let Some(quoted) = after_dot.strip_prefix('"') {
-            let mut name = String::new();
-            let mut chars = quoted.char_indices().peekable();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                if c == '"' {
-                    if chars.peek().is_some_and(|(_, n)| *n == '"') {
-                        name.push('"');
-                        chars.next();
-                    } else {
-                        end = Some(i + 1);
-                        break;
-                    }
-                } else {
-                    name.push(c);
-                }
-            }
-            let Some(end) = end else { continue };
-            (name, &quoted[end..])
-        } else {
-            let end = after_dot.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(after_dot.len());
-            if end == 0 {
-                continue;
-            }
-            (after_dot[..end].to_lowercase(), &after_dot[end..])
-        };
-        let rest = rest.trim_start();
-        if (rest.starts_with(":=") || (rest.starts_with('=') && !rest.starts_with("=="))) && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    out
-}
-
-fn automatic_candidates(settings: &TableSettings, info: Option<&TableInfo>, sources: &[TriggerSource]) -> Vec<String> {
-    let Some(info) = info else { return Vec::new() };
-    let mut out: Vec<String> = Vec::new();
-    for source in sources {
-        for column in source.sets.iter().flatten() {
-            if !settings.automatic_columns.contains(column) && !out.contains(column) {
-                out.push(column.clone());
-            }
-        }
-    }
-    // A trigger Chopmark cannot read: suggest by name only.
-    if sources.iter().any(|s| s.sets.is_none()) {
-        for column in info.columns.iter().map(|c| c.name.to_string()) {
-            if looks_automatic(&column) && !settings.automatic_columns.contains(&column) && !out.contains(&column) {
-                out.push(column);
-            }
-        }
-    }
-    out
-}
-
-fn next_steps(options: &InitOptions, entries: &[(TableSettings, Option<TableInfo>, Compatibility)], sources: &TriggerSources, io: &Io) {
+/// What init says about the tables it cannot support: each with its reasons, and no
+/// command or option, since none makes such a table supported (design section 21.2).
+pub fn unsupported_lines(entries: &[(TableSettings, Option<TableInfo>, Compatibility)]) -> Vec<String> {
     let unsupported: Vec<&(TableSettings, Option<TableInfo>, Compatibility)> = entries.iter().filter(|(_, _, c)| !c.supported).collect();
-    if !unsupported.is_empty() {
-        io.out("");
-        io.out("Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them.");
-        let mut fixable = false;
-        for (settings, info, compat) in &unsupported {
-            let label = table_label(&settings.schema, &settings.name);
-            if !compat.fixed_reasons.is_empty() {
-                io.out(&format!(
-                    "  {label} cannot be supported by any option of init: {}. Change the table, or leave it as it is.",
-                    compat.fixed_reasons.join("; ")
-                ));
-                continue;
-            }
-            fixable = true;
-            for reason in compat.reasons.iter().filter(|r| r.starts_with("the automatic column")) {
-                io.out(&format!("  {label}: {reason}; the command below leaves that --automatic out"));
-            }
-            for trigger in &compat.unacknowledged_triggers {
-                io.out(&format!(
-                    "  {label}: acknowledge trigger \"{trigger}\" only if it changes nothing but the row being written: --acknowledge-trigger {label}.{trigger}"
-                ));
-            }
-            if !compat.unseen_effect_triggers.is_empty() && !settings.accept_unseen_effects {
-                io.out(&format!(
-                    "  {label}: triggers {} run once per statement or as constraints; their effects are not shown in reviews. To allow changes anyway: --accept-unseen-effects {label}",
-                    compat.unseen_effect_triggers.join(", ")
-                ));
-            }
-            if !compat.unseen_effect_code.is_empty() && !settings.accept_unseen_effects {
-                io.out(&format!(
-                    "  {label}: code that Chopmark cannot show runs when its rows are updated ({}). Allow changes anyway only if that code changes nothing but the row being written: --accept-unseen-effects {label}",
-                    compat.unseen_effect_code.iter().map(|c| format!("{} runs {}", c.origin, c.function)).collect::<Vec<_>>().join("; ")
-                ));
-            }
-            let suggests_acknowledging = !compat.unacknowledged_triggers.is_empty()
-                || (!settings.accept_unseen_effects && !(compat.unseen_effect_triggers.is_empty() && compat.unseen_effect_code.is_empty()));
-            if suggests_acknowledging {
-                io.out(&format!("  {label}: {}", crate::catalog::ACKNOWLEDGEMENT_COVERS));
-            }
-            if compat.unlogged && !settings.accept_unseen_effects {
-                io.out(&format!("  {label}: {}. To allow changes anyway: --accept-unseen-effects {label}", crate::catalog::UNLOGGED_REASON));
-            }
-            if !compat.missing_relatives.is_empty() {
-                io.out(&format!(
-                    "  {label}: give Chopmark the rest of its inheritance tree too ({}); the command below adds them to --tables",
-                    compat.missing_relatives.join(", ")
-                ));
-            }
-            let table_sources = sources.get(&label).map(Vec::as_slice).unwrap_or(&[]);
-            for source in table_sources {
-                match &source.sets {
-                    Some(columns) => {
-                        for column in columns.iter().filter(|c| !settings.automatic_columns.contains(c)) {
-                            io.out(&format!(
-                                "  {label}: trigger \"{}\" sets \"{column}\" on update (read from its source), so the command below declares it automatic: --automatic {label}.{column}",
-                                source.trigger
-                            ));
-                        }
-                    }
-                    None => io.out(&format!(
-                        "  {label}: Chopmark cannot read which columns trigger \"{}\" sets (it is written in {}). If it sets a column on every update, add --automatic {label}.<column> to the command below; otherwise apply will refuse each change, because that column will not match the review.",
-                        source.trigger, source.language
-                    )),
-                }
-            }
-            if table_sources.iter().any(|s| s.sets.is_none()) {
-                let read: Vec<&String> = table_sources.iter().flat_map(|s| s.sets.iter().flatten()).collect();
-                let by_name = info
-                    .iter()
-                    .flat_map(|i| i.columns.iter().map(|c| c.name.to_string()))
-                    .filter(|c| looks_automatic(c) && !settings.automatic_columns.contains(c) && !read.contains(&c));
-                for column in by_name {
-                    io.out(&format!("  {label}: if a trigger sets \"{column}\" on every update, also add --automatic {label}.{column}"));
-                }
-            }
-        }
-        if fixable {
-            io.out("To set Chopmark up again with those options, run this (it asks for the connection string and passphrase again unless CHOPMARK_DATABASE_URL and CHOPMARK_PASSPHRASE are set):");
-            io.out(&format!("  {}", rerun_command(options, entries, sources)));
-        }
+    if unsupported.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        String::new(),
+        "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
+    ];
+    for (settings, _, compat) in unsupported {
+        lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), compat.reasons.join("; ")));
+    }
+    lines
+}
+
+fn next_steps(options: &InitOptions, entries: &[(TableSettings, Option<TableInfo>, Compatibility)], io: &Io) {
+    for line in unsupported_lines(entries) {
+        io.out(&line);
     }
     io.out("");
     let default_dir = options.cwd.join(".chopmark");
@@ -964,69 +632,6 @@ fn next_steps(options: &InitOptions, entries: &[(TableSettings, Option<TableInfo
         format!("{} serve --dir {}", shell_word(&options.program), shell_word(&options.dir.to_string_lossy()))
     };
     io.out(&format!("Next: {serve}"));
-}
-
-/// The init command again, with --replace and the options that make the fixable tables supported.
-pub fn rerun_command(options: &InitOptions, entries: &[(TableSettings, Option<TableInfo>, Compatibility)], sources: &TriggerSources) -> String {
-    let mut words: Vec<String> = vec![options.program.clone(), "init".into(), "--replace".into()];
-    if let Some(d) = &options.dir_given {
-        words.extend(["--dir".into(), d.clone()]);
-    }
-    // Every chosen table, then the rest of the inheritance trees of those that need them (design section 18, finding 3).
-    let mut tables: Vec<String> = entries.iter().map(|(s, _, _)| table_label(&s.schema, &s.name)).collect();
-    for (_, _, compat) in entries {
-        if compat.fixed_reasons.is_empty() {
-            for relative in &compat.missing_relatives {
-                if !tables.contains(relative) {
-                    tables.push(relative.clone());
-                }
-            }
-        }
-    }
-    words.extend(["--tables".into(), tables.join(",")]);
-    for (settings, info, compat) in entries {
-        let label = table_label(&settings.schema, &settings.name);
-        let fixing = !compat.supported && compat.fixed_reasons.is_empty();
-        let mut automatic: Vec<String> = Vec::new();
-        for column in &settings.automatic_columns {
-            let valid = info.as_ref().is_some_and(|i| i.column_index(column).is_some() && !i.is_primary_key(column));
-            if valid || !fixing {
-                automatic.push(column.clone());
-            }
-        }
-        if fixing {
-            for source in sources.get(&label).map(Vec::as_slice).unwrap_or(&[]) {
-                for column in source.sets.iter().flatten() {
-                    if !automatic.contains(column) {
-                        automatic.push(column.clone());
-                    }
-                }
-            }
-        }
-        for column in automatic {
-            words.extend(["--automatic".into(), format!("{label}.{column}")]);
-        }
-        let mut triggers = settings.acknowledged_triggers.clone();
-        if fixing {
-            triggers.extend(compat.unacknowledged_triggers.iter().cloned());
-        }
-        for trigger in triggers {
-            words.extend(["--acknowledge-trigger".into(), format!("{label}.{trigger}")]);
-        }
-        if settings.accept_unseen_effects || (fixing && (!compat.unseen_effect_triggers.is_empty() || !compat.unseen_effect_code.is_empty() || compat.unlogged)) {
-            words.extend(["--accept-unseen-effects".into(), label.clone()]);
-        }
-    }
-    for (name, value) in &options.repeat {
-        words.extend([format!("--{name}"), value.clone()]);
-    }
-    if options.allow_unencrypted_remote {
-        words.push("--allow-unencrypted-remote-database".into());
-    }
-    if options.apply {
-        words.push("--apply".into());
-    }
-    words.iter().map(|w| shell_word(w)).collect::<Vec<_>>().join(" ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1190,17 +795,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggests_common_automatic_column_names_only() {
-        for name in ["updated_at", "Modified", "changed_on", "last_updated", "last_modified_at", "version", "row_version", "updated_time"] {
-            assert!(looks_automatic(name), "{name}");
-        }
-        for name in ["created_at", "updates", "versions", "plan", "last_seen"] {
-            assert!(!looks_automatic(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn the_rerun_command_adds_what_options_can_fix_and_keeps_the_rest() {
+    fn init_names_every_reason_and_offers_no_option_or_command_for_an_unsupported_table() {
+        // Design section 21.2: a table with a trigger that runs on update was once fixable by an
+        // option; now init prints the reason and nothing that would make it supported.
         use crate::catalog::{ColumnInfo, TriggerInfo, TypeSupport};
         let column = |name: &str| ColumnInfo {
             name: Ident::from_catalog(name.into()),
@@ -1210,9 +807,9 @@ mod tests {
             generated: false,
             support: TypeSupport { supported: true, reason: None },
         };
-        let info = TableInfo {
+        let table = |name: &str, primary_key: bool, triggers: Vec<TriggerInfo>| TableInfo {
             schema: Ident::from_catalog("public".into()),
-            name: Ident::from_catalog("audited".into()),
+            name: Ident::from_catalog(name.into()),
             oid: "1".into(),
             relkind: "r".into(),
             is_partition: false,
@@ -1221,17 +818,8 @@ mod tests {
             force_row_security: false,
             rules: vec![],
             columns: vec![column("id"), column("v"), column("updated_at")],
-            primary_key: vec![Ident::from_catalog("id".into())],
-            triggers: vec![TriggerInfo {
-                name: "touch".into(),
-                row_level: true,
-                constraint: false,
-                on_update: true,
-                enabled: "O".into(),
-                definition: String::new(),
-                function_digest: String::new(),
-                function: String::new(),
-            }],
+            primary_key: if primary_key { vec![Ident::from_catalog("id".into())] } else { vec![] },
+            triggers,
             referenced_by: vec![],
             foreign_keys: vec![],
             code: vec![],
@@ -1239,71 +827,35 @@ mod tests {
             relatives: vec![],
             code_search_stopped: vec![],
         };
-        let settings = TableSettings {
-            schema: "public".into(),
-            name: "audited".into(),
-            automatic_columns: vec!["nope".into(), "updated_at".into()],
-            acknowledged_triggers: vec![],
-            accept_unseen_effects: false,
+        let touch = TriggerInfo {
+            name: "touch".into(),
+            row_level: true,
+            constraint: false,
+            on_update: true,
+            enabled: "O".into(),
+            definition: String::new(),
+            function_digest: String::new(),
         };
-        let compat = compatibility(Some(&info), &settings, &[("public".to_string(), "audited".to_string())]);
-        assert!(!compat.supported && compat.fixed_reasons.is_empty());
-        let options = InitOptions {
-            dir: PathBuf::from("/work/my project/.chopmark"),
-            dir_given: Some("/work/my project/.chopmark".into()),
-            cwd: PathBuf::from("/work"),
-            database_url: None,
-            passphrase: None,
-            tables: None,
-            automatic: vec![],
-            acknowledge_triggers: vec![],
-            accept_unseen_effects: vec![],
-            role_prefix: "app".into(),
-            port: 7420,
-            approver: "me".into(),
-            retention_days: 30,
-            client: None,
-            client_config: None,
-            apply: false,
-            replace: false,
-            allow_unencrypted_remote: false,
-            program: "/opt/tools/chopmark".into(),
-            repeat: vec![("role-prefix".into(), "app".into()), ("approver".into(), "Ada L.".into())],
+        let entry = |info: TableInfo| {
+            let compat = compatibility(Some(&info));
+            (TableSettings { schema: "public".into(), name: info.name.to_string() }, Some(info), compat)
         };
-        let none = TriggerSources::new();
+        let entries = vec![entry(table("audited", true, vec![touch])), entry(table("loose", false, vec![])), entry(table("plain", true, vec![]))];
+        let lines = unsupported_lines(&entries);
         assert_eq!(
-            rerun_command(&options, &[(settings.clone(), Some(info.clone()), compat.clone())], &none),
-            "/opt/tools/chopmark init --replace --dir '/work/my project/.chopmark' --tables public.audited --automatic public.audited.updated_at --acknowledge-trigger public.audited.touch --role-prefix app --approver 'Ada L.'"
+            lines,
+            vec![
+                String::new(),
+                "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
+                "  public.audited: trigger \"touch\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release.".to_string(),
+                "  public.loose: it has no primary key.".to_string(),
+            ]
         );
-        // A column the trigger's source assigns is declared automatic too (design section 15.3).
-        let mut settings = settings;
-        settings.automatic_columns.clear();
-        let compat = compatibility(Some(&info), &settings, &[("public".to_string(), "audited".to_string())]);
-        let read = TriggerSources::from([(
-            "public.audited".to_string(),
-            vec![TriggerSource { trigger: "touch".into(), language: "plpgsql".into(), sets: Some(vec!["updated_at".into()]) }],
-        )]);
-        assert_eq!(
-            rerun_command(&options, &[(settings, Some(info), compat)], &read),
-            "/opt/tools/chopmark init --replace --dir '/work/my project/.chopmark' --tables public.audited --automatic public.audited.updated_at --acknowledge-trigger public.audited.touch --role-prefix app --approver 'Ada L.'"
-        );
-    }
-
-    #[test]
-    fn reads_the_columns_a_plpgsql_trigger_assigns() {
-        let source = r#"
-DECLARE x int;
-BEGIN
-  -- NEW.commented := 1;
-  NEW.updated_at := clock_timestamp();
-  IF NEW.v = OLD.v THEN NEW."Version" = OLD."Version" + 1; END IF;
-  x := 'NEW.in_a_string := 1';
-  new . touched_on:=current_date;
-  RETURN NEW;
-END"#;
-        assert_eq!(assigned_new_columns(source), vec!["updated_at", "Version", "touched_on"]);
-        assert_eq!(assigned_new_columns("BEGIN RETURN NEW; END"), Vec::<String>::new());
-        assert_eq!(assigned_new_columns("BEGIN NEW.v := upper(NEW.v); RETURN NEW; END"), vec!["v"]);
+        let text = lines.join("\n");
+        for gone in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "init --replace", "To set Chopmark up again"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        assert!(unsupported_lines(&entries[2..]).is_empty());
     }
 
     #[test]

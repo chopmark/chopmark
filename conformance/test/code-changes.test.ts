@@ -1,110 +1,67 @@
 // Design section 19 (slice 7, the fifth outside review), items 3 and 4: the code
 // a change runs must be the code that was reviewed.
-//   - item 3: a function used by an acknowledged trigger (or by accepted code) can
-//     be replaced after apply's shape check and before the write: by another
-//     session, or by code that runs in the apply itself. Apply reads the table's
-//     shape again after the last statement that can run such code; a difference
-//     makes the change stale and nothing is written. The preview does the same,
-//     so code that changes the shape while it runs is refused at once.
+//   - item 3: a function in the table's stored shape can be replaced after
+//     apply's shape check and before the write, by another session. Apply reads
+//     the table's shape again after the last statement that can run code; a
+//     difference makes the change stale and nothing is written.
 //   - item 4: the function digest covers the function's full definition as
 //     Postgres reports it (pg_get_functiondef), its owner, its access list and
-//     its row version: a body in the SQL-standard form (BEGIN ATOMIC) replaced in
-//     place, SECURITY DEFINER, a SET setting and a new owner each make a change
-//     previewed before them stale.
+//     its row version: SECURITY DEFINER, a SET setting and a new owner each make
+//     a change previewed before them stale.
 //
-// The tables' triggers and checks are acknowledged or accepted at init. A
-// trigger "armed" through public.arm acts only at apply, never in the preview.
+// Design section 21.1: the tables these items were first shown on, with triggers
+// or with a CHECK constraint that calls a user function, can no longer be
+// changed: they are refused at propose, and nothing runs. The functions in the
+// shape of a supported table are those of an extension, written in C and owned by
+// a superuser (design section 19): here pg_trgm's, which the test, as superuser,
+// changes from another session.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { waitFor } from './helpers/chopmark.ts';
 import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
-const keep = (name: string) => `CREATE FUNCTION public.${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;`;
-const table = (name: string, trigger?: string) =>
+const keep = (name: string) => `CREATE FUNCTION public.${name}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN UPDATE public.side SET n = n + 1 WHERE id = 1; RETURN NEW; END $$;`;
+const table = (name: string, trigger: string) =>
   `CREATE TABLE ${name} (id integer PRIMARY KEY, v text);
-   INSERT INTO ${name} VALUES (1, 'a');` + (trigger ? `\nCREATE TRIGGER ${name}_keep BEFORE UPDATE ON ${name} FOR EACH ROW EXECUTE FUNCTION public.${trigger}();` : '');
+   INSERT INTO ${name} VALUES (1, 'a');
+   CREATE TRIGGER ${name}_keep BEFORE UPDATE ON ${name} FOR EACH ROW EXECUTE FUNCTION public.${trigger}();`;
+
+const SUPERUSER = `
+CREATE EXTENSION pg_trgm;
+CREATE ROLE item_owner;
+`;
 
 const SCHEMA = `
 CREATE TABLE side (id integer PRIMARY KEY, n integer NOT NULL);
 INSERT INTO side VALUES (1, 0);
-CREATE TABLE arm (name text PRIMARY KEY, armed boolean NOT NULL);
-INSERT INTO arm VALUES ('self', false), ('wait', false);
-CREATE TABLE woken (id integer);
-
--- Item 3, in the apply's own transaction: r_self_a_swap, once armed, replaces the
--- function of the next trigger, r_self_b_stamp, with a body that writes to public.side.
 ${keep('r_stamp')}
-CREATE FUNCTION public.r_swap() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-BEGIN
-  IF (SELECT armed FROM public.arm WHERE name = 'self') THEN
-    EXECUTE $f$CREATE OR REPLACE FUNCTION public.r_stamp() RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN UPDATE public.side SET n = n + 1 WHERE id = 1; RETURN NEW; END $b$ $f$;
-  END IF;
-  RETURN NEW;
-END $$;
-${table('r_self')}
-CREATE TRIGGER r_self_a_swap BEFORE UPDATE ON r_self FOR EACH ROW EXECUTE FUNCTION public.r_swap();
-CREATE TRIGGER r_self_b_stamp BEFORE UPDATE ON r_self FOR EACH ROW EXECUTE FUNCTION public.r_stamp();
-
--- Item 3, from another session: r_wait_a_wait, once armed, sleeps; meanwhile the
--- test replaces the function of r_wait_b_stamp. Reading public.woken afterwards
--- takes a new lock, at which the apply's session takes in what others committed.
+${table('r_self', 'r_stamp')}
 ${keep('w_stamp')}
-CREATE FUNCTION public.w_wait() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-BEGIN
-  IF (SELECT armed FROM public.arm WHERE name = 'wait') THEN
-    PERFORM pg_catalog.pg_sleep(4);
-    PERFORM 1 FROM public.woken;
-  END IF;
-  RETURN NEW;
-END $$;
-${table('r_wait')}
-CREATE TRIGGER r_wait_a_wait BEFORE UPDATE ON r_wait FOR EACH ROW EXECUTE FUNCTION public.w_wait();
-CREATE TRIGGER r_wait_b_stamp BEFORE UPDATE ON r_wait FOR EACH ROW EXECUTE FUNCTION public.w_stamp();
-
--- Item 3, the preview: p_self_a_swap always replaces p_stamp (with the same text).
-${keep('p_stamp')}
-CREATE FUNCTION public.p_swap() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-BEGIN
-  EXECUTE $f$CREATE OR REPLACE FUNCTION public.p_stamp() RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN RETURN NEW; END $b$ $f$;
-  RETURN NEW;
-END $$;
-${table('p_self')}
-CREATE TRIGGER p_self_a_swap BEFORE UPDATE ON p_self FOR EACH ROW EXECUTE FUNCTION public.p_swap();
-CREATE TRIGGER p_self_b_stamp BEFORE UPDATE ON p_self FOR EACH ROW EXECUTE FUNCTION public.p_stamp();
-
--- Item 4.
+${table('r_wait', 'w_stamp')}
+${keep('definer_keep')}
+${table('f_definer', 'definer_keep')}
 CREATE FUNCTION public.label_ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT pg_catalog.length(t) < 100; END;
 CREATE TABLE f_atomic (id integer PRIMARY KEY, v text, CONSTRAINT f_atomic_ok CHECK (public.label_ok(v)));
 INSERT INTO f_atomic VALUES (1, 'a');
-${keep('definer_keep')}
-${table('f_definer', 'definer_keep')}
-${keep('config_keep')}
-${table('f_config', 'config_keep')}
-${keep('owner_keep')}
-${table('f_owner', 'owner_keep')}
+CREATE TABLE docs (id integer PRIMARY KEY, v text);
+CREATE INDEX docs_trgm ON docs USING gin (v public.gin_trgm_ops);
+INSERT INTO docs SELECT g, 'a' FROM generate_series(1, 8) g;
 `;
 
-const TRIGGERS = [
-  'public.r_self.r_self_a_swap',
-  'public.r_self.r_self_b_stamp',
-  'public.r_wait.r_wait_a_wait',
-  'public.r_wait.r_wait_b_stamp',
-  'public.p_self.p_self_a_swap',
-  'public.p_self.p_self_b_stamp',
-  'public.f_definer.f_definer_keep',
-  'public.f_config.f_config_keep',
-  'public.f_owner.f_owner_keep',
-];
+const EXTRACT = 'public.gin_extract_value_trgm(text, internal)';
 
 let s: Scenario;
+let superuserName: string;
 
 before(async () => {
   s = await startScenario({
+    superuserSchema: SUPERUSER,
     schema: SCHEMA,
-    tables: ['public.side', 'public.r_self', 'public.r_wait', 'public.p_self', 'public.f_atomic', 'public.f_definer', 'public.f_config', 'public.f_owner'],
-    initArgs: ['--acknowledge-trigger', TRIGGERS.join(','), '--accept-unseen-effects', 'public.f_atomic'],
+    tables: ['public.side', 'public.r_self', 'public.r_wait', 'public.f_definer', 'public.f_atomic', 'public.docs'],
+    serveEnv: { CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '20000' },
   });
+  superuserName = (await s.db.query('SELECT current_user AS u')).rows[0].u;
 });
 
 after(async () => {
@@ -119,91 +76,88 @@ async function markers(id: string): Promise<number> {
   return Number((await s.db.query('SELECT count(*)::text AS n FROM chopmark.applied WHERE change_id = $1', [id])).rows[0].n);
 }
 
-function propose(table: string): Promise<{ change_id: string }> {
-  return s.agent.call('propose', { table, reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
+function propose(table: string, id = '1'): Promise<{ change_id: string }> {
+  return s.agent.call('propose', { table, reason: 'Change v.', operations: [{ key: { id }, set: { v: 'b' } }] });
 }
 
-/** Approves; the change must end stale, with nothing written to the table or anywhere else. */
-async function expectStale(table: string, id: string, said: RegExp, sideBefore: number): Promise<void> {
+/** The trigram function as it was before a test changed it (another row version, the same definition). */
+async function restore(): Promise<void> {
+  await s.db.query(`ALTER FUNCTION ${EXTRACT} RESET ALL`);
+  await s.db.query(`ALTER FUNCTION ${EXTRACT} SECURITY INVOKER`);
+  await s.db.query(`ALTER FUNCTION ${EXTRACT} OWNER TO "${superuserName}"`);
+}
+
+/** The change ended stale, with nothing written to the row or anywhere else. */
+async function expectStale(table: string, rowId: string, id: string, said: RegExp, sideBefore: number): Promise<void> {
   const status = await s.agent.call('status', { change_id: id });
-  assert.equal(status.status, 'stale', `${status.status}: ${status.status_reason}; public.side.n went from ${sideBefore} to ${await side()}`);
+  assert.equal(status.status, 'stale', `${status.status}: ${status.status_reason}`);
   assert.match(status.status_reason, said);
-  assert.equal((await rowsAsText(s.db, table))[0]!.v, 'a', 'the row was written');
-  assert.equal(await side(), sideBefore, 'the replaced code ran and its write was kept');
+  assert.equal((await rowsAsText(s.db, table)).find((r) => r.id === rowId)!.v, 'a', 'the row was written');
+  assert.equal(await side(), sideBefore);
   assert.equal(await markers(id), 0);
 }
 
-test('item 3: an acknowledged trigger\'s function replaced during the apply, after the shape check, makes the change stale; nothing is written', async () => {
-  const proposal = await propose('public.r_self');
-  await s.db.query("UPDATE arm SET armed = true WHERE name = 'self'");
+test('section 21.1: the tables whose trigger functions items 3 and 4 replaced are refused at propose, and no trigger runs', async () => {
   const before = await side();
-  try {
-    assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  } finally {
-    await s.db.query("UPDATE arm SET armed = false WHERE name = 'self'");
+  for (const name of ['r_self', 'r_wait', 'f_definer']) {
+    const refusal = await s.agent.refusal('propose', { table: `public.${name}`, reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
+    assert.match(refusal, new RegExp(`Table public\\.${name} is not supported: trigger "${name}_keep" runs on update \\(a row trigger\\); changing a table with a trigger that runs on update is not supported in this release`));
+    assert.equal((await rowsAsText(s.db, name))[0]!.v, 'a');
   }
-  await expectStale('r_self', proposal.change_id, /The table changed while Chopmark was writing the change: the table triggers changed/, before);
-  // The replacement was rolled back with the rest.
-  const body = await s.db.query("SELECT prosrc FROM pg_proc WHERE oid = 'public.r_stamp()'::regprocedure");
-  assert.doesNotMatch(body.rows[0].prosrc, /public\.side/);
+  assert.equal(await side(), before, 'a trigger ran');
 });
 
-test('item 3: an acknowledged trigger\'s function replaced by another session while the apply runs makes the change stale; nothing is written', async () => {
-  const proposal = await propose('public.r_wait');
-  await s.db.query("UPDATE arm SET armed = true WHERE name = 'wait'");
+test('section 21.1: a table whose CHECK constraint calls a user function (a body in the SQL-standard form) is refused at propose', async () => {
+  const refusal = await s.agent.refusal('propose', { table: 'public.f_atomic', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
+  assert.match(refusal, /check constraint f_atomic_ok runs public\.label_ok\(text\), which is not built into Postgres; what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release/);
+});
+
+test('item 3: a function in the stored shape given another owner by another session while the apply runs makes the change stale; nothing is written', async () => {
+  const proposal = await propose('public.docs', '1');
   const before = await side();
+  const watcher = await s.cluster.connect('app');
   try {
+    // Hold the row, so that the apply stops after its first shape check, waiting for it.
+    await s.db.query('BEGIN');
+    await s.db.query('SELECT * FROM docs WHERE id = 1 FOR UPDATE');
     const decided = s.browser.decide(proposal.change_id, 'approve', PASSPHRASE);
-    // The apply is past its shape check and inside the first trigger.
-    await waitFor(
-      'the apply to sleep in its trigger',
-      async () => (await s.db.query("SELECT 1 FROM pg_stat_activity WHERE application_name = 'chopmark apply' AND wait_event = 'PgSleep'")).rowCount! > 0,
-      20_000,
-      50,
-    );
-    await s.db.query('CREATE OR REPLACE FUNCTION public.w_stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE public.side SET n = n + 1 WHERE id = 1; RETURN NEW; END $$');
+    await waitFor('the apply to wait on the row', async () => {
+      const r = await watcher.query("SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND application_name = 'chopmark apply'");
+      return r.rows[0].n === '1';
+    });
+    await watcher.query(`ALTER FUNCTION ${EXTRACT} OWNER TO item_owner`);
+    await s.db.query('COMMIT');
     assert.equal((await decided).status, 303);
+    await expectStale('docs', '1', proposal.change_id, /The table changed while Chopmark was writing the change: .*gin_extract_value_trgm/, before);
   } finally {
-    await s.db.query("UPDATE arm SET armed = false WHERE name = 'wait'");
+    await s.db.query('ROLLBACK').catch(() => {});
+    await watcher.end();
+    await restore();
   }
-  await expectStale('r_wait', proposal.change_id, /The table changed while Chopmark was writing the change: the table triggers changed/, before);
 });
 
-test('item 3: code that changes the table\'s shape while the preview runs is refused at propose, not left to go stale', async () => {
-  const result = await s.agent.raw('propose', { table: 'public.p_self', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
-  assert.ok(result.isError, `the preview was accepted although trigger p_self_a_swap replaced p_stamp while it ran: ${result.text.slice(0, 300)}`);
-  assert.match(result.text, /The table changed while the preview ran: the table triggers changed\. Nothing was proposed/);
-});
-
-test('item 4: a function whose body is in the SQL-standard form (BEGIN ATOMIC), replaced in place after the preview, makes the change stale', async () => {
-  const proposal = await propose('public.f_atomic');
-  await s.db.query('CREATE OR REPLACE FUNCTION public.label_ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT pg_catalog.length(t) < 200; END');
-  const before = await side();
-  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  await expectStale('f_atomic', proposal.change_id, /the function public\.label_ok\(text\) that check constraint f_atomic_ok runs was replaced since the review/, before);
-});
-
-for (const [what, table, alter] of [
-  ['made SECURITY DEFINER', 'f_definer', 'ALTER FUNCTION public.definer_keep() SECURITY DEFINER'],
-  ['given a setting (ALTER FUNCTION ... SET)', 'f_config', "ALTER FUNCTION public.config_keep() SET work_mem = '1MB'"],
-  ['given to another owner', 'f_owner', 'ALTER FUNCTION public.owner_keep() OWNER TO other_owner'],
+for (const [what, alter, rowId] of [
+  ['made SECURITY DEFINER', `ALTER FUNCTION ${EXTRACT} SECURITY DEFINER`, '2'],
+  ['given a setting (ALTER FUNCTION ... SET)', `ALTER FUNCTION ${EXTRACT} SET work_mem = '1MB'`, '3'],
+  ['given to another owner', `ALTER FUNCTION ${EXTRACT} OWNER TO item_owner`, '4'],
 ] as const) {
-  test(`item 4: an acknowledged trigger's function ${what} after the preview makes the change stale`, async () => {
-    const proposal = await propose(`public.${table}`);
-    if (table === 'f_owner') await s.db.query('CREATE ROLE other_owner');
+  test(`item 4: a function in the stored shape ${what} after the preview makes the change stale`, async () => {
+    const proposal = await propose('public.docs', rowId);
     await s.db.query(alter);
     const before = await side();
-    assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-    await expectStale(table, proposal.change_id, /The table changed since the review: the table triggers changed/, before);
+    try {
+      assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
+      await expectStale('docs', rowId, proposal.change_id, /The table changed since the review: .*gin_extract_value_trgm/, before);
+    } finally {
+      await restore();
+    }
   });
 }
 
-test('item 4 and 3: with nothing changed, the same tables are applied as reviewed', async () => {
-  for (const table of ['f_atomic', 'f_definer', 'r_self', 'r_wait']) {
-    const proposal = await propose(`public.${table}`);
-    assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-    const status = await s.agent.call('status', { change_id: proposal.change_id });
-    assert.equal(status.status, 'applied', `${table}: ${status.status_reason}`);
-    assert.equal((await rowsAsText(s.db, table))[0]!.v, 'b');
-  }
+test('item 4 and 3: with nothing changed, the table is applied as reviewed', async () => {
+  const proposal = await propose('public.docs', '5');
+  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
+  const status = await s.agent.call('status', { change_id: proposal.change_id });
+  assert.equal(status.status, 'applied', status.status_reason);
+  assert.equal((await rowsAsText(s.db, 'docs')).find((r) => r.id === '5')!.v, 'b');
 });

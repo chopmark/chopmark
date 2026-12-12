@@ -299,3 +299,82 @@ A sixth cold read after slice 7 found one high, two medium and three low. Counts
 6. **Low. Housekeeping**: resolve column type names in one query in `read`; drop per-change locks when old records are swept; the index page reads summaries, not whole records.
 
 Both reviewers' warning, kept in view: if most real tables have triggers Chopmark refuses, the useful scope collapses. Slice 3's compatibility survey is the check on that.
+
+## 21. Launch scope 0.1: plain tables and verified encryption only (2026-12-12)
+
+The first release does less, so that there is less to get wrong and less to review. Anything outside the scope below is refused with a reason that ends "not supported in this release". Widening comes later, one feature at a time, each with its own design note and review.
+
+### 21.1 Tables that can be changed
+
+A chosen table can be changed only when all of these hold:
+
+- it is an ordinary table: not partitioned, not a partition, not a foreign table, not a view of any kind;
+- it is logged;
+- it has a primary key;
+- it has no inheritance parent and no inheritance child;
+- row-level security is neither enabled nor forced on it;
+- it has no rules;
+- it has no trigger that can fire on UPDATE: row, statement or constraint. The triggers Postgres makes itself for foreign keys do not count, as today;
+- every column type is in the validated list;
+- the search of section 7 of the interface finds no code outside built-in Postgres that an update can run.
+
+Nothing overrides a failed condition. The agent can still read a chosen table that cannot be changed, as today. Every check that runs at init also runs where it runs today (serve start, propose, preview, apply), so a trigger added after init stops the next change.
+
+### 21.2 Options removed
+
+`--acknowledge-trigger`, `--automatic` and `--accept-unseen-effects` are removed. The command line refuses each by name and says it is not supported in this release. init no longer prints a command that would make an unsupported table supported; it prints the reason.
+
+A configuration written by an earlier build that holds an acknowledged trigger, an automatic column or an accepted table is refused at serve start: the message says to run `init --replace`. A change that was previewed under the wider rules is never applied.
+
+### 21.3 Encryption
+
+For a database that is not on this machine, the only accepted mode is `sslmode=verify-full`, and it stays the default. `disable`, `allow`, `prefer`, `require` and `verify-ca` are refused before any connection is made. The option that accepted `sslmode=disable` for a database on another machine is removed. The rule for a database on this machine does not change. Root certificate handling does not change.
+
+### 21.4 Code
+
+Remove rather than switch off. The options go, their configuration fields go (an old file that has them is refused, 21.2), and code that only they could reach goes where it comes out cleanly. Where such code is tangled with code that stays, it stays, and 21.6 lists it and says why it cannot be reached. There is no feature flag and no hidden environment variable.
+
+### 21.5 Tests
+
+Every test of a removed feature becomes a test of its refusal: at init, at propose, and at preview or apply when the condition appears after init. The number of tests may fall. The counts before and after are recorded in 21.6.
+
+### 21.6 What was done
+
+**Removed.**
+
+- The options `--acknowledge-trigger`, `--automatic`, `--accept-unseen-effects` and `--allow-unencrypted-remote-database`. The command line refuses each by name, with either command and in either form, as a usage error (exit 2), and says why (`cli.rs`, `REMOVED_OPTIONS`). `chopmark help` no longer lists them; it says what this release changes.
+- Their configuration fields. A table's settings are its schema and name; `allowUnencryptedRemoteDatabase` is gone. serve refuses a `config.json` in which any of the old fields holds something, says what, and says to run `init --replace` (`config.rs`, `earlier_settings`). Empty lists and `false`, which earlier builds wrote for every table, hold nothing. `init --replace` still reads such a file for the lock secret and the database identity, and writes one without the fields.
+- Every override in the support rule (`catalog.rs`, `compatibility`): its settings and chosen-tables arguments, the warnings, the lists of triggers and code an option could allow, the missing tables of an inheritance tree, and the split between reasons an option could fix and reasons it could not. Every reason is now final. Any trigger that can fire on UPDATE, an unlogged table, a table with an inheritance parent or child, and code that is not built in each make a table unsupported, with a reason that ends "not supported in this release".
+- In init: the questions about triggers, unseen effects and automatic columns; the reading of trigger sources for the columns they set; the suggestions by column name; and the command that would make a table supported. init prints each unsupported table with its reasons and says that no option changes that.
+- Automatic columns everywhere: the propose refusal for setting one, apply skipping them when it compares, the cell kind `automatic`, a cell's `written`, `counts.set_at_write_time`, and the column note in describe.
+- What only the overrides could fill: describe's `warnings`, `acknowledged_triggers` and `accept_unseen_effects`; propose's `warnings`; the change view's `accept_unseen_effects`, `unseen_code`, `unlogged`, `automatic_columns` and `acknowledged_triggers`; the review page's notices for accepted effects, unlogged tables and acknowledged triggers, and the sentence on what an acknowledgement covers.
+- The hint that named a trigger when a name was not found in the preview, with the trigger's function name read for it and the context field of a database error, which only the hint read.
+- The flag of the connection-string reader. `ConnInfo::parse` refuses every mode but `verify-full` for a host that is not this machine, before any connection, saying why for each mode. serve says to run `init --replace` when a role's stored string is refused that way.
+- The three old fields from new change records and from the change digest.
+
+**Kept, and why.**
+
+- The record fields `automaticColumns`, `acknowledgedTriggers` and `acceptUnseenEffects` are still read from a record an earlier build wrote (`model.rs`, `earlier_rules`). They are never written for a new change. Apply refuses such a record before it connects: the change ends stale, saying why. Without them the support and shape checks would still stop the change, but would not say why.
+- `blank_comments_and_strings` moved from `init.rs` to `read.rs`: read's advisory-lock courtesy check uses it. It now has a test of its own.
+- The checks that guarded code running in a preview or an apply stay at every point. The fixed settings are checked before each image read and each update, after `SET CONSTRAINTS ALL IMMEDIATE`, and after the last read. On a table that can be changed, nothing in the table's definition can now change a setting; the checks stay as a guard against what Chopmark counts as built in (an extension's C functions) and against what no catalog shows (server modules). They are no longer reached by a test.
+- The shape is still read again after the last statement, in the preview's transaction and on a fresh snapshot, and in apply's transaction. That is still reached: a function of an extension in the shape, replaced or given another owner by another session while the preview or the apply runs (tested).
+- The check that a column referenced with an ON UPDATE action comes out of the preview and the apply unchanged. It is still reached through a generated column.
+- The search of a trigger's `WHEN` condition in the code query. It now only adds a reason to a table its trigger already makes unsupported, naming what the condition calls. It is part of one catalog query, so it stays.
+- Triggers, with their enabled state and function digests, in the stored shape: a trigger added after the preview makes the change stale before anything runs.
+- The cell kind `database` (not asked, changed by the database): still reached through generated columns.
+- The modes `disable`, `prefer`, `require` and `verify-ca`, and the chain-only check, for a database on this machine, as 21.3 says.
+
+**Differently, or beyond the letter of 21, and why.**
+
+- A disabled trigger counts. 21.1 says "a trigger that can fire on UPDATE"; the table's owner can enable one at any time, and it counted before too. This is the safer reading.
+- serve also refuses `allowUnencryptedRemoteDatabase: true`, and role connection strings that an earlier build wrote for another machine with a weaker mode (21.4: an old file that has the removed fields is refused).
+- Two messages no longer blame a trigger: a changed setting now says "a function that ran, most likely", and a referenced column changed in the preview says "it is generated, most likely".
+- The three sample review pages in `docs/` were made again from a run without the trigger. Their sample data no longer uses personal names.
+
+**Tests.** Unit tests: 109 before, 110 after, all passing. Twelve were removed with what they tested, or rewritten as refusals: the support rule's overrides, automatic columns, reading trigger sources, the command that made a table supported. Thirteen were added: the removed options refused by name, an earlier configuration refused, an earlier record refused at apply, each new reason, and the kept blanking function.
+
+Conformance: 292 before, 292 after. Before the change 291 passed; one (`web-limits.test.ts`, "connections past maxHttpConnections are closed at once") failed twice in a row on the unchanged build. It depends on timing, and it passes on the new build. After: 292 passed, none failed, none skipped. 51 tests were removed or renamed and 51 added or renamed. Every test of a removed feature became a test of its refusal: on the command line (each option by name, and `help`); at init (each reason, and no option or command printed); at serve start (an earlier configuration, and earlier role strings for another machine); at propose (row, statement, constraint and disabled triggers; code that is not built in; unlogged tables; inheritance trees chosen whole); at apply when the condition appears after the review (a trigger added, a table made unlogged, code added, an extension's function changed); and at apply for a record an earlier version previewed. Encryption to another machine is tested for each refused mode, with no connection made. Tests that used a trigger only as an instrument were rebuilt without one. "Never twice" and the lost-reply tests read the row's `xmin`, which names the transaction that last wrote it, instead of a counter a trigger kept. The driver test sees the preview's and apply's session settings in the texts they produce, with the database's own defaults set to others. The code-change tests of sections 19 and 20 use a function of the pg_trgm extension, changed by another session while the preview or the apply waits on a row the test holds. Six settings tests (a trigger changing one setting each) became one refusal test, since such a table is refused before any preview runs, whatever the setting.
+
+### 21.7 The bar
+
+Section 16.2 stands, with one change the owner made on 2026-12-12: for the first release, a structured automated security audit takes the place of the human security review. The README must say the audit was automated and must not say a person reviewed the code.

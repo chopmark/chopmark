@@ -49,3 +49,20 @@ export function makeCertificates(dir: string): Certificates {
   const pair = (name: string) => ({ cert: join(dir, `${name}.crt`), key: join(dir, `${name}.key`) });
   return { dir, ca: join(dir, 'ca.crt'), otherCa: join(dir, 'other-ca.crt'), server: pair('server'), expired: pair('expired'), untrusted: pair('untrusted') };
 }
+
+/**
+ * Another server certificate issued by the test authority, for the given names
+ * (an openssl subjectAltName value, such as "IP:192.0.2.1"): for a server that is
+ * not on this machine, whose address the certificate must name.
+ */
+export function issueServerCertificate(certs: Certificates, name: string, subjectAltName: string): { cert: string; key: string } {
+  const dir = certs.dir;
+  writeFileSync(join(dir, `${name}.ext`), `basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=${subjectAltName}\n`);
+  openssl(['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', join(dir, `${name}.key`), '-out', join(dir, `${name}.csr`), '-subj', `/CN=${name}`]);
+  openssl([
+    'x509', '-req', '-in', join(dir, `${name}.csr`), '-CA', join(dir, 'ca.crt'), '-CAkey', join(dir, 'ca.key'), '-CAcreateserial',
+    '-out', join(dir, `${name}.crt`), '-days', '2', '-extfile', join(dir, `${name}.ext`),
+  ]);
+  chmodSync(join(dir, `${name}.key`), 0o600);
+  return { cert: join(dir, `${name}.crt`), key: join(dir, `${name}.key`) };
+}

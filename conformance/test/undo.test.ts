@@ -7,8 +7,6 @@ import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/
 
 const SCHEMA = `
 CREATE TABLE items (id integer PRIMARY KEY, name text, price numeric(10,2), tags text[], meta jsonb, note text, updated_at timestamptz NOT NULL DEFAULT '2026-01-01 00:00:00+00');
-CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := clock_timestamp(); RETURN NEW; END $$;
-CREATE TRIGGER set_updated_at BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch();
 INSERT INTO items VALUES
  (1, 'lamp', 19.90, '{a,b}', '{"w": 1.50}', NULL, '2026-01-01 00:00:00+00'),
  (2, 'desk', 120.00, '{}', '{}', '  spaced  ', '2026-01-01 00:00:00+00'),
@@ -18,11 +16,7 @@ INSERT INTO items VALUES
 let s: Scenario;
 
 before(async () => {
-  s = await startScenario({
-    schema: SCHEMA,
-    tables: ['public.items'],
-    initArgs: ['--acknowledge-trigger', 'public.items.set_updated_at', '--automatic', 'public.items.updated_at'],
-  });
+  s = await startScenario({ schema: SCHEMA, tables: ['public.items'] });
 });
 
 after(async () => {
@@ -34,7 +28,6 @@ async function approve(id: string): Promise<any> {
   return s.agent.call('status', { change_id: id });
 }
 
-const withoutAutomatic = (rows: Record<string, string | null>[]) => rows.map(({ updated_at: _u, ...rest }) => rest);
 
 test('undo restores every asked cell exactly, through its own review and approval', async () => {
   const original = await rowsAsText(s.db, 'items');
@@ -47,7 +40,7 @@ test('undo restores every asked cell exactly, through its own review and approva
     ],
   });
   assert.equal((await approve(change.change_id)).status, 'applied');
-  assert.notDeepEqual(withoutAutomatic(await rowsAsText(s.db, 'items')), withoutAutomatic(original));
+  assert.notDeepEqual(await rowsAsText(s.db, 'items'), original);
 
   const undo = await s.agent.call('propose_undo', { change_id: change.change_id, reason: 'The reprice was a mistake.' });
   assert.equal(undo.status, 'pending');
@@ -61,7 +54,7 @@ test('undo restores every asked cell exactly, through its own review and approva
   const beforeUndo = await rowsAsText(s.db, 'items');
   assert.notEqual(beforeUndo[0]!.price, original[0]!.price);
   assert.equal((await approve(undo.change_id)).status, 'applied');
-  assert.deepEqual(withoutAutomatic(await rowsAsText(s.db, 'items')), withoutAutomatic(original));
+  assert.deepEqual(await rowsAsText(s.db, 'items'), original);
 });
 
 test('undo is refused as stale when a row changed since the change was applied', async () => {

@@ -16,7 +16,6 @@ CREATE MATERIALIZED VIEW measured AS SELECT id, v FROM measurements;
 CREATE TABLE switched (id integer PRIMARY KEY, v text);
 INSERT INTO switched VALUES (1, 'a');
 CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
-CREATE TRIGGER keep_row BEFORE UPDATE ON switched FOR EACH ROW EXECUTE FUNCTION keep_row();
 `;
 
 let s: Scenario;
@@ -26,7 +25,6 @@ before(async () => {
   s = await startScenario({
     schema: SCHEMA,
     tables: ['public.measurements', 'public.measurements_1', 'public.measured', 'public.switched'],
-    initArgs: ['--acknowledge-trigger', 'public.switched.keep_row'],
   });
   described = await s.agent.call('describe', {});
 });
@@ -47,8 +45,10 @@ test('object kinds: a partitioned table, a partition and a materialized view are
   assert.deepEqual(read.rows, [['1', '1', 'a']]);
 });
 
-test('object kinds: a trigger disabled after the preview changes the table\'s stored shape, so the change is stale and nothing is written', async () => {
+test('object kinds: a trigger added after the preview, even one left disabled, changes the table\'s stored shape, so the change is stale and nothing is written', async () => {
+  // Design section 21.1: a disabled trigger counts too, since it can be enabled at any time.
   const proposal = await s.agent.call('propose', { table: 'public.switched', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
+  await s.db.query('CREATE TRIGGER keep_row BEFORE UPDATE ON switched FOR EACH ROW EXECUTE FUNCTION keep_row()');
   await s.db.query('ALTER TABLE switched DISABLE TRIGGER keep_row');
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
   const status = await s.agent.call('status', { change_id: proposal.change_id });

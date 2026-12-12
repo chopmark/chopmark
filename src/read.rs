@@ -44,13 +44,59 @@ pub fn trim_query(sql: &str) -> &str {
     }
 }
 
+/// The text with comments and string literals blanked out, byte for byte, so positions stay the same.
+fn blank_comments_and_strings(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                out[i] = b' ';
+                i += 1;
+            }
+            for _ in 0..2 {
+                if i < b.len() {
+                    out[i] = b' ';
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'\'' {
+            out[i] = b' ';
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    out[i] = b' ';
+                    i += 1;
+                    break;
+                } else {
+                    out[i] = b' ';
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// Whether the query names one of Postgres's advisory lock functions
 /// (pg_advisory_lock, pg_try_advisory_xact_lock, ...), outside comments and
 /// string literals, in any case, quoted or not. A courtesy, not a boundary
 /// (design section 17): what keeps the agent from delaying an apply is that
 /// apply's lock key is derived with a secret the agent never sees.
 pub fn calls_advisory_lock(sql: &str) -> bool {
-    let text = crate::init::blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase();
+    let text = blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase();
     text.contains("pg_advisory_") || text.contains("pg_try_advisory_")
 }
 
@@ -224,6 +270,16 @@ mod tests {
         for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT 1 -- pg_advisory_lock(1)", "SELECT advisory_note FROM public.notes", "SELECT 'pg_advisory notes'"] {
             assert!(!calls_advisory_lock(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn comments_and_string_literals_are_blanked_byte_for_byte() {
+        let sql = "SELECT 'it''s' /* pg_advisory_lock(1) */ , x -- note\nFROM t";
+        let blanked = blank_comments_and_strings(sql);
+        assert_eq!(blanked.len(), sql.len(), "positions stay the same");
+        assert_eq!(blanked, format!("SELECT {} {} , x {}\nFROM t", " ".repeat(7), " ".repeat(25), " ".repeat(7)));
+        assert!(!calls_advisory_lock("SELECT 1 /* pg_advisory_lock(1) */"));
+        assert!(calls_advisory_lock("SELECT 'a''b', pg_advisory_lock(1)"));
     }
 
     #[test]

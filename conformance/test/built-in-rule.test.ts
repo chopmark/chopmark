@@ -1,18 +1,19 @@
 // Design section 19 (slice 7), the three decisions carried from slice 6:
 //   - extension code: a function of an extension, written in C or internal and
 //     owned by a superuser, is treated as built in, so a table with a pg_trgm
-//     index is supported without "accept unseen effects"; init and describe list
+//     index is supported; init and describe list
 //     the extensions whose code runs on the table; such a function changed after
 //     the preview still makes the change stale. A function of an extension in any
 //     other language (PL/pgSQL added with ALTER EXTENSION ... ADD) is not built in.
 //   - range constructors: the functions Postgres makes with a user range type
 //     are not user code; a user subtype_diff function still is.
-//   - an unlogged chosen table is unsupported unless "accept unseen effects" is
-//     set for it; then every review says a crash can empty it after "applied";
-//     a table made unlogged after the preview makes the change stale.
+//   - an unlogged chosen table is unsupported; since design section 21.1 nothing
+//     allows it (the option that did is refused by name); a table made unlogged
+//     after the preview makes the change stale.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { runCli } from './helpers/chopmark.ts';
 import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SUPERUSER = `
@@ -57,7 +58,7 @@ let s: Scenario;
 let described: any;
 
 before(async () => {
-  s = await startScenario({ superuserSchema: SUPERUSER, schema: SCHEMA, tables: TABLES, initArgs: ['--accept-unseen-effects', 'public.scratch_ok'] });
+  s = await startScenario({ superuserSchema: SUPERUSER, schema: SCHEMA, tables: TABLES });
   described = await s.agent.call('describe', {});
 });
 
@@ -101,7 +102,7 @@ async function expectRefused(table: string, said: RegExp): Promise<void> {
   assert.match(initSection(table), said);
 }
 
-test('extension code: a table with a pg_trgm index is supported without accept unseen effects; init and describe list pg_trgm for it', async () => {
+test('extension code: a table with a pg_trgm index is supported; init and describe list pg_trgm for it', async () => {
   const t = describedTable('public.docs');
   assert.equal(t.supported, true, JSON.stringify(t.reasons));
   assert.deepEqual(t.extensions, ['pg_trgm (index docs_trgm)']);
@@ -147,24 +148,22 @@ test('range constructors: a user subtype_diff function of the range type still c
   await expectRefused('public.dslots', /runs public\.num_diff\(numeric, numeric\), which is not built into Postgres/);
 });
 
-test('unlogged: a chosen unlogged table is unsupported, with the reason, at describe, init and propose; init prints the option that allows it', async () => {
-  await expectRefused('public.scratch', /it is unlogged: Postgres empties an unlogged table after a crash, so a change Chopmark reported applied can vanish/);
-  assert.match(s.initOutput, /public\.scratch: it is unlogged: .*To allow changes anyway: --accept-unseen-effects public\.scratch\n/);
+const UNLOGGED = /it is unlogged: Postgres empties an unlogged table after a crash, so a change Chopmark reported applied can vanish; changing an unlogged table is not supported in this release/;
+
+test('unlogged: a chosen unlogged table is unsupported, with the reason, at describe, init and propose; init prints no option that allows it', async () => {
+  await expectRefused('public.scratch', UNLOGGED);
+  await expectRefused('public.scratch_ok', UNLOGGED);
+  assert.doesNotMatch(s.initOutput, /--accept-unseen-effects|To allow changes anyway/);
 });
 
-test('unlogged: with accept unseen effects the table is supported, and propose and the review page say a crash can empty it after "applied"', async () => {
-  const t = describedTable('public.scratch_ok');
-  assert.equal(t.supported, true, JSON.stringify(t.reasons));
-  assert.ok(t.warnings.some((w: string) => /it is unlogged/.test(w)), JSON.stringify(t.warnings));
-  const result = await propose('public.scratch_ok');
-  assert.ok(!result.isError, result.text);
-  const proposal = JSON.parse(result.text);
-  assert.ok(proposal.warnings.some((w: string) => /the table is unlogged: .* can vanish after Chopmark reports it applied/.test(w)), JSON.stringify(proposal.warnings));
-  const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<strong>This table is unlogged\.<\/strong> Postgres empties an unlogged table after a crash, so this change can vanish after Chopmark reports it applied\./);
-  assert.equal((await s.browser.changeJson(proposal.change_id)).unlogged, true);
-  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'applied');
+test('unlogged: the option that allowed an unlogged table is refused by name, before init connects; nothing is changed', async () => {
+  const result = await runCli(['init', '--dir', `${s.projectDir}/other`, '--role-prefix', 'refused', '--tables', 'public.scratch_ok', '--accept-unseen-effects', 'public.scratch_ok', '--apply'], {
+    cwd: s.projectDir,
+    env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE },
+  });
+  assert.equal(result.code, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /^chopmark: The option --accept-unseen-effects was removed: changing a table where code Chopmark cannot show runs on update is not supported in this release\.\nRun "chopmark help" for usage\.\n$/);
+  assert.equal(result.stdout, '');
 });
 
 test('unlogged: a table made unlogged after the preview makes the change stale; nothing is written', async () => {

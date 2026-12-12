@@ -140,7 +140,6 @@ pub enum CellKind {
     Asked,
     AskedDiffers,
     Database,
-    Automatic,
     Unchanged,
 }
 
@@ -150,7 +149,6 @@ impl CellKind {
             CellKind::Asked => "asked",
             CellKind::AskedDiffers => "asked-differs",
             CellKind::Database => "database",
-            CellKind::Automatic => "automatic",
             CellKind::Unchanged => "unchanged",
         }
     }
@@ -160,7 +158,6 @@ impl CellKind {
             CellKind::Asked => "stored as asked",
             CellKind::AskedDiffers => "asked, but the database stored a different text",
             CellKind::Database => "not asked: changed by the database",
-            CellKind::Automatic => "set by the database at write time",
             CellKind::Unchanged => "unchanged",
         }
     }
@@ -265,9 +262,16 @@ pub struct Change {
     pub shape: TableShape,
     pub columns: Vec<ChangeColumn>,
     pub primary_key: Vec<String>,
-    pub automatic_columns: Vec<String>,
-    pub acknowledged_triggers: Vec<String>,
-    pub accept_unseen_effects: bool,
+    /// Written only by builds before release 0.1, which allowed automatic columns,
+    /// acknowledged triggers and "accept unseen effects" (design section 21.2). This
+    /// release never sets them and leaves them out of new records; it reads them only
+    /// so that a change previewed under those rules is never applied (earlier_rules).
+    #[serde(default, rename = "automaticColumns", skip_serializing_if = "Vec::is_empty")]
+    pub earlier_automatic_columns: Vec<String>,
+    #[serde(default, rename = "acknowledgedTriggers", skip_serializing_if = "Vec::is_empty")]
+    pub earlier_acknowledged_triggers: Vec<String>,
+    #[serde(default, rename = "acceptUnseenEffects", skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_accept_unseen_effects: bool,
     pub operations: Vec<Operation>,
     /// One entry per row, in primary-key order.
     pub rows: Vec<RowImages>,
@@ -288,25 +292,34 @@ pub struct Change {
     pub keyed_lock: bool,
 }
 
-/// The fields the change digest covers (interface section 10).
-const DIGESTED: [&str; 16] = [
-    "format",
-    "id",
-    "kind",
-    "undoOf",
-    "createdAt",
-    "database",
-    "table",
-    "reason",
-    "shape",
-    "columns",
-    "primaryKey",
-    "automaticColumns",
-    "acknowledgedTriggers",
-    "acceptUnseenEffects",
-    "operations",
-    "rows",
-];
+impl Change {
+    /// What a build before release 0.1 recorded for this change that this release does
+    /// not support (design section 21.2), as a sentence; None for any other change.
+    pub fn earlier_rules(&self) -> Option<String> {
+        let mut held = Vec::new();
+        if !self.earlier_acknowledged_triggers.is_empty() {
+            held.push(format!("acknowledged triggers ({})", self.earlier_acknowledged_triggers.join(", ")));
+        }
+        if !self.earlier_automatic_columns.is_empty() {
+            held.push(format!("automatic columns ({})", self.earlier_automatic_columns.join(", ")));
+        }
+        if self.earlier_accept_unseen_effects {
+            held.push("accept unseen effects".to_string());
+        }
+        (!held.is_empty()).then(|| {
+            format!(
+                "this change was previewed by an earlier version of Chopmark under rules that are {}: {}. Chopmark never applies such a change; ask the agent to propose it again",
+                crate::catalog::NOT_IN_THIS_RELEASE,
+                held.join("; ")
+            )
+        })
+    }
+}
+
+/// The fields the change digest covers (interface section 10). Records made before
+/// release 0.1 also covered automaticColumns, acknowledgedTriggers and
+/// acceptUnseenEffects; their digests were computed then and are kept as they are.
+const DIGESTED: [&str; 13] = ["format", "id", "kind", "undoOf", "createdAt", "database", "table", "reason", "shape", "columns", "primaryKey", "operations", "rows"];
 
 pub fn change_digest(change: &Change) -> String {
     let full = serde_json::to_value(change).expect("a change always serialises");
@@ -326,21 +339,15 @@ pub fn row_digest(cells: &[Cell]) -> String {
     digest_of(&serde_json::to_value(cells).expect("cells always serialise"))
 }
 
-/// Classifies every cell of a row from its images. A declared automatic column
-/// is classified first, before any comparison (design section 15.1, finding
-/// 12): its text in the preview says nothing about what the database writes
-/// later, so it is always shown as set at write time, even when the preview
-/// left it as it was.
-pub fn classify_row(columns: &[ChangeColumn], row: &RowImages, automatic_columns: &[String]) -> Vec<CellKind> {
+/// Classifies every cell of a row from its images.
+pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> {
     columns
         .iter()
         .enumerate()
         .map(|(i, column)| {
             let before = row.before.get(i).cloned().flatten();
             let after = row.after.get(i).cloned().flatten();
-            if automatic_columns.contains(&column.name) {
-                CellKind::Automatic
-            } else if let Some(asked) = row.asked.get(&column.name) {
+            if let Some(asked) = row.asked.get(&column.name) {
                 if *asked == after { CellKind::Asked } else { CellKind::AskedDiffers }
             } else if before == after {
                 CellKind::Unchanged
@@ -393,24 +400,40 @@ mod tests {
             before: vec![s("1"), s("f"), s("zz   "), s("x"), s("2026"), s("1")],
             after: vec![s("1"), s("t"), s("ab   "), None, s("2027"), s("2")],
         };
-        let kinds = classify_row(&columns, &row, &["updated_at".to_string()]);
-        assert_eq!(kinds, vec![CellKind::Unchanged, CellKind::AskedDiffers, CellKind::Asked, CellKind::Asked, CellKind::Automatic, CellKind::Database]);
+        let kinds = classify_row(&columns, &row);
+        assert_eq!(kinds, vec![CellKind::Unchanged, CellKind::AskedDiffers, CellKind::Asked, CellKind::Asked, CellKind::Database, CellKind::Database]);
     }
 
     #[test]
-    fn an_automatic_column_is_set_at_write_time_even_when_the_preview_left_it_alone() {
-        // Finding 12: a coarse automatic value (a date) can equal its before text in the
-        // preview and still change at apply, where it is not compared.
-        let columns: Vec<ChangeColumn> = ["id", "v", "touched_on"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
-        let s = |v: &str| Some(v.to_string());
-        let row = RowImages {
-            key: OrderedMap(vec![("id".into(), "1".into())]),
-            after_key: OrderedMap(vec![("id".into(), "1".into())]),
-            asked: OrderedMap(vec![("v".into(), s("y"))]),
-            before: vec![s("1"), s("x"), s("2026-12-12")],
-            after: vec![s("1"), s("y"), s("2026-12-12")],
-        };
-        assert_eq!(classify_row(&columns, &row, &["touched_on".to_string()]), vec![CellKind::Unchanged, CellKind::Asked, CellKind::Automatic]);
+    fn a_new_record_holds_no_earlier_rules_and_an_earlier_one_is_named() {
+        // Design section 21.2: new records leave the three fields out, and the digest no
+        // longer covers them; an earlier record that holds them is never applied.
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000021", Status::Pending, "2026-12-12T00:00:00.000Z");
+        let text = serde_json::to_string(&change).unwrap();
+        for field in ["automaticColumns", "acknowledgedTriggers", "acceptUnseenEffects"] {
+            assert!(!text.contains(field), "{field} in {text}");
+        }
+        assert_eq!(change.earlier_rules(), None);
+        let digest = change_digest(&change);
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["acknowledgedTriggers"] = serde_json::json!(["touch"]);
+        value["automaticColumns"] = serde_json::json!(["updated_at"]);
+        value["acceptUnseenEffects"] = serde_json::json!(true);
+        change = serde_json::from_value(value).unwrap();
+        let said = change.earlier_rules().unwrap();
+        assert!(said.contains("acknowledged triggers (touch); automatic columns (updated_at); accept unseen effects"), "{said}");
+        assert!(said.contains("not supported in this release"), "{said}");
+        // Saved again, the record keeps them, so the refusal survives a restart.
+        let again: Change = serde_json::from_str(&serde_json::to_string(&change).unwrap()).unwrap();
+        assert_eq!(again.earlier_rules(), Some(said));
+        // An earlier record with empty fields holds nothing.
+        let mut empty: serde_json::Value = serde_json::from_str(&text).unwrap();
+        empty["acknowledgedTriggers"] = serde_json::json!([]);
+        empty["automaticColumns"] = serde_json::json!([]);
+        empty["acceptUnseenEffects"] = serde_json::json!(false);
+        let empty: Change = serde_json::from_value(empty).unwrap();
+        assert_eq!(empty.earlier_rules(), None);
+        assert_eq!(change_digest(&empty), digest);
     }
 
     #[test]

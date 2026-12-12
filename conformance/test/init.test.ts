@@ -1,9 +1,14 @@
 // chopmark init and serve from the command line (sections 8 and 9): the
 // capability check comes first; the SQL runs only after "apply"; the client
 // configuration is written only where told; serve refuses a different database.
-// Section 14's rough edges: init prints the exact next command for a table it
-// cannot support yet; the client file is kept out of git; a taken port is said
-// in a plain sentence.
+// Section 14's rough edges: the client file is kept out of git; a taken port is
+// said in a plain sentence.
+//
+// Design section 21.2: init no longer prints a command that would make an
+// unsupported table supported; it prints the reason. The options that did
+// (--acknowledge-trigger, --automatic, --accept-unseen-effects) and
+// --allow-unencrypted-remote-database are refused by name, and a configuration
+// written by an earlier build that holds what they set is refused at serve start.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -127,7 +132,7 @@ test('init refuses to overwrite an existing configuration unless --replace; with
   assert.deepEqual(grants.rows[0], { upd: 'false', cust: 'true' });
 });
 
-test('init prints the exact command that makes a table supported when an option can, says plainly when none can, and that command works', async () => {
+test('init prints the reason for each table it cannot support, and no command or option that would make it supported', async () => {
   const app = await cluster.connect('app', APP_OWNER, APP_OWNER_PASSWORD);
   try {
     await app.query(`
@@ -143,24 +148,97 @@ test('init prints the exact command that makes a table supported when an option 
   const first = await init(['--dir', dir, '--role-prefix', 'nextcmd', '--tables', 'public.audited,public.loose', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(first.code, 0, first.stdout + first.stderr);
   assert.match(first.stdout, /public\.audited: NOT SUPPORTED/);
-  assert.match(first.stdout, /public\.loose cannot be supported by any option of init: it has no primary key/);
-  // Design section 15.3: the column the trigger sets is read from its source and declared in the command.
-  assert.match(first.stdout, /trigger "touch_audited" sets "updated_at" on update \(read from its source\), so the command below declares it automatic: --automatic public\.audited\.updated_at/);
-  const lines = first.stdout.split('\n');
-  const at = lines.findIndex((line) => line.startsWith('To set Chopmark up again'));
-  assert.ok(at >= 0, `no next command was printed:\n${first.stdout}`);
-  const words = lines[at + 1]!.trim().split(' ');
-  // Design section 15.3: printed commands name the program by its absolute path.
+  assert.match(
+    first.stdout,
+    /\n {2}public\.audited: trigger "touch_audited" runs on update \(a row trigger\); changing a table with a trigger that runs on update is not supported in this release\.\n/,
+  );
+  assert.match(first.stdout, /\n {2}public\.loose: it has no primary key\.\n/);
+  assert.match(first.stdout, /No option of init changes that; only a change to the table itself can\./);
+  for (const gone of ['To set Chopmark up again', 'init --replace', '--acknowledge-trigger', '--automatic', '--accept-unseen-effects', 'read from its source']) {
+    assert.ok(!first.stdout.includes(gone), `init printed ${gone}:\n${first.stdout}`);
+  }
+  // Design section 15.3: the command printed names the program by its absolute path.
+  const next = first.stdout.split('\n').find((line) => line.startsWith('Next: '))!;
+  const words = next.slice('Next: '.length).split(' ');
   assert.ok(isAbsolute(words[0]!), `the command does not name the program by its absolute path: ${words[0]}`);
   assert.equal(words[0], chopmarkCommand().at(-1), 'the command names the program that ran');
-  assert.deepEqual(words.slice(1), ['init', '--replace', '--dir', dir, '--tables', 'public.audited,public.loose', '--automatic', 'public.audited.updated_at', '--acknowledge-trigger', 'public.audited.touch_audited', '--role-prefix', 'nextcmd', '--apply']);
-  // Run it exactly as printed.
-  const second = await runCli(words.slice(1), { cwd: project, env: { CHOPMARK_DATABASE_URL: appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE } });
-  assert.equal(second.code, 0, second.stdout + second.stderr);
-  assert.match(second.stdout, /public\.audited: supported/);
-  assert.match(second.stdout, /public\.loose: NOT SUPPORTED/);
-  assert.doesNotMatch(second.stdout, /To set Chopmark up again/, 'nothing left that an option can fix');
-  assert.match(second.stdout, new RegExp(`Next: \\S+ serve --dir ${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
+  assert.deepEqual(words.slice(1), ['serve', '--dir', dir]);
+});
+
+test('the options removed in this release are refused by name, before anything is asked or connected to; nothing is changed', async () => {
+  for (const [option, reason] of [
+    ['--acknowledge-trigger', 'changing a table with a trigger that runs on update is not supported in this release'],
+    ['--automatic', 'changing a table whose columns a trigger sets on update is not supported in this release'],
+    ['--accept-unseen-effects', 'changing a table where code Chopmark cannot show runs on update is not supported in this release'],
+  ] as const) {
+    const dir = join(project, `removed${option}`);
+    const result = await init(['--dir', dir, '--role-prefix', 'removed', '--tables', 'public.customers', option, 'public.customers.x', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+    assert.equal(result.code, 2, result.stdout + result.stderr);
+    assert.equal(result.stderr, `chopmark: The option ${option} was removed: ${reason}.\nRun "chopmark help" for usage.\n`);
+    assert.equal(result.stdout, '');
+    assert.equal(existsSync(dir), false);
+  }
+  const result = await init(['--dir', join(project, 'removed-tls'), '--tables', 'public.customers', '--allow-unencrypted-remote-database', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(result.code, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /^chopmark: The option --allow-unencrypted-remote-database was removed: a database on another machine is reached only with sslmode=verify-full, and an unencrypted connection to one is not supported in this release\.\n/);
+  assert.equal(await roleExists('removed_reader'), false);
+  // serve refuses them too, and the help text no longer offers them.
+  const serve = await runCli(['serve', '--dir', join(project, 'd3'), '--automatic', 'public.customers.x'], { cwd: project });
+  assert.equal(serve.code, 2);
+  assert.match(serve.stderr, /The option --automatic was removed/);
+  const help = await runCli(['help'], { cwd: project });
+  for (const option of ['--acknowledge-trigger', '--automatic', '--accept-unseen-effects', '--allow-unencrypted-remote-database']) {
+    assert.ok(!help.stdout.includes(option), `help offers ${option}`);
+  }
+});
+
+test('serve refuses a configuration written by an earlier version that holds a removed setting, says what it holds and to run init --replace; init --replace sets it up again', async () => {
+  const dir = join(project, 'd-earlier');
+  const first = await init(['--dir', dir, '--role-prefix', 'earlier', '--tables', 'public.customers', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  const configPath = join(dir, 'config.json');
+  const current = readFileSync(configPath, 'utf8');
+  for (const [change, said] of [
+    [(c: any) => Object.assign(c.tables[0], { automaticColumns: ['plan'], acknowledgedTriggers: [], acceptUnseenEffects: false }), 'automatic columns (public.customers.plan)'],
+    [(c: any) => Object.assign(c.tables[0], { automaticColumns: [], acknowledgedTriggers: ['touch'], acceptUnseenEffects: false }), 'acknowledged triggers (public.customers.touch)'],
+    [(c: any) => Object.assign(c.tables[0], { automaticColumns: [], acknowledgedTriggers: [], acceptUnseenEffects: true }), 'accept unseen effects (public.customers)'],
+    [(c: any) => Object.assign(c, { allowUnencryptedRemoteDatabase: true }), 'an unencrypted connection to a database on another machine (--allow-unencrypted-remote-database)'],
+  ] as const) {
+    const config = JSON.parse(current);
+    change(config);
+    writeFileSync(configPath, JSON.stringify(config));
+    const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /^chopmark: \S+config\.json was written by an earlier version of Chopmark and holds settings that are not supported in this release: /);
+    assert.ok(result.stderr.includes(said), `${said}: ${result.stderr}`);
+    assert.match(result.stderr, /chopmark init --replace/);
+    assert.doesNotMatch(result.stdout, /Review page:/);
+  }
+  const again = await init(['--dir', dir, '--role-prefix', 'earlier', '--tables', 'public.customers', '--apply', '--replace'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(again.code, 0, again.stdout + again.stderr);
+  const replaced = readFileSync(configPath, 'utf8');
+  for (const gone of ['automaticColumns', 'acknowledgedTriggers', 'acceptUnseenEffects', 'allowUnencryptedRemoteDatabase']) assert.ok(!replaced.includes(gone), gone);
+  const server = await startServer({ cwd: project, dir, port: await freePort() });
+  await server.stop();
+});
+
+test('serve refuses role connection strings that reach another machine with any mode but verify-full, before connecting, and says to run init --replace', async () => {
+  const dir = join(project, 'd-earlier-tls');
+  const first = await init(['--dir', dir, '--role-prefix', 'earliertls', '--tables', 'public.customers', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  const configPath = join(dir, 'config.json');
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  // As an earlier build could write them: another machine (a documentation address), sslmode=require.
+  for (const key of ['readerUrl', 'writerUrl']) config[key] = config[key].replace(/@127\.0\.0\.1:/, '@192.0.2.1:').replace(/sslmode=[a-z-]+/, 'sslmode=require');
+  writeFileSync(configPath, JSON.stringify(config));
+  const started = Date.now();
+  const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.ok(Date.now() - started < 5000, 'serve tried to connect');
+  assert.match(result.stderr, /The connection string asks for sslmode=require, but 192\.0\.2\.1 is not this machine/);
+  assert.match(result.stderr, /not supported in this release/);
+  assert.match(result.stderr, /chopmark init --replace/);
+  assert.ok(!result.stderr.includes(config.readerUrl.split('@')[0]), 'a connection string was printed');
 });
 
 test('init --client claude adds the client file to the .gitignore beside it, creating that file when absent, and says so', async () => {

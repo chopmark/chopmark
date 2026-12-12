@@ -56,8 +56,6 @@ pub struct TriggerInfo {
     pub enabled: String,
     pub definition: String,
     pub function_digest: String,
-    /// The trigger's function, as schema.name(arguments); not part of the shape.
-    pub function: String,
 }
 
 #[derive(Clone, Debug)]
@@ -165,39 +163,22 @@ impl TableInfo {
     }
 }
 
-/// What the developer decided about a table at init.
+/// A table given to Chopmark at init. Nothing else is decided per table: no option
+/// makes an unsupported table supported (design section 21.1). The settings an
+/// earlier build kept here are not read; a configuration that holds them is refused
+/// when serve starts (config.rs).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct TableSettings {
     pub schema: String,
     pub name: String,
-    pub automatic_columns: Vec<String>,
-    pub acknowledged_triggers: Vec<String>,
-    pub accept_unseen_effects: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Compatibility {
     pub supported: bool,
     pub reasons: Vec<String>,
-    pub warnings: Vec<String>,
-    /// Row triggers that run on update and still need to be acknowledged by name.
-    pub unacknowledged_triggers: Vec<String>,
-    /// Statement-level and constraint triggers: their effects are not seen in the preview.
-    pub unseen_effect_triggers: Vec<String>,
-    /// Code other than triggers that runs on update and cannot be shown (finding 1);
-    /// "accept unseen effects" allows it.
-    pub unseen_effect_code: Vec<ShapeCode>,
-    /// Tables of the table's inheritance tree that were not chosen (finding 3);
-    /// choosing them too makes it supported.
-    pub missing_relatives: Vec<String>,
-    /// The table is unlogged (design section 19): Postgres empties it after a crash;
-    /// "accept unseen effects" allows it.
-    pub unlogged: bool,
     /// Columns whose change is refused, with the reason, in the order found.
     pub locked_columns: Vec<(String, String)>,
-    /// Reasons that no flag of init can fix (the table itself must change).
-    pub fixed_reasons: Vec<String>,
 }
 
 impl Compatibility {
@@ -298,11 +279,9 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
                 "SELECT tg.tgname, tg.tgtype, tg.tgenabled, tg.tgconstraint <> 0,
                     pg_catalog.pg_get_triggerdef(tg.oid), ",
                 function_digest_sql!(),
-                ",
-                    n.nspname || '.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')'
+                "
                FROM pg_catalog.pg_trigger tg
                JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid
-               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
               WHERE tg.tgrelid = $1::pg_catalog.oid AND NOT tg.tgisinternal
               ORDER BY tg.tgname"
             ),
@@ -322,7 +301,6 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
                 enabled: s(&tr[2]),
                 definition: s(&tr[4]),
                 function_digest: s(&tr[5]),
-                function: s(&tr[6]),
             }
         })
         .collect();
@@ -702,9 +680,8 @@ fn fk_action(action: &str) -> Option<&'static str> {
     }
 }
 
-/// Why an unlogged table is refused, and what is said when it is accepted.
-pub const UNLOGGED_REASON: &str =
-    "it is unlogged: Postgres empties an unlogged table after a crash, so a change Chopmark reported applied can vanish";
+/// How every reason for something outside the scope of this release ends (design section 21).
+pub const NOT_IN_THIS_RELEASE: &str = "not supported in this release";
 
 /// The extensions whose code runs when a row of the table is written, each with the
 /// places it is attached, as init and describe list them: "pg_trgm (index notes_body_trgm)".
@@ -736,114 +713,81 @@ pub fn code_search_stopped_reason(origin: &str) -> String {
     )
 }
 
-/// What an acknowledgement covers (design section 20, item 2). Printed by init, shown
-/// on the review page, and written in the interface document and the README.
-pub const ACKNOWLEDGEMENT_COVERS: &str = "Acknowledging a trigger, or accepting unseen effects, covers whatever that code calls, now or later; calls made from inside a function are not tracked.";
-
 /// The sentence for code that runs unseen, with the end that says what follows from it.
 pub fn unseen_code_reason(code: &ShapeCode) -> String {
-    format!("{}; what it does when a row is updated is not seen in the preview", code.sentence())
+    format!("{}; what it does when a row is updated is not seen in the preview, so changing this table is {NOT_IN_THIS_RELEASE}", code.sentence())
 }
 
-/// Decides whether Chopmark can handle the table exactly, with the reasons if not.
-/// `chosen` is every table given to Chopmark, as (schema, name).
-pub fn compatibility(info: Option<&TableInfo>, settings: &TableSettings, chosen: &[(String, String)]) -> Compatibility {
-    let mut out = Compatibility {
-        supported: false,
-        reasons: Vec::new(),
-        warnings: Vec::new(),
-        unacknowledged_triggers: Vec::new(),
-        unseen_effect_triggers: Vec::new(),
-        unseen_effect_code: Vec::new(),
-        missing_relatives: Vec::new(),
-        unlogged: false,
-        locked_columns: Vec::new(),
-        fixed_reasons: Vec::new(),
-    };
+/// Decides whether Chopmark can change the table exactly, with every reason if not.
+/// Nothing overrides a reason (design section 21.1): the same rules hold at init,
+/// at serve start, at propose, in the preview and at apply.
+pub fn compatibility(info: Option<&TableInfo>) -> Compatibility {
+    let mut out = Compatibility { supported: false, reasons: Vec::new(), locked_columns: Vec::new() };
     let Some(info) = info else {
         out.reasons.push("the table was not found".into());
-        out.fixed_reasons = out.reasons.clone();
         return out;
     };
-    let fixed = |out: &mut Compatibility, reason: String| {
-        out.fixed_reasons.push(reason.clone());
-        out.reasons.push(reason);
-    };
     if info.relkind != "r" {
-        fixed(&mut out, format!("it is {}", relkind_name(&info.relkind)));
+        out.reasons.push(format!("it is {}", relkind_name(&info.relkind)));
     }
     if info.is_partition {
-        fixed(&mut out, "it is a partition of another table".into());
+        out.reasons.push("it is a partition of another table".into());
     }
     if info.persistence == "t" {
-        fixed(&mut out, "it is a temporary table".into());
+        out.reasons.push("it is a temporary table".into());
     }
     // An unlogged table is emptied by Postgres after a crash, so a change reported
-    // applied can vanish (design section 19); allowed only with accept unseen effects.
+    // applied can vanish (design sections 19 and 21.1).
     if info.persistence == "u" {
-        out.unlogged = true;
-        if settings.accept_unseen_effects {
-            out.warnings.push(format!("{UNLOGGED_REASON} (accepted at init: \"accept unseen effects\")"));
-        } else {
-            out.reasons.push(UNLOGGED_REASON.into());
-        }
+        out.reasons.push(format!(
+            "it is unlogged: Postgres empties an unlogged table after a crash, so a change Chopmark reported applied can vanish; changing an unlogged table is {NOT_IN_THIS_RELEASE}"
+        ));
     }
     if info.primary_key.is_empty() {
-        fixed(&mut out, "it has no primary key".into());
+        out.reasons.push("it has no primary key".into());
     }
     if info.row_security || info.force_row_security {
-        fixed(&mut out, "row-level security is enabled on it".into());
+        out.reasons.push("row-level security is enabled on it".into());
     }
     if !info.rules.is_empty() {
-        fixed(&mut out, format!("it has rules ({}), which can rewrite an update into other statements", info.rules.join(", ")));
+        out.reasons.push(format!("it has rules ({}), which can rewrite an update into other statements", info.rules.join(", ")));
     }
     for column in &info.columns {
         if !column.support.supported {
-            fixed(&mut out, format!("column \"{}\": {}", column.name, column.support.reason.clone().unwrap_or_default()));
+            out.reasons.push(format!("column \"{}\": {}", column.name, column.support.reason.clone().unwrap_or_default()));
         }
     }
-    for trigger in &info.triggers {
-        if !trigger.on_update {
-            continue;
-        }
-        if !trigger.row_level || trigger.constraint {
-            let kind = if trigger.constraint { "a constraint trigger" } else { "a statement-level trigger" };
-            out.unseen_effect_triggers.push(trigger.name.clone());
-            if settings.accept_unseen_effects {
-                out.warnings.push(format!(
-                    "trigger \"{}\" is {kind}; its effects are not seen in the preview (accepted at init: \"accept unseen effects\")",
-                    trigger.name
-                ));
-            } else {
-                out.reasons.push(format!("trigger \"{}\" is {kind}; its effects are not seen in the preview", trigger.name));
-            }
-        } else if !settings.acknowledged_triggers.contains(&trigger.name) {
-            out.unacknowledged_triggers.push(trigger.name.clone());
-            out.reasons.push(format!("trigger \"{}\" runs on update and has not been acknowledged at init", trigger.name));
-        }
+    // Any trigger that can fire on UPDATE: row, statement or constraint, enabled or not
+    // (a disabled one can be enabled at any time). The triggers Postgres makes for
+    // foreign keys are internal and not read (read_table). Design section 21.1.
+    for trigger in info.triggers.iter().filter(|t| t.on_update) {
+        let kind = if trigger.constraint {
+            "a constraint trigger"
+        } else if trigger.row_level {
+            "a row trigger"
+        } else {
+            "a statement-level trigger"
+        };
+        out.reasons.push(format!(
+            "trigger \"{}\" runs on update ({kind}); changing a table with a trigger that runs on update is {NOT_IN_THIS_RELEASE}",
+            trigger.name
+        ));
     }
     // The search for code stopped short, so what runs beyond that is not known
-    // (design section 20, item 5); no option of init can allow that.
+    // (design section 20, item 5).
     for origin in &info.code_search_stopped {
-        fixed(&mut out, code_search_stopped_reason(origin));
+        out.reasons.push(code_search_stopped_reason(origin));
     }
     // Code other than triggers that runs when a row is written (design section 18, finding 1).
     for code in &info.code {
-        out.unseen_effect_code.push(code.clone());
-        if settings.accept_unseen_effects {
-            out.warnings.push(format!("{} (accepted at init: \"accept unseen effects\")", unseen_code_reason(code)));
-        } else {
-            out.reasons.push(unseen_code_reason(code));
-        }
+        out.reasons.push(unseen_code_reason(code));
     }
-    // An inheritance tree is handled whole or not at all (finding 3): a query on a
-    // parent also reads its children's rows, checked against the parent's privileges only.
-    let is_chosen = |label: &String| chosen.iter().any(|(sc, tb)| table_label(sc, tb) == *label);
-    out.missing_relatives = info.relatives.iter().filter(|r| !is_chosen(r)).cloned().collect();
-    if !out.missing_relatives.is_empty() {
+    // No inheritance parent and no inheritance child (design section 21.1). Reading a
+    // tree is checked apart, with what the roles can reach (privileges.rs, finding 3).
+    if !info.relatives.is_empty() {
         out.reasons.push(format!(
-            "it is part of an inheritance tree with tables not given to Chopmark ({}): a query on a parent table also reads its children's rows, so Chopmark handles a tree only when it was given every table of it",
-            out.missing_relatives.join(", ")
+            "it is part of an inheritance tree ({}); changing a table with an inheritance parent or child is {NOT_IN_THIS_RELEASE}",
+            info.relatives.join(", ")
         ));
     }
     for reference in &info.referenced_by {
@@ -856,19 +800,6 @@ pub fn compatibility(info: Option<&TableInfo>, settings: &TableSettings, chosen:
                 None => out.locked_columns.push((column.clone(), why)),
             }
         }
-    }
-    for automatic in &settings.automatic_columns {
-        if info.column_index(automatic).is_none() {
-            out.reasons.push(format!("the automatic column \"{automatic}\" declared at init does not exist"));
-        } else if info.is_primary_key(automatic) {
-            out.reasons.push(format!("the automatic column \"{automatic}\" is part of the primary key"));
-        } else if let Some(why) = out.locked(automatic) {
-            // The database would change it at write time, and the change would cascade.
-            out.reasons.push(format!("the automatic column \"{automatic}\" is {why}"));
-        }
-    }
-    if settings.accept_unseen_effects {
-        out.warnings.push("accept unseen effects is on for this table: changes may have effects the review does not show".into());
     }
     out.supported = out.reasons.is_empty();
     out
@@ -1210,82 +1141,70 @@ mod tests {
         }
     }
 
-    fn chosen() -> Vec<(String, String)> {
-        vec![("public".into(), "t".into())]
+    fn settings() -> TableSettings {
+        TableSettings { schema: "public".into(), name: "t".into() }
     }
 
-    fn settings() -> TableSettings {
-        TableSettings { schema: "public".into(), name: "t".into(), automatic_columns: vec![], acknowledged_triggers: vec![], accept_unseen_effects: false }
+    fn trigger(name: &str, row_level: bool, constraint: bool, on_update: bool, enabled: &str) -> TriggerInfo {
+        TriggerInfo {
+            name: name.into(),
+            row_level,
+            constraint,
+            on_update,
+            enabled: enabled.into(),
+            definition: String::new(),
+            function_digest: String::new(),
+        }
     }
 
     #[test]
     fn plain_table_is_supported() {
-        assert!(compatibility(Some(&table()), &settings(), &chosen()).supported);
-        let missing = compatibility(None, &settings(), &chosen());
+        assert!(compatibility(Some(&table())).supported);
+        let missing = compatibility(None);
         assert_eq!(missing.reasons, vec!["the table was not found"]);
     }
 
     #[test]
-    fn row_triggers_need_acknowledging_and_statement_triggers_need_acceptance() {
+    fn any_trigger_that_can_fire_on_update_makes_a_table_unsupported_and_nothing_overrides_it() {
+        // Design section 21.1: row, statement or constraint; a disabled one counts too,
+        // since it can be enabled at any time. A trigger on insert only does not fire on update.
         let mut info = table();
-        info.triggers.push(TriggerInfo {
-            name: "touch".into(),
-            row_level: true,
-            constraint: false,
-            on_update: true,
-            enabled: "O".into(),
-            definition: String::new(),
-            function_digest: String::new(),
-            function: String::new(),
-        });
-        info.triggers.push(TriggerInfo {
-            name: "audit".into(),
-            row_level: false,
-            constraint: false,
-            on_update: true,
-            enabled: "O".into(),
-            definition: String::new(),
-            function_digest: String::new(),
-            function: String::new(),
-        });
-        info.triggers.push(TriggerInfo {
-            name: "on_insert".into(),
-            row_level: true,
-            constraint: false,
-            on_update: false,
-            enabled: "O".into(),
-            definition: String::new(),
-            function_digest: String::new(),
-            function: String::new(),
-        });
-        let c = compatibility(Some(&info), &settings(), &chosen());
+        info.triggers.push(trigger("touch", true, false, true, "O"));
+        info.triggers.push(trigger("audit", false, false, true, "O"));
+        info.triggers.push(trigger("deferred", true, true, true, "O"));
+        info.triggers.push(trigger("asleep", true, false, true, "D"));
+        info.triggers.push(trigger("on_insert", true, false, false, "O"));
+        let c = compatibility(Some(&info));
         assert!(!c.supported);
-        assert_eq!(c.unacknowledged_triggers, vec!["touch"]);
-        assert_eq!(c.unseen_effect_triggers, vec!["audit"]);
-        assert!(c.fixed_reasons.is_empty(), "flags can fix both");
-        let mut s = settings();
-        s.acknowledged_triggers.push("touch".into());
-        s.accept_unseen_effects = true;
-        let c = compatibility(Some(&info), &s, &chosen());
-        assert!(c.supported, "{:?}", c.reasons);
-        assert_eq!(c.warnings.len(), 2);
+        assert_eq!(
+            c.reasons,
+            vec![
+                "trigger \"touch\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release",
+                "trigger \"audit\" runs on update (a statement-level trigger); changing a table with a trigger that runs on update is not supported in this release",
+                "trigger \"deferred\" runs on update (a constraint trigger); changing a table with a trigger that runs on update is not supported in this release",
+                "trigger \"asleep\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release",
+            ]
+        );
+        info.triggers.retain(|t| t.name == "on_insert");
+        assert!(compatibility(Some(&info)).supported);
     }
 
     #[test]
-    fn reasons_flags_cannot_fix_are_marked() {
+    fn every_reason_is_given() {
         let mut info = table();
         info.primary_key.clear();
         info.columns.push(column("ratio", false));
-        let c = compatibility(Some(&info), &settings(), &chosen());
-        assert_eq!(c.fixed_reasons, vec!["it has no primary key", "column \"ratio\": type double precision is not one whose text form Chopmark has validated"]);
+        let c = compatibility(Some(&info));
+        assert_eq!(c.reasons, vec!["it has no primary key", "column \"ratio\": type double precision is not one whose text form Chopmark has validated"]);
     }
 
     #[test]
-    fn automatic_columns_must_exist_and_not_be_keys() {
-        let mut s = settings();
-        s.automatic_columns = vec!["nope".into(), "id".into(), "updated_at".into()];
-        let c = compatibility(Some(&table()), &s, &chosen());
-        assert_eq!(c.reasons, vec!["the automatic column \"nope\" declared at init does not exist", "the automatic column \"id\" is part of the primary key"]);
+    fn table_settings_hold_only_the_table_and_an_earlier_one_reads_as_such() {
+        // Design section 21.2: the fields an earlier build wrote are not read as settings.
+        let earlier: TableSettings =
+            serde_json::from_str(r#"{"schema":"public","name":"t","automaticColumns":["u"],"acknowledgedTriggers":["x"],"acceptUnseenEffects":true}"#).unwrap();
+        assert_eq!(earlier, settings());
+        assert_eq!(serde_json::to_string(&settings()).unwrap(), r#"{"schema":"public","name":"t"}"#);
     }
 
     #[test]
@@ -1320,43 +1239,33 @@ mod tests {
     }
 
     #[test]
-    fn code_that_runs_unseen_makes_a_table_unsupported_unless_accepted() {
-        // Design section 18, finding 1.
+    fn code_that_runs_unseen_makes_a_table_unsupported_and_nothing_overrides_it() {
+        // Design sections 18, finding 1, and 21.1.
         let mut info = table();
         info.code.push(code("check constraint bumps", "public.bump_side()", true));
         info.code.push(ShapeCode { via: "domain public.d, check constraint d_check".into(), ..code("column v", "pg_catalog.nextval(regclass)", false) });
-        let c = compatibility(Some(&info), &settings(), &chosen());
+        let c = compatibility(Some(&info));
         assert!(!c.supported);
         assert_eq!(
             c.reasons,
             vec![
-                "check constraint bumps runs public.bump_side(), which is not built into Postgres; what it does when a row is updated is not seen in the preview",
-                "column v (domain public.d, check constraint d_check) runs pg_catalog.nextval(regclass), a built-in function marked volatile (Postgres marks the functions that can change things so); what it does when a row is updated is not seen in the preview",
+                "check constraint bumps runs public.bump_side(), which is not built into Postgres; what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release",
+                "column v (domain public.d, check constraint d_check) runs pg_catalog.nextval(regclass), a built-in function marked volatile (Postgres marks the functions that can change things so); what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release",
             ]
         );
-        assert!(c.fixed_reasons.is_empty(), "accept unseen effects can fix it");
-        assert_eq!(c.unseen_effect_code.len(), 2);
-        let mut s = settings();
-        s.accept_unseen_effects = true;
-        let c = compatibility(Some(&info), &s, &chosen());
-        assert!(c.supported, "{:?}", c.reasons);
-        assert!(c.warnings[0].starts_with("check constraint bumps runs public.bump_side()") && c.warnings[0].ends_with("(accepted at init: \"accept unseen effects\")"));
     }
 
     #[test]
-    fn an_unlogged_table_is_unsupported_unless_accepted_and_a_change_of_persistence_is_a_shape_difference() {
-        // Design section 19: a crash empties an unlogged table after a change was reported applied.
+    fn an_unlogged_table_is_unsupported_and_a_change_of_persistence_is_a_shape_difference() {
+        // Design sections 19 and 21.1: a crash empties an unlogged table after a change was reported applied.
         let mut info = table();
         info.persistence = "u".into();
-        let c = compatibility(Some(&info), &settings(), &chosen());
-        assert!(!c.supported && c.unlogged);
-        assert_eq!(c.reasons, vec![UNLOGGED_REASON]);
-        assert!(c.fixed_reasons.is_empty(), "accept unseen effects can fix it");
-        let mut s = settings();
-        s.accept_unseen_effects = true;
-        let c = compatibility(Some(&info), &s, &chosen());
-        assert!(c.supported, "{:?}", c.reasons);
-        assert!(c.warnings[0].starts_with(UNLOGGED_REASON) && c.warnings[0].ends_with("(accepted at init: \"accept unseen effects\")"));
+        let c = compatibility(Some(&info));
+        assert!(!c.supported);
+        assert_eq!(
+            c.reasons,
+            vec!["it is unlogged: Postgres empties an unlogged table after a crash, so a change Chopmark reported applied can vanish; changing an unlogged table is not supported in this release"]
+        );
         let (logged, unlogged) = (table_shape(&table()), table_shape(&info));
         assert_eq!(shape_difference(&logged, &unlogged).unwrap(), "the table was made unlogged");
         assert_eq!(shape_difference(&unlogged, &logged).unwrap(), "the table was made logged");
@@ -1371,7 +1280,7 @@ mod tests {
         let ext = |origin: &str, function: &str| ShapeCode { extension: "pg_trgm".into(), ..code(origin, function, false) };
         info.extension_code = vec![ext("index docs_trgm", "public.gin_extract_value_trgm(text, internal)"), ext("index docs_trgm", "public.similarity_op(text, text)")];
         info.code = vec![ShapeCode { extension: "pg_trgm".into(), ..code("check constraint c", "public.ext_check(text)", true) }];
-        let c = compatibility(Some(&info), &settings(), &chosen());
+        let c = compatibility(Some(&info));
         assert_eq!(c.reasons.len(), 1, "only the function that is not built in counts: {:?}", c.reasons);
         assert_eq!(extension_places(&info), vec!["pg_trgm (check constraint c, index docs_trgm)"]);
         let a = table_shape(&info);
@@ -1392,16 +1301,16 @@ mod tests {
     }
 
     #[test]
-    fn a_table_in_an_inheritance_tree_needs_the_whole_tree_chosen() {
-        // Design section 18, finding 3.
+    fn a_table_in_an_inheritance_tree_is_unsupported_whatever_was_chosen() {
+        // Design sections 18, finding 3, and 21.1: no inheritance parent and no inheritance child.
         let mut info = table();
         info.relatives = vec!["public.kid".into(), "public.grandkid".into()];
-        let c = compatibility(Some(&info), &settings(), &chosen());
+        let c = compatibility(Some(&info));
         assert!(!c.supported);
-        assert_eq!(c.missing_relatives, vec!["public.kid", "public.grandkid"]);
-        assert!(c.reasons[0].starts_with("it is part of an inheritance tree with tables not given to Chopmark (public.kid, public.grandkid)"));
-        let all = vec![("public".to_string(), "t".to_string()), ("public".to_string(), "kid".to_string()), ("public".to_string(), "grandkid".to_string())];
-        assert!(compatibility(Some(&info), &settings(), &all).supported);
+        assert_eq!(
+            c.reasons,
+            vec!["it is part of an inheritance tree (public.kid, public.grandkid); changing a table with an inheritance parent or child is not supported in this release"]
+        );
     }
 
     #[test]
@@ -1470,14 +1379,13 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_column_that_another_table_references_with_an_action_is_unsupported() {
+    fn a_column_another_table_references_with_an_action_is_locked_but_the_table_stays_supported() {
         let mut info = table();
         info.referenced_by.push(ReferenceInfo { constraint: "c".into(), table: "public.child".into(), columns: vec!["updated_at".into()], action: "c".into() });
-        let mut s = settings();
-        s.automatic_columns = vec!["updated_at".into()];
-        let c = compatibility(Some(&info), &s, &chosen());
-        assert!(!c.supported);
-        assert!(c.reasons[0].starts_with("the automatic column \"updated_at\" is referenced by public.child"), "{:?}", c.reasons);
+        let c = compatibility(Some(&info));
+        assert!(c.supported, "{:?}", c.reasons);
+        assert!(c.locked("updated_at").unwrap().starts_with("referenced by public.child (constraint \"c\") with ON UPDATE CASCADE"));
+        assert_eq!(c.locked("v"), None);
     }
 
     #[test]

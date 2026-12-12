@@ -252,16 +252,7 @@ fn changed_row(cell: &CellView) -> String {
             "<span class=\"note flag\" data-asked=\"true\">Asked for {}; the database stored the text above.</span>",
             cell_markup(&cell.asked.clone().flatten())
         ),
-        "database" | "automatic" => {
-            let mut n = format!(
-                "<span class=\"note flag\">{}</span>",
-                if cell.kind == "automatic" { "Set by the database at write time." } else { "Not asked: changed by the database." }
-            );
-            if let Some(written) = &cell.written {
-                n.push_str(&format!("<span class=\"note\" data-written=\"true\">Written: {}</span>", cell_markup(written)));
-            }
-            n
-        }
+        "database" => "<span class=\"note flag\">Not asked: changed by the database.</span>".into(),
         _ => "<span class=\"note\">Stored as asked.</span>".into(),
     };
     format!(
@@ -335,29 +326,6 @@ pub fn change_page(view: &ChangeView, csrf: &str, error: Option<&str>, root: &st
         body.push_str(&format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)));
     }
     body.push('\n');
-    if view.accept_unseen_effects {
-        body.push_str("<p class=\"warning\"><strong>Accept unseen effects is on for this table.</strong> This change may have effects that this review does not show.</p>");
-        if !view.unseen_code.is_empty() {
-            body.push_str(&format!(
-                "<p class=\"meta\">When a row of this table is updated, this runs too, and what it does is not shown:</p><ul class=\"unseen\">{}</ul>",
-                view.unseen_code.iter().map(|c| format!("<li>{}</li>", esc(c))).collect::<String>()
-            ));
-        }
-        if view.unlogged {
-            body.push_str("<p class=\"warning\" data-unlogged=\"true\"><strong>This table is unlogged.</strong> Postgres empties an unlogged table after a crash, so this change can vanish after Chopmark reports it applied.</p>");
-        }
-    }
-    // Triggers acknowledged at init, and what an acknowledgement covers (design section 20, item 2).
-    if !view.acknowledged_triggers.is_empty() {
-        body.push_str(&format!(
-            "<p class=\"meta\" data-acknowledged=\"true\">Triggers acknowledged at init: {}. They run when a row of this table is updated.</p>",
-            esc(&view.acknowledged_triggers.join(", "))
-        ));
-    }
-    if view.accept_unseen_effects || !view.acknowledged_triggers.is_empty() {
-        body.push_str(&format!("<p class=\"meta\" data-covers=\"true\">{}</p>", esc(crate::catalog::ACKNOWLEDGEMENT_COVERS)));
-    }
-    body.push('\n');
     if let Some(undo_of) = &view.undo_of {
         body.push_str(&format!("<p class=\"meta\">This undoes change <a href=\"{root}changes/{id}\">{id}</a>.</p>", root = esc(root), id = esc(undo_of)));
     }
@@ -371,7 +339,7 @@ pub fn change_page(view: &ChangeView, csrf: &str, error: Option<&str>, root: &st
         view.counts.rows,
         view.counts.asked_cells,
         view.counts.stored_differently,
-        view.counts.changed_by_database + view.counts.set_at_write_time,
+        view.counts.changed_by_database,
         esc(&view.change_id),
         esc(&view.digest)
     ));
@@ -487,34 +455,33 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_column_the_preview_left_alone_is_rendered_as_set_at_write_time_not_folded_away() {
-        // Design section 16.1, finding 12: checked in the view and page code, which the second
-        // reviewer was not shown, by rendering the page.
+    fn a_cell_the_database_changed_is_shown_and_no_notice_of_a_removed_option_remains() {
+        // Design section 21: a generated column is what the database can still change in a
+        // supported table. There are no acknowledged triggers, automatic columns or unseen
+        // effects to announce.
         use crate::model::{ChangeColumn, OrderedMap, RowImages};
         let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000012", Status::Pending, "2026-12-12T00:00:00.000Z");
-        change.columns = ["id", "v", "touched_on"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
-        change.automatic_columns = vec!["touched_on".into()];
+        change.columns = ["id", "v", "v_length"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
         let s = |v: &str| Some(v.to_string());
         change.rows = vec![RowImages {
             key: OrderedMap(vec![("id".into(), "1".into())]),
             after_key: OrderedMap(vec![("id".into(), "1".into())]),
-            asked: OrderedMap(vec![("v".into(), s("y"))]),
-            before: vec![s("1"), s("x"), s("2026-12-12")],
-            after: vec![s("1"), s("y"), s("2026-12-12")],
+            asked: OrderedMap(vec![("v".into(), s("yy"))]),
+            before: vec![s("1"), s("x"), s("1")],
+            after: vec![s("1"), s("yy"), s("2")],
         }];
         let view = crate::view::change_view(&change, "http://localhost:7420/changes/x".into());
-        assert_eq!(view.counts.set_at_write_time, 1);
+        assert_eq!((view.counts.asked_cells, view.counts.changed_by_database), (1, 1));
         let html = change_page(&view, "token", None, "../");
-        let (changed, untouched) = html.split_once("<details>").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((html.clone(), String::new()));
-        assert!(changed.contains("<tr data-col=\"touched_on\" data-kind=\"automatic\">"), "the automatic column is not among the changed cells");
-        assert!(changed.contains("Set by the database at write time."));
-        assert!(!untouched.contains("data-col=\"touched_on\""), "it is folded away with the untouched cells");
-        assert!(untouched.contains("<summary>1 untouched cell</summary>"), "only id is untouched");
-        // Once applied, the text the database actually wrote is shown beside it.
-        change.status = Status::Applied;
-        change.applied_rows = Some(vec![vec![s("1"), s("y"), s("2026-12-13")]]);
-        let applied = change_page(&crate::view::change_view(&change, "u".into()), "token", None, "../");
-        assert!(applied.contains("<span class=\"note\" data-written=\"true\">Written: <code data-text=\"\">2026-12-13</code></span>"));
+        assert!(html.contains("<tr data-col=\"v_length\" data-kind=\"database\">"));
+        assert!(html.contains("Not asked: changed by the database."));
+        for gone in ["Accept unseen effects", "acknowledged", "data-covers", "data-unlogged", "automatic", "data-written", "write time"] {
+            assert!(!html.contains(gone), "{gone}");
+        }
+        let json = serde_json::to_string(&view).unwrap();
+        for gone in ["accept_unseen_effects", "unseen_code", "unlogged", "automatic_columns", "acknowledged_triggers", "set_at_write_time", "written"] {
+            assert!(!json.contains(gone), "{gone} in {json}");
+        }
     }
 
     #[test]

@@ -4,9 +4,10 @@
 // proposed rows are read back. A table whose CHECK constraints, column domains'
 // CHECK constraints, generated columns, or index expressions and predicates call
 // a function that is not built in (or a built-in one marked volatile) is
-// unsupported, with the reason, unless "accept unseen effects" is set for it,
-// which every review of it then says, naming what runs. What runs is part of the
-// stored table shape, so adding one after the preview makes the change stale.
+// unsupported, with the reason. Since design section 21.1 nothing allows it: the
+// tables that "accept unseen effects" once allowed (a_*) are refused like the
+// others, and init prints no option. What runs is part of the stored table
+// shape, so adding one after the preview makes the change stale.
 //
 // Also covered, as the same class: an index's operator class whose support
 // function is not built in; a foreign key whose checks use such an index; the
@@ -137,7 +138,6 @@ before(async () => {
     superuserSchema: SUPERUSER,
     schema: SCHEMA,
     tables: ['public.side', ...T_TABLES, ...A_TABLES, ...S_TABLES],
-    initArgs: ['--accept-unseen-effects', A_TABLES.join(',')],
   });
   described = await s.agent.call('describe', {});
 });
@@ -221,26 +221,21 @@ test('unseen code: a CHECK constraint that calls a built-in volatile function (n
   assert.equal(await ticks(), before);
 });
 
-test('unseen code: init prints the option that allows each table whose only problem is such code', () => {
-  for (const kind of KINDS) assert.match(s.initOutput, new RegExp(`--accept-unseen-effects public\\.t_${kind}\\b`), kind);
+test('unseen code: init prints the reason for each table whose only problem is such code, and no option that would allow it', () => {
+  for (const kind of KINDS) {
+    const section = s.initOutput.split(`  public.t_${kind}: `).at(-1) ?? '';
+    assert.match(section, /not supported in this release/, kind);
+  }
+  assert.doesNotMatch(s.initOutput, /--accept-unseen-effects|To allow changes anyway/);
 });
 
 for (const kind of KINDS) {
-  test(`unseen code, ${kind.replace('_', ' ')}: with "accept unseen effects" the table is supported, and every review of it says so and names what runs`, async () => {
+  test(`unseen code, ${kind.replace('_', ' ')}: a table that "accept unseen effects" once allowed is unsupported, and nothing that runs on update runs`, async () => {
     const name = `public.a_${kind}`;
     const t = describedTable(name);
-    assert.equal(t.supported, true, JSON.stringify(t.reasons));
-    assert.ok(t.warnings.some((w: string) => named('a', kind).test(w)), JSON.stringify(t.warnings));
-    const proposal = await s.agent.call('propose', { table: name, reason: 'Change the label.', operations: [{ key: { id: '1' }, set: { label: 'b' } }] });
-    assert.ok(proposal.warnings.some((w: string) => /accept unseen effects is on/.test(w)), JSON.stringify(proposal.warnings));
-    assert.ok(proposal.warnings.some((w: string) => named('a', kind).test(w)), JSON.stringify(proposal.warnings));
-    const page = await s.browser.open(proposal.change_id);
-    assert.match(page.html, /<p class="warning"><strong>Accept unseen effects is on for this table\.<\/strong>/);
-    assert.match(page.html.replace(/&quot;/g, '"'), named('a', kind));
-    const before = await side();
-    assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-    assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'applied');
-    assert.ok((await side()) > before, 'the accepted code ran, as the review warned it might');
+    assert.equal(t.supported, false, JSON.stringify(t.reasons));
+    assert.ok(t.reasons.some((r: string) => named('a', kind).test(r) && r.endsWith('so changing this table is not supported in this release')), JSON.stringify(t.reasons));
+    await expectRefused(name, { label: 'b' }, named('a', kind));
   });
 }
 
@@ -260,19 +255,8 @@ for (const kind of KINDS) {
   });
 }
 
-test('unseen code: with "accept unseen effects", replacing the function that runs after the preview makes the change stale', async () => {
-  const proposal = await s.agent.call('propose', { table: 'public.a_replaced', reason: 'Change the label.', operations: [{ key: { id: '1' }, set: { label: 'b' } }] });
-  const superuser = await s.cluster.connect('app');
-  try {
-    // Another body (it still adds one), in place: the same name and oid.
-    await superuser.query("CREATE OR REPLACE FUNCTION public.bump_side() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN UPDATE public.side SET n = n + 2 - 1 WHERE id = 1; RETURN true; END $$");
-  } finally {
-    await superuser.end();
-  }
-  assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
-  const status = await s.agent.call('status', { change_id: proposal.change_id });
-  assert.equal(status.status, 'stale', status.status_reason);
-  assert.match(status.status_reason, /public\.bump_side\(\)/);
+test('unseen code: a table whose CHECK constraint calls a user function is refused at propose, whatever init was told', async () => {
+  await expectRefused('public.a_replaced', { label: 'b' }, /check constraint a_replaced_check runs public\.bump_side\(\), which is not built into Postgres; what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release/);
 });
 
 test('unseen code: a column default is not evaluated by an UPDATE that sets other columns, so a default that calls such a function does not make the table unsupported, and it does not run', async () => {

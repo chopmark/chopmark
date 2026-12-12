@@ -61,8 +61,7 @@ fn env_nonempty(name: &str) -> Option<String> {
 async fn run(argv: Vec<String>) -> Result<i32, Failure> {
     let program = program_name(argv.first());
     let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
-    let dir_given = parsed.single("dir")?;
-    let dir = match &dir_given {
+    let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
         None => config::default_dir(),
     };
@@ -82,22 +81,12 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
             }
             let port_value = port(parsed.single("port")?, "--port")?;
             let retention = positive(parsed.single("retention-days")?, "--retention-days")?;
-            let mut repeat = Vec::new();
-            for name in ["role-prefix", "port", "approver", "retention-days", "client", "client-config"] {
-                if let Some(v) = parsed.single(name)? {
-                    repeat.push((name.to_string(), v));
-                }
-            }
             let options = init::InitOptions {
                 dir,
-                dir_given,
                 cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}")))?,
                 database_url: env_nonempty("CHOPMARK_DATABASE_URL"),
                 passphrase: env_nonempty("CHOPMARK_PASSPHRASE"),
                 tables: if parsed.has("tables") { Some(parsed.list("tables")) } else { None },
-                automatic: parsed.list("automatic"),
-                acknowledge_triggers: parsed.list("acknowledge-trigger"),
-                accept_unseen_effects: parsed.list("accept-unseen-effects"),
                 role_prefix: parsed.single("role-prefix")?.unwrap_or_else(|| "chopmark".into()),
                 port: port_value.unwrap_or(config::DEFAULT_PORT),
                 approver: parsed.single("approver")?.unwrap_or_else(os_user),
@@ -106,9 +95,7 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
                 client_config: parsed.single("client-config")?,
                 apply: parsed.flag("apply"),
                 replace: parsed.flag("replace"),
-                allow_unencrypted_remote: parsed.flag("allow-unencrypted-remote-database"),
                 program,
-                repeat,
             };
             Ok(init::run_init(options, &prompt::Io::console()).await)
         }
