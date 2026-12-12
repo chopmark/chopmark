@@ -280,8 +280,13 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             let mut out = Vec::new();
             for part in answer.split(',').map(str::trim).filter(|p| !p.is_empty()) {
                 let by_number = part.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| visible.get(i));
-                let by_name = visible.iter().find(|tb| table_label(&tb.schema, &tb.name) == part);
-                let tb = by_number.or(by_name).ok_or_else(|| format!("No table {}.", crate::preview::json_string(part)))?;
+                // "a.b".c and a."b.c" read the same: a name that fits more than one table is
+                // refused, never guessed (design section 22.11); its number still works.
+                let named: Vec<_> = visible.iter().filter(|tb| table_label(&tb.schema, &tb.name) == part).collect();
+                if by_number.is_none() && named.len() > 1 {
+                    return Err(format!("More than one table reads as {}; give its number instead.", crate::preview::json_string(part)));
+                }
+                let tb = by_number.or(named.first().copied()).ok_or_else(|| format!("No table {}.", crate::preview::json_string(part)))?;
                 out.push((tb.schema.clone(), tb.name.clone()));
             }
             out

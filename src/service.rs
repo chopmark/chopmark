@@ -385,7 +385,7 @@ impl ChangeService {
         let content = preview_change(
             &self.preview_context(&note),
             input,
-            PreviewOptions { kind: "change", undo_of: None, expected_before: None, expected_shape: None },
+            PreviewOptions { kind: "change", undo_of: None, expected_before: None, expected_shape: None, table: None },
             Some(permit),
         )
         .await?;
@@ -432,6 +432,7 @@ impl ChangeService {
                 undo_of: Some(original.id.clone()),
                 expected_before: Some(expected_before),
                 expected_shape: Some(original.shape.clone()),
+                table: Some((original.table.schema.clone(), original.table.name.clone())),
             },
             Some(permit),
         )

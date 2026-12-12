@@ -369,10 +369,12 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
     let mut owned: Vec<Problem> = Vec::new();
     // Column grants to a role, gathered per table: (role, schema, table, relkind) -> columns and privileges held beyond the allowed.
     let mut columns: BTreeMap<(String, String, String, String), ColumnGrants> = BTreeMap::new();
-    let mut public_tables: BTreeMap<(String, bool), PublicTable> = BTreeMap::new();
+    // Keyed by (schema, table), never by a joined name: "a.b".c and a."b.c" are different
+    // tables (design section 22.11).
+    let mut public_tables: BTreeMap<((String, String), bool), PublicTable> = BTreeMap::new();
     let mut extensions: BTreeMap<String, usize> = BTreeMap::new();
     // Inheritance children reached through a table the roles may read, by parent.
-    let mut children: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut children: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<(String, String)>)> = BTreeMap::new();
     for r in rows {
         let cell = |i: usize| s(&r[i]);
         let (kind, role) = (cell(0), cell(1));
@@ -515,7 +517,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
             "public relation" => {
                 let label = format!("{}.{}", cell(2), cell(3));
                 let column = r[5].clone();
-                let entry = public_tables.entry((label.clone(), column.is_some())).or_insert_with(|| PublicTable {
+                let entry = public_tables.entry(((cell(2), cell(3)), column.is_some())).or_insert_with(|| PublicTable {
                     table: label,
                     columns: column.as_ref().map(|_| Vec::new()),
                     privileges: Vec::new(),
@@ -547,9 +549,9 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
             }
             "public setting" => access.settings.push(format!("{} ({})", cell(2), cell(6))),
             "descendant" => {
-                let entry = children.entry(format!("{}.{}", cell(2), cell(3))).or_default();
+                let entry = children.entry((cell(2), cell(3))).or_default();
                 entry.0.insert(role.clone());
-                entry.1.insert(format!("{}.{}", cell(4), cell(5)));
+                entry.1.insert((cell(4), cell(5)));
             }
             _ => {}
         }
@@ -573,10 +575,12 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
     // A query on a parent also reads its children's rows, and Postgres checks only the
     // parent's privileges. A chosen table's children must be chosen too; a table everyone
     // may read is listed with its children (design section 18, finding 3).
-    let is_chosen = |label: &str| chosen.iter().any(|(sc, tb)| format!("{sc}.{tb}") == label);
-    for (parent, (roles_reaching, kids)) in &children {
-        if is_chosen(parent) {
-            for kid in kids.iter().filter(|k| !is_chosen(k)) {
+    let is_chosen = |(schema, table): &(String, String)| chosen.iter().any(|(sc, tb)| sc == schema && tb == table);
+    let label = |(schema, table): &(String, String)| format!("{schema}.{table}");
+    for (parent_key, (roles_reaching, kids)) in &children {
+        let parent = label(parent_key);
+        if is_chosen(parent_key) {
+            for kid in kids.iter().filter(|k| !is_chosen(k)).map(label) {
                 access.problems.push(Problem {
                     text: format!(
                         "{parent} has the inheritance child {kid}, which Chopmark was not given: a query on {parent} also returns the rows of {kid}, and Postgres checks only {parent}'s privileges, so {} can read them. Give Chopmark {kid} too, or do not give it {parent}",
@@ -586,8 +590,8 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
                 });
             }
         } else {
-            for entry in public_tables.values_mut().filter(|t| t.table == *parent) {
-                entry.inheritance_children = kids.iter().cloned().collect();
+            for (_, entry) in public_tables.iter_mut().filter(|((key, _), _)| key == parent_key) {
+                entry.inheritance_children = kids.iter().map(label).collect();
             }
         }
     }
@@ -804,6 +808,25 @@ mod tests {
         assert_eq!(access.public_tables[0].inheritance_children, vec!["public.open_kid"]);
         assert_eq!(public_lines(&access)[1], "  public.open: SELECT (and through it the rows of its inheritance children: public.open_kid)");
         assert!(query_for(16).contains("'descendant'") && query_for(16).contains("WITH RECURSIVE"));
+    }
+
+    #[test]
+    fn names_with_dots_cannot_pass_for_one_another_in_the_inheritance_check() {
+        // A real child a."b.c" was not chosen; a decoy "a.b".c was. Joined as text, both are "a.b.c".
+        let chosen = vec![("a".to_string(), "parent".to_string()), ("a.b".to_string(), "c".to_string())];
+        let rows = vec![row(&[Some("descendant"), Some("r"), Some("a"), Some("parent"), Some("a"), Some("b.c"), None])];
+        let access = classify(&rows, ("r", "w"), "op", &chosen);
+        assert_eq!(access.problems.len(), 1, "the child that was not chosen passed for the decoy");
+        assert!(access.problems[0].text.contains("inheritance child"), "{}", access.problems[0].text);
+        // A parent granted to everyone gets only its own children, not those of a table with the same joined name.
+        let rows = vec![
+            row(&[Some("public relation"), None, Some("x"), Some("y.z"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("public relation"), None, Some("x.y"), Some("z"), Some("r"), None, Some("SELECT")]),
+            row(&[Some("descendant"), Some("r"), Some("x.y"), Some("z"), Some("x.y"), Some("kid"), None]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        assert_eq!(access.public_tables.len(), 2, "two tables with the same joined name are listed apart");
+        assert_eq!(access.public_tables.iter().filter(|t| !t.inheritance_children.is_empty()).count(), 1);
     }
 
     #[test]

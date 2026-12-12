@@ -359,24 +359,28 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
     // (design section 22.5). A key of the table onto itself counts as incoming.
     let reach_rows = conn
         .catalog_query(
-            "SELECT con.conname, con.confrelid = $1::pg_catalog.oid, on_.nspname, oc.relname, a.attname
+            "SELECT con.conname, con.confrelid = $1::pg_catalog.oid, on_.nspname, oc.relname, a.attname, con.oid::pg_catalog.text
                FROM pg_catalog.pg_constraint con
                JOIN pg_catalog.pg_class oc ON oc.oid = CASE WHEN con.confrelid = $1::pg_catalog.oid THEN con.conrelid ELSE con.confrelid END
                JOIN pg_catalog.pg_namespace on_ ON on_.oid = oc.relnamespace
               CROSS JOIN LATERAL pg_catalog.unnest(CASE WHEN con.confrelid = $1::pg_catalog.oid THEN con.confkey ELSE con.conkey END) WITH ORDINALITY AS k(attnum, n)
                JOIN pg_catalog.pg_attribute a ON a.attrelid = $1::pg_catalog.oid AND a.attnum = k.attnum
               WHERE con.contype = 'f' AND (con.confrelid = $1::pg_catalog.oid OR con.conrelid = $1::pg_catalog.oid)
-              ORDER BY 1, 2, k.n",
+              ORDER BY con.oid, k.n",
             &[Some(&oid)],
         )
         .await?;
+    // One entry per constraint, told apart by its oid: names are unique per table only, so
+    // two keys from different tables can share one (design section 22.11).
     let mut key_reach: Vec<KeyReach> = Vec::new();
+    let mut last_oid = String::new();
     for r in &reach_rows.rows {
-        let (constraint, incoming, other_schema, other_name) = (s(&r[0]), t(&r[1]), s(&r[2]), s(&r[3]));
+        let (constraint, incoming, other_schema, other_name, oid) = (s(&r[0]), t(&r[1]), s(&r[2]), s(&r[3]), s(&r[5]));
         match key_reach.last_mut() {
-            Some(last) if last.constraint == constraint && last.incoming == incoming => last.columns.push(s(&r[4])),
+            Some(last) if oid == last_oid => last.columns.push(s(&r[4])),
             _ => key_reach.push(KeyReach { constraint, incoming, other_schema, other_name, columns: vec![s(&r[4])] }),
         }
+        last_oid = oid;
     }
     let mut referenced_by: Vec<(String, ReferenceInfo)> = Vec::new();
     for r2 in &ref_rows.rows {
@@ -388,7 +392,7 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         }
     }
 
-    let code_rows = conn.catalog_query(CODE_QUERY, &[Some(&oid)]).await?;
+    let code_rows = conn.catalog_query(&code_query(conn.server_major()), &[Some(&oid)]).await?;
     let (mut code, mut extension_code, mut code_search_stopped) = (Vec::new(), Vec::new(), Vec::new());
     for r in &code_rows.rows {
         // A row with no function names where the search stopped at its limit.
@@ -541,7 +545,7 @@ WITH RECURSIVE node(kind, obj, origin, via, depth) AS (
        FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace onsp ON onsp.oid = o.oprnamespace
       WHERE n.kind IN ('operator', 'call operator') AND o.oid = n.obj AND o.oprcode <> 0
      UNION ALL
-     SELECT 'proc', f.f, '' FROM pg_catalog.pg_type t CROSS JOIN LATERAL (VALUES (t.typinput::pg_catalog.oid), (t.typoutput::pg_catalog.oid)) AS f(f)
+     SELECT 'proc', f.f, '' FROM pg_catalog.pg_type t CROSS JOIN LATERAL (VALUES (t.typinput::pg_catalog.oid), (t.typoutput::pg_catalog.oid)@subscript) AS f(f)
       WHERE n.kind = 'type' AND t.oid = n.obj AND f.f <> 0
      UNION ALL
      SELECT 'check', c.oid, 'domain ' || pg_catalog.format_type(t.oid, NULL) || ', check constraint ' || pg_catalog.quote_ident(c.conname)
@@ -552,9 +556,11 @@ WITH RECURSIVE node(kind, obj, origin, via, depth) AS (
      UNION ALL
      SELECT 'type', t.typelem, '' FROM pg_catalog.pg_type t WHERE n.kind = 'type' AND t.oid = n.obj AND t.typelem <> 0
      UNION ALL
-     SELECT 'type', a.atttypid, '' FROM pg_catalog.pg_type t JOIN pg_catalog.pg_class rc ON rc.oid = t.typrelid AND rc.relkind = 'c'
-       JOIN pg_catalog.pg_attribute a ON a.attrelid = rc.oid AND a.attnum > 0 AND NOT a.attisdropped
-      WHERE n.kind = 'type' AND t.oid = n.obj
+     -- The fields of every row type, a table's or a view's too: a cast to it runs record
+     -- input, and so the input and checks of each field's type (design section 22.11).
+     SELECT 'type', a.atttypid, '' FROM pg_catalog.pg_type t
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE n.kind = 'type' AND t.oid = n.obj AND t.typrelid <> 0
      UNION ALL
      SELECT 'type', r.rngsubtype, '' FROM pg_catalog.pg_range r WHERE n.kind = 'type' AND r.rngtypid = n.obj
      UNION ALL
@@ -571,6 +577,11 @@ WITH RECURSIVE node(kind, obj, origin, via, depth) AS (
      UNION ALL
      SELECT 'proc', f.f, '' FROM pg_catalog.pg_range r CROSS JOIN LATERAL (VALUES (r.rngcanonical::pg_catalog.oid), (r.rngsubdiff::pg_catalog.oid)) AS f(f)
       WHERE n.kind = 'type' AND r.rngtypid = n.obj AND f.f <> 0
+     UNION ALL
+     -- A range compares its bounds with its subtype's operator class (design section 22.11).
+     SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
+       FROM pg_catalog.pg_range r JOIN pg_catalog.pg_opclass oc ON oc.oid = r.rngsubopc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
+      WHERE n.kind = 'type' AND r.rngtypid = n.obj
      UNION ALL
      SELECT 'operator', op.o, '' FROM pg_catalog.pg_constraint c
       CROSS JOIN LATERAL pg_catalog.unnest(COALESCE(c.conpfeqop, '{}') || COALESCE(c.conppeqop, '{}') || COALESCE(c.conffeqop, '{}') || COALESCE(c.conexclop, '{}')) AS op(o)
@@ -776,6 +787,12 @@ pub fn extension_places(info: &TableInfo) -> Vec<String> {
     }
     by_extension.sort();
     by_extension.into_iter().map(|(e, places)| format!("{e} ({})", places.join(", "))).collect()
+}
+
+/// The search for code for a server of this major version: from Postgres 14 on, a
+/// type's subscripting handler is followed too (design section 22.11).
+pub fn code_query(major: u32) -> String {
+    CODE_QUERY.replace("@subscript", if major >= 14 { ", (t.typsubscript::pg_catalog.oid)" } else { "" })
 }
 
 /// The steps the search for code follows (CODE_QUERY).
@@ -1510,9 +1527,17 @@ mod tests {
             "r.rngmultitypid = n.obj",
             "n.kind = 'call' AND p.oid = n.obj",
             "n.kind = 'index' AND a.attrelid = n.obj",
+            "a.attrelid = t.typrelid",
+            "t.typrelid <> 0",
+            "oc.oid = r.rngsubopc",
         ] {
             assert!(CODE_QUERY.contains(part), "{part}");
         }
+        // Design section 22.11: a row type is followed whatever its relation's kind, and a
+        // type's subscripting handler from Postgres 14 on.
+        assert!(!CODE_QUERY.contains("relkind = 'c'"));
+        assert!(code_query(14).contains("(t.typsubscript::pg_catalog.oid)") && code_query(16).contains("typsubscript"));
+        assert!(!code_query(13).contains("typsubscript") && !code_query(13).contains("@subscript"));
         // The function digest (design section 19, item 4): the full definition, with
         // aggregates (which pg_get_functiondef refuses) read from pg_aggregate, the owner,
         // the access list and the row version.

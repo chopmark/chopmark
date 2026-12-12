@@ -65,6 +65,9 @@ pub struct PreviewOptions {
     pub expected_before: Option<HashMap<String, Vec<Cell>>>,
     /// For undo: the table must still have this shape.
     pub expected_shape: Option<TableShape>,
+    /// For undo: the table, as (schema, name), found by the pair and never by a joined
+    /// "schema.table" text, which two tables can share (design section 22.11).
+    pub table: Option<(String, String)>,
 }
 
 fn js_length(s: &str) -> usize {
@@ -132,8 +135,16 @@ pub fn resolve_table<'a>(tables: &'a [TableSettings], requested: &Value) -> Resu
         return Err(Refusal("Name the table as \"schema.table\".".into()));
     }
     let exact: Vec<&TableSettings> = tables.iter().filter(|t| table_label(&t.schema, &t.name) == *requested).collect();
-    if exact.len() == 1 {
-        return Ok(exact[0]);
+    match exact.len() {
+        1 => return Ok(exact[0]),
+        0 => {}
+        // "a.b".c and a."b.c" read the same (design section 22.11): never pick one.
+        _ => {
+            return Err(Refusal(format!(
+                "More than one table given to Chopmark reads as {} (a schema or table name holds a dot). Chopmark will not guess which one is meant.",
+                json_string(requested)
+            )));
+        }
     }
     let by_name: Vec<&TableSettings> = tables.iter().filter(|t| t.name == *requested).collect();
     match by_name.len() {
@@ -159,7 +170,14 @@ pub async fn preview_change(
     options: PreviewOptions,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Change, Refusal> {
-    let settings = resolve_table(ctx.tables, &input.table)?;
+    let settings = match &options.table {
+        Some((schema, name)) => ctx
+            .tables
+            .iter()
+            .find(|t| t.schema == *schema && t.name == *name)
+            .ok_or_else(|| Refusal(format!("Table {} is no longer given to Chopmark.", json_string(&table_label(schema, name)))))?,
+        None => resolve_table(ctx.tables, &input.table)?,
+    };
     let mut conn = Conn::connect(ctx.writer, "preview", Duration::from_secs(10))
         .await
         .map_err(|e| Refusal(format!("Chopmark could not connect to the database to preview the change: {e}")))?;
@@ -490,6 +508,9 @@ mod tests {
             "Table \"public.items\\\"; DROP TABLE items; --\" was not given to Chopmark. Use describe to see the tables it was given."
         );
         assert!(resolve_table(&tables, &json!(42)).is_err());
+        // Design section 22.11: two tables whose names, joined, read the same are never guessed between.
+        let dotted = vec![settings("a.b", "c"), settings("a", "b.c")];
+        assert!(resolve_table(&dotted, &json!("a.b.c")).unwrap_err().0.contains("Chopmark will not guess"));
     }
 
     #[test]
