@@ -84,3 +84,5 @@ CHOPMARK_TEST_COMMAND=/path/to/chopmark node conformance/run.mjs   # against ano
 ```
 
 The conformance suite drives the program only from outside. It starts throwaway Postgres clusters (it needs `initdb` and `pg_ctl`; `CHOPMARK_TEST_PG_BIN` says where they are), makes throwaway certificates with `openssl`, and checks that nothing is left behind. `tools/build-release.sh` builds without this machine's paths in the binary; `tools/audit.sh` checks the dependencies against published advisories; `tools/unicode-tables.py` writes `src/unicode_tables.rs` from ICU's export of Unicode's data.
+
+`.github/workflows/ci.yml` runs the unit tests, a release build, the conformance suite and the npm launcher test on Linux for every push and pull request. `.github/workflows/release.yml` builds and tests every release target; [RELEASING.md](RELEASING.md) says how, with `tools/release-target.sh`, `tools/release-linux.sh`, `tools/npm-pack.mjs` (the npm packages, from `npm/`) and `tools/npm-test.mjs` (the launcher test).

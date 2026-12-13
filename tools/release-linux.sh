@@ -20,6 +20,10 @@ curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init "https://static.rust-l
 echo "$sum  /tmp/rustup-init" | sha256sum -c -
 chmod +x /tmp/rustup-init
 export CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup
+# tools/build-release.sh fails if the binary holds $HOME. Root's home, /root, is
+# also part of Chopmark's own text (~/.postgresql/root.crt), so use another.
+export HOME=/home/release
+mkdir -p "$HOME"
 /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUSTUP_TOOLCHAIN:?RUSTUP_TOOLCHAIN names the Rust version}"
 PATH=$CARGO_HOME/bin:$PATH
 export PATH
