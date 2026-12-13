@@ -89,6 +89,8 @@ Unit tests cover the pure logic (digests and canonical JSON, quoting, text handl
 cargo test
 ```
 
+One unit test makes a throwaway certificate authority with the `openssl` program, so `openssl` must be on the `PATH`. It is tested with OpenSSL 3 and later. On macOS, `/usr/bin/openssl` is LibreSSL; put Homebrew's first, for example `PATH=/opt/homebrew/bin:$PATH cargo test`.
+
 The conformance suite in `conformance/` drives a `chopmark` binary only from outside: it runs `chopmark init` and `chopmark serve` as separate processes, talks to the MCP endpoint with a real MCP client in both protocol eras, approves through the review page's HTTP endpoints as a browser would, and checks the database with its own connection. It starts its own throwaway Postgres clusters (in temporary directories, on random ports bound to 127.0.0.1) and removes them afterwards. It needs Node 22.18 or later (which runs the TypeScript test files directly), the Postgres binaries `initdb` and `pg_ctl` (by default it looks in `/opt/homebrew/opt/postgresql@16/bin`, and `CHOPMARK_TEST_PG_BIN` points it elsewhere) with the contrib extensions (one test installs `pgcrypto`), and `openssl` 3.4 or later on the path, which the encryption tests use to make throwaway certificate authorities and server certificates (one of them expired).
 
 ```sh
