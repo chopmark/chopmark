@@ -14,6 +14,7 @@
 // (recovery stays "unknown").
 
 use crate::pg::{Cell, Conn, PgError};
+use crate::sql::quote_shown;
 
 /// The catalog's description of both tables, one row each.
 const QUERY: &str = r"
@@ -89,12 +90,19 @@ fn cell(row: &[Cell], i: usize) -> String {
 
 /// Compares the catalog's rows (QUERY) with how init makes the tables.
 pub fn differences(rows: &[Vec<Cell>]) -> Vec<Difference> {
+    compare(rows, true)
+}
+
+/// As `differences`; a table that does not exist counts only when `missing_counts`.
+fn compare(rows: &[Vec<Cell>], missing_counts: bool) -> Vec<Difference> {
     let mut out = Vec::new();
     let mut add = |text: String, fix: Option<String>| out.push(Difference { text, fix });
     for expected in &EXPECTED {
         let table = format!("chopmark.{}", expected.name);
         let Some(row) = rows.iter().find(|r| cell(r, 0) == expected.name) else {
-            add(format!("{table} is missing"), None);
+            if missing_counts {
+                add(format!("{table} is missing"), None);
+            }
             continue;
         };
         if cell(row, 1) != "r" {
@@ -161,6 +169,51 @@ pub fn differences(rows: &[Vec<Cell>]) -> Vec<Difference> {
 pub async fn check(conn: &mut Conn) -> Result<Vec<Difference>, PgError> {
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
     Ok(differences(&rows))
+}
+
+/// The owners of the chopmark schema and of the marker tables that exist.
+const OWNERS: &str = "
+SELECT 'schema', n.nspname::pg_catalog.text, pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text
+  FROM pg_catalog.pg_namespace n WHERE n.nspname = 'chopmark'
+UNION ALL
+SELECT 'table', c.relname::pg_catalog.text, pg_catalog.pg_get_userbyid(c.relowner)::pg_catalog.text
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
+ORDER BY 1, 2";
+
+/// Before init runs any statement that reads or writes them (design section 22.11): a
+/// `chopmark` schema that exists must be the operator's, and each marker table that exists
+/// must be the operator's and as init makes it. Only the catalogs are read, so nothing of
+/// what another role may have left there runs. What does not exist yet is no difference.
+/// No SQL is offered: what is there was made by someone else.
+pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Difference>, PgError> {
+    let owners = conn.catalog_query(OWNERS, &[]).await?.rows;
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for r in &owners {
+        let (kind, name, owner) = (cell(r, 0), cell(r, 1), cell(r, 2));
+        if owner != operator {
+            let what = if kind == "schema" {
+                format!("the schema {}", quote_shown(&name))
+            } else {
+                format!("the table {}.{}", quote_shown("chopmark"), quote_shown(&name))
+            };
+            out.push(Difference { text: format!("{what} is owned by {}, not by {}, the role running init", quote_shown(&owner), quote_shown(operator)), fix: None });
+        }
+    }
+    let rows = conn.catalog_query(QUERY, &[]).await?.rows;
+    out.extend(compare(&rows, false).into_iter().map(|d| Difference { text: d.text, fix: None }));
+    Ok(out)
+}
+
+/// What init says, before it runs anything, when what exists is not its own.
+pub fn before_init_refusal(differences: &[Difference]) -> String {
+    let mut out = vec!["A \"chopmark\" schema exists in this database already, and init will not run anything on it, because it is not as init would make it:".to_string()];
+    out.extend(lines(differences));
+    out.push("Code left in it (a trigger, a rule, a default, a view) would run as the role running init. Nothing was changed. Drop it, or choose another database.".into());
+    out.join("\n")
 }
 
 /// The differences in one sentence, for a refusal, a status or an error.

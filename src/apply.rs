@@ -256,6 +256,10 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     // 2. The table lock an UPDATE takes anyway, taken first; then columns, types and support.
     let named = read_table(conn, &change.table.schema, &change.table.name).await?.ok_or_else(|| Stop::Stale(format!("table {label} no longer exists")))?;
     conn.execute(&format!("LOCK TABLE ONLY {} IN ROW EXCLUSIVE MODE", qualified(&named.schema, &named.name))).await?;
+    // The chosen tables at the other end of its foreign keys too, before they are read
+    // (design section 22.11): a key's check can use their indexes. A key added in between
+    // changes the shape, which makes the change stale below.
+    crate::rows::lock_tables(conn, &crate::catalog::chosen_partners(&named, &reach.expected.chosen)).await?;
     let info = read_table(conn, &change.table.schema, &change.table.name).await?.ok_or_else(|| Stop::Stale(format!("table {label} no longer exists")))?;
     if let Some(difference) = shape_difference(&change.shape, &table_shape(&info)) {
         return Err(Stop::Stale(format!("the table changed since the review: {difference}")));
@@ -531,12 +535,9 @@ pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change,
 async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change: &Change, key: &str) -> Result<RecoveryOutcome, PgError> {
     conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     set_local_timeouts(conn, limits.recovery_lock_timeout_ms, limits.statement_timeout_ms).await?;
-    // Another database's marker table says nothing about this change.
-    if let Some(why) = other_database(conn, writer, change).await? {
-        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why}. Chopmark will try again.")));
-    }
     // The marker table, locked against ALTER TABLE until this transaction ends, must be
     // as init made it; otherwise its rows cannot be believed (design section 18, finding 2).
+    // Checked from the catalogs before either marker table is read (design section 22.11).
     if let Err(e) = conn.execute("LOCK TABLE chopmark.applied IN ACCESS SHARE MODE").await {
         if e.code() == Some("55P03") {
             return Ok(RecoveryOutcome::Unknown("Recovery cannot decide yet: chopmark.applied is locked by another session. Chopmark will try again.".into()));
@@ -546,6 +547,10 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
     let marker = crate::marker::check(conn).await?;
     if !marker.is_empty() {
         return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&marker))));
+    }
+    // Another database's marker table says nothing about this change.
+    if let Some(why) = other_database(conn, writer, change).await? {
+        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why}. Chopmark will try again.")));
     }
     if let Err(e) = conn.query("SELECT pg_catalog.pg_advisory_xact_lock($1::pg_catalog.int8)", &[Some(key)]).await {
         if e.code() == Some("55P03") {

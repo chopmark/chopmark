@@ -953,6 +953,21 @@ pub fn compatibility(info: Option<&TableInfo>, chosen: &[(String, String)]) -> C
     out
 }
 
+/// The chosen tables at the other end of the table's foreign keys, itself left out: the
+/// tables whose indexes a key's check can use when Chopmark changes a row (design
+/// section 22.11). Keys to other tables cannot run: their columns are locked (22.5).
+pub fn chosen_partners(info: &TableInfo, chosen: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for key in &info.key_reach {
+        let pair = (key.other_schema.clone(), key.other_name.clone());
+        let same = pair.0 == info.schema.as_str() && pair.1 == info.name.as_str();
+        if !same && chosen.contains(&pair) && !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
 /// The table's shape as stored with a change and checked again before writing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

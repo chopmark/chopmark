@@ -94,7 +94,9 @@ for (const a of ALTERATIONS) {
       const replaced = await initSecond(true);
       assert.equal(replaced.code, 1, `init --replace accepted it:\n${replaced.stdout}`);
       assert.match(replaced.stdout + replaced.stderr, a.said);
-      assert.match(replaced.stdout + replaced.stderr, /Nothing was changed: the SQL was rolled back/);
+      // Design section 22.11: init checks what exists before it runs any SQL on it.
+      assert.match(replaced.stdout + replaced.stderr, /init will not run anything on it/);
+      assert.match(replaced.stdout + replaced.stderr, /Nothing was changed\. Drop it, or choose another database/);
 
       const started = await startServer({ cwd: s.projectDir, dir: second, port: secondPort }).then(
         (server) => server,

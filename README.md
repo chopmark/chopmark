@@ -74,6 +74,7 @@ Known limits of this release (design section 22.10). The code has had a structur
 - Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
 - Names that come from the database are printed in the terminal as they are, except in the messages about role members and marker table owners.
 - Before Postgres 16, a role with CREATEROLE can change any role that is not a superuser, Chopmark's included. That is Postgres's rule.
+- A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it while a change is previewed or applied is not kept out.
 - A word written wholly in another alphabet can look like a Latin word (the Cyrillic "сосо" looks like the Latin "coco"). The review page flags only a word that mixes alphabets.
 
 In this slice, "a script approving silently" is stopped only as far as the passphrase stays secret from the agent: passphrase approval is the weaker mode, and passkey approval is not built yet.

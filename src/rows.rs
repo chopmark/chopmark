@@ -88,14 +88,38 @@ pub async fn update_row(conn: &mut Conn, info: &TableInfo, key: &Key, set: &Orde
     Ok(Some(OrderedMap(info.primary_key.iter().zip(&result.rows[0]).map(|(pk, v)| (pk.to_string(), v.clone().unwrap_or_default())).collect())))
 }
 
-/// Sets the transaction's lock and statement time limits.
+/// Sets the transaction's lock and statement time limits. With SET LOCAL, which takes no
+/// snapshot, so that a transaction can set them and then lock a table before its
+/// snapshot is taken (design section 22.11). The values are Chopmark's own numbers.
 pub async fn set_local_timeouts(conn: &mut Conn, lock_timeout_ms: u64, statement_timeout_ms: u64) -> Result<(), PgError> {
-    let lock = format!("{}ms", lock_timeout_ms.max(1));
-    let statement = format!("{}ms", statement_timeout_ms.max(1));
-    conn.query(
-        "SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)",
-        &[Some(&lock), Some(&statement)],
-    )
-    .await?;
+    conn.execute(&format!("SET LOCAL lock_timeout = '{}ms'; SET LOCAL statement_timeout = '{}ms'", lock_timeout_ms.max(1), statement_timeout_ms.max(1)))
+        .await?;
     Ok(())
+}
+
+/// Locks each table in ROW EXCLUSIVE MODE, the lock an UPDATE takes, so that no change
+/// to its definition (a trigger, a rule, a constraint, an index, row security) can be
+/// committed while this transaction runs, and any such change already under way is
+/// waited for. LOCK takes no snapshot. A table the role may not lock (or that is gone)
+/// is skipped, through a savepoint, and returned in the second list; a lock that is not
+/// granted within lock_timeout is an error (55P03). Design section 22.11.
+pub async fn lock_tables(conn: &mut Conn, tables: &[(String, String)]) -> Result<(Vec<(String, String)>, Vec<(String, String)>), PgError> {
+    let (mut locked, mut skipped) = (Vec::new(), Vec::new());
+    for (schema, name) in tables {
+        let target = crate::sql::qualified(&crate::sql::Ident::from_catalog(schema.clone()), &crate::sql::Ident::from_catalog(name.clone()));
+        conn.execute("SAVEPOINT chopmark_lock").await?;
+        match conn.execute(&format!("LOCK TABLE ONLY {target} IN ROW EXCLUSIVE MODE")).await {
+            Ok(_) => {
+                conn.execute("RELEASE SAVEPOINT chopmark_lock").await?;
+                locked.push((schema.clone(), name.clone()));
+            }
+            Err(e) if e.code() == Some("55P03") || e.conversation_lost() => return Err(e),
+            Err(_) => {
+                conn.execute("ROLLBACK TO SAVEPOINT chopmark_lock").await?;
+                conn.execute("RELEASE SAVEPOINT chopmark_lock").await?;
+                skipped.push((schema.clone(), name.clone()));
+            }
+        }
+    }
+    Ok((locked, skipped))
 }

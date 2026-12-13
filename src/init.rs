@@ -255,6 +255,14 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         io.out("Nothing was changed. Connect as a user who can do the above (the database owner usually can, with CREATEROLE).");
         return Ok(1);
     }
+    // A chopmark schema made before this init is checked before anything reads or writes it
+    // (design section 22.11): its owner, and the owner and shape of each marker table in it,
+    // from the catalogs only. Init's SQL would otherwise insert into a table someone else
+    // made, and that table's trigger, rule or default would run as this role.
+    let before = crate::marker::check_before_init(admin, &me_name).await.map_err(|e| e.to_string())?;
+    if !before.is_empty() {
+        return Err(crate::marker::before_init_refusal(&before));
+    }
 
     // 2. Which tables.
     let chosen: Vec<(String, String)> = match &options.tables {

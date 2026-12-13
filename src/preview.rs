@@ -205,6 +205,30 @@ pub async fn preview_change(
     })
 }
 
+/// The chosen tables at the other end of the table's foreign keys, read outside any
+/// transaction (a catalog query), so that they can be locked before the preview's
+/// snapshot is taken (design section 22.11).
+async fn key_partners(conn: &mut Conn, target: &(String, String), chosen: &[(String, String)]) -> Result<Vec<(String, String)>, PgError> {
+    let name = crate::sql::qualified(&crate::sql::Ident::from_catalog(target.0.clone()), &crate::sql::Ident::from_catalog(target.1.clone()));
+    let rows = conn
+        .catalog_query(
+            "SELECT DISTINCT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
+               FROM (SELECT pg_catalog.to_regclass($1)::pg_catalog.oid AS oid) r
+               JOIN pg_catalog.pg_constraint con ON con.contype = 'f' AND (con.conrelid = r.oid OR con.confrelid = r.oid)
+               JOIN pg_catalog.pg_class c ON c.oid = CASE WHEN con.conrelid = r.oid THEN con.confrelid ELSE con.conrelid END
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              ORDER BY 1, 2",
+            &[Some(&name)],
+        )
+        .await?
+        .rows;
+    Ok(rows
+        .iter()
+        .map(|r| (r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default()))
+        .filter(|p| p != target && chosen.contains(p))
+        .collect())
+}
+
 enum Step {
     Refused(Refusal),
     Db(PgError),
@@ -246,8 +270,21 @@ async fn preview_in(
     options: &PreviewOptions,
 ) -> Result<Change, Step> {
     let label = table_label(&settings.schema, &settings.name);
+    // Lock before looking (design section 22.11). The transaction's snapshot is taken by
+    // its first statement that needs one, and everything the preview decides is read
+    // under that snapshot. So the table, and the chosen tables at the other end of its
+    // foreign keys, are locked first, as an UPDATE would lock them: a change to their
+    // definitions (a trigger, a rule, a constraint, an index, row security) is then
+    // either committed and seen, or kept out until the preview ends. Neither SET LOCAL
+    // nor LOCK takes the snapshot; the settings check after them does. The partners are
+    // read first, outside the transaction; one added in between is refused below.
+    let target = (settings.schema.clone(), settings.name.clone());
+    let partners = key_partners(conn, &target, &ctx.expected.chosen).await?;
     conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
     set_local_timeouts(conn, ctx.limits.lock_timeout_ms, ctx.limits.statement_timeout_ms).await?;
+    let mut to_lock = vec![target.clone()];
+    to_lock.extend(partners.iter().cloned());
+    crate::rows::lock_tables(conn, &to_lock).await?;
     if let Some(why) = conn.fix_settings_for_transaction().await? {
         return Err(refuse(format!("Chopmark refused the preview: {why}.")));
     }
@@ -278,6 +315,9 @@ async fn preview_in(
         Some(info) if compat.supported => info,
         _ => return Err(refuse(format!("Table {label} is not supported: {}.", compat.reasons.join("; ")))),
     };
+    if crate::catalog::chosen_partners(&info, &ctx.expected.chosen).iter().any(|p| !partners.contains(p)) {
+        return Err(refuse(format!("A foreign key of {label} changed as the preview began. Nothing was proposed; try again.")));
+    }
     if let Some(expected) = &options.expected_shape
         && let Some(difference) = shape_difference(expected, &table_shape(&info))
     {

@@ -101,15 +101,26 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
         if standby {
             return Ok(Err(crate::catalog::standby_sentence(&identity.label)));
         }
-        identity.installation_id = read_installation_id(&mut writer).await?;
+        // The owners and the shape of the marker tables are read from the catalogs first;
+        // chopmark.installation itself is read only when both are as init made them, so
+        // that nothing someone else left there runs (design section 22.11).
         let access = expected.check(&mut writer).await?;
         let marker = crate::marker::check(&mut writer).await?;
-        Ok::<_, crate::pg::PgError>(Ok((identity, access, marker)))
+        let fit = marker.is_empty() && access.problems.is_empty();
+        if fit {
+            identity.installation_id = read_installation_id(&mut writer).await?;
+        }
+        Ok::<_, crate::pg::PgError>(Ok((identity, access, marker, fit)))
     }
     .await;
     writer.close().await;
     // A standby is never the judge (design section 22.6).
-    let (identity, access, marker) = checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
+    let (mut identity, access, marker, fit) =
+        checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
+    // Not read: the marker or reach refusal below says why; the other values still count here.
+    if !fit {
+        identity.installation_id = config.database.installation_id.clone();
+    }
     if let Some(difference) = identity_difference(&config.database, &identity) {
         return Err(format!("This is not the database Chopmark was set up for: {difference}."));
     }
