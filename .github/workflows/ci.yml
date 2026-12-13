@@ -1,0 +1,62 @@
+# Checks every push and pull request on Linux: the unit tests, a release build,
+# the conformance suite against PostgreSQL 16, and the npm launcher test.
+#
+# Rules for every workflow here: no permissions unless a job names them; every
+# action pinned to a full commit; nothing from the event put into a shell line;
+# --locked on every cargo command; no caches.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  linux:
+    name: Tests and conformance (x86_64 Linux, PostgreSQL 16)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: tools/build-release.sh
+
+      - name: Install PostgreSQL 16
+        # The script comes with Ubuntu's postgresql-common package, as does the
+        # key it trusts for PostgreSQL's own apt repository.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-16
+
+      - name: Conformance suite
+        env:
+          CHOPMARK_TEST_PG_BIN: /usr/lib/postgresql/16/bin
+        run: |
+          openssl version
+          node --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          node conformance/run.mjs
+
+      - name: npm launcher
+        run: |
+          node tools/npm-pack.mjs "$RUNNER_TEMP/npm" linux-x64=target/release/chopmark
+          node tools/npm-test.mjs "$RUNNER_TEMP/npm"

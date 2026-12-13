@@ -1,6 +1,8 @@
 # Rust build output
 /target/
 /target-s6/
+# Release archives made by tools/release-target.sh
+/dist/
 # Node packages for the conformance suite and the prototype
 node_modules/
 # The prototype's build output
