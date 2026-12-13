@@ -29,14 +29,24 @@ Each job runs the unit tests on its runner before the build. The conformance sui
 
 ## Set up once
 
-On npmjs.com:
+npm's staging commands need npm 11.15.0 or later and Node 22.14.0 or later. The commands below run npm 11.21.3 through `npx`, so they work whatever npm you have. Log in first (`npx --yes npm@11.21.3 login`) as a member of the `@chopmark` organisation who can publish.
 
-1. Own the package name `chopmark` and the organisation `@chopmark`.
-2. For each of the five packages, add a trusted publisher: GitHub Actions, owner `chopmark`, repository `chopmark`, workflow `release.yml`, no environment. Then the workflow can publish with a short-lived token from GitHub, and no npm token is stored anywhere.
-3. npm adds a trusted publisher in a package's settings, so the package must exist first. If npmjs.com does not let you add one before the first version, publish a placeholder `0.0.0` of each package once from your own machine (a `package.json` and a README that says it is a placeholder), add the trusted publisher, then run `npm deprecate <name>@0.0.0 "placeholder"`.
-4. In each package's settings, under publishing access, require two-factor authentication and disallow tokens. Then only the workflow, or you with your second factor, can publish.
+1. Create the four platform packages. npm sets a trusted publisher only on a package that exists, and `@chopmark/darwin-arm64`, `@chopmark/darwin-x64`, `@chopmark/linux-x64` and `@chopmark/linux-arm64` do not exist yet. Staging a placeholder creates each one. From a checkout of `main`:
 
-On GitHub: nothing secret. No token or secret is stored in the repository. The repository must be public before the first npm publish (see below). Once it is public, consider a tag ruleset that lets only you create tags matching `v*`, because pushing such a tag publishes.
+   ```sh
+   node tools/npm-placeholder.mjs /tmp/chopmark-placeholders
+   for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+     (cd /tmp/chopmark-placeholders/$p && npx --yes npm@11.21.3 stage publish --access public --tag placeholder)
+   done
+   ```
+
+   Each placeholder holds a `package.json` and a README, never a program. Each line ends with `(staged with id <stage-id>)`; keep the four ids. On npmjs.com each package now exists, with one public version, `0.0.0-stage`, which npm makes for a new package. The placeholder version, `0.0.0-placeholder`, waits under the package's staged versions and is not public. `chopmark` exists already.
+
+2. For each of the five packages, on npmjs.com, add a trusted publisher in the package's settings: GitHub Actions; organisation or user `chopmark`; repository `chopmark`; workflow filename `release.yml`; environment name empty; and under allowed actions leave both boxes unticked. Then the workflow can stage and do nothing else, with a short-lived token from GitHub, and no npm token is stored anywhere. npm says a new trusted publisher must make its first successful publish within two days or it expires; its pages do not say whether staging counts. If the first release is later than that, add them again just before it.
+3. In each of the five packages' settings, under publishing access, require two-factor authentication and disallow tokens.
+4. Reject the four placeholders, with your second factor: `npx --yes npm@11.21.3 stage reject <stage-id>` for each id from step 1 (`npx --yes npm@11.21.3 stage list @chopmark/<platform>` shows them again). The public `0.0.0-stage` versions stay; they are harmless, because `chopmark` names its platform packages by exact version. Leaving the placeholders staged does no harm either, but they would sit in the review list.
+
+On GitHub: nothing secret. No token or secret is stored in the repository. The repository must be public before the first release (see below). Once it is public, consider a tag ruleset that lets only you create tags matching `v*`, because pushing such a tag stages a release.
 
 ## Release steps
 
@@ -49,26 +59,38 @@ On GitHub: nothing secret. No token or secret is stored in the repository. The r
    git push origin v0.2.0
    ```
 
-4. The workflow checks that the tag names the version in `Cargo.toml` (otherwise it stops before building), builds and tests everything again, publishes the four platform packages and then the launcher, and makes a draft GitHub release with the archives, the npm tarballs and `SHA256SUMS`.
-5. Check the result from a clean machine: `npx chopmark@0.2.0 version`, and `npm view chopmark@0.2.0`. Then publish the draft release on GitHub.
+4. Wait for the run. It checks that the tag names the version in `Cargo.toml` (otherwise it stops before building), builds and tests everything again, stages the four platform packages and then the launcher, and makes a draft GitHub release with the archives, the npm tarballs and `SHA256SUMS`. Nothing is public yet. The summary of the "Stage on npm" job lists the five stage ids and the approval commands, in order.
+5. Check at least one staged tarball against `SHA256SUMS` from the draft release:
 
-If the publish job stops part of the way, use "Re-run failed jobs". A package already published with the same tarball is skipped; one published with other contents stops the job. npm never lets a version be published twice, so a bad release is fixed with a new version, and the bad one is deprecated with `npm deprecate`.
+   ```sh
+   npx --yes npm@11.21.3 stage download <stage-id>     # writes chopmark-linux-x64-0.2.0-<stage-id>.tgz here
+   shasum -a 256 chopmark-linux-x64-0.2.0-<stage-id>.tgz
+   grep ' chopmark-linux-x64-0.2.0.tgz$' SHA256SUMS
+   ```
 
-A version with a hyphen (`0.3.0-rc.1`) is published under the npm tag `next`, not `latest`.
+   The two sums must be the same.
+6. Approve the four platform packages, then the launcher, each with your second factor: `npx --yes npm@11.21.3 stage approve <stage-id>` in the order the summary gives, or Approve on npmjs.com in the same order. The launcher goes last so that it never names a platform package that is not public yet.
+7. Check from a clean machine: `npx chopmark@0.2.0 version`, and the provenance section of each version on npmjs.com.
+8. Publish the draft GitHub release.
+
+If the staging job stops part of the way, use "Re-run failed jobs". A version already public with the same tarball is skipped; one public with other contents stops the job. A workflow cannot list staged packages (a trusted publisher may stage and nothing else), and npm refuses to stage a version that is already staged; so the job stages the rest and names the ones it could not. `npx --yes npm@11.21.3 stage list <name>` shows the staged one: check it against `SHA256SUMS` and approve it, or reject it and run the job again.
+
+A version with a hyphen (`0.3.0-rc.1`) is staged under the npm tag `next`, not `latest`. A staged package's tag cannot be changed: reject it and stage it again. npm never lets a version be published twice, and a staged version holds its number, so a bad release is fixed with a new version.
 
 ## Provenance while the repository is private
 
-npm records provenance only when the source repository is public: the record goes into a public log, and it names the repository and the commit. While this repository is private, the "Publish to npm" job stops at its first step, says why, and publishes nothing. The draft GitHub release is still made. Make the repository public, then re-run the failed job; it reads the repository's visibility again.
+The workflow stages with `--provenance`. In npm 11.15.0, `npm stage publish` is `npm publish` sent to the registry's staging route, so it makes and sends provenance the same way. npm's pages do not say whether the provenance is kept when a staged package is approved: look at the provenance section of the first approved version on npmjs.com. npm makes provenance only when the source repository is public: the record goes into a public log, and it names the repository and the commit. While this repository is private, the "Stage on npm" job stops at its first step, says why, and stages nothing. The draft GitHub release is still made. Make the repository public, then re-run the failed job; it reads the repository's visibility again.
 
 ## What the dry run proves, and what it cannot
 
-A dry run (Run workflow, or a push to a branch named `release-test/<anything>`) does everything except the last two jobs, and keeps the results as workflow artifacts for 30 days.
+A dry run (Run workflow, or a push to a branch named `release-test/<anything>`) does everything except the last two jobs (it stages nothing, and runs the staging command only with `--dry-run`), and keeps the results as workflow artifacts for 30 days.
 
-It proves that every target builds on its own kind of machine from a clean checkout with the pinned compiler and the locked dependencies; that the unit tests pass on all four; that the x86_64 Linux release binary passes the conformance suite against PostgreSQL 16; that each binary prints the version in `Cargo.toml` and holds none of the build machine's paths; that the Linux binaries need no glibc newer than 2.28; that each npm tarball holds exactly its expected files; and that the launcher, installed offline from the tarballs, passes on arguments, output, exit codes and signals, and says one clear sentence when its platform package is missing or the platform has no build.
+It proves that every target builds on its own kind of machine from a clean checkout with the pinned compiler and the locked dependencies; that the unit tests pass on all four; that the x86_64 Linux release binary passes the conformance suite against PostgreSQL 16; that each binary prints the version in `Cargo.toml` and holds none of the build machine's paths; that the Linux binaries need no glibc newer than 2.28; that each npm tarball holds exactly its expected files; and that the launcher, installed offline from the tarballs, passes on arguments, output, exit codes and signals, and says one clear sentence when its platform package is missing or the platform has no build; and that `npm stage publish --dry-run` accepts each tarball with its tag (npm checks the manifest, the tag rules and the versions already public, and sends nothing).
 
 It cannot prove:
 
-- that npm accepts the packages: the names, the trusted publishers and provenance are checked only by a real publish;
+- that npm stages the packages: the trusted publishers, the login by OIDC and provenance are checked only by a real staging;
+- that a staged tarball downloads exactly as it was sent, and that approving it publishes it with its provenance;
 - that the draft release is made: that needs a tag and write access to the repository;
 - that the launcher works on macOS x64 and Linux arm64: the dry run installs and runs only the linux-x64 package (and `tools/npm-test.mjs` can be run by hand on a Mac);
 - that the conformance suite passes on macOS or on arm64 Linux: it runs only on x86_64 Linux;
