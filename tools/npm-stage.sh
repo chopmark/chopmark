@@ -12,8 +12,9 @@
 # says which failed and how to check them. It ends by printing the approval
 # commands, and writes them to the GitHub job summary when there is one.
 set -eu
+# An absolute path: npm reads a relative one such as dist/x.tgz as a GitHub repository.
+dir=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
-dir=$1
 dry=${2:-}
 case $dry in '' | --dry-run) ;; *) echo "usage: tools/npm-stage.sh <dir> [--dry-run]" >&2; exit 2 ;; esac
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
