@@ -1,12 +1,12 @@
 #!/bin/sh
-# Tests and builds Chopmark for one release target, on a machine of that target,
-# checks the binary, and packs it with the licence into
-# dist/chopmark-<version>-<target>.tar.gz. The release workflow runs it once per target.
+# Builds Chopmark for one release target, on a machine of that target, checks the
+# binary, and packs it with the licence into dist/chopmark-<version>-<target>.tar.gz.
+# The release workflow runs it once per target, after the unit tests.
 #
 #   tools/release-target.sh <target>      for example x86_64-unknown-linux-gnu
 #
 # On Linux it fails if the binary needs a glibc newer than 2.28, so that it runs on
-# every current long-term-support distribution.
+# every current long-term-support distribution (tools/release-linux.sh builds there).
 set -eu
 cd "$(dirname "$0")/.."
 target=$1
@@ -18,7 +18,6 @@ if [ "$host" != "$target" ]; then
     exit 1
 fi
 rustc --version
-cargo test --locked
 tools/build-release.sh
 binary=${CARGO_TARGET_DIR:-target}/release/chopmark
 said=$("$binary" version)
