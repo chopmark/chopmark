@@ -4,7 +4,8 @@
 
 <p>
 <a href="https://github.com/chopmark/chopmark/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/chopmark/chopmark/ci.yml?branch=main&label=tests&style=flat-square&labelColor=18181b" alt="Tests on main"></a>
-<img src="https://img.shields.io/badge/status-pre--release-8a3f6e?style=flat-square&labelColor=18181b" alt="Status: pre-release">
+<a href="https://www.npmjs.com/package/chopmark"><img src="https://img.shields.io/npm/v/chopmark?style=flat-square&labelColor=18181b&label=npm" alt="npm version"></a>
+<img src="https://img.shields.io/badge/status-not_yet_reviewed_for_production-8a3f6e?style=flat-square&labelColor=18181b" alt="Status: not yet reviewed for production use">
 <img src="https://img.shields.io/badge/licence-Apache--2.0-3f3f46?style=flat-square&labelColor=18181b" alt="Licence: Apache-2.0">
 <img src="https://img.shields.io/badge/built_with-Rust-3f3f46?style=flat-square&labelColor=18181b&logo=rust&logoColor=fafafa" alt="Built with Rust">
 <img src="https://img.shields.io/badge/Postgres-13+-3f3f46?style=flat-square&labelColor=18181b&logo=postgresql&logoColor=fafafa" alt="Postgres 13 or later">
@@ -17,6 +18,7 @@
 <a href="https://chopmark.dev/docs/quick-start/">Quick start</a> ·
 <a href="https://chopmark.dev/blog/">Blog</a> ·
 <a href="https://chopmark.dev/security/">What it stops</a> ·
+<a href="#install">Install</a> ·
 <a href="#build-and-run-from-source">Build from source</a>
 </p>
 
@@ -26,7 +28,7 @@
 
 Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row updates, but not write them. A person sees every changed cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
 
-> **Status: pre-release.** Updates to existing rows only. There is no package yet: you build it from source. It is not yet reviewed for production use. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person.
+> **Status: version 0.2.0 is released.** Updates to existing rows only, on plain tables. You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person.
 
 <div align="center">
 <img src="docs/assets/review-sheet.webp" width="100%" alt="An agent proposes changing one customer's plan from free to pro. The review sheet shows the database, the table, the primary key, the agent's reason, and the cell before and after. Nothing has been written.">
@@ -50,6 +52,17 @@ Chopmark is a small local server that lets a coding agent read a Postgres databa
 | **2** | **You review** | A local page shows each changed cell, before and after, as Postgres's own text. You approve with a passphrase that the agent is not given. |
 | **3** | **Chopmark checks, then writes** | In one transaction it compares the rows with what you saw. If anything changed, it writes nothing and the change is stale. |
 | **4** | **It tells you what happened** | Applied, not applied, or unknown. If the reply to COMMIT is lost, the status is "unknown" until Chopmark can be certain. |
+
+## Install
+
+Version 0.2.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 13 or later database.
+
+```sh
+npx chopmark init
+npx chopmark serve
+```
+
+It runs on macOS 11 or later (Apple silicon and Intel) and on Linux with glibc 2.28 or later (x86_64 and arm64). It does not run on Windows. No install scripts run. Downloads and `SHA256SUMS` are on the [GitHub release](https://github.com/chopmark/chopmark/releases/tag/v0.2.0); to check a download, see [docs/RELEASING.md](docs/RELEASING.md#how-a-user-checks-a-download).
 
 ## Build and run from source
 
