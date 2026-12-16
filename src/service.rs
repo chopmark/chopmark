@@ -31,6 +31,30 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The most characters a person's message to the agent may hold (design section 24).
+pub const MESSAGE_MAX_CHARS: usize = 500;
+
+/// A person's message to the agent as it is kept: every run of line breaks (and of the
+/// other characters that end a line) is one space, and white space at either end is
+/// trimmed. None when nothing is left.
+pub fn one_line_message(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut in_break = false;
+    for c in text.chars() {
+        if matches!(c, '\r' | '\n' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            if !in_break {
+                out.push(' ');
+            }
+            in_break = true;
+        } else {
+            out.push(c);
+            in_break = false;
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub const PASSPHRASE_NOTE: &str = "Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed.";
 
 /// What can go wrong when a person decides.
@@ -723,10 +747,13 @@ impl ChangeService {
         Ok(())
     }
 
-    pub async fn reject(&self, id: &str, digest: &str) -> Result<Change, Decision> {
+    /// Rejects, with the person's message to the agent when there is one (design section
+    /// 24). The caller has already checked the passphrase and the message's length.
+    pub async fn reject(&self, id: &str, digest: &str, message: Option<String>) -> Result<Change, Decision> {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let mut change = self.pending_with_digest(id, digest, "rejected")?;
+        change.reject_message = message;
         self.set_status(&mut change, Status::Rejected, Some("Rejected by a person. Nothing was written.".into())).map_err(Decision::Failed)?;
         Ok(change)
     }
@@ -905,6 +932,17 @@ mod tests {
         let mut huge = std::collections::VecDeque::new();
         assert_eq!(take_from_window(&mut huge, start, u64::MAX, u64::MAX), Ok(()));
         assert!(take_from_window(&mut huge, start, 5, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_message_to_the_agent_is_kept_on_one_line() {
+        // Design section 24.5: each run of line breaks is one space; white space at the ends goes.
+        assert_eq!(one_line_message("Not this one.\r\nThe plan stays\n\nfree until March."), Some("Not this one. The plan stays free until March.".into()));
+        assert_eq!(one_line_message("a\u{2028}b\u{85}c\u{0B}\u{0C}d"), Some("a b c d".into()));
+        assert_eq!(one_line_message("  two  spaces stay  "), Some("two  spaces stay".into()));
+        assert_eq!(one_line_message("\n \r\n "), None);
+        assert_eq!(one_line_message(""), None);
+        assert_eq!(MESSAGE_MAX_CHARS, 500);
     }
 
     #[test]

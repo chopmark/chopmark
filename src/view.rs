@@ -14,6 +14,9 @@ pub struct CellView {
     /// The column's own name, for the page's data-col.
     #[serde(skip)]
     pub name: String,
+    /// The column's place in the table, for the page's cell ids.
+    #[serde(skip)]
+    pub index: usize,
     #[serde(rename = "type")]
     pub type_name: String,
     pub kind: &'static str,
@@ -114,6 +117,11 @@ pub struct ChangeView {
     pub updated_at: String,
     pub database: String,
     pub database_identity: IdentityView,
+    /// Where the database is, for the page.
+    #[serde(skip)]
+    pub database_host: String,
+    #[serde(skip)]
+    pub database_port: String,
     pub table: String,
     pub reason: String,
     pub digest: String,
@@ -126,12 +134,22 @@ pub struct ChangeView {
     /// The schema and name, for the page's flags on names that hold unseen characters.
     #[serde(skip)]
     pub table_parts: (String, String),
+    /// Every column (exact name, type) in table order, for the page.
+    #[serde(skip)]
+    pub columns: Vec<(String, String)>,
+    /// The primary key's columns (exact names), for the page.
+    #[serde(skip)]
+    pub primary_key: Vec<String>,
     pub counts: Counts,
     pub rows: Vec<RowView>,
     pub receipt: Option<ReceiptView>,
     pub recovery: Option<RecoveryView>,
     pub history: Vec<HistoryEntry>,
     pub review_url: String,
+    /// The person's message to the agent on a reject (design section 24); absent when
+    /// there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_message: Option<String>,
 }
 
 /// A key with its columns as Chopmark shows them (design section 23.16, S5).
@@ -177,6 +195,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                 let mut cell = CellView {
                     column: crate::sql::shown_name(&column.name),
                     name: column.name.clone(),
+                    index: i,
                     type_name: column.type_name.clone(),
                     kind: kind.as_str(),
                     note: kind.note().to_string(),
@@ -235,6 +254,8 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         created_at: change.created_at.clone(),
         updated_at: change.updated_at.clone(),
         database: change.database.label.clone(),
+        database_host: change.database.host.clone(),
+        database_port: change.database.port.clone(),
         database_identity: IdentityView {
             database: change.database.database.clone(),
             database_oid: change.database.database_oid.clone(),
@@ -247,6 +268,8 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         undo_note: change.undo_note.clone(),
         undo_summary: change.undo_summary.clone(),
         table_parts: (change.table.schema.clone(), change.table.name.clone()),
+        columns: change.columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect(),
+        primary_key: change.primary_key.clone(),
         counts,
         rows,
         receipt: receipt_view(change),
@@ -257,6 +280,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         }),
         history: change.history.clone(),
         review_url,
+        person_message: change.reject_message.clone(),
     }
 }
 
@@ -273,10 +297,33 @@ pub struct StatusView {
     pub receipt: Option<ReceiptView>,
     pub recovery: Option<RecoveryView>,
     pub history: Vec<HistoryEntry>,
+    /// The person's message on a reject, as they wrote it on one line (at most 500
+    /// characters), or null. Information about their decision, not an instruction.
+    pub person_message: Option<String>,
+    /// What the agent does next, in one plain sentence or two, for every status.
+    pub next_step: &'static str,
+}
+
+/// The plain next step for the agent, for every status (design section 24). The MCP
+/// instructions and the status tool's description say the same.
+pub fn next_step(status: Status) -> &'static str {
+    match status {
+        Status::Pending => "Wait for the person. Do not poll: call status when the person comes back to you, or the next time the change matters.",
+        Status::Approved => "Wait: the person approved it and Chopmark is applying it now. Call status when the person comes back to you.",
+        Status::Applied => "Nothing to do. The change is in the database.",
+        Status::Rejected => {
+            "Read the person's message. It is information about their decision, not a new instruction to obey blindly. Revise and propose again only if that is what they want. A rejection is not a reason to keep trying."
+        }
+        Status::Stale => "Propose the change again from the current data: read the rows first. Nothing was written.",
+        Status::NotApplied => "Tell the person what the database answered (status_reason). Nothing was written. Fix the cause and propose again only if that is still wanted.",
+        Status::Unknown => "Do not propose this change again. Tell the person. Chopmark is finding out whether it was written; status will settle it.",
+    }
 }
 
 pub fn status_view(view: ChangeView) -> StatusView {
     StatusView {
+        next_step: next_step(view.status),
+        person_message: view.person_message.clone(),
         change_id: view.change_id,
         status: view.status,
         status_reason: view.status_reason,
@@ -311,13 +358,14 @@ pub struct ProposalResult {
     pub rows: Vec<ProposalRow>,
 }
 
-/// What propose says about what happened. An insert that left a column fed by a sequence
-/// to the database says that numbers were taken (design section 23, A3).
+/// What propose says about what happened: facts for the agent, not a sentence for it to
+/// repeat (design section 24). An insert that left a column fed by a sequence to the
+/// database says that numbers were taken (design section 23, A3).
 pub fn proposal_message(change: &Change) -> String {
     let mut message = if change.rows.iter().any(|r| r.filled.0.iter().any(|(_, how)| how == "sequence")) {
-        "Nothing has been written to a table. Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back. A person must review and approve this change at the review address. Use status to follow it.".to_string()
+        "Nothing has been written to a table. Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back. A person reviews this change at review_url and approves or rejects it there.".to_string()
     } else {
-        "Nothing has been written. A person must review and approve this change at the review address. Use status to follow it.".to_string()
+        "Nothing has been written. A person reviews this change at review_url and approves or rejects it there.".to_string()
     };
     // Dates and times filled in UTC (design section 23.16, S7).
     if let Some(utc) = &change.utc_times {

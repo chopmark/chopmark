@@ -619,6 +619,7 @@ async fn preview_in(
         applied_rows: None,
         recovery: None,
         keyed_lock: false,
+        reject_message: None,
     })
 }
 

@@ -10,20 +10,22 @@
 // Reading anything needs both the session cookie and that private path
 // (design section 15.1, finding 6). Cookies are not kept apart by port, so a
 // program serving pages on another port of this machine can receive the
-// cookie; it never sees the path: a referrer never holds more than the origin
-// (Referrer-Policy: strict-origin, so the path is in no request header, to this
-// server or to any other), every link on the pages is relative, and no response
-// to a request without the path names it. The address the agent is given,
-// /changes/<id>, asks for the passphrase.
+// cookie; it never sees the path: the browser sends a page's address to no
+// other origin (a referrer holds at most the origin), every link on the pages is relative, and
+// no response to a request without the path names it. The address the agent
+// is given, /changes/<id>, asks for the passphrase.
 //
 // The page's POST routes need an Origin from the allow-list, the session
 // cookie, the private path, the per-session anti-forgery token and the
 // passphrase, which is rate-limited. The agent token is refused on them.
 
 use crate::mcp;
-use crate::page::{change_page, css_hash, index_page, message_page, unlock_page};
+use crate::page::{Place, Shell, css_hash, history_page, inbox_page, message_page, unlock_page};
+use crate::sheet::{Asked, Context, ErrorAt, Mode, change_page};
 use crate::passphrase::{AttemptLimiter, verify_passphrase};
-use crate::service::{ChangeService, Decision};
+use crate::service::{ChangeService, Decision, MESSAGE_MAX_CHARS, one_line_message};
+use crate::model::Status;
+use crate::store::Listing;
 use crate::util::{is_change_id, now_ms, random_token, same_secret, sha256_hex};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -88,12 +90,13 @@ type Body = Full<Bytes>;
 fn security_headers(response: &mut Response<Body>) {
     let h = response.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
-    // Not no-referrer: under it a browser sends Origin: null on the pages' own form
-    // posts, which the Origin rule refuses (design section 23.18).
+    // strict-origin: a form post from the page carries its real Origin (with no-referrer a
+    // browser sends `Origin: null`, which the Origin rule refuses), and a referrer holds at
+    // most the origin, never the private path (design sections 23.18 and 24.12).
     h.insert("Referrer-Policy", HeaderValue::from_static("strict-origin"));
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     h.insert("Cache-Control", HeaderValue::from_static("no-store"));
-    let csp = format!("default-src 'none'; style-src 'sha256-{}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", css_hash());
+    let csp = format!("default-src 'none'; style-src 'sha256-{}'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", css_hash());
     h.insert("Content-Security-Policy", HeaderValue::from_str(&csp).expect("ASCII header"));
 }
 
@@ -264,15 +267,11 @@ impl Web {
     /// The passphrase page, which shows nothing about any change, for a page asked for without its private path.
     fn locked_page(&self, req: &Request<Incoming>, next: &str) -> Response<Body> {
         let (csrf, set) = self.session_for(req);
-        let page = html(200, unlock_page(self.database_label(), &csrf, &safe_next(Some(&next.to_string())), None));
+        let page = html(200, unlock_page(&csrf, &safe_next(Some(&next.to_string())), None));
         match set {
             Some(id) => self.set_cookie(page, &id),
             None => page,
         }
-    }
-
-    fn database_label(&self) -> &str {
-        &self.service.config.database.label
     }
 
     async fn passphrase_ok(&self, passphrase: String) -> bool {
@@ -295,6 +294,11 @@ impl Web {
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let mut response = self.route(req).await;
         security_headers(&mut response);
+        // A typeface never changes under its name (its content hash is in it): it may be
+        // kept for a year. Everything else is no-store.
+        if response.extensions().get::<Immutable>().is_some() {
+            response.headers_mut().insert("Cache-Control", HeaderValue::from_static("public, max-age=31536000, immutable"));
+        }
         response
     }
 
@@ -312,6 +316,16 @@ impl Web {
         let method = req.method().clone();
         if path == "/mcp" {
             return self.mcp(req).await;
+        }
+        // The typefaces: not secret, so no session is needed (design section 24.2).
+        if let Some(font) = crate::style::font(&path) {
+            if method != Method::GET {
+                return with_header(text(405, "Use GET."), "Allow", "GET");
+            }
+            let mut r = respond(200, "font/woff2", String::new());
+            *r.body_mut() = Full::new(Bytes::from_static(font.bytes));
+            r.extensions_mut().insert(Immutable);
+            return r;
         }
         if path == "/unlock" {
             return if method == Method::POST { self.unlock(req).await } else { with_header(text(405, "Use POST."), "Allow", "POST") };
@@ -365,15 +379,24 @@ impl Web {
         };
         if inner == "/" && method == Method::GET {
             return match csrf {
-                Some(_) => match self.service.store.list_for_index() {
-                    Ok(changes) => html(200, index_page(self.database_label(), &changes)),
-                    Err(e) => {
-                        eprintln!("chopmark: {e}");
-                        text(500, "Chopmark could not read its records.")
-                    }
-                },
+                Some(csrf) => self.inbox(&csrf),
                 None => self.locked_page(&req, "/"),
             };
+        }
+        if inner == "/history" {
+            if method != Method::GET {
+                return text(404, "Not found.");
+            }
+            return match csrf {
+                Some(csrf) => self.history(&csrf, &query(&req)),
+                None => self.locked_page(&req, "/"),
+            };
+        }
+        if inner == "/lock" {
+            if method != Method::POST {
+                return with_header(text(405, "Use POST."), "Allow", "POST");
+            }
+            return self.lock(req, segment).await;
         }
         let Some(rest) = inner.strip_prefix("/changes/") else { return text(404, "Not found.") };
         if let Some((id, action)) = rest.split_once('/') {
@@ -398,8 +421,76 @@ impl Web {
             };
         }
         match csrf {
-            Some(csrf) => self.change_html(rest, &csrf),
+            Some(csrf) => self.change_html(rest, &csrf, Asked::from_query(&query(&req))),
             None => self.locked_page(&req, &format!("/changes/{rest}")),
+        }
+    }
+
+    /// The shell of a page of an unlocked session: `root` leads from the page's address
+    /// back to the session's root.
+    fn shell<'a>(&'a self, root: &'a str, csrf: &'a str, place: Place) -> Shell<'a> {
+        Shell { root, csrf, database: &self.service.config.database, waiting: self.service.store.pending().0, place }
+    }
+
+    fn inbox(&self, csrf: &str) -> Response<Body> {
+        let now = now_ms();
+        match self.service.store.inbox(now) {
+            Ok((waiting, attention, needing)) => html(200, inbox_page(&self.shell("./", csrf, Place::Inbox), &waiting, &attention, needing, now)),
+            Err(e) => {
+                eprintln!("chopmark: {e}");
+                text(500, "Chopmark could not read its records.")
+            }
+        }
+    }
+
+    fn history(&self, csrf: &str, query: &HashMap<String, String>) -> Response<Body> {
+        let listing = match query.get("status").map(String::as_str) {
+            Some("attention") => Listing::Attention,
+            Some(s) => crate::page::HISTORY_FILTERS
+                .iter()
+                .chain([Status::Approved].iter())
+                .find(|f| crate::page::status_class(**f) == s)
+                .map_or(Listing::All, |f| Listing::Status(*f)),
+            None => Listing::All,
+        };
+        let page = query.get("page").and_then(|p| p.parse::<usize>().ok()).filter(|p| *p >= 1 && *p <= 100_000).unwrap_or(1);
+        let now = now_ms();
+        match self.service.store.history(listing, page, crate::page::HISTORY_PAGE, now) {
+            Ok((total, items)) => html(200, history_page(&self.shell("./", csrf, Place::History), listing, page, total, &items, self.service.config.retention_days, now)),
+            Err(e) => {
+                eprintln!("chopmark: {e}");
+                text(500, "Chopmark could not read its records.")
+            }
+        }
+    }
+
+    /// Lock: ends the session on the server (design section 24.3). The same checks as any
+    /// form: no agent token, an allowed Origin, the session's anti-forgery token, its own
+    /// private path.
+    async fn lock(&self, req: Request<Incoming>, segment: &str) -> Response<Body> {
+        let (id, _, own_segment, _) = match self.form_post(req, "The agent token cannot lock the review page.").await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        if !own_segment.is_some_and(|mine| same_secret(mine.as_bytes(), segment.as_bytes())) {
+            return text(403, UNLOCK_FIRST);
+        }
+        self.sessions.lock().expect("sessions").remove(&id);
+        let r = with_header(text(303, "Locked."), "Location", "/");
+        with_header(r, "Set-Cookie", &format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", self.cookie_name))
+    }
+
+    /// The context of a change's page: `root` leads back to the session's root.
+    fn sheet_context<'a>(&'a self, shell: &'a Shell<'a>, asked: Asked) -> Context<'a> {
+        Context {
+            shell,
+            asked,
+            error: None,
+            message: String::new(),
+            now_ms: now_ms(),
+            recovery_interval_ms: self.service.limits.recovery_interval_ms,
+            retention_days: self.service.config.retention_days,
+            waiting: self.service.store.waiting_ids(),
         }
     }
 
@@ -418,11 +509,14 @@ impl Web {
         }
     }
 
-    /// A change's page, at /s/<segment>/changes/<id>: links go up one level to the index.
-    fn change_html(&self, id: &str, csrf: &str) -> Response<Body> {
+    /// A change's page, at /s/<segment>/changes/<id>: links go up one level to the root.
+    fn change_html(&self, id: &str, csrf: &str, asked: Asked) -> Response<Body> {
         match if is_change_id(id) { self.service.store.get(id) } else { Ok(None) } {
-            Ok(Some(change)) => html(200, change_page(&self.service.view(&change), csrf, None, "../")),
-            Ok(None) => html(404, message_page(self.database_label(), "Not found", "There is no change with this id.", "../")),
+            Ok(Some(change)) => {
+                let shell = self.shell("../", csrf, Place::None);
+                html(200, change_page(&self.service.view(&change), &self.sheet_context(&shell, asked)))
+            }
+            Ok(None) => html(404, message_page(&self.shell("../", csrf, Place::None), "Not found", "There is no change with this id.")),
             Err(e) => {
                 eprintln!("chopmark: {e}");
                 text(500, "Chopmark could not read this change's record.")
@@ -515,10 +609,10 @@ impl Web {
         match self.try_passphrase(form.get("passphrase").cloned().unwrap_or_default()).await {
             Err(wait) => {
                 let page =
-                    html(429, unlock_page(self.database_label(), &csrf, &next, Some(&format!("Too many wrong passphrases. Try again in {wait} seconds."))));
+                    html(429, unlock_page(&csrf, &next, Some(&format!("Too many wrong passphrases. Try again in {wait} seconds."))));
                 return with_header(page, "Retry-After", &wait.to_string());
             }
-            Ok(false) => return html(401, unlock_page(self.database_label(), &csrf, &next, Some("Wrong passphrase. Nothing is shown until it is right."))),
+            Ok(false) => return html(401, unlock_page(&csrf, &next, Some("That passphrase is not right. Nothing is shown until it is."))),
             Ok(true) => {}
         }
         // A fresh session for the unlocked browser, with its private path; the old one ends.
@@ -530,7 +624,19 @@ impl Web {
         self.set_cookie(r, &id)
     }
 
-    /// Approve or reject, posted to /s/<segment>/changes/<id>/approve: pages shown here link up two levels.
+    /// The change's page in answer to a decision that did not go through: in the same mode
+    /// of the Decide block, with the message to the agent kept. It is shown at
+    /// /s/<segment>/changes/<id>/approve (or /reject), so its links go up two levels.
+    fn decide_page(&self, change: &crate::model::Change, csrf: &str, mode: Mode, error: Option<(String, ErrorAt)>, message: String) -> String {
+        let shell = self.shell("../../", csrf, Place::None);
+        let mut cx = self.sheet_context(&shell, Asked { mode: Some(mode), ..Asked::default() });
+        cx.asked.page = 1;
+        cx.error = error;
+        cx.message = message;
+        change_page(&self.service.view(change), &cx)
+    }
+
+    /// Approve or reject, posted to /s/<segment>/changes/<id>/approve (design section 24.5).
     async fn decide(&self, req: Request<Incoming>, segment: &str, id: String, approve: bool) -> Response<Body> {
         let (_, csrf, own_segment, form) = match self.form_post(req, "The agent token cannot approve or reject changes.").await {
             Ok(x) => x,
@@ -539,20 +645,33 @@ impl Web {
         if segment.is_empty() || !own_segment.is_some_and(|mine| same_secret(mine.as_bytes(), segment.as_bytes())) {
             return text(403, UNLOCK_FIRST);
         }
+        // Only a rejection carries a message to the agent; an approval that holds one, even
+        // an empty one, is not a form this page sends.
+        if approve && form.contains_key("message") {
+            return text(400, "An approval carries no message to the agent; only a rejection does. Nothing was approved.");
+        }
         let change = match self.service.store.get(&id) {
             Ok(Some(c)) => c,
             Ok(None) => return text(404, "No such change."),
             Err(e) => return text(500, &e),
         };
+        let mode = if approve { Mode::Approve } else { Mode::Reject };
+        let typed = form.get("message").cloned().unwrap_or_default();
+        let message = if approve { None } else { one_line_message(&typed) };
+        if message.as_ref().is_some_and(|m| m.chars().count() > MESSAGE_MAX_CHARS) {
+            let said = format!("The message is longer than {MESSAGE_MAX_CHARS} characters. Shorten it; nothing was rejected.");
+            return html(400, self.decide_page(&change, &csrf, mode, Some((said, ErrorAt::Form)), typed));
+        }
         match self.try_passphrase(form.get("passphrase").cloned().unwrap_or_default()).await {
             Err(wait) => {
-                let page = html(
-                    429,
-                    change_page(&self.service.view(&change), &csrf, Some(&format!("Too many wrong passphrases. Try again in {wait} seconds.")), "../../"),
-                );
+                let said = format!("Too many wrong passphrases. Try again in {wait} seconds.");
+                let page = html(429, self.decide_page(&change, &csrf, mode, Some((said, ErrorAt::Form)), typed));
                 return with_header(page, "Retry-After", &wait.to_string());
             }
-            Ok(false) => return html(401, change_page(&self.service.view(&change), &csrf, Some("Wrong passphrase. Nothing was approved."), "../../")),
+            Ok(false) => {
+                let said = if approve { "That passphrase is not right. Nothing was approved." } else { "That passphrase is not right. The change was not rejected." };
+                return html(401, self.decide_page(&change, &csrf, mode, Some((said.into(), ErrorAt::Form)), typed));
+            }
             Ok(true) => {}
         }
         let digest = form.get("digest").cloned().unwrap_or_default();
@@ -560,8 +679,10 @@ impl Web {
         // request, but an apply that has started still runs to its end and records it.
         let service = self.service.clone();
         let task_id = id.clone();
-        let decided =
-            tokio::spawn(async move { if approve { service.approve(&task_id, &digest).await } else { service.reject(&task_id, &digest).await } }).await;
+        let decided = tokio::spawn(async move {
+            if approve { service.approve(&task_id, &digest).await } else { service.reject(&task_id, &digest, message).await }
+        })
+        .await;
         let outcome = decided.unwrap_or_else(|e| Err(Decision::Failed(format!("the decision task failed: {e}"))));
         match outcome {
             Ok(_) => {
@@ -572,19 +693,18 @@ impl Web {
             }
             Err(Decision::Conflict(message)) => {
                 let current = self.service.store.get(&id).ok().flatten().unwrap_or(change);
-                html(409, change_page(&self.service.view(&current), &csrf, Some(&message), "../../"))
+                html(409, self.decide_page(&current, &csrf, mode, Some((message, ErrorAt::Top)), typed))
             }
             Err(Decision::NotFound) => text(404, "No such change."),
             Err(Decision::Unrecorded { status, error }) => html(
                 500,
                 message_page(
-                    self.database_label(),
+                    &self.shell("../../", &csrf, Place::None),
                     "Not recorded yet",
                     &format!(
                         "The change is {}, but Chopmark could not record that in its data directory ({error}). It keeps the outcome and records it as soon as it can; this change's page will then show it.",
                         status.as_str()
                     ),
-                    "../../",
                 ),
             ),
             Err(Decision::Failed(e)) => {
@@ -592,6 +712,96 @@ impl Web {
                 text(500, "Chopmark failed while handling this request.")
             }
         }
+    }
+}
+
+/// A response whose body never changes under its address (a typeface).
+#[derive(Clone, Copy)]
+struct Immutable;
+
+/// The query of a request's address, read as a form is.
+fn query(req: &Request<Incoming>) -> HashMap<String, String> {
+    parse_form(req.uri().query().unwrap_or("").as_bytes())
+}
+
+/// The longest a response may go without any of it being written: a client that stops
+/// reading cannot hold a connection slot, a kept one included (design section 24.12).
+pub const WRITE_STALL: Duration = Duration::from_secs(10);
+
+/// A connection whose writes must make progress: when a write or a flush has waited
+/// WRITE_STALL without moving a byte, it fails, and hyper closes the connection. A decision
+/// being applied is not affected: it runs in a task of its own (`decide`).
+struct WriteDeadline<S> {
+    inner: S,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteDeadline<S> {
+    fn new(inner: S) -> WriteDeadline<S> {
+        WriteDeadline { inner, stalled: None }
+    }
+
+    /// After the inner write was not ready: Pending while the deadline has not passed, an
+    /// error once it has.
+    fn waiting<T>(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>> {
+        let sleep = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the response made no progress"))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteDeadline<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<S> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(r) => {
+                this.stalled = None;
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => this.waiting(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            std::task::Poll::Ready(r) => {
+                this.stalled = None;
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => this.waiting(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
+            std::task::Poll::Ready(r) => {
+                this.stalled = None;
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => this.waiting(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -697,7 +907,7 @@ pub fn serve(web: Arc<Web>, listeners: Vec<TcpListener>, max_connections: usize)
                             let web = web.clone();
                             async move { Ok::<_, Infallible>(web.handle(req).await) }
                         });
-                        let _ = http1().serve_connection(TokioIo::new(stream), service).await;
+                        let _ = http1().serve_connection(TokioIo::new(WriteDeadline::new(stream)), service).await;
                     });
                     continue;
                 }
@@ -768,7 +978,7 @@ async fn serve_kept(web: Arc<Web>, stream: tokio::net::TcpStream, state: Arc<Ato
     });
     let mut builder = http1();
     builder.keep_alive(false);
-    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    let connection = builder.serve_connection(TokioIo::new(WriteDeadline::new(stream)), service);
     tokio::pin!(connection);
     tokio::select! {
         _ = &mut connection => return,
@@ -784,6 +994,18 @@ async fn serve_kept(web: Arc<Web>, stream: tokio::net::TcpStream, state: Arc<Ato
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_makes_no_progress_for_ten_seconds_fails() {
+        // Design section 24.12: the far end stops reading.
+        use tokio::io::AsyncWriteExt;
+        let (near, _far) = tokio::io::duplex(1024);
+        let mut conn = WriteDeadline::new(near);
+        let started = tokio::time::Instant::now();
+        let result = conn.write_all(&vec![b'x'; 64 * 1024]).await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= WRITE_STALL && started.elapsed() < WRITE_STALL + Duration::from_secs(1));
+    }
 
     #[test]
     fn parses_forms_like_a_browser_sends_them() {
@@ -813,7 +1035,7 @@ mod tests {
         let mut response = text(404, "Not found.");
         security_headers(&mut response);
         assert_eq!(response.headers()["Referrer-Policy"], "strict-origin");
-        let html = unlock_page("app", "token", "/", None);
+        let html = unlock_page("token", "/", None);
         assert_eq!(html.matches("<meta name=\"referrer\"").count(), 1);
         assert!(html.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
     }

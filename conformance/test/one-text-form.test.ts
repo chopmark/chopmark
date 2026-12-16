@@ -47,8 +47,9 @@ test('the preview, the page and the receipt show booleans and char(n) in the one
   const untouched = Object.fromEntries(data.rows[0].untouched.map((c: { column: string; before: string }) => [c.column, c.before]));
   assert.deepEqual([untouched.flag, untouched.code, untouched.flags], ['t', 'ab   ', '{t,f}']);
   const page = await s.browser.open(first.change_id);
-  assert.match(page.html, /<tr data-col="flag" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value"><code data-text="">t<\/code><\/td><\/tr>/);
-  assert.match(page.html, /<tr data-col="code" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value"><code data-text="">ab {3}<\/code><\/td><\/tr>/);
+  // Design section 24: the side word first; char(n)'s padding is the token, holding the spaces.
+  assert.match(page.html, /<tr data-col="flag" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value"><span class="side">Value<\/span><code data-text="">t<\/code><\/td><\/tr>/);
+  assert.match(page.html, /<tr data-col="code" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value"><span class="side">Value<\/span><code data-text="">ab<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td><\/tr>/);
 
   // Asked texts that Postgres stores in its own form are shown as asked-differs, with both texts.
   const proposal = await s.agent.call('propose', {
@@ -62,7 +63,7 @@ test('the preview, the page and the receipt show booleans and char(n) in the one
   assert.deepEqual([code.kind, code.before, code.after, code.asked], ['asked-differs', 'xy   ', 'cd   ', 'cd']);
   assert.equal(proposal.counts.stored_differently, 2);
   const shown = await s.browser.open(proposal.change_id);
-  assert.match(decodeHtml(shown.html), /Asked for <code data-text="">true<\/code>; the database stored the text above\./);
+  assert.match(decodeHtml(shown.html), /Asked for <code data-text="">true<\/code>; the database stores <code data-text="">t<\/code>\./);
 
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
   const status = await s.agent.call('status', { change_id: proposal.change_id });

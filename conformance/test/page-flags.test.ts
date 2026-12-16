@@ -23,12 +23,17 @@ after(async () => {
   await s?.stop();
 });
 
-/** The flags that follow the cell holding exactly this text, as [kind, value]. */
+/**
+ * The flags that follow the cell holding exactly this text, as [kind, value]. Since design
+ * section 24 the value holds the token for what cannot be seen (with the characters
+ * themselves inside it), a flagged cell has the word Flagged before its notes, and a code
+ * point named in a note is the token too.
+ */
 function flagsAfter(html: string, text: string): string[][] {
   const flags: string[][] = [];
-  const pattern = /<code data-text="">([^<]*)<\/code>((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">[^<]*<\/span>)*)/g;
+  const pattern = /<code data-text="">((?:[^<]|<span class="tok"[^>]*><span class="vh">[^<]*<\/span><\/span>)*)<\/code>(?:<span class="fw">Flagged<\/span>)?((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">(?:[^<]|<span class="tok">[^<]*<\/span>)*<\/span>)*)/g;
   for (const m of html.matchAll(pattern)) {
-    if (decodeHtml(m[1]!) !== text) continue;
+    if (decodeHtml(m[1]!.replace(/<[^>]*>/g, '')) !== text) continue;
     for (const f of m[2]!.matchAll(/data-(unseen|mixed)="([^"]*)">([^<]*)</g)) flags.push([f[1]!, f[2]!, f[3]!]);
   }
   return flags;

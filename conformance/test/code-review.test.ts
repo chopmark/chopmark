@@ -216,7 +216,8 @@ test('R10: a delete that Chopmark could not undo says so before approval, in pro
   assert.match((await s.browser.changeJson(proposal.change_id)).undo_note, /^column "code" of the row with primary key \["1"\] holds a value/);
   const page = await s.browser.open(proposal.change_id);
   // The page says it in one short sentence; the agent and the view keep the full one (design section 23.16, S8).
-  assert.match(page.html, /<p class="note flag" data-undo="none">Chopmark will not be able to undo this delete: column code of public\.refs holds a value that a new row cannot hold\.<\/p>/);
+  // Design section 24: it is the first entry of "Look at these first".
+  assert.match(page.html, /<li data-flag="undo"><a href="#decide-h"><span class="where">This delete<\/span><span class="what"><span data-undo="none">Chopmark will not be able to undo this delete: column code of public\.refs holds a value that a new row cannot hold\.<\/span><\/span>/);
   // Not a refusal: the delete is applied.
   assert.equal((await approve(proposal.change_id)).status, 'applied');
   // A number from a sequence another default shares cannot be given back either (R2).

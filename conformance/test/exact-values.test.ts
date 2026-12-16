@@ -67,17 +67,20 @@ after(async () => {
 /** Reads the cell texts the page shows for a row's untouched and changed cells. */
 function pageCells(html: string): Map<string, { before?: string | null; after?: string | null; value?: string | null }> {
   const out = new Map<string, { before?: string | null; after?: string | null; value?: string | null }>();
+  // Design section 24: a cell starts with its visually hidden side word; the token for what
+  // cannot be seen holds the characters themselves, so the code element's text is the value.
   const cell = (markup: string): string | null => {
+    markup = markup.replace(/^<span class="side">[A-Za-z]+<\/span>/, '');
     if (/^<code class="null" data-null="true"><\/code>/.test(markup)) return null;
     if (/^<code class="empty" data-text=""><\/code>/.test(markup)) return '';
     const m = /^<code data-text="">([\s\S]*?)<\/code>/.exec(markup);
     assert.ok(m, `unexpected cell markup: ${markup.slice(0, 120)}`);
-    return decodeHtml(m[1]!);
+    return decodeHtml(m[1]!.replace(/<[^>]*>/g, ''));
   };
   for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="unchanged">[\s\S]*?<td class="value" data-label="Value">([\s\S]*?)<\/td><\/tr>/g)) {
     out.set(decodeHtml(m[1]!), { value: cell(m[2]!) });
   }
-  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="(asked|asked-differs|database)">[\s\S]*?<td class="before" data-label="Before">([\s\S]*?)<\/td>\s*<td class="after" data-label="After">([\s\S]*?)<\/td>/g)) {
+  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="(asked|asked-differs|database)">[\s\S]*?<td class="before" data-label="Before">([\s\S]*?)<\/td>\s*<td class="after[^"]*" data-label="After"[^>]*>([\s\S]*?)<\/td>/g)) {
     out.set(decodeHtml(m[1]!), { before: cell(m[3]!), after: cell(m[4]!) });
   }
   return out;
@@ -129,7 +132,7 @@ test('exact values: the preview, the page data and the page show every cell as P
 
   // The page itself: the same texts, escaped, folded away under "untouched".
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<details><summary>19 untouched cells<\/summary>/);
+  assert.match(page.html, /<details class="ut"><summary class="disc" id="ut-0"><span class="dbox" aria-hidden="true"><\/span>19 untouched cells of row <code>1<\/code><\/summary>/);
   const cells = pageCells(page.html);
   for (const [column, text] of Object.entries(row1)) {
     if (column === 'note') continue;
@@ -166,7 +169,7 @@ test('asked value stored differently: 1.005 into numeric(10,2) shows both texts,
   });
   assert.equal(proposal.counts.stored_differently, 1);
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /Asked for <code data-text="">1\.005<\/code>; the database stored the text above\./);
+  assert.match(page.html, /Asked for <code data-text="">1\.005<\/code>; the database stores <code data-text="">1\.01<\/code>\./);
   assert.deepEqual(pageCells(page.html).get('price'), { before: '2.50', after: '1.01' });
 
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);

@@ -210,7 +210,7 @@ test('a wrong passphrase approves nothing, and passphrase attempts are rate-limi
   for (let i = 0; i < 3; i++) {
     const wrong = await s.browser.decide(id, 'approve', `not the passphrase ${i}`);
     assert.equal(wrong.status, 401);
-    assert.match(wrong.text, /Wrong passphrase\. Nothing was approved\./);
+    assert.match(wrong.text, /That passphrase is not right\. Nothing was approved\./);
   }
   const limited = await s.browser.decide(id, 'approve', PASSPHRASE);
   assert.equal(limited.status, 429);

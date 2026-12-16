@@ -43,7 +43,7 @@ test('before the passphrase is given, the index, the change page and the change 
   const index = await locked.get('/');
   assert.equal(index.status, 200);
   assert.match(index.text, /<form [^>]*action="\/unlock"/);
-  assert.match(index.text, /<input type="password" id="passphrase" name="passphrase"/);
+  assert.match(index.text, /<input [^>]*type="password" id="passphrase" name="passphrase"/);
   assertShowsNothing(index.text, 'the index');
   const pageView = await locked.get(`/changes/${proposal.change_id}`);
   assert.match(pageView.text, /action="\/unlock"/);
@@ -76,7 +76,7 @@ test('unlocking needs the session\'s anti-forgery token, an allowed Origin and n
   assert.equal(noOrigin.status, 403);
   const wrong = await browser.post('/unlock', { ...form, passphrase: 'not the passphrase at all' });
   assert.equal(wrong.status, 401);
-  assert.match(wrong.text, /Wrong passphrase/);
+  assert.match(wrong.text, /That passphrase is not right\. Nothing is shown until it is\./);
   assertShowsNothing(wrong.text, 'the wrong-passphrase page');
   assertShowsNothing((await browser.get(`/changes/${proposal.change_id}`)).text, 'the change page after a wrong passphrase', true);
   assert.equal((await browser.get(`/changes/${proposal.change_id}.json`)).status, 403);
@@ -154,6 +154,7 @@ test('finding 6: the private path never leaves the review page: a referrer holds
   assert.ok(segment.length >= 43, `no private path was given (prefix ${JSON.stringify(s.browser.prefix)})`);
   const index = await s.browser.get(s.browser.path('/'));
   assert.equal(index.status, 200);
+  // A referrer holds at most the origin, never the path (design section 24.12).
   assert.equal(index.headers['referrer-policy'], 'strict-origin');
   assert.match(index.text, /<meta name="referrer" content="strict-origin">/);
   assert.doesNotMatch(index.text, /(href|action|src)="https?:/, 'the page links to another origin');

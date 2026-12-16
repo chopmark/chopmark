@@ -81,7 +81,7 @@ test('web: with maxHttpConnections idle keep-alive connections open, the person 
     const person = await fresh(s.browser.path('/'), { Cookie: s.browser.cookie() });
     assert.ok('status' in person, `the review page did not answer the person (${'error' in person ? person.error : ''}) after ${person.ms} ms`);
     assert.equal(person.status, 200);
-    assert.match(person.text, /Changes waiting for review/);
+    assert.match(person.text, /waiting for review/);
     assert.ok(person.ms < 1000, `the person waited ${person.ms} ms`);
 
     // Every slot is taken: the connections that found none free were answered, never dropped

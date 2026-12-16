@@ -136,6 +136,64 @@ pub fn ms_from_iso(text: &str) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000 + ms)
 }
 
+/// A moment as the clock on this machine shows it (design section 24: the pages show
+/// local times, as the person's own clock does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    /// 0 is Sunday.
+    pub weekday: i64,
+    /// Days since 1970-01-01 in local time, for comparing dates.
+    pub days: i64,
+}
+
+/// The offset of this machine's local time from UTC at that moment, in seconds, from the
+/// operating system's time zone rules. 0 where they cannot be read.
+pub fn local_offset_seconds(ms: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let t: libc::time_t = ms.div_euclid(1000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // localtime_r is the thread-safe form; it reads the zone rules (TZ or /etc/localtime).
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ms;
+        0
+    }
+}
+
+/// A moment in milliseconds since 1970, as local time with the given offset.
+pub fn local_time_with_offset(ms: i64, offset_seconds: i64) -> LocalTime {
+    let local = ms + offset_seconds * 1000;
+    let days = local.div_euclid(86_400_000);
+    let rem = local.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    LocalTime {
+        year,
+        month,
+        day,
+        hour: rem / 3_600_000,
+        minute: (rem / 60_000) % 60,
+        second: (rem / 1000) % 60,
+        weekday: (days + 4).rem_euclid(7),
+        days,
+    }
+}
+
+pub fn local_time(ms: i64) -> LocalTime {
+    local_time_with_offset(ms, local_offset_seconds(ms))
+}
+
 // Howard Hinnant's algorithms for the proleptic Gregorian calendar.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;

@@ -110,7 +110,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Status {
     #[serde(rename = "pending")]
     Pending,
@@ -400,6 +400,11 @@ pub struct Change {
     /// version approved: recovery then takes the key that version took.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyed_lock: bool,
+    /// The person's message to the agent when they rejected the change (design section
+    /// 24): one line, at most 500 characters. Absent when there is none and in earlier
+    /// records. Not covered by the digest: it is written after the review.
+    #[serde(rename = "rejectMessage", default, skip_serializing_if = "Option::is_none")]
+    pub reject_message: Option<String>,
 }
 
 impl Change {
