@@ -10,10 +10,11 @@
 // Reading anything needs both the session cookie and that private path
 // (design section 15.1, finding 6). Cookies are not kept apart by port, so a
 // program serving pages on another port of this machine can receive the
-// cookie; it never sees the path: the browser sends a page's address to no
-// other origin (no referrer is sent), every link on the pages is relative, and
-// no response to a request without the path names it. The address the agent
-// is given, /changes/<id>, asks for the passphrase.
+// cookie; it never sees the path: a referrer never holds more than the origin
+// (Referrer-Policy: strict-origin, so the path is in no request header, to this
+// server or to any other), every link on the pages is relative, and no response
+// to a request without the path names it. The address the agent is given,
+// /changes/<id>, asks for the passphrase.
 //
 // The page's POST routes need an Origin from the allow-list, the session
 // cookie, the private path, the per-session anti-forgery token and the
@@ -87,7 +88,9 @@ type Body = Full<Bytes>;
 fn security_headers(response: &mut Response<Body>) {
     let h = response.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
-    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    // Not no-referrer: under it a browser sends Origin: null on the pages' own form
+    // posts, which the Origin rule refuses (design section 23.18).
+    h.insert("Referrer-Policy", HeaderValue::from_static("strict-origin"));
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     h.insert("Cache-Control", HeaderValue::from_static("no-store"));
     let csp = format!("default-src 'none'; style-src 'sha256-{}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", css_hash());
@@ -800,6 +803,19 @@ mod tests {
         assert_eq!(kept_slots(8), 4);
         assert_eq!(kept_slots(5), 2);
         assert_eq!(kept_slots(1), 0);
+    }
+
+    #[test]
+    fn a_referrer_never_holds_more_than_the_origin() {
+        // Under no-referrer a browser sends Origin: null on the page's own form posts,
+        // which the server refuses; strict-origin keeps the real Origin there and never
+        // puts the private path in a referrer.
+        let mut response = text(404, "Not found.");
+        security_headers(&mut response);
+        assert_eq!(response.headers()["Referrer-Policy"], "strict-origin");
+        let html = unlock_page("app", "token", "/", None);
+        assert_eq!(html.matches("<meta name=\"referrer\"").count(), 1);
+        assert!(html.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Chopmark: change to public.customers</title><style>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin"><title>Chopmark: change to public.customers</title><style>
 :root{
  color-scheme:light dark;
  --ink:#201922;--paper:#F6F1E8;--accent:#C44129;--secondary:#756873;--applied:#296448;
@@ -108,7 +108,7 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
  .sheet{padding:var(--s7)}
  .sheet>section{margin-top:var(--s7)}
 }
-</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:61224</span></div><div class="sheet"><p class="action" data-action="update">This change updates 1 row of <span class="name">public.customers</span>.</p>
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:64158</span></div><div class="sheet"><p class="action" data-action="update">This change updates 1 row of <span class="name">public.customers</span>.</p>
 <h1>Change to <span class="name">public.customers</span></h1>
 <p class="status status-pending" data-status="pending"><span class="badge badge-pending">Pending</span><span>Waiting for a person to review it.</span></p>
 
@@ -116,14 +116,14 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
 
 
 <dl class="facts">
-<dt>Database</dt><dd>app on 127.0.0.1:61224<span class="note">system identifier 7719646777264795594 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Database</dt><dd>app on 127.0.0.1:64158<span class="note">system identifier 7719908120140608208 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
 <dt>Table</dt><dd><span class="name">public.customers</span></dd>
 <dt>Rows</dt><dd>1</dd>
 <dt>Cells asked</dt><dd>2</dd>
 <dt>Stored differently than asked</dt><dd>0</dd>
 <dt>Changed by the database</dt><dd>0</dd>
-<dt>Change id</dt><dd><code>2980edc0-a562-429e-903a-9c71b5406d90</code></dd>
-<dt>Digest</dt><dd><code>b8ae6af9a04b7f9b130ef6236aa2299009f641db1bfac0fa497e600791b5ef50</code></dd>
+<dt>Change id</dt><dd><code>53607462-59f7-4de2-bbc3-7fa3de4cd0b9</code></dd>
+<dt>Digest</dt><dd><code>306eb4dd2440ce22c4c4a3a7f24e883705ea6a47b3841260720ad4991c88ae87</code></dd>
 </dl>
 <section class="row" data-row="0">
 <h2>Row <span class="name">id</span> = <code data-text="">42</code></h2>
@@ -141,13 +141,13 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
 <details><summary>4 untouched cells</summary>
 <table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col"><span class="name">id</span><span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">42</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col"><span class="name">name</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Hill Road Garage</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col"><span class="name">email</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">desk@hill-road.example</code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col"><span class="name">updated_at</span><span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-01 10:00:00+00</code></td></tr></tbody></table></details>
 </section>
-<form class="decide" method="post" action="../changes/2980edc0-a562-429e-903a-9c71b5406d90/approve">
+<form class="decide" method="post" action="../changes/53607462-59f7-4de2-bbc3-7fa3de4cd0b9/approve">
 <h2>Decide</h2>
 <input type="hidden" name="csrf" value="SAMPLE-ANTI-FORGERY-TOKEN">
-<input type="hidden" name="digest" value="b8ae6af9a04b7f9b130ef6236aa2299009f641db1bfac0fa497e600791b5ef50">
+<input type="hidden" name="digest" value="306eb4dd2440ce22c4c4a3a7f24e883705ea6a47b3841260720ad4991c88ae87">
 <label for="passphrase">Passphrase</label>
 <input type="password" id="passphrase" name="passphrase" autocomplete="current-password" required>
 <p class="note">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>
-<div class="actions"><button class="approve" type="submit">Approve and apply: update 1 row</button><button type="submit" formaction="../changes/2980edc0-a562-429e-903a-9c71b5406d90/reject">Reject</button></div>
+<div class="actions"><button class="approve" type="submit">Approve and apply: update 1 row</button><button type="submit" formaction="../changes/53607462-59f7-4de2-bbc3-7fa3de4cd0b9/reject">Reject</button></div>
 </form>
 </div></main></body></html>

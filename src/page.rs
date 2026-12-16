@@ -143,7 +143,7 @@ pub fn css_hash() -> &'static str {
 /// The page: the top line on the ground, then everything else on one paper sheet.
 fn page(title: &str, top: &str, body: &str) -> String {
     format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><style>{CSS}</style></head><body><main>{top}<div class=\"sheet\">{body}</div></main></body></html>",
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"strict-origin\"><title>{}</title><style>{CSS}</style></head><body><main>{top}<div class=\"sheet\">{body}</div></main></body></html>",
         esc(title)
     )
 }
