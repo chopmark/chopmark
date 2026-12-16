@@ -63,6 +63,11 @@ const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--
   maxBuffer: 64 * 1024 * 1024,
 });
 const output = result.stdout.toString();
+// A pipe is written in the background, and process.exit() does not wait for it: without
+// this, everything after the first 64 or 128 KiB of the report is lost when the output
+// goes to a pipe, as it does in CI, and a failure cannot be read.
+process.stdout._handle?.setBlocking?.(true);
+process.stderr._handle?.setBlocking?.(true);
 process.stdout.write(output);
 const notOk = (output.match(/^\s*not ok /gm) ?? []).length;
 const cancelled = Number(/^# cancelled (\d+)/m.exec(output)?.[1] ?? '0');
