@@ -1,0 +1,51 @@
+# Security
+
+## Reporting a vulnerability
+
+Report it privately through this repository's private vulnerability reporting: open the Security tab, then choose "Report a vulnerability". Or go straight to <https://github.com/chopmark/chopmark/security/advisories/new>.
+
+Please do not open a public issue or discussion for a vulnerability.
+
+Chopmark has one maintainer. They will acknowledge your report as soon as they can. There is no promised number of days.
+
+Please include the version (`chopmark version`), the Postgres version, what you did and what you saw. Steps that reproduce it help most.
+
+## How disclosure works
+
+Disclosure is coordinated. The report stays private while it is looked at and fixed. When a fix is released, the maintainer publishes an advisory on this repository and says so in [CHANGELOG.md](CHANGELOG.md). Please keep the details private until then.
+
+## Supported versions
+
+Only the latest release is supported. Version 0.2.0 is deprecated. It has two security problems that are fixed in 0.3.0, each with its own advisory on this repository. If you run 0.2.0, upgrade.
+
+## In scope
+
+A flaw in Chopmark that does one of these:
+
+- lets an agent write to the database without a person's approval on the review page;
+- lets a change be applied that differs from what the person reviewed, or onto rows that changed since the review, or more than once;
+- lets an agent learn about rows it was not given;
+- lets code that is not built into Postgres run because of a change Chopmark applies or previews, on a table Chopmark accepted;
+- exposes the passphrase, the agent token or a database password;
+- lets a web page or another local site approve a change.
+
+## Out of scope
+
+- Limits that the documentation already states as limits. They are listed in the README under ["What this stops and what it does not"](README.md#what-this-stops-and-what-it-does-not) and in [docs/NOTES.md](docs/NOTES.md). If you find that a stated limit is worse than stated, that is in scope.
+- A hostile agent or program that runs as you, in the quick local setup. The README says that setup protects against mistakes, not against a hostile agent.
+- A table Chopmark refuses to change. The reasons are listed in [docs/INTERFACE.md](docs/INTERFACE.md#7-refusals). A table that is refused is working as designed. If you want it supported, open an issue.
+- A database owner or administrator who changes Chopmark's roles or grants. Chopmark refuses to run when its roles can reach more than they should.
+
+## Threat model in brief
+
+The full account is in the README and the linked documents. These are the main points.
+
+**What the agent can reach.** The agent connects over MCP with a bearer token and has five tools: `describe`, `read`, `propose`, `status` and `propose_undo`. There is no tool that writes. Its database role can only read, and only the tables you chose. It can also read Postgres's catalogs, as every role can: table and column names, approximate row counts and sizes, and the definitions of views and functions. It cannot approve a change, because it is not given the passphrase. See [the README](README.md#how-it-works) and [docs/INTERFACE.md](docs/INTERFACE.md).
+
+**What a review does not show.** The review shows every cell, before and after, as Postgres's own text. It cannot show what code inside the database does, because the preview runs and is rolled back, and only the proposed rows are read back. So Chopmark refuses a table where code that is not built into Postgres would run when a row changes. A schema change that Postgres does not hold back for a running write, made at the same moment as a preview or an apply, can run new code once before Chopmark notices. That transaction is rolled back, but what the code did outside it stays. See [docs/INTERFACE.md](docs/INTERFACE.md#7-refusals) and the known limits in the README.
+
+**Limits on a shared machine.** The quick local setup does not defend against a process running as you. On a machine where other people have accounts, another user who takes Postgres's port while Postgres is not running can pass Chopmark's login through to it. Use a Unix socket, or `sslmode=verify-full` with a root certificate. Anyone who can reach the review page's port can use up the passphrase attempts, but they cannot approve. A real boundary needs the separate setup: Chopmark under another operating-system user or on another machine, holding the only copy of the connection string. Passphrase approval is the weaker mode, because anyone who knows the passphrase can approve, including a script. Passkey approval is not built. See [docs/NOTES.md](docs/NOTES.md).
+
+## What has been checked
+
+The code has had a structured automated security audit. It read the source and did not run it. The inserts and deletes of 0.3.0 were written after that audit. A second automated pass read what changed for 0.3.0, also from the source only, and it was partial: it did not cover every part. No person has reviewed the code for security. Chopmark is not yet reviewed for production use.
