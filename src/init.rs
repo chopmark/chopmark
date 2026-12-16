@@ -40,6 +40,9 @@ pub struct InitOptions {
     pub client_config: Option<String>,
     pub apply: bool,
     pub replace: bool,
+    /// The actions the writer may take (--actions; design section 23, D2): each is
+    /// granted on a table only when the table supports it.
+    pub actions: Vec<crate::model::Action>,
     /// The program's absolute path, for printing commands that work as printed.
     pub program: String,
 }
@@ -47,6 +50,66 @@ pub struct InitOptions {
 struct Statement {
     show: String,
     run: String,
+}
+
+/// What init says when a role it made cannot log in (design section 23.16, S8): what is
+/// in place now, what to change in pg_hba.conf, and the command to run next.
+fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, options: &InitOptions, tables: &[TableSettings]) -> String {
+    let error = error.trim_end_matches('.');
+    let both = format!("{},{}", roles.reader, roles.writer);
+    let db = &info.database;
+    let lines = if info.host.starts_with('/') {
+        format!("    local  {db}  {both}  scram-sha-256")
+    } else if ["localhost", "127.0.0.1", "::1"].contains(&info.host.as_str()) {
+        format!("    host  {db}  {both}  127.0.0.1/32  scram-sha-256\n    host  {db}  {both}  ::1/128  scram-sha-256")
+    } else {
+        format!("    hostssl  {db}  {both}  <this machine's address>/32  scram-sha-256")
+    };
+    format!(
+        "The role {role} cannot log in: {error}.\n\nWhat is in place now: the roles {}, {} and their grants, and the tables chopmark.applied and chopmark.installation, in database {db}. {}\n\nWhat to change: Chopmark's roles log in only with scram-sha-256. In pg_hba.conf, put lines like these above any line that would match the two roles first:\n{lines}\nThen reload the server's configuration (SELECT pg_reload_conf(); as a superuser).\n\nThen run init again; it gives the roles new passwords:\n    {}",
+        roles.reader,
+        roles.writer,
+        if options.replace {
+            format!("The data directory {} was left as it was.", options.dir.display())
+        } else {
+            format!("Nothing was written to {}, so no token or configuration exists yet.", options.dir.display())
+        },
+        next_init_command(options, tables)
+    )
+}
+
+/// The init command to run again, with the options of this run. The connection string
+/// is not printed: it may hold a password, and comes from CHOPMARK_DATABASE_URL or the
+/// prompt.
+fn next_init_command(options: &InitOptions, tables: &[TableSettings]) -> String {
+    let quote = shell_word;
+    let mut parts = vec![quote(&options.program), "init".to_string(), "--dir".into(), quote(&options.dir.display().to_string())];
+    // --tables takes schema.table with no dot or comma inside a name; other names are
+    // asked again.
+    if !tables.is_empty() && tables.iter().all(|t| ![&t.schema, &t.name].iter().any(|x| x.contains('.') || x.contains(',') || x.is_empty())) {
+        parts.push("--tables".into());
+        parts.push(quote(&tables.iter().map(|t| format!("{}.{}", t.schema, t.name)).collect::<Vec<_>>().join(",")));
+    }
+    parts.push("--role-prefix".into());
+    parts.push(quote(&options.role_prefix));
+    parts.push("--port".into());
+    parts.push(options.port.to_string());
+    if options.actions.len() != crate::model::Action::ALL.len() {
+        parts.push("--actions".into());
+        parts.push(options.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(","));
+    }
+    if let Some(client) = &options.client {
+        parts.push("--client".into());
+        parts.push(quote(client));
+    }
+    if let Some(path) = &options.client_config {
+        parts.push("--client-config".into());
+        parts.push(quote(path));
+    }
+    if options.replace {
+        parts.push("--replace".into());
+    }
+    parts.join(" ")
 }
 
 fn split_name(value: &str, flag: &str) -> Result<Vec<String>, String> {
@@ -317,19 +380,15 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     for (schema, name) in &unique {
         let info = read_table(admin, schema, name).await.map_err(|e| e.to_string())?;
         let compat = compatibility(info.as_ref(), &unique);
-        entries.push((TableSettings { schema: schema.clone(), name: name.clone() }, info, compat));
+        entries.push((TableSettings { schema: schema.clone(), name: name.clone(), actions: None, sequences: Vec::new() }, info, compat));
     }
 
     io.out("");
     io.out("Compatibility report");
     for (settings, info, report) in &entries {
         let label = table_label(&settings.schema, &settings.name);
-        io.out(&format!(
-            "  {label}: {}",
-            if report.supported { "supported" } else { "NOT SUPPORTED (the agent can read it; Chopmark will refuse changes to it)" }
-        ));
-        for reason in &report.reasons {
-            io.out(&format!("    - {reason}"));
+        for line in report_lines(&label, report, &options.actions) {
+            io.out(&line);
         }
         // Functions of extensions, treated as built in, that run on update (design section 19).
         let places = info.as_ref().map(crate::catalog::extension_places).unwrap_or_default();
@@ -338,6 +397,11 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
         for (column, why) in &report.locked_columns {
             io.out(&format!("    column \"{column}\" cannot be changed: {why}"));
+        }
+        if report.insert.supported {
+            for (column, why) in &report.null_columns {
+                io.out(&format!("    column \"{column}\" must be null in an inserted row: {why}"));
+            }
         }
     }
 
@@ -349,15 +413,31 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let label = table_label(&settings.schema, &settings.name);
         let p = one_row(
             admin,
-            "SELECT pg_catalog.has_table_privilege($1::pg_catalog.oid, 'SELECT WITH GRANT OPTION'), pg_catalog.has_table_privilege($1::pg_catalog.oid, 'UPDATE WITH GRANT OPTION')",
+            "SELECT pg_catalog.has_table_privilege($1::pg_catalog.oid, 'SELECT WITH GRANT OPTION'), pg_catalog.has_table_privilege($1::pg_catalog.oid, 'UPDATE WITH GRANT OPTION'),
+                    pg_catalog.has_table_privilege($1::pg_catalog.oid, 'INSERT WITH GRANT OPTION'), pg_catalog.has_table_privilege($1::pg_catalog.oid, 'DELETE WITH GRANT OPTION')",
             &[Some(&info.oid)],
         )
         .await?;
         if !t(&p[0]) {
             grant_problems.push(format!("cannot grant SELECT on {label}"));
         }
-        if report.supported && !t(&p[1]) {
-            grant_problems.push(format!("cannot grant UPDATE on {label}"));
+        for (i, action) in crate::model::Action::ALL.into_iter().enumerate() {
+            if granted_actions(report, &options.actions).contains(&action) && !t(&p[i + 1]) {
+                grant_problems.push(format!("cannot grant {} on {label}", action.privilege()));
+            }
+        }
+        if granted_actions(report, &options.actions).contains(&crate::model::Action::Insert) {
+            for grant in sequence_grants(info) {
+                let q = one_row(
+                    admin,
+                    "SELECT pg_catalog.has_sequence_privilege(c.oid, $3) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
+                    &[Some(&grant.schema), Some(&grant.name), Some(&format!("{} WITH GRANT OPTION", grant.privilege))],
+                )
+                .await?;
+                if !t(&q[0]) {
+                    grant_problems.push(format!("cannot grant {} on the sequence {}.{}", grant.privilege, grant.schema, grant.name));
+                }
+            }
         }
         let usage = one_row(
             admin,
@@ -396,7 +476,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
 
     // 5. The SQL, shown in full and run only after "apply".
-    let tables: Vec<(&TableInfo, bool)> = entries.iter().filter_map(|(_, info, report)| info.as_ref().map(|i| (i, report.supported))).collect();
+    let tables: Vec<(&TableInfo, Vec<crate::model::Action>)> =
+        entries.iter().filter_map(|(_, info, report)| info.as_ref().map(|i| (i, granted_actions(report, &options.actions)))).collect();
     let statements = build_statements(
         admin,
         roles,
@@ -454,7 +535,18 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     // is decided now, and that the folder for them can be made is checked before the
     // COMMIT is sent (design section 16.1); the move itself is one of the last steps,
     // after both roles have logged in (section 17, finding 2).
-    let chosen: Vec<(String, String)> = tables.iter().map(|(t, _)| (t.schema.to_string(), t.name.to_string())).collect();
+    // What is granted, as the configuration will record it (design section 23, D2).
+    let settings_list: Vec<TableSettings> = entries
+        .iter()
+        .map(|(settings, info, report)| {
+            let actions = granted_actions(report, &options.actions);
+            let sequences = match info {
+                Some(info) if actions.contains(&crate::model::Action::Insert) => sequence_grants(info),
+                _ => Vec::new(),
+            };
+            TableSettings { schema: settings.schema.clone(), name: settings.name.clone(), actions: Some(actions), sequences }
+        })
+        .collect();
     let mut database = database;
     let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>), String> = async {
         let sql = |e: PgError| format!("The SQL failed and was rolled back: {e}");
@@ -469,7 +561,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             admin.execute("ROLLBACK").await.map_err(sql)?;
             return Err(crate::marker::init_refusal(&marker));
         }
-        let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &chosen).await.map_err(sql)?;
+        let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
         if !access.problems.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
             return Ok((access, None));
@@ -504,16 +596,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         io.out("Nothing was changed: the SQL was rolled back. The agent's roles must reach nothing but the tables you chose. Remove the above, then run init again.");
         return Ok(1);
     }
-    io.out("Done: roles, grants, chopmark.applied and chopmark.installation are in place.");
-    let reach = public_lines(&access);
-    if !reach.is_empty() {
-        io.out("");
-        for line in reach {
-            io.out(&line);
-        }
-    }
-
-    // The roles must be able to log in, with the connection strings built at the start.
+    // The roles must be able to log in, with the connection strings built at the start,
+    // before init says it is done (design section 23.16, S8).
     for (role, role_info) in [(&roles.reader, &reader_info), (&roles.writer, &writer_info)] {
         match Conn::connect(role_info, "init check", Duration::from_secs(10)).await {
             Ok(mut c) => {
@@ -536,10 +620,16 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                 }
             }
             Err(e) => {
-                return Err(format!(
-                    "The role {role} was created but cannot log in: {e}. The server must accept password (SCRAM) logins for it from this machine (see pg_hba.conf). Fix that, then run init again with --replace."
-                ));
+                return Err(login_failure(role, &e.to_string(), &roles, role_info, &options, &settings_list));
             }
+        }
+    }
+    io.out("Done: roles, grants, chopmark.applied and chopmark.installation are in place, and both roles can log in.");
+    let reach = public_lines(&access);
+    if !reach.is_empty() {
+        io.out("");
+        for line in reach {
+            io.out(&line);
         }
     }
 
@@ -552,7 +642,6 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .filter(|old| crate::catalog::identity_difference(&old.database, &database).is_none())
         .and_then(|old| old.lock_secret)
         .unwrap_or_else(random_token);
-    let settings_list: Vec<TableSettings> = entries.iter().map(|(s, _, _)| s.clone()).collect();
     let config = Config {
         version: 1,
         created_at: now_iso(),
@@ -608,6 +697,62 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     Ok(0)
 }
 
+/// The actions init grants on a table: those it supports that --actions names.
+fn granted_actions(report: &Compatibility, requested: &[crate::model::Action]) -> Vec<crate::model::Action> {
+    crate::model::Action::ALL.into_iter().filter(|a| requested.contains(a) && report.action(*a).supported).collect()
+}
+
+/// The sequences the writer needs for inserts into the table (design section 23, A3):
+/// USAGE on a column's own sequence that a preview takes numbers from (a serial's;
+/// an identity column's needs none for that); SELECT on any other sequence a column
+/// takes numbers from exactly, whose position apply and an undo of a delete read
+/// before they give such a column a value.
+pub fn sequence_grants(info: &TableInfo) -> Vec<crate::catalog::SequenceGrant> {
+    let mut out: Vec<crate::catalog::SequenceGrant> = Vec::new();
+    for column in &info.columns {
+        let judged = crate::defaults::judge(column);
+        let Some(seq) = judged.sequence else { continue };
+        let usage = judged.when_left_out == Ok(crate::defaults::Filled::Sequence) && column.default.source == "column";
+        let privilege = if usage { "USAGE" } else { "SELECT" };
+        match out.iter_mut().find(|g| g.schema == seq.schema && g.name == seq.name) {
+            Some(g) if usage => g.privilege = "USAGE".into(),
+            Some(_) => {}
+            None => out.push(crate::catalog::SequenceGrant { schema: seq.schema.clone(), name: seq.name.clone(), privilege: privilege.into() }),
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The report's lines for one table: which actions it supports, why not the others, and
+/// what --actions left out (design section 23, D2).
+pub fn report_lines(label: &str, report: &Compatibility, requested: &[crate::model::Action]) -> Vec<String> {
+    use crate::model::Action;
+    let (yes, no): (Vec<Action>, Vec<Action>) = Action::ALL.into_iter().partition(|a| report.action(*a).supported);
+    let names = |list: &[Action]| list.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+    let mut lines = vec![if no.is_empty() {
+        format!("  {label}: supported ({})", names(&yes))
+    } else if yes.is_empty() {
+        format!("  {label}: NOT SUPPORTED (the agent can read it; Chopmark will refuse changes to it)")
+    } else {
+        format!("  {label}: NOT SUPPORTED for {} (Chopmark will refuse {}); supported for {}", names(&no), if no.len() == 1 { "it" } else { "them" }, names(&yes))
+    }];
+    let mut said: Vec<String> = Vec::new();
+    for action in &no {
+        for reason in report.action_reasons(*action) {
+            if !said.contains(&reason) {
+                said.push(reason);
+            }
+        }
+    }
+    lines.extend(said.iter().map(|r| format!("    - {r}")));
+    let left_out: Vec<Action> = yes.iter().copied().filter(|a| !requested.contains(a)).collect();
+    if !left_out.is_empty() {
+        lines.push(format!("    not granted, because --actions leaves it out: {}", names(&left_out)));
+    }
+    lines
+}
+
 /// Said when a connection string for one of Chopmark's roles would be refused, so that
 /// init stops before anything is changed (design section 19, item 2). `root_cert` is
 /// the root certificate the roles' strings would name.
@@ -626,16 +771,43 @@ fn role_string_refused(info: &ConnInfo, root_cert: Option<&str>, why: &str) -> S
 /// What init says about the tables it cannot support: each with its reasons, and no
 /// command or option, since none makes such a table supported (design section 21.2).
 pub fn unsupported_lines(entries: &[(TableSettings, Option<TableInfo>, Compatibility)]) -> Vec<String> {
-    let unsupported: Vec<&(TableSettings, Option<TableInfo>, Compatibility)> = entries.iter().filter(|(_, _, c)| !c.supported).collect();
-    if unsupported.is_empty() {
-        return Vec::new();
+    use crate::model::Action;
+    let reasons = |compat: &Compatibility, actions: &[Action]| {
+        let mut said: Vec<String> = Vec::new();
+        for action in actions {
+            for reason in compat.action_reasons(*action) {
+                if !said.contains(&reason) {
+                    said.push(reason);
+                }
+            }
+        }
+        said.join("; ")
+    };
+    let mut lines = Vec::new();
+    let none: Vec<_> = entries.iter().filter(|(_, _, c)| Action::ALL.iter().all(|a| !c.action(*a).supported)).collect();
+    if !none.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
+        );
+        for (settings, _, compat) in none {
+            lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), reasons(compat, &Action::ALL)));
+        }
     }
-    let mut lines = vec![
-        String::new(),
-        "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
-    ];
-    for (settings, _, compat) in unsupported {
-        lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), compat.reasons.join("; ")));
+    // Design section 23, D2: support is decided per action.
+    let some: Vec<_> = entries
+        .iter()
+        .filter(|(_, _, c)| Action::ALL.iter().any(|a| c.action(*a).supported) && Action::ALL.iter().any(|a| !c.action(*a).supported))
+        .collect();
+    if !some.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "Some tables support only some changes: Chopmark will refuse the others, for the reasons below. No option of init changes that; only a change to the table itself can.".to_string(),
+        );
+        for (settings, _, compat) in some {
+            let no: Vec<Action> = Action::ALL.into_iter().filter(|a| !compat.action(*a).supported).collect();
+            lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), reasons(compat, &no)));
+        }
     }
     lines
 }
@@ -664,7 +836,7 @@ async fn build_statements(
     grant_connect: bool,
     grant_control: bool,
     schemas: &[Ident],
-    tables: &[(&TableInfo, bool)],
+    tables: &[(&TableInfo, Vec<crate::model::Action>)],
 ) -> Result<Vec<Statement>, String> {
     let mut out = Vec::new();
     let plain = |out: &mut Vec<Statement>, sql: String| out.push(Statement { show: sql.clone(), run: sql });
@@ -716,11 +888,19 @@ async fn build_statements(
     for schema in schemas {
         plain(&mut out, format!("GRANT USAGE ON SCHEMA {} TO {reader}, {writer}", quote_ident(schema)));
     }
-    for (info, writable) in tables {
+    for (info, actions) in tables {
         let table = qualified(&info.schema, &info.name);
         plain(&mut out, format!("GRANT SELECT ON TABLE {table} TO {reader}"));
-        if *writable {
-            plain(&mut out, format!("GRANT SELECT, UPDATE ON TABLE {table} TO {writer}"));
+        // Each action only where the table supports it and --actions names it (design section 23, D2).
+        if !actions.is_empty() {
+            let privileges: Vec<&str> = std::iter::once("SELECT").chain(actions.iter().map(|a| a.privilege())).collect();
+            plain(&mut out, format!("GRANT {} ON TABLE {table} TO {writer}", privileges.join(", ")));
+        }
+        if actions.contains(&crate::model::Action::Insert) {
+            for grant in sequence_grants(info) {
+                let sequence = qualified(&Ident::from_catalog(grant.schema.clone()), &Ident::from_catalog(grant.name.clone()));
+                plain(&mut out, format!("GRANT {} ON SEQUENCE {sequence} TO {writer}", grant.privilege));
+            }
         }
     }
     plain(&mut out, "CREATE SCHEMA IF NOT EXISTS chopmark".into());
@@ -887,6 +1067,8 @@ mod tests {
             not_null: false,
             generated: false,
             support: TypeSupport { supported: true, reason: None },
+            identity: String::new(),
+            default: crate::catalog::DefaultInfo::default(),
         };
         let table = |name: &str, primary_key: bool, triggers: Vec<TriggerInfo>| TableInfo {
             schema: Ident::from_catalog("public".into()),
@@ -909,31 +1091,45 @@ mod tests {
             extension_code: vec![],
             relatives: vec![],
             code_search_stopped: vec![],
+            code_events: vec![],
+            code_search_stopped_events: vec![],
+            statistics: vec![],
+            partition_key_types: vec![],
         };
         let touch = TriggerInfo {
             name: "touch".into(),
             row_level: true,
             constraint: false,
             on_update: true,
+            on_insert: false,
+            on_delete: false,
             enabled: "O".into(),
             definition: String::new(),
             function_digest: String::new(),
         };
         let entry = |info: TableInfo| {
             let compat = compatibility(Some(&info), &[]);
-            (TableSettings { schema: "public".into(), name: info.name.to_string() }, Some(info), compat)
+            (TableSettings { schema: "public".into(), name: info.name.to_string(), actions: None, sequences: vec![] }, Some(info), compat)
         };
         let entries = vec![entry(table("audited", true, vec![touch])), entry(table("loose", false, vec![])), entry(table("plain", true, vec![]))];
         let lines = unsupported_lines(&entries);
+        // Design section 23, D2: a trigger that runs on update stops updates only; the table
+        // still takes inserts and deletes, so it is listed with the tables that support only
+        // some changes.
         assert_eq!(
             lines,
             vec![
                 String::new(),
                 "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
-                "  public.audited: trigger \"touch\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release.".to_string(),
                 "  public.loose: it has no primary key.".to_string(),
+                String::new(),
+                "Some tables support only some changes: Chopmark will refuse the others, for the reasons below. No option of init changes that; only a change to the table itself can.".to_string(),
+                "  public.audited: trigger \"touch\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release.".to_string(),
             ]
         );
+        let report = report_lines("public.audited", &entries[0].2, &crate::model::Action::ALL);
+        assert_eq!(report[0], "  public.audited: NOT SUPPORTED for update (Chopmark will refuse it); supported for insert, delete");
+        assert_eq!(report_lines("public.plain", &entries[2].2, &[crate::model::Action::Update])[1], "    not granted, because --actions leaves it out: insert, delete");
         let text = lines.join("\n");
         for gone in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "init --replace", "To set Chopmark up again"] {
             assert!(!text.contains(gone), "{gone}");

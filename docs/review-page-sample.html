@@ -27,6 +27,7 @@ a{color:inherit;text-decoration-thickness:1px;text-underline-offset:3px}
 .sheet>*+*{margin-top:var(--s4)}
 .sheet>section{margin-top:var(--s6);padding-top:var(--s5);border-top:1px solid var(--rule)}
 .reason{font-size:18px;line-height:28px;padding-left:var(--s3);border-left:2px solid var(--ink)}
+.action{font-size:18px;line-height:28px;font-weight:600;margin:0 0 var(--s3)}
 .meta{color:var(--muted);font-size:14px;line-height:20px}
 /* Status: a word in a shape of its own, never colour alone. */
 .status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);font-size:14px;line-height:20px}
@@ -60,6 +61,7 @@ tr[data-kind] td.col{border-left:0}
 td.before::before,td.after::before{display:block;font:600 12px/16px var(--sans);letter-spacing:0;color:var(--muted);margin-bottom:var(--s1)}
 td.before::before{content:"Before"}
 td.after::before{content:"After"}
+.name,[data-undo]{white-space:pre-wrap;overflow-wrap:anywhere}
 code{font:400 14px/20px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--tint);border-radius:0;padding:0 var(--s1);color:var(--ink)}
 td.after code{box-shadow:inset 0 -2px 0 var(--ink)}
 code.null,code.empty,table code.null,table code.empty{background:none;box-shadow:none;padding:0}
@@ -106,45 +108,46 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
  .sheet{padding:var(--s7)}
  .sheet>section{margin-top:var(--s7)}
 }
-</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:50353</span></div><div class="sheet"><h1>Change to public.customers</h1>
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:61224</span></div><div class="sheet"><p class="action" data-action="update">This change updates 1 row of <span class="name">public.customers</span>.</p>
+<h1>Change to <span class="name">public.customers</span></h1>
 <p class="status status-pending" data-status="pending"><span class="badge badge-pending">Pending</span><span>Waiting for a person to review it.</span></p>
 
 <p class="reason">Customer 42 moved to the pro plan after paying the December invoice.</p>
 
 
 <dl class="facts">
-<dt>Database</dt><dd>app on 127.0.0.1:50353<span class="note">system identifier 7718464173024889788 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
-<dt>Table</dt><dd>public.customers</dd>
+<dt>Database</dt><dd>app on 127.0.0.1:61224<span class="note">system identifier 7719646777264795594 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Table</dt><dd><span class="name">public.customers</span></dd>
 <dt>Rows</dt><dd>1</dd>
 <dt>Cells asked</dt><dd>2</dd>
 <dt>Stored differently than asked</dt><dd>0</dd>
 <dt>Changed by the database</dt><dd>0</dd>
-<dt>Change id</dt><dd><code>1728237a-4ce9-4390-99ac-2f386a804b7a</code></dd>
-<dt>Digest</dt><dd><code>913813e50fb7b5797ecdd6d293e898e1df14c1aeeff13283139f4eecba4bc82d</code></dd>
+<dt>Change id</dt><dd><code>2980edc0-a562-429e-903a-9c71b5406d90</code></dd>
+<dt>Digest</dt><dd><code>b8ae6af9a04b7f9b130ef6236aa2299009f641db1bfac0fa497e600791b5ef50</code></dd>
 </dl>
 <section class="row" data-row="0">
-<h2>Row id = <code data-text="">42</code></h2>
+<h2>Row <span class="name">id</span> = <code data-text="">42</code></h2>
 <table class="cells changed"><thead><tr><th class="col">Column</th><th>Before</th><th>After</th></tr></thead><tbody>
 <tr data-col="plan" data-kind="asked">
-<td class="col">plan<span class="type">text</span></td>
+<td class="col"><span class="name">plan</span><span class="type">text</span></td>
 <td class="before" data-label="Before"><code data-text="">free</code></td>
 <td class="after" data-label="After"><code data-text="">pro</code><span class="note">Stored as asked.</span></td>
 </tr><tr data-col="note" data-kind="asked">
-<td class="col">note<span class="type">text</span></td>
+<td class="col"><span class="name">note</span><span class="type">text</span></td>
 <td class="before" data-label="Before"><code data-text="">Asked for an invoice in December.</code></td>
 <td class="after" data-label="After"><code class="null" data-null="true"></code><span class="note">Stored as asked.</span></td>
 </tr>
 </tbody></table>
 <details><summary>4 untouched cells</summary>
-<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">42</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col">name<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Hill Road Garage</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">desk@hill-road.example</code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col">updated_at<span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-01 10:00:00+00</code></td></tr></tbody></table></details>
+<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col"><span class="name">id</span><span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">42</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col"><span class="name">name</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Hill Road Garage</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col"><span class="name">email</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">desk@hill-road.example</code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col"><span class="name">updated_at</span><span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-01 10:00:00+00</code></td></tr></tbody></table></details>
 </section>
-<form class="decide" method="post" action="../changes/1728237a-4ce9-4390-99ac-2f386a804b7a/approve">
+<form class="decide" method="post" action="../changes/2980edc0-a562-429e-903a-9c71b5406d90/approve">
 <h2>Decide</h2>
 <input type="hidden" name="csrf" value="SAMPLE-ANTI-FORGERY-TOKEN">
-<input type="hidden" name="digest" value="913813e50fb7b5797ecdd6d293e898e1df14c1aeeff13283139f4eecba4bc82d">
+<input type="hidden" name="digest" value="b8ae6af9a04b7f9b130ef6236aa2299009f641db1bfac0fa497e600791b5ef50">
 <label for="passphrase">Passphrase</label>
 <input type="password" id="passphrase" name="passphrase" autocomplete="current-password" required>
 <p class="note">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>
-<div class="actions"><button class="approve" type="submit">Approve and apply</button><button type="submit" formaction="../changes/1728237a-4ce9-4390-99ac-2f386a804b7a/reject">Reject</button></div>
+<div class="actions"><button class="approve" type="submit">Approve and apply: update 1 row</button><button type="submit" formaction="../changes/2980edc0-a562-429e-903a-9c71b5406d90/reject">Reject</button></div>
 </form>
 </div></main></body></html>

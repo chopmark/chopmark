@@ -30,6 +30,7 @@
 // apply, and before a read at most every privilegeCheckIntervalMs. The answer
 // is held to catalogMaxBytes.
 
+use crate::catalog::TableSettings;
 use crate::pg::{Cell, Conn, PgError};
 use crate::sql::{Ident, has_control, qualified, quote_ident, quote_shown};
 use serde::Serialize;
@@ -97,20 +98,29 @@ fn ident(name: String) -> Ident {
     Ident::from_catalog(name)
 }
 
-/// What Chopmark grants on relations: the reader may read the chosen tables;
-/// the writer may read and update them (a superset of what init grants, so
-/// that a table becoming unsupported later is not a problem), and record and
-/// read its marks.
-fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, chosen: &[(String, String)]) -> BTreeSet<&'static str> {
+/// What Chopmark grants on relations: the reader may read the chosen tables; the
+/// writer may read them and take the actions init granted on each (design section 23,
+/// D2: recorded in the configuration; a table set up by release 0.2 records none, and
+/// then SELECT and UPDATE, a superset of what that release granted, as before), use or
+/// read the sequences init granted it for inserts, and record and read its marks.
+fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, tables: &[TableSettings]) -> BTreeSet<&'static str> {
     let (reader, writer) = roles;
-    let is_chosen = chosen.iter().any(|(sc, tb)| sc == schema && tb == table);
+    let settings = tables.iter().find(|t| t.schema == schema && t.name == table);
     let mut out = BTreeSet::new();
-    if role == reader && is_chosen {
+    if role == reader && settings.is_some() {
         out.insert("SELECT");
     }
     if role == writer {
-        if is_chosen {
-            out.extend(["SELECT", "UPDATE"]);
+        match settings.map(|t| &t.actions) {
+            Some(None) => out.extend(["SELECT", "UPDATE"]),
+            Some(Some(actions)) if !actions.is_empty() => {
+                out.insert("SELECT");
+                out.extend(actions.iter().map(|a| a.privilege()));
+            }
+            _ => {}
+        }
+        for grant in tables.iter().flat_map(|t| &t.sequences).filter(|g| g.schema == schema && g.name == table) {
+            out.insert(if grant.privilege == "USAGE" { "USAGE" } else { "SELECT" });
         }
         if schema == "chopmark" && table == "applied" {
             out.extend(["SELECT", "INSERT"]);
@@ -338,11 +348,17 @@ pub struct Expected {
     pub writer: String,
     pub operator: String,
     pub chosen: Vec<(String, String)>,
+    /// The chosen tables with what init granted the writer on each (design section 23).
+    pub tables: Vec<TableSettings>,
 }
 
 impl Expected {
+    pub fn new(reader: String, writer: String, operator: String, tables: &[TableSettings]) -> Expected {
+        Expected { reader, writer, operator, chosen: tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect(), tables: tables.to_vec() }
+    }
+
     pub async fn check(&self, conn: &mut Conn) -> Result<Access, PgError> {
-        check(conn, &self.reader, &self.writer, &self.operator, &self.chosen).await
+        check(conn, &self.reader, &self.writer, &self.operator, &self.tables).await
     }
 }
 
@@ -353,10 +369,10 @@ pub fn query_for(major: u32) -> String {
 
 /// Asks Postgres, in one query, what the reader and the writer can reach, and
 /// sorts it into problems (refused) and what everyone may reach (reported).
-pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, chosen: &[(String, String)]) -> Result<Access, PgError> {
+pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, tables: &[TableSettings]) -> Result<Access, PgError> {
     let sql = query_for(conn.server_major());
     let rows = conn.catalog_query(&sql, &[Some(reader), Some(writer)]).await?.rows;
-    Ok(classify(&rows, (reader, writer), operator, chosen))
+    Ok(classify(&rows, (reader, writer), operator, tables))
 }
 
 /// Column grants to a role on one table: the columns, the privileges held
@@ -364,7 +380,9 @@ pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, 
 type ColumnGrants = (Vec<String>, BTreeSet<String>, bool);
 
 /// The rows of the query, sorted into an Access.
-pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen: &[(String, String)]) -> Access {
+pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables: &[TableSettings]) -> Access {
+    let chosen: Vec<(String, String)> = tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
+    let chosen = &chosen[..];
     let mut access = Access::default();
     let mut owned: Vec<Problem> = Vec::new();
     // Column grants to a role, gathered per table: (role, schema, table, relkind) -> columns and privileges held beyond the allowed.
@@ -437,7 +455,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, chosen:
             "relation" => {
                 let (schema, table, relkind, column) = (cell(2), cell(3), cell(4), r[5].clone());
                 let held = privileges_of(&r[6]);
-                let allowed = expected(&role, roles, &schema, &table, chosen);
+                let allowed = expected(&role, roles, &schema, &table, tables);
                 let (extra, options) = beyond(&held, &allowed);
                 let label = format!("{schema}.{table}");
                 let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
@@ -677,13 +695,18 @@ pub fn public_lines(access: &Access) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Chosen tables as a configuration written by release 0.2 records them: no actions.
+    fn tables(pairs: &[(&str, &str)]) -> Vec<TableSettings> {
+        pairs.iter().map(|(s, n)| TableSettings { schema: s.to_string(), name: n.to_string(), actions: None, sequences: vec![] }).collect()
+    }
+
     fn row(cells: &[Option<&str>]) -> Vec<Cell> {
         cells.iter().map(|c| c.map(str::to_string)).collect()
     }
 
     #[test]
     fn the_reader_may_only_read_the_chosen_tables_and_the_writer_also_update_them_and_mark() {
-        let chosen = vec![("public".to_string(), "items".to_string())];
+        let chosen = tables(&[("public", "items")]);
         let roles = ("r", "w");
         assert_eq!(expected("r", roles, "public", "items", &chosen), BTreeSet::from(["SELECT"]));
         assert_eq!(expected("r", roles, "public", "other", &chosen), BTreeSet::new());
@@ -691,16 +714,49 @@ mod tests {
         assert_eq!(expected("w", roles, "public", "items", &chosen), BTreeSet::from(["SELECT", "UPDATE"]));
         assert_eq!(expected("w", roles, "chopmark", "applied", &chosen), BTreeSet::from(["INSERT", "SELECT"]));
         assert_eq!(expected("w", roles, "chopmark", "installation", &chosen), BTreeSet::from(["SELECT"]));
-        assert_eq!(expected_schema("r", roles, "chopmark", &chosen), BTreeSet::new());
-        assert_eq!(expected_schema("w", roles, "chopmark", &chosen), BTreeSet::from(["USAGE"]));
+        let pairs = vec![("public".to_string(), "items".to_string())];
+        assert_eq!(expected_schema("r", roles, "chopmark", &pairs), BTreeSet::new());
+        assert_eq!(expected_schema("w", roles, "chopmark", &pairs), BTreeSet::from(["USAGE"]));
         assert_eq!(expected_function("w", roles, "pg_catalog", "pg_control_system", ""), BTreeSet::from(["EXECUTE"]));
         assert_eq!(expected_function("r", roles, "pg_catalog", "pg_control_system", ""), BTreeSet::new());
     }
 
     #[test]
+    fn the_writer_may_take_exactly_the_actions_and_sequences_init_recorded() {
+        // Design section 23, D2: the configuration records what was granted, and the check
+        // expects exactly that; a table release 0.2 set up records nothing and keeps UPDATE.
+        use crate::catalog::SequenceGrant;
+        use crate::model::Action;
+        let roles = ("r", "w");
+        let mut all = tables(&[("public", "orders"), ("public", "notes"), ("public", "old")]);
+        all[0].actions = Some(vec![Action::Update, Action::Insert, Action::Delete]);
+        all[0].sequences = vec![
+            SequenceGrant { schema: "public".into(), name: "orders_id_seq".into(), privilege: "USAGE".into() },
+            SequenceGrant { schema: "public".into(), name: "orders_ref_seq".into(), privilege: "SELECT".into() },
+        ];
+        all[1].actions = Some(vec![Action::Delete]);
+        assert_eq!(expected("w", roles, "public", "orders", &all), BTreeSet::from(["DELETE", "INSERT", "SELECT", "UPDATE"]));
+        assert_eq!(expected("w", roles, "public", "notes", &all), BTreeSet::from(["DELETE", "SELECT"]));
+        assert_eq!(expected("w", roles, "public", "old", &all), BTreeSet::from(["SELECT", "UPDATE"]));
+        assert_eq!(expected("w", roles, "public", "orders_id_seq", &all), BTreeSet::from(["USAGE"]));
+        assert_eq!(expected("w", roles, "public", "orders_ref_seq", &all), BTreeSet::from(["SELECT"]));
+        assert_eq!(expected("r", roles, "public", "orders_id_seq", &all), BTreeSet::new());
+        // Nothing granted on a table that supported no action.
+        all[1].actions = Some(vec![]);
+        assert_eq!(expected("w", roles, "public", "notes", &all), BTreeSet::new());
+        // An INSERT the configuration does not record is a grant Chopmark did not make.
+        let rows = vec![row(&[Some("relation"), Some("w"), Some("public"), Some("notes"), Some("r"), None, Some("INSERT,SELECT")])];
+        all[1].actions = Some(vec![Action::Delete]);
+        let access = classify(&rows, roles, "op", &all);
+        assert_eq!(access.problems.len(), 1);
+        assert_eq!(access.problems[0].text, "w can INSERT on public.notes through a grant Chopmark did not make");
+        assert_eq!(access.problems[0].fix.as_deref(), Some("REVOKE INSERT ON TABLE \"public\".\"notes\" FROM \"w\";"));
+    }
+
+    #[test]
     fn a_grant_to_everyone_never_hides_a_grant_to_the_role() {
         // Second review, new defect 2: each grant is its own entry; PUBLIC's are reported apart.
-        let chosen = vec![("public".to_string(), "chosen".to_string())];
+        let chosen = tables(&[("public", "chosen")]);
         let rows = vec![
             row(&[Some("attributes"), Some("r"), Some(""), None, None, None, None]),
             row(&[Some("attributes"), Some("w"), Some(""), None, None, None, None]),
@@ -789,7 +845,7 @@ mod tests {
     #[test]
     fn a_chosen_table_with_children_not_chosen_is_a_problem_and_a_public_one_lists_them() {
         // Design section 18, finding 3.
-        let chosen = vec![("public".to_string(), "parent".to_string()), ("public".to_string(), "kid_chosen".to_string())];
+        let chosen = tables(&[("public", "parent"), ("public", "kid_chosen")]);
         let rows = vec![
             row(&[Some("descendant"), Some("r"), Some("public"), Some("parent"), Some("public"), Some("kid"), None]),
             row(&[Some("descendant"), Some("w"), Some("public"), Some("parent"), Some("public"), Some("kid"), None]),
@@ -813,7 +869,7 @@ mod tests {
     #[test]
     fn names_with_dots_cannot_pass_for_one_another_in_the_inheritance_check() {
         // A real child a."b.c" was not chosen; a decoy "a.b".c was. Joined as text, both are "a.b.c".
-        let chosen = vec![("a".to_string(), "parent".to_string()), ("a.b".to_string(), "c".to_string())];
+        let chosen = tables(&[("a", "parent"), ("a.b", "c")]);
         let rows = vec![row(&[Some("descendant"), Some("r"), Some("a"), Some("parent"), Some("a"), Some("b.c"), None])];
         let access = classify(&rows, ("r", "w"), "op", &chosen);
         assert_eq!(access.problems.len(), 1, "the child that was not chosen passed for the decoy");

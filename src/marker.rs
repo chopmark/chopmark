@@ -40,7 +40,9 @@ SELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text, c.relpersistence:
        (SELECT pg_catalog.string_agg(CASE WHEN i.indisprimary THEN 'primary key: ' ELSE '' END
                || pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(i.indexrelid), '^CREATE (UNIQUE )?INDEX \S+ ON ', 'CREATE \1INDEX ON '),
                E'\n' ORDER BY 1)
-          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid)
+          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid),
+       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(sn.nspname) || '.' || pg_catalog.quote_ident(st.stxname), ', ' ORDER BY sn.nspname, st.stxname)
+          FROM pg_catalog.pg_statistic_ext st JOIN pg_catalog.pg_namespace sn ON sn.oid = st.stxnamespace WHERE st.stxrelid = c.oid)
   FROM pg_catalog.pg_class c
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
@@ -161,6 +163,16 @@ fn compare(rows: &[Vec<Cell>], missing_counts: bool) -> Vec<Difference> {
         if indexes != expected.indexes {
             add(format!("the indexes of {table} are ({}), not ({})", indexes.replace('\n', "; "), expected.indexes.replace('\n', "; ")), None);
         }
+        // Postgres folds the expressions of extended statistics when it plans a query on the
+        // table, and init makes none (design section 23.16, S1).
+        let statistics = cell(row, 12);
+        if !statistics.is_empty() {
+            let fix = statistics.split(", ").map(|x| format!("DROP STATISTICS {x};")).collect::<Vec<_>>().join(" ");
+            add(
+                format!("{table} has extended statistics ({statistics}): Postgres evaluates their expressions when it plans a query on the table, and init makes none"),
+                Some(fix),
+            );
+        }
     }
     out
 }
@@ -169,6 +181,30 @@ fn compare(rows: &[Vec<Cell>], missing_counts: bool) -> Vec<Difference> {
 pub async fn check(conn: &mut Conn) -> Result<Vec<Difference>, PgError> {
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
     Ok(differences(&rows))
+}
+
+/// Locks the marker tables that exist, chopmark.applied in `applied_mode` and
+/// chopmark.installation in ACCESS SHARE mode, and checks both from the catalogs, before
+/// either is read (design section 23.17, T4): Postgres plans a query on a table with its
+/// extended statistics, whose expressions it folds, so a marker table is read only once
+/// it is known to be as init made it. The locks keep ALTER TABLE out until the
+/// transaction ends; CREATE STATISTICS is not kept out by them (design section 23.16, S4).
+pub async fn lock_and_check(conn: &mut Conn, applied_mode: &str) -> Result<Vec<Difference>, PgError> {
+    let present = conn
+        .catalog_query(
+            "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation') AND c.relkind = 'r' ORDER BY 1",
+            &[],
+        )
+        .await?;
+    for row in &present.rows {
+        let statement = match cell(row, 0).as_str() {
+            "applied" => format!("LOCK TABLE chopmark.applied IN {applied_mode} MODE"),
+            _ => "LOCK TABLE chopmark.installation IN ACCESS SHARE MODE".to_string(),
+        };
+        conn.execute(&statement).await?;
+    }
+    check(conn).await
 }
 
 /// The owners of the chopmark schema and of the marker tables that exist.

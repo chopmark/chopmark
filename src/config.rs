@@ -40,6 +40,14 @@ pub struct Limits {
     pub privilege_check_interval_ms: u64,
     /// HTTP connections served at one time; more are closed at once.
     pub max_http_connections: u64,
+    /// Rows of insert previews, in one hour, that may leave a column fed by a sequence to
+    /// the database (design section 23, A3): each takes a number Postgres does not give back.
+    #[serde(default = "default_sequence_values")]
+    pub max_sequence_values_per_hour: u64,
+}
+
+fn default_sequence_values() -> u64 {
+    5000
 }
 
 impl Default for Limits {
@@ -62,12 +70,13 @@ impl Default for Limits {
             catalog_max_bytes: crate::pg::DEFAULT_CATALOG_BUDGET,
             privilege_check_interval_ms: 60_000,
             max_http_connections: 64,
+            max_sequence_values_per_hour: default_sequence_values(),
         }
     }
 }
 
 /// Every limit with its environment variable, `CHOPMARK_LIMIT_<NAME>`.
-const LIMIT_NAMES: [&str; 17] = [
+const LIMIT_NAMES: [&str; 18] = [
     "maxRows",
     "maxImageBytes",
     "readMaxRows",
@@ -85,6 +94,7 @@ const LIMIT_NAMES: [&str; 17] = [
     "catalogMaxBytes",
     "privilegeCheckIntervalMs",
     "maxHttpConnections",
+    "maxSequenceValuesPerHour",
 ];
 
 /// maxImageBytes -> CHOPMARK_LIMIT_MAX_IMAGE_BYTES
@@ -118,6 +128,7 @@ impl Limits {
             "catalogMaxBytes" => &mut self.catalog_max_bytes,
             "privilegeCheckIntervalMs" => &mut self.privilege_check_interval_ms,
             "maxHttpConnections" => &mut self.max_http_connections,
+            "maxSequenceValuesPerHour" => &mut self.max_sequence_values_per_hour,
             _ => &mut self.passphrase_window_seconds,
         }
     }

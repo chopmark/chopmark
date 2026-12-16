@@ -26,9 +26,9 @@
 
 # Chopmark
 
-Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row updates, but not write them. A person sees every changed cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
+Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row changes (updates, inserts and deletes), but not write them. A person sees every cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
 
-> **Status: version 0.2.0 is released.** Updates to existing rows only, on plain tables. You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person.
+> **Status: version 0.2.0 is released: updates to existing rows only, on plain tables.** This source is 0.3.0, which is not released: it adds inserts and deletes, one kind of change at a time. You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person. The inserts and deletes of 0.3.0 came after that audit and have not been audited.
 
 <div align="center">
 <img src="docs/assets/review-sheet.webp" width="100%" alt="An agent proposes changing one customer's plan from free to pro. The review sheet shows the database, the table, the primary key, the agent's reason, and the cell before and after. Nothing has been written.">
@@ -39,7 +39,7 @@ Chopmark is a small local server that lets a coding agent read a Postgres databa
 
 - **No tool that writes.** The agent's database role can only read. It proposes; it cannot apply.
 - **Exact values.** Every value travels as the text Postgres itself prints. Chopmark never turns a value into a number, a date or a boolean on the way.
-- **No write you did not see.** Only an approved change is written, and only the cells you were shown.
+- **No write you did not see.** Only an approved change is written: only the cells you were shown, the rows you were shown to insert, exactly as shown, and the rows you were shown to delete.
 - **No write onto changed rows.** A row that moved since your review stops the change.
 - **Applied at most once.** An approved change cannot be applied a second time.
 - **An honest answer after a failure.** A lost reply is reported as unknown, then settled from a record written in the same transaction as the change.
@@ -50,7 +50,7 @@ Chopmark is a small local server that lets a coding agent read a Postgres databa
 |:-:|:--|:--|
 | **1** | **The agent proposes** | The agent connects over MCP with a bearer token and has five tools: `describe`, `read`, `propose`, `status`, `propose_undo`. There is no tool that writes. |
 | **2** | **You review** | A local page shows each changed cell, before and after, as Postgres's own text. You approve with a passphrase that the agent is not given. |
-| **3** | **Chopmark checks, then writes** | In one transaction it compares the rows with what you saw. If anything changed, it writes nothing and the change is stale. |
+| **3** | **Chopmark checks, then writes** | In one transaction it compares the rows with what you saw. If anything changed, it writes nothing and the change is stale. A new row is stored exactly as you saw it. |
 | **4** | **It tells you what happened** | Applied, not applied, or unknown. If the reply to COMMIT is lost, the status is "unknown" until Chopmark can be certain. |
 
 ## Install
@@ -61,6 +61,8 @@ Version 0.2.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 13 
 npx chopmark init
 npx chopmark serve
 ```
+
+Before `init`, Postgres must let Chopmark's two roles (`chopmark_reader` and `chopmark_writer` by default) log in with `scram-sha-256`: in `pg_hba.conf`, a line such as `host app chopmark_reader,chopmark_writer 127.0.0.1/32 scram-sha-256` above any line that would match them first, then `SELECT pg_reload_conf();`. init checks that both roles can log in before it says it is done, and says what to change if one cannot.
 
 It runs on macOS 11 or later (Apple silicon and Intel) and on Linux with glibc 2.28 or later (x86_64 and arm64). It does not run on Windows. No install scripts run. Downloads and `SHA256SUMS` are on the [GitHub release](https://github.com/chopmark/chopmark/releases/tag/v0.2.0); to check a download, see [docs/RELEASING.md](docs/RELEASING.md#how-a-user-checks-a-download).
 
@@ -84,16 +86,19 @@ The [quick start](https://chopmark.dev/docs/quick-start/) walks through the same
 ## What it does
 
 - `chopmark init` checks that your database user can create what is needed, shows which of your tables Chopmark can handle exactly (and why not), prints the SQL for two roles (a reader and a writer) and the `chopmark` schema, and runs it only after you type `apply`. It sets an approval passphrase (stored only as a slow salted hash) and can write the MCP client configuration for Claude Code. When a table is not supported, it says why; no option changes that.
-- `chopmark serve` listens on the loopback address. The agent connects over MCP with a bearer token and has five tools: `describe`, `read`, `propose`, `status`, `propose_undo`. There is no tool that writes. You review and approve at `http://localhost:<port>`; the page shows nothing until you give the passphrase, and then shows the changes only under a private address that belongs to that browser session. A link the agent gives you asks for the passphrase each time; a tab you already unlocked lists the same changes.
-- On approval, Chopmark applies the change in one transaction: it takes a lock for the change, locks the table against schema changes, checks the table's columns and types, records a marker row in `chopmark.applied`, locks the target rows, compares every column with the text you saw, writes only the asked cells, reads the rows back and commits only if they equal what you approved. If the reply to COMMIT is lost, or is anything but the plain success or a plain refusal by the server, the status is "unknown" until Chopmark can be certain, and it is decided from the marker row.
+- `chopmark serve` listens on the loopback address. The agent connects over MCP with a bearer token and has five tools: `describe`, `read`, `propose`, `status`, `propose_undo`. There is no tool that writes. In `describe`, a table's `supported` says only whether it can be updated, as release 0.2 said it; `actions` is the full answer: for each of update, insert and delete, whether the agent can propose it, and why not. You review and approve at `http://localhost:<port>`; the page shows nothing until you give the passphrase, and then shows the changes only under a private address that belongs to that browser session. A link the agent gives you asks for the passphrase each time; a tab you already unlocked lists the same changes.
+- On approval, Chopmark applies the change in one transaction: it takes a lock for the change, locks the table against schema changes, checks the table's columns and types, records a marker row in `chopmark.applied`, locks the target rows, compares every column with the text you saw, writes only the asked cells, reads the rows back and commits only if they equal what you approved. An insert runs no default again: it writes every column with the text you saw, and reads the rows back to compare. A delete compares the rows, removes them in one statement that must return exactly the rows you saw, and checks they are gone. If the reply to COMMIT is lost, or is anything but the plain success or a plain refusal by the server, the status is "unknown" until Chopmark can be certain, and it is decided from the marker row.
+
+How you approve a change: the agent proposes it and gives you its review address. Open the review page (`serve` prints its address, `http://localhost:<port>`) and unlock it with the passphrase. Read the change: what it does in one sentence ("This change inserts 2 rows into public.orders."), the agent's reason, and every cell, before and after, as Postgres's own text, with notes where the database filled a cell or stored something other than what was asked. Then approve, giving the passphrase again, or reject. An approved change is applied at once, and the page shows what happened.
 
 Every value travels as one text: the type's own output text, as Postgres sends it and as `COPY` writes it. A boolean is `t` or `f`; `char(n)` keeps its padding. Chopmark never turns a value into a number, date or boolean, and never compares with `::text`.
 
-Only updates to existing rows are supported. Approval is by passphrase only in this slice; it is the weaker mode, because anyone who knows the passphrase can approve, including a script. Passkey approval comes later.
+Updates, inserts and deletes are supported, one kind per change, each where the table supports it: a trigger that runs on an action stops that action. Not supported: mixed changes, deletes that cascade or that another table's key out of the agent's reach would check, upserts and truncate. Approval is by passphrase only in this slice; it is the weaker mode, because anyone who knows the passphrase can approve, including a script. Passkey approval comes later.
 
 ## What this stops and what it does not
 
-- **Stops:** a write the developer did not see cell by cell; a write to rows that changed since the review; the same change applied twice; a script approving silently.
+- **Stops:** a write the developer did not see cell by cell; a write to rows that changed since the review; the same change applied twice; a script approving silently; an insert or delete whose success or failure would tell the agent about rows it cannot read.
+- **Code that is not built in:** Chopmark commits a change only when no code outside built-in Postgres ran because of it, and refuses a table where such code exists; if the database's owner changes the schema at the same moment with a statement Postgres does not hold back for a running write, the new code can run once before Chopmark notices, and that transaction is rolled back.
 - **Does not stop, in the quick local setup:** a process running as you can read Chopmark's configuration and memory, replace its page, or find the database password elsewhere. The quick setup protects against mistakes, not against a hostile agent.
 - **The separate setup** (Chopmark under another operating-system user or on another machine, holding the only copy of the connection string) is what gives a real boundary. A container the agent can control is not separation.
 - **Does not stop:** a compromised Chopmark. Database grants limit it to the given tables; inside those, nothing outside Chopmark checks the approval. Verifying the approval inside Postgres is a later step and is not claimed.
@@ -106,9 +111,18 @@ Known limits of this release (design section 22.10). The code has had a structur
 - Browsers share cookies between all ports on `localhost`. Another local site open in the same browser can log you out of the review page or disturb your session. It cannot approve.
 - A database user who can grant privileges to Chopmark's roles can stop Chopmark: it refuses to run while its roles can reach more than they should.
 - Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
-- Names that come from the database are printed in the terminal as they are, except in the messages about role members and marker table owners.
+- Names that come from the database are printed in the terminal as they are, except in the messages about role members and marker table owners. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
 - Before Postgres 16, a role with CREATEROLE can change any role that is not a superuser, Chopmark's included. That is Postgres's rule.
-- A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it while a change is previewed or applied is not kept out.
+- A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it, or row-level security someone switches on for it, while a change is previewed or applied is not kept out.
+- Previewing an insert takes numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back: ids can have gaps. At most `maxSequenceValuesPerHour` (5000) are taken an hour.
+- A time default of an inserted row (`created_at DEFAULT now()`) holds the time of the preview, not of the approval. The review page says so on the cell. In a column without a time zone (`timestamp`, `date`, `time`) that time is in UTC; when the database's sessions start in another zone, describe, the proposal and the page warn that the application's own rows may hold local time there.
+- A schema change that Postgres does not hold back for a running write (`ALTER DOMAIN`, `CREATE INDEX CONCURRENTLY`, `CREATE STATISTICS`) made at the same moment as a preview or an apply can run its new code once before Chopmark notices; that transaction is rolled back and nothing is written, but what the code did outside it stays.
+- The agent can read Postgres's catalogs, as every role can: the names and columns of every table, their approximate row counts and sizes, and the definitions of views and functions. Not the rows of tables it was not given.
+- Texts that differ only in look-alike or differently composed characters are not flagged on the review page. Texts that differ only in white space at their start or end are.
+- A default that is not a constant of built-in types, one of the plain time and uuid functions alone, a time function inside casts to a date or time type (`timestamp DEFAULT now()` runs), or the column's own sequence does not run in a preview: the agent must give that column.
+- An undo of a delete gives a number back to a column fed by a sequence only when the sequence is the column's own, no other default uses it, and it caches one number per session (`CACHE 1`, the default). Chopmark promises the exact reviewed row or a refusal; it cannot promise that no later number collides, since another session can call `setval` at the same moment.
+- When Chopmark can tell that it could not undo a delete, the proposal and the review page say so before you approve.
+- The catalogs cannot prove that nothing else draws numbers from a table's own sequence (a direct call, or a default that names the sequence as text), so a preview's numbers can show that activity.
 - A word written wholly in another alphabet can look like a Latin word (the Cyrillic "сосо" looks like the Latin "coco"). The review page flags only a word that mixes alphabets.
 
 In this slice, "a script approving silently" is stopped only as far as the passphrase stays secret from the agent: passphrase approval is the weaker mode, and passkey approval is not built yet.

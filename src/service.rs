@@ -16,7 +16,7 @@
 use crate::apply::{ApplyOutcome, Reach, RecoveryOutcome, apply_change, lock_key, recover_change, row_digests_of};
 use crate::catalog::{compatibility, read_table, table_label};
 use crate::config::{Config, Limits};
-use crate::model::{Attempt, Authorisation, Change, Execution, HistoryEntry, Operation, OrderedMap, Recovery, Status, can_transition, change_digest, key_text};
+use crate::model::{Action, Attempt, Authorisation, Change, Execution, HistoryEntry, Operation, OrderedMap, Recovery, Status, can_transition, change_digest, key_text};
 use crate::pg::{Cell, Conn, ConnInfo};
 use crate::preview::{PreviewContext, PreviewInput, PreviewOptions, Refusal, parse_input, parse_reason, preview_change};
 use crate::privileges::{Access, Expected};
@@ -71,6 +71,46 @@ pub struct ChangeService {
     creating: Mutex<()>,
     /// Outcomes decided but not yet saved, by change id.
     unsaved: Mutex<HashMap<String, Change>>,
+    /// When insert previews took sequence numbers in the last hour, and how many (design
+    /// section 23, A3: maxSequenceValuesPerHour).
+    sequence_window: Mutex<std::collections::VecDeque<(Instant, u64)>>,
+}
+
+/// The window of maxSequenceValuesPerHour.
+const SEQUENCE_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Counts `n` more sequence numbers taken now, or says when there will be room (design
+/// section 23, A3). `window` holds earlier takes, oldest first.
+pub fn take_from_window(window: &mut std::collections::VecDeque<(Instant, u64)>, now: Instant, n: u64, limit: u64) -> Result<(), String> {
+    while window.front().is_some_and(|(at, _)| now.duration_since(*at) >= SEQUENCE_WINDOW) {
+        window.pop_front();
+    }
+    let taken: u64 = window.iter().fold(0u64, |sum, (_, k)| sum.saturating_add(*k));
+    // A sum past the largest number counts as past the limit (design section 23.15, R8).
+    if taken.checked_add(n).is_some_and(|total| total <= limit) {
+        window.push_back((now, n));
+        return Ok(());
+    }
+    if n > limit {
+        return Err(format!(
+            "This insert would leave a column fed by a sequence to the database in {n} rows, and previews may take at most {limit} sequence numbers an hour (maxSequenceValuesPerHour). Split it into smaller changes. Nothing was proposed."
+        ));
+    }
+    // Room comes when enough of the oldest takes are an hour old.
+    let mut freed: u64 = 0;
+    let mut when = now;
+    for (at, k) in window.iter() {
+        freed = freed.saturating_add(*k);
+        when = *at + SEQUENCE_WINDOW;
+        if taken.saturating_sub(freed).saturating_add(n) <= limit {
+            break;
+        }
+    }
+    let minutes = when.saturating_duration_since(now).as_secs().div_ceil(60).max(1);
+    Err(format!(
+        "Insert previews have taken {taken} numbers from sequences in the last hour, and this one would take {n} more, past the limit of {limit} (maxSequenceValuesPerHour): Postgres does not give a sequence's numbers back when a preview rolls back. Try again in {minutes} minute{}. Nothing was proposed.",
+        if minutes == 1 { "" } else { "s" }
+    ))
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -118,7 +158,12 @@ pub async fn save_with_retries(mut save: impl FnMut() -> Result<(), String>, pau
 
 #[derive(Serialize)]
 struct DescribeColumn {
+    /// As Chopmark shows it, quoted unless it is a plain lower-case identifier; propose
+    /// takes it as shown (design section 23.16, S5).
     name: String,
+    /// The characters of the name that do not show, as U+XXXX.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unseen: Vec<String>,
     #[serde(rename = "type")]
     type_name: String,
     nullable: bool,
@@ -127,13 +172,37 @@ struct DescribeColumn {
     changeable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// What an insert does with the column, when there is something to say (design section 23).
+    #[serde(rename = "insert", skip_serializing_if = "Option::is_none")]
+    on_insert: Option<String>,
+}
+
+/// Whether the writer can take one action on a table, and why not (design section 23, D2).
+#[derive(Serialize)]
+struct DescribeAction {
+    possible: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reasons: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DescribeActions {
+    update: DescribeAction,
+    insert: DescribeAction,
+    delete: DescribeAction,
 }
 
 #[derive(Serialize)]
 struct DescribeTable {
     table: String,
+    /// The characters of the schema or table name that do not show, as U+XXXX.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unseen: Vec<String>,
+    /// Whether the table can be updated, and why not, as release 0.2 said it; `actions`
+    /// says it for each action.
     supported: bool,
     reasons: Vec<String>,
+    actions: DescribeActions,
     primary_key: Vec<String>,
     columns: Vec<DescribeColumn>,
     /// The extensions whose code runs when a row is updated, treated as built in (design section 19).
@@ -157,10 +226,47 @@ pub struct Describe {
     granted_to_everyone: GrantedToEveryone,
 }
 
-const HOW_TO_CHANGE: &str = "Call propose with one table, up to the row limit of operations ({\"key\": {primary key column: text}, \"set\": {column: text or null}}), and one sentence of reason. \
+const HOW_TO_CHANGE: &str = "Call propose with one table, up to the row limit of operations, and one sentence of reason. Every operation of one change is the same action: \
+an update is {\"key\": {primary key column: text}, \"set\": {column: text or null}}; an insert is {\"insert\": {column: text or null}}, leaving out the columns the database fills; a delete is {\"delete\": {primary key column: text}}. \
+actions says which a table takes, and each column's insert note says what an insert does with it. \
+Name tables and columns as describe shows them: a name that is not plain lower case is in double quotes, as in public.\"Accounts\". \
 Values are Postgres text exactly as read returns them: the type's own output, so a boolean is t or f and char(n) keeps its padding; primary keys must match that text exactly. \
-Nothing is written until a person approves on the review page. \
+Nothing is written until a person approves on the review page; previewing an insert takes numbers from the table's own sequences, as any rolled-back insert in Postgres does. \
 In read, name tables with their schema (public.customers): read runs with search_path set to pg_catalog, pg_temp.";
+
+/// What an insert does with a column, for describe, or None when there is nothing to
+/// say (a plain column, or a constant default).
+fn insert_note(column: &crate::catalog::ColumnInfo, compat: &crate::catalog::Compatibility, zone: Option<&(String, bool)>) -> Option<String> {
+    use crate::defaults::Filled;
+    let judged = crate::defaults::judge(column);
+    if let Some(why) = compat.must_be_null(column.name.as_str()) {
+        return Some(match (judged.proven_null, &judged.agent_may_give) {
+            (true, _) => format!("must be null in an inserted row (leave it out, or give null): it is {why}"),
+            (false, Ok(())) => format!("must be given as null in an inserted row: it is {why}"),
+            // Neither given null nor left out (design section 23.15, R7).
+            (false, Err(no)) => format!("rows cannot be inserted into this table: the column must be null in an inserted row (it is {why}), but {no}"),
+        });
+    }
+    match (&judged.when_left_out, &judged.agent_may_give) {
+        (Ok(Filled::Generated), _) => Some("computed by the database; cannot be given".into()),
+        (Ok(Filled::Sequence), Err(_)) => Some("leave it out: the database takes the next number from its own sequence; it cannot be given".into()),
+        (Err(why), Err(no)) => Some(format!("rows cannot be inserted by the agent: {why}, and the column cannot be given ({no})")),
+        (Err(why), Ok(())) => Some(format!("must be given: {why}")),
+        // A date or time without a zone is filled in UTC (design section 23.16, S7).
+        (Ok(Filled::Time), _) if crate::defaults::time_without_zone(column) => {
+            let mut note = "left out, the database sets the time when the change is proposed, in UTC: the column has no time zone".to_string();
+            if let Some((zone, false)) = zone {
+                note.push_str(&format!(
+                    ". Warning: sessions of this database start in the time zone {zone}, so the application's own rows may hold local time there; give the column a value instead"
+                ));
+            }
+            Some(note)
+        }
+        (Ok(Filled::Time), _) => Some("left out, the database sets the time when the change is proposed".into()),
+        (Ok(Filled::Uuid), _) => Some("left out, the database sets a random uuid when the change is proposed".into()),
+        _ => None,
+    }
+}
 
 impl ChangeService {
     pub fn new(config: Config, limits: Limits, dir: &Path, base_url: String, granted: GrantedToEveryone) -> Result<ChangeService, String> {
@@ -168,14 +274,9 @@ impl ChangeService {
         let writer = config.writer()?;
         let lock_secret = config.lock_secret.clone().ok_or("The configuration has no secret for the database lock keys; serve makes one before it starts.")?;
         let work = limits.max_concurrent_database_work.clamp(1, 1024) as usize;
-        let expected = Expected {
-            reader: config.roles.reader.clone(),
-            writer: config.roles.writer.clone(),
-            // serve refuses a configuration without it before this is made; an empty name
-            // matches no role, so every membership and every marker owner would be refused.
-            operator: config.operator.clone().unwrap_or_default(),
-            chosen: config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect(),
-        };
+        // serve refuses a configuration without an operator before this is made; an empty
+        // name matches no role, so every membership and every marker owner would be refused.
+        let expected = Expected::new(config.roles.reader.clone(), config.roles.writer.clone(), config.operator.clone().unwrap_or_default(), &config.tables);
         Ok(ChangeService {
             store: ChangeStore::new(dir)?,
             config,
@@ -191,6 +292,7 @@ impl ChangeService {
             agent_work: std::sync::Arc::new(tokio::sync::Semaphore::new(work)),
             creating: Mutex::new(()),
             unsaved: Mutex::new(HashMap::new()),
+            sequence_window: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -270,6 +372,7 @@ impl ChangeService {
             Conn::connect(&self.reader, "describe", Duration::from_secs(10)).await.map_err(|e| Refusal(format!("Could not read the catalogs: {e}")))?;
         conn.set_catalog_budget(self.limits.catalog_max_bytes);
         let mut tables = Vec::new();
+        let mut zone: Option<(String, bool)> = None;
         for settings in &self.config.tables {
             let info = match read_table(&mut conn, &settings.schema, &settings.name).await {
                 Ok(i) => i,
@@ -279,6 +382,31 @@ impl ChangeService {
                 }
             };
             let compat = compatibility(info.as_ref(), &self.expected.chosen);
+            let state = |action: crate::model::Action| match crate::catalog::action_state(&compat, settings, action) {
+                Ok(()) => DescribeAction { possible: true, reasons: Vec::new() },
+                Err(reasons) => DescribeAction { possible: false, reasons },
+            };
+            let actions = DescribeActions {
+                update: state(crate::model::Action::Update),
+                insert: state(crate::model::Action::Insert),
+                delete: state(crate::model::Action::Delete),
+            };
+            let insert_possible = actions.insert.possible;
+            // The time zone an ordinary session starts with, read once, when a column that
+            // an insert would fill with a date or time without a zone needs it (design
+            // section 23.16, S7).
+            if zone.is_none()
+                && insert_possible
+                && info.as_ref().is_some_and(|i| i.columns.iter().any(crate::defaults::time_without_zone))
+            {
+                match crate::catalog::ordinary_time_zone(&mut conn).await {
+                    Ok(z) => zone = Some(z),
+                    Err(e) => {
+                        conn.close().await;
+                        return Err(Refusal(format!("Could not read the catalogs: {e}")));
+                    }
+                }
+            }
             let columns = info
                 .as_ref()
                 .map(|info| {
@@ -295,12 +423,15 @@ impl ChangeService {
                                 (true, None)
                             };
                             DescribeColumn {
-                                name: c.name.to_string(),
+                                name: crate::sql::shown_name(c.name.as_str()),
+                                unseen: crate::page::name_unseen_codes(c.name.as_str()),
                                 type_name: c.type_name.clone(),
                                 nullable: !c.not_null,
                                 primary_key: info.is_primary_key(c.name.as_str()).then_some(true),
                                 changeable,
                                 note,
+                                // Only when the agent can insert at all (design section 23.15, R7).
+                                on_insert: insert_possible.then(|| insert_note(c, &compat, zone.as_ref())).flatten(),
                             }
                         })
                         .collect()
@@ -308,9 +439,15 @@ impl ChangeService {
                 .unwrap_or_default();
             tables.push(DescribeTable {
                 table: table_label(&settings.schema, &settings.name),
+                unseen: {
+                    let mut u = crate::page::name_unseen_codes(&settings.schema);
+                    u.extend(crate::page::name_unseen_codes(&settings.name).into_iter().filter(|x| !u.contains(x)).collect::<Vec<_>>());
+                    u
+                },
                 supported: compat.supported,
-                reasons: compat.reasons,
-                primary_key: info.as_ref().map(|i| i.primary_key.iter().map(|p| p.to_string()).collect()).unwrap_or_default(),
+                reasons: compat.reasons.clone(),
+                actions,
+                primary_key: info.as_ref().map(|i| i.primary_key.iter().map(|p| crate::sql::shown_name(p.as_str())).collect()).unwrap_or_default(),
                 columns,
                 extensions: info.as_ref().map(crate::catalog::extension_places).unwrap_or_default(),
             });
@@ -344,7 +481,15 @@ impl ChangeService {
         Ok(result)
     }
 
-    fn preview_context<'a>(&'a self, on_access: &'a (dyn Fn(&Access) + Sync)) -> PreviewContext<'a> {
+    fn take_sequence_values(&self, n: u64) -> Result<(), String> {
+        take_from_window(&mut self.sequence_window.lock().expect("sequence window"), Instant::now(), n, self.limits.max_sequence_values_per_hour)
+    }
+
+    fn preview_context<'a>(
+        &'a self,
+        on_access: &'a (dyn Fn(&Access) + Sync),
+        take_sequence_values: &'a (dyn Fn(u64) -> Result<(), String> + Sync),
+    ) -> PreviewContext<'a> {
         PreviewContext {
             writer: &self.writer,
             tables: &self.config.tables,
@@ -352,6 +497,7 @@ impl ChangeService {
             database: &self.config.database,
             expected: &self.expected,
             on_access,
+            take_sequence_values,
         }
     }
 
@@ -382,10 +528,11 @@ impl ChangeService {
         self.room_for_one_more()?;
         let permit = self.agent_permit()?;
         let note = |access: &Access| self.note_access(access);
+        let take = |n: u64| self.take_sequence_values(n);
         let content = preview_change(
-            &self.preview_context(&note),
+            &self.preview_context(&note, &take),
             input,
-            PreviewOptions { kind: "change", undo_of: None, expected_before: None, expected_shape: None, table: None },
+            PreviewOptions { kind: "change", undo_of: None, expected_before: None, expected_shape: None, table: None, whole_row_keys: None, exact_names: false },
             Some(permit),
         )
         .await?;
@@ -407,32 +554,73 @@ impl ChangeService {
             Some(rows) if rows.len() == original.rows.len() => rows.clone(),
             _ => return Err(Refusal("Chopmark does not hold the rows as this change wrote them, so it cannot check that they are still true.".into())),
         };
+        // Each undo is a new proposal of the opposite action, and passes the same rules as
+        // that action (design section 23, D7).
         let index: HashMap<&str, usize> = original.columns.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
-        let operations: Vec<Operation> = original
-            .rows
-            .iter()
-            .map(|row| Operation {
-                key: row.after_key.clone(),
-                set: OrderedMap(
-                    row.asked.keys().map(|column| (column.clone(), index.get(column.as_str()).and_then(|i| row.before.get(*i).cloned().flatten()))).collect(),
-                ),
-            })
-            .collect();
         let mut expected_before: HashMap<String, Vec<Cell>> = HashMap::new();
-        for (row, applied) in original.rows.iter().zip(applied_rows) {
-            expected_before.insert(key_text(&original.primary_key, &row.after_key), applied);
-        }
-        let input = PreviewInput { table: Value::String(format!("{}.{}", original.table.schema, original.table.name)), reason: text, operations };
+        let mut whole_row_keys = None;
+        let (action, operations): (Action, Vec<Operation>) = match original.action() {
+            // Set each asked column back to its before text, where the rows are as written.
+            Action::Update => {
+                for (row, applied) in original.rows.iter().zip(&applied_rows) {
+                    expected_before.insert(key_text(&original.primary_key, &row.after_key), applied.clone());
+                }
+                let operations = original
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        Operation::update(
+                            row.after_key.clone(),
+                            OrderedMap(row.asked.keys().map(|c| (c.clone(), index.get(c.as_str()).and_then(|i| row.before.get(*i).cloned().flatten()))).collect()),
+                        )
+                    })
+                    .collect();
+                (Action::Update, operations)
+            }
+            // Delete the inserted rows, where they are still as the insert wrote them.
+            Action::Insert => {
+                for (row, applied) in original.rows.iter().zip(&applied_rows) {
+                    expected_before.insert(key_text(&original.primary_key, &row.key), applied.clone());
+                }
+                (Action::Delete, original.rows.iter().map(|row| Operation::delete(row.key.clone())).collect())
+            }
+            // Insert the deleted rows whole: keys and identity values included, each checked
+            // against its sequence (A3).
+            Action::Delete => {
+                whole_row_keys = Some(original.rows.iter().map(|r| r.key.clone()).collect());
+                let generated: Vec<bool> = original.shape.columns.iter().map(|c| c.generated).collect();
+                let operations = applied_rows
+                    .iter()
+                    .map(|cells| {
+                        Operation::insert(OrderedMap(
+                            original
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| !generated.get(*i).copied().unwrap_or(false))
+                                .map(|(i, c)| (c.name.clone(), cells.get(i).cloned().flatten()))
+                                .collect(),
+                        ))
+                    })
+                    .collect();
+                (Action::Insert, operations)
+            }
+        };
+        let input = PreviewInput { table: Value::String(format!("{}.{}", original.table.schema, original.table.name)), reason: text, action, operations };
         let note = |access: &Access| self.note_access(access);
+        let take = |n: u64| self.take_sequence_values(n);
         let content = preview_change(
-            &self.preview_context(&note),
+            &self.preview_context(&note, &take),
             input,
             PreviewOptions {
                 kind: "undo",
                 undo_of: Some(original.id.clone()),
-                expected_before: Some(expected_before),
+                expected_before: (!expected_before.is_empty()).then_some(expected_before),
                 expected_shape: Some(original.shape.clone()),
                 table: Some((original.table.schema.clone(), original.table.name.clone())),
+                whole_row_keys,
+                // Built from the record's exact column names (design section 23.17, T6).
+                exact_names: true,
             },
             Some(permit),
         )
@@ -696,6 +884,27 @@ mod tests {
         assert_eq!(saved, Err("disk full (5)".to_string()));
         assert_eq!(tries, 5, "once, then once after each of the four pauses");
         assert_eq!(started.elapsed(), Duration::from_millis(100 + 300 + 700 + 1500));
+    }
+
+    #[test]
+    fn previews_take_at_most_the_hourly_sequence_numbers_and_say_when_there_is_room() {
+        // Design section 23, A3: maxSequenceValuesPerHour, counted when a preview starts.
+        let mut window = std::collections::VecDeque::new();
+        let start = Instant::now();
+        assert_eq!(take_from_window(&mut window, start, 3, 5), Ok(()));
+        assert_eq!(take_from_window(&mut window, start + Duration::from_secs(600), 2, 5), Ok(()));
+        let full = take_from_window(&mut window, start + Duration::from_secs(1200), 1, 5).unwrap_err();
+        assert!(full.starts_with("Insert previews have taken 5 numbers from sequences in the last hour, and this one would take 1 more, past the limit of 5"), "{full}");
+        assert!(full.contains("Try again in 40 minutes."), "the first three are an hour old 40 minutes from now: {full}");
+        let too_many = take_from_window(&mut window, start + Duration::from_secs(1200), 6, 5).unwrap_err();
+        assert!(too_many.contains("Split it into smaller changes"), "{too_many}");
+        // An hour after the first take, its numbers no longer count.
+        assert_eq!(take_from_window(&mut window, start + Duration::from_secs(3600), 3, 5), Ok(()));
+        assert_eq!(window.len(), 2);
+        // A limit near the largest number does not overflow (design section 23.15, R8).
+        let mut huge = std::collections::VecDeque::new();
+        assert_eq!(take_from_window(&mut huge, start, u64::MAX, u64::MAX), Ok(()));
+        assert!(take_from_window(&mut huge, start, 5, u64::MAX).is_err());
     }
 
     #[test]

@@ -70,7 +70,8 @@ test('init prints the role and schema SQL and runs nothing unless "apply" is typ
   const result = await init(['--dir', join(project, 'd2'), '--role-prefix', 'declined', '--tables', 'public.customers'], { CHOPMARK_DATABASE_URL: appUrl }, 'no\n');
   assert.equal(result.code, 1);
   assert.match(result.stdout, /CREATE ROLE "declined_reader" WITH LOGIN NOSUPERUSER/);
-  assert.match(result.stdout, /GRANT SELECT, UPDATE ON TABLE "public"."customers" TO "declined_writer"/);
+  // Design section 23, D2: each action the table supports is granted.
+  assert.match(result.stdout, /GRANT SELECT, UPDATE, INSERT, DELETE ON TABLE "public"."customers" TO "declined_writer"/);
   assert.match(result.stdout, /GRANT INSERT, SELECT ON TABLE chopmark\.applied TO "declined_writer"/);
   assert.doesNotMatch(result.stdout, /SCRAM-SHA-256\$/, 'the printed SQL does not include the verifier');
   assert.match(result.stdout, /Type apply to run it.*Nothing was changed\./s);

@@ -88,6 +88,116 @@ pub async fn update_row(conn: &mut Conn, info: &TableInfo, key: &Key, set: &Orde
     Ok(Some(OrderedMap(info.primary_key.iter().zip(&result.rows[0]).map(|(pk, v)| (pk.to_string(), v.clone().unwrap_or_default())).collect())))
 }
 
+/// Inserts one row (design section 23, D3): the given columns, by index into the table's
+/// columns, each a parameter; every other column is left to the database. With
+/// `overriding`, OVERRIDING SYSTEM VALUE, so that a given identity column keeps the given
+/// value (only when an identity column is given; A8). Returns the new row's primary key
+/// texts, or None when not exactly one row came back.
+pub async fn insert_row(conn: &mut Conn, info: &TableInfo, given: &[(usize, Cell)], overriding: bool) -> Result<Option<Key>, PgError> {
+    let returning: Vec<String> = info.primary_key.iter().map(quote_ident).collect();
+    let table = qualified(&info.schema, &info.name);
+    let values: Vec<Option<&str>> = given.iter().map(|(_, v)| v.as_deref()).collect();
+    let sql = if given.is_empty() {
+        format!("INSERT INTO {table} DEFAULT VALUES RETURNING {}", returning.join(", "))
+    } else {
+        let names: Vec<String> = given.iter().map(|(i, _)| quote_ident(&info.columns[*i].name)).collect();
+        let places: Vec<String> = (1..=given.len()).map(|n| format!("${n}")).collect();
+        format!(
+            "INSERT INTO {table} ({}){} VALUES ({}) RETURNING {}",
+            names.join(", "),
+            if overriding { " OVERRIDING SYSTEM VALUE" } else { "" },
+            places.join(", "),
+            returning.join(", ")
+        )
+    };
+    let result = conn.query(&sql, &values).await?;
+    if result.affected() != 1 || result.rows.len() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(OrderedMap(info.primary_key.iter().zip(&result.rows[0]).map(|(pk, v)| (pk.to_string(), v.clone().unwrap_or_default())).collect())))
+}
+
+/// The most parameters one statement may carry in Postgres's protocol.
+pub const MAX_PARAMETERS: usize = 65535;
+
+/// Inserts whole rows in one statement (design section 23.15, R4), so that a key of the
+/// table onto itself is checked once every row is there: `columns` are indexes into the
+/// table's columns, the same for every row, and `rows` the texts in that order. Returns
+/// the new rows' primary keys, or None when not exactly one row came back per row given.
+/// The caller keeps rows times columns within MAX_PARAMETERS.
+pub async fn insert_rows(conn: &mut Conn, info: &TableInfo, columns: &[usize], rows: &[Vec<Cell>], overriding: bool) -> Result<Option<Vec<Key>>, PgError> {
+    let returning: Vec<String> = info.primary_key.iter().map(quote_ident).collect();
+    let names: Vec<String> = columns.iter().map(|i| quote_ident(&info.columns[*i].name)).collect();
+    let mut values: Vec<Option<&str>> = Vec::new();
+    let mut tuples = Vec::new();
+    for row in rows {
+        let mut places = Vec::new();
+        for cell in row {
+            values.push(cell.as_deref());
+            places.push(format!("${}", values.len()));
+        }
+        tuples.push(format!("({})", places.join(", ")));
+    }
+    let sql = format!(
+        "INSERT INTO {} ({}){} VALUES {} RETURNING {}",
+        qualified(&info.schema, &info.name),
+        names.join(", "),
+        if overriding { " OVERRIDING SYSTEM VALUE" } else { "" },
+        tuples.join(", "),
+        returning.join(", ")
+    );
+    let result = conn.query(&sql, &values).await?;
+    if result.affected() != rows.len() as u64 || result.rows.len() != rows.len() {
+        return Ok(None);
+    }
+    Ok(Some(
+        result
+            .rows
+            .iter()
+            .map(|r| OrderedMap(info.primary_key.iter().zip(r).map(|(pk, v)| (pk.to_string(), v.clone().unwrap_or_default())).collect()))
+            .collect(),
+    ))
+}
+
+/// Deletes the rows with these keys in one statement (design section 23, A5), and
+/// returns each deleted row whole, in the one text form, to be compared with the review.
+pub async fn delete_rows(conn: &mut Conn, info: &TableInfo, keys: &[Key]) -> Result<Vec<Vec<Cell>>, PgError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values: Vec<Option<&str>> = Vec::new();
+    let mut disjuncts = Vec::new();
+    for key in keys {
+        let mut parts = Vec::new();
+        for pk in &info.primary_key {
+            values.push(key.get(pk.as_str()).map(|s| s.as_str()));
+            parts.push(format!("{} = ${}", quote_ident(pk), values.len()));
+        }
+        disjuncts.push(format!("({})", parts.join(" AND ")));
+    }
+    let columns: Vec<String> = info.columns.iter().map(|c| quote_ident(&c.name)).collect();
+    let sql = format!("DELETE FROM ONLY {} WHERE {} RETURNING {}", qualified(&info.schema, &info.name), disjuncts.join(" OR "), columns.join(", "));
+    Ok(conn.query(&sql, &values).await?.rows)
+}
+
+/// Whether the sequence already stands at or past `value` (design section 23, A3): every
+/// number it hands out from now on is past it, so a row given that value cannot collide
+/// with a later one. False when the sequence has handed out nothing since it was made or
+/// reset (pg_sequence_last_value is null then), and when it is not found. Read with the
+/// writer's SELECT or USAGE on the sequence, which init grants. Chopmark never calls setval.
+pub async fn sequence_stands_past(conn: &mut Conn, sequence_oid: &str, value: &str) -> Result<bool, PgError> {
+    let result = conn
+        .query(
+            "SELECT CASE WHEN v.last IS NULL THEN false WHEN s.seqincrement > 0 THEN v.last >= $2::pg_catalog.int8 ELSE v.last <= $2::pg_catalog.int8 END
+               FROM pg_catalog.pg_sequence s
+              CROSS JOIN LATERAL (SELECT pg_catalog.pg_sequence_last_value(s.seqrelid) AS last) v
+              WHERE s.seqrelid = $1::pg_catalog.oid",
+            &[Some(sequence_oid), Some(value)],
+        )
+        .await?;
+    Ok(result.rows.first().and_then(|r| r[0].as_deref()) == Some("t"))
+}
+
 /// Sets the transaction's lock and statement time limits. With SET LOCAL, which takes no
 /// snapshot, so that a transaction can set them and then lock a table before its
 /// snapshot is taken (design section 22.11). The values are Chopmark's own numbers.

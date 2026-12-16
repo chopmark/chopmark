@@ -2,7 +2,7 @@
 // Every value placed in the markup goes through `esc`, which escapes
 // & < > " and '. Database values are never trusted.
 
-use crate::model::{Key, Status};
+use crate::model::{Action, Key, Status};
 use crate::store::ChangeSummary;
 use crate::pg::Cell;
 use crate::view::{CellView, ChangeView, RowView};
@@ -51,6 +51,7 @@ a{color:inherit;text-decoration-thickness:1px;text-underline-offset:3px}
 .sheet>*+*{margin-top:var(--s4)}
 .sheet>section{margin-top:var(--s6);padding-top:var(--s5);border-top:1px solid var(--rule)}
 .reason{font-size:18px;line-height:28px;padding-left:var(--s3);border-left:2px solid var(--ink)}
+.action{font-size:18px;line-height:28px;font-weight:600;margin:0 0 var(--s3)}
 .meta{color:var(--muted);font-size:14px;line-height:20px}
 /* Status: a word in a shape of its own, never colour alone. */
 .status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);font-size:14px;line-height:20px}
@@ -84,6 +85,7 @@ tr[data-kind] td.col{border-left:0}
 td.before::before,td.after::before{display:block;font:600 12px/16px var(--sans);letter-spacing:0;color:var(--muted);margin-bottom:var(--s1)}
 td.before::before{content:"Before"}
 td.after::before{content:"After"}
+.name,[data-undo]{white-space:pre-wrap;overflow-wrap:anywhere}
 code{font:400 14px/20px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--tint);border-radius:0;padding:0 var(--s1);color:var(--ink)}
 td.after code{box-shadow:inset 0 -2px 0 var(--ink)}
 code.null,code.empty,table code.null,table code.empty{background:none;box-shadow:none;padding:0}
@@ -180,6 +182,79 @@ pub fn cell_markup(value: &Cell) -> String {
             out
         }
     }
+}
+
+/// When two texts differ only in white space at their start or end, a note that says so
+/// (design section 23.16, S6): the page shows them alike. Texts that differ in look-alike
+/// or differently composed characters are not compared here.
+pub fn edge_space_note(before: &Cell, after: &Cell) -> String {
+    let (Some(b), Some(a)) = (before, after) else { return String::new() };
+    if a == b || a.trim() != b.trim() {
+        return String::new();
+    }
+    let edge = |t: &str| (t.len() - t.trim_start().len(), t.len() - t.trim_end().len());
+    let ((bs, be), (as_, ae)) = (edge(b), edge(a));
+    let mut parts = Vec::new();
+    if bs != as_ {
+        parts.push("at the start");
+    }
+    if be != ae {
+        parts.push("at the end");
+    }
+    format!(
+        "<span class=\"note flag\" data-space=\"edge\">Before and after differ only in white space {}: the change adds or removes spaces, tabs or line breaks there.</span>",
+        parts.join(" and ")
+    )
+}
+
+/// A name, already as Chopmark shows it, in one element that keeps its spaces as they
+/// are, as a value's does: two names that differ only in the number of spaces never look
+/// the same (design section 23.17, T7).
+pub fn shown_markup(shown: &str) -> String {
+    format!("<span class=\"name\">{}</span>", esc(shown))
+}
+
+/// A schema, table or column name as the page shows it (design section 23.16, S5): quoted
+/// unless it is a plain lower-case identifier, and flagged, as a value is, when it holds
+/// characters that do not show or a word that mixes alphabets.
+pub fn name_markup(name: &str) -> String {
+    let mut out = shown_markup(&crate::sql::shown_name(name));
+    let hidden = name_unseen(name);
+    if !hidden.is_empty() {
+        let names: Vec<String> = hidden.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
+        out.push_str(&format!(
+            "<span class=\"note flag\" data-unseen=\"{}\">This name holds characters that do not show: {}.</span>",
+            names.join(" "),
+            names.join(", ")
+        ));
+    }
+    let mixed = mixed_alphabet_letters(name);
+    if !mixed.is_empty() {
+        let names: Vec<String> = mixed.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
+        out.push_str(&format!(
+            "<span class=\"note flag\" data-mixed=\"{}\">This name has a word that mixes letters from two alphabets: {}.</span>",
+            names.join(" "),
+            names.join(", ")
+        ));
+    }
+    out
+}
+
+/// The characters of a name that do not show (design section 23.16, S5): those a value is
+/// flagged for, and a space or other white space at either end of the name.
+pub fn name_unseen(name: &str) -> Vec<char> {
+    let mut out = unseen_characters(name);
+    for c in name.chars().take_while(|c| c.is_whitespace()).chain(name.chars().rev().take_while(|c| c.is_whitespace())) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The code points of `name_unseen`, as U+XXXX, for the agent.
+pub fn name_unseen_codes(name: &str) -> Vec<String> {
+    name_unseen(name).iter().map(|c| format!("U+{:04X}", *c as u32)).collect()
 }
 
 /// Whether a code point is in one of the generated tables (sorted, inclusive ranges).
@@ -285,8 +360,58 @@ fn key_markup(key: &Key) -> String {
     key.0
         .iter()
         .enumerate()
-        .map(|(i, (column, value))| format!("{}{} = {}", if i > 0 { ", " } else { "" }, esc(column), cell_markup(&Some(value.clone()))))
+        .map(|(i, (column, value))| format!("{}{} = {}", if i > 0 { ", " } else { "" }, shown_markup(column), cell_markup(&Some(value.clone()))))
         .collect()
+}
+
+/// The note on a cell of a new row: asked, stored differently, or filled by the database,
+/// and how (design section 23, D8 and A9).
+fn inserted_row(cell: &CellView) -> String {
+    let note = match (cell.kind, cell.filled) {
+        ("asked-differs", _) => format!(
+            "<span class=\"note flag\" data-asked=\"true\">Asked for {}; the database stored the text above.</span>",
+            cell_markup(&cell.asked.clone().flatten())
+        ),
+        ("database", Some(how)) => {
+            let said = match how {
+                "default" => "Not asked: the column's default.",
+                "time" => "Not asked: the database set it when the change was proposed. Approving stores this same text, not the time of approval.",
+                "uuid" => "Not asked: a random uuid the database made when the change was proposed. Approving stores this same value.",
+                "sequence" => "Not asked: the next number of the column's own sequence, taken when the change was proposed. Approving stores this same number.",
+                "generated" => "Not asked: computed by the database (a generated column).",
+                _ => "Not asked: the column has no default, so it is null.",
+            };
+            let mut out = format!("<span class=\"note flag\" data-filled=\"{}\">{}</span>", esc(how), esc(said));
+            // A date or time without a zone, filled in UTC (design section 23.16, S7).
+            if let Some(warning) = &cell.utc {
+                out.push_str("<span class=\"note\" data-utc=\"true\">The time is in UTC: the column has no time zone.</span>");
+                if let Some(w) = warning {
+                    out.push_str(&format!("<span class=\"note flag\" data-zone=\"warning\">{}.</span>", esc(w)));
+                }
+            }
+            out
+        }
+        _ => "<span class=\"note\">Stored as asked.</span>".into(),
+    };
+    format!(
+        "<tr data-col=\"{raw}\" data-kind=\"{kind}\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"after\" data-label=\"After\">{after}{note}</td>\n</tr>",
+        raw = esc(&cell.name),
+        col = name_markup(&cell.name),
+        kind = esc(cell.kind),
+        ty = esc(&cell.type_name),
+        after = cell_markup(&cell.after.clone().flatten()),
+    )
+}
+
+/// A cell of a row to delete: its text before, which the delete removes.
+fn deleted_row(cell: &CellView) -> String {
+    format!(
+        "<tr data-col=\"{raw}\" data-kind=\"deleted\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"before\" data-label=\"Before\">{before}</td>\n</tr>",
+        raw = esc(&cell.name),
+        col = name_markup(&cell.name),
+        ty = esc(&cell.type_name),
+        before = cell_markup(&cell.before.clone().flatten()),
+    )
 }
 
 fn changed_row(cell: &CellView) -> String {
@@ -298,26 +423,46 @@ fn changed_row(cell: &CellView) -> String {
         "database" => "<span class=\"note flag\">Not asked: changed by the database.</span>".into(),
         _ => "<span class=\"note\">Stored as asked.</span>".into(),
     };
+    let note = format!("{note}{}", edge_space_note(&cell.before.clone().flatten(), &cell.after.clone().flatten()));
     format!(
-        "<tr data-col=\"{col}\" data-kind=\"{kind}\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"before\" data-label=\"Before\">{before}</td>\n<td class=\"after\" data-label=\"After\">{after}{note}</td>\n</tr>",
-        col = esc(&cell.column),
+        "<tr data-col=\"{raw}\" data-kind=\"{kind}\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"before\" data-label=\"Before\">{before}</td>\n<td class=\"after\" data-label=\"After\">{after}{note}</td>\n</tr>",
+        raw = esc(&cell.name),
+        col = name_markup(&cell.name),
         kind = esc(cell.kind),
         ty = esc(&cell.type_name),
-        before = cell_markup(&cell.before),
-        after = cell_markup(&cell.after),
+        before = cell_markup(&cell.before.clone().flatten()),
+        after = cell_markup(&cell.after.clone().flatten()),
     )
 }
 
 fn untouched_row(cell: &CellView) -> String {
     format!(
-        "<tr data-col=\"{col}\" data-kind=\"unchanged\"><td class=\"col\">{col}<span class=\"type\">{ty}</span></td><td class=\"value\" data-label=\"Value\">{value}</td></tr>",
-        col = esc(&cell.column),
+        "<tr data-col=\"{raw}\" data-kind=\"unchanged\"><td class=\"col\">{col}<span class=\"type\">{ty}</span></td><td class=\"value\" data-label=\"Value\">{value}</td></tr>",
+        raw = esc(&cell.name),
+        col = name_markup(&cell.name),
         ty = esc(&cell.type_name),
-        value = cell_markup(&cell.before)
+        value = cell_markup(&cell.before.clone().flatten())
     )
 }
 
-fn row_section(row: &RowView, index: usize) -> String {
+fn row_section(row: &RowView, index: usize, action: Action) -> String {
+    match action {
+        Action::Insert => {
+            return format!(
+                "<section class=\"row\" data-row=\"{index}\" data-action=\"insert\">\n<h2>New row: {}</h2>\n<table class=\"cells inserted\"><thead><tr><th class=\"col\">Column</th><th>After</th></tr></thead><tbody>\n{}\n</tbody></table>\n</section>",
+                key_markup(&row.key),
+                row.changed.iter().map(inserted_row).collect::<String>()
+            );
+        }
+        Action::Delete => {
+            return format!(
+                "<section class=\"row\" data-row=\"{index}\" data-action=\"delete\">\n<h2>Row to delete: {}</h2>\n<table class=\"cells deleted\"><thead><tr><th class=\"col\">Column</th><th>Before</th></tr></thead><tbody>\n{}\n</tbody></table>\n</section>",
+                key_markup(&row.key),
+                row.changed.iter().map(deleted_row).collect::<String>()
+            );
+        }
+        Action::Update => {}
+    }
     let changed: String = row.changed.iter().map(changed_row).collect();
     let untouched = if row.untouched.is_empty() {
         String::new()
@@ -362,35 +507,106 @@ fn receipt_markup(view: &ChangeView) -> String {
     format!("<section class=\"receipt\"><h2>Receipt</h2>\n{authorisation}\n{execution}\n</section>")
 }
 
+/// "This change deletes 3 rows from public.customers." (design section 23, D8), and the
+/// approve button's words, "Approve and apply: delete 3 rows".
+fn action_words(view: &ChangeView) -> (String, String) {
+    let n = view.counts.rows;
+    let rows = if n == 1 { "row" } else { "rows" };
+    let this = if view.kind == "undo" { "This undo" } else { "This change" };
+    let table = &view.table;
+    let (sentence, verb) = match view.action {
+        Action::Update => (format!("{this} updates {n} {rows} of {table}."), "update"),
+        Action::Insert => (format!("{this} inserts {n} {rows} into {table}."), "insert"),
+        Action::Delete => (format!("{this} deletes {n} {rows} from {table}."), "delete"),
+    };
+    (sentence, format!("Approve and apply: {verb} {n} {rows}"))
+}
+
+/// The heading of a change page. An undo says what it undoes and on which table (design
+/// section 23.16, S8).
+fn heading(view: &ChangeView) -> String {
+    let table = shown_markup(&view.table);
+    match (&view.undo_of, view.kind == "undo") {
+        (Some(of), true) => {
+            let short: String = of.chars().take(8).collect();
+            let of = esc(&short);
+            match view.action {
+                Action::Update => format!("Undo of change {of}: puts back the values it changed in {table}"),
+                Action::Delete => format!("Undo of change {of}: deletes the rows it inserted into {table}"),
+                Action::Insert => format!("Undo of change {of}: puts back the rows it deleted from {table}"),
+            }
+        }
+        _ => format!("Change to {table}"),
+    }
+}
+
+/// The flags of a table's schema and name when they hold characters that do not show
+/// (design section 23.16, S5).
+fn table_flags(view: &ChangeView) -> String {
+    let (schema, name) = &view.table_parts;
+    let mut hidden = name_unseen(schema);
+    hidden.extend(name_unseen(name).into_iter().filter(|c| !name_unseen(schema).contains(c)).collect::<Vec<_>>());
+    if hidden.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = hidden.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
+    format!("<span class=\"note flag\" data-unseen=\"{}\">This name holds characters that do not show: {}.</span>", names.join(" "), names.join(", "))
+}
+
 pub fn change_page(view: &ChangeView, csrf: &str, error: Option<&str>, root: &str) -> String {
-    let what = if view.kind == "undo" { "Undo" } else { "Change" };
-    let mut body = format!("<h1>{what} to {}</h1>\n{}\n<p class=\"reason\">{}</p>\n", esc(&view.table), status_line(view), esc(&view.reason));
+    let (sentence, button) = action_words(view);
+    // The table's name in it keeps its spaces (design section 23.17, T7).
+    let sentence_markup = match sentence.rfind(view.table.as_str()) {
+        Some(at) => format!("{}{}{}", esc(&sentence[..at]), shown_markup(&view.table), esc(&sentence[at + view.table.len()..])),
+        None => esc(&sentence),
+    };
+    // The action, in words, before anything else (design section 23, D8).
+    let mut body = format!(
+        "<p class=\"action\" data-action=\"{}\">{}</p>\n<h1>{}</h1>{}\n{}\n<p class=\"reason\">{}</p>\n",
+        view.action.as_str(),
+        sentence_markup,
+        heading(view),
+        table_flags(view),
+        status_line(view),
+        esc(&view.reason)
+    );
     if let Some(e) = error {
         body.push_str(&format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)));
+    }
+    // A delete Chopmark could not undo says so before approval (design section 23.15, R10),
+    // in one short sentence; the agent and the change's JSON view keep the full one (design
+    // section 23.16, S8).
+    if let Some(note) = view.undo_summary.as_ref().or(view.undo_note.as_ref()) {
+        body.push_str(&format!("<p class=\"note flag\" data-undo=\"none\">{} {}.</p>", esc(crate::view::UNDO_NOTE), esc(note)));
     }
     body.push('\n');
     if let Some(undo_of) = &view.undo_of {
         body.push_str(&format!("<p class=\"meta\">This undoes change <a href=\"{root}changes/{id}\">{id}</a>.</p>", root = esc(root), id = esc(undo_of)));
     }
     body.push_str(&format!(
-        "\n<dl class=\"facts\">\n<dt>Database</dt><dd>{}<span class=\"note\">system identifier {} · database oid {} · Postgres {}</span></dd>\n<dt>Table</dt><dd>{}</dd>\n<dt>Rows</dt><dd>{}</dd>\n<dt>Cells asked</dt><dd>{}</dd>\n<dt>Stored differently than asked</dt><dd>{}</dd>\n<dt>Changed by the database</dt><dd>{}</dd>\n<dt>Change id</dt><dd><code>{}</code></dd>\n<dt>Digest</dt><dd><code>{}</code></dd>\n</dl>\n",
+        "\n<dl class=\"facts\">\n<dt>Database</dt><dd>{}<span class=\"note\">system identifier {} · database oid {} · Postgres {}</span></dd>\n<dt>Table</dt><dd>{}</dd>\n<dt>Rows</dt><dd>{}</dd>\n<dt>Cells asked</dt><dd>{}</dd>\n<dt>Stored differently than asked</dt><dd>{}</dd>\n<dt>{}</dt><dd>{}</dd>\n<dt>Change id</dt><dd><code>{}</code></dd>\n<dt>Digest</dt><dd><code>{}</code></dd>\n</dl>\n",
         esc(&view.database),
         esc(view.database_identity.system_identifier.as_deref().unwrap_or("not readable")),
         esc(&view.database_identity.database_oid),
         esc(&view.database_identity.server_version),
-        esc(&view.table),
+        shown_markup(&view.table),
         view.counts.rows,
         view.counts.asked_cells,
         view.counts.stored_differently,
+        if view.action == Action::Insert { "Filled by the database with a value" } else { "Changed by the database" },
         view.counts.changed_by_database,
         esc(&view.change_id),
         esc(&view.digest)
     ));
-    body.push_str(&view.rows.iter().enumerate().map(|(i, r)| row_section(r, i)).collect::<String>());
+    if view.rows.iter().any(|r| r.changed.iter().any(|c| c.filled == Some("sequence"))) {
+        body.push_str("<p class=\"note\" data-sequence=\"true\">Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does; Postgres does not give them back. Nothing was written to the table before approval.</p>\n");
+    }
+    body.push_str(&view.rows.iter().enumerate().map(|(i, r)| row_section(r, i, view.action)).collect::<String>());
     body.push('\n');
     if view.status == Status::Pending {
         body.push_str(&format!(
-            "<form class=\"decide\" method=\"post\" action=\"{root}changes/{id}/approve\">\n<h2>Decide</h2>\n<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n<input type=\"hidden\" name=\"digest\" value=\"{digest}\">\n<label for=\"passphrase\">Passphrase</label>\n<input type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required>\n<p class=\"note\">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>\n<div class=\"actions\"><button class=\"approve\" type=\"submit\">Approve and apply</button><button type=\"submit\" formaction=\"{root}changes/{id}/reject\">Reject</button></div>\n</form>",
+            "<form class=\"decide\" method=\"post\" action=\"{root}changes/{id}/approve\">\n<h2>Decide</h2>\n<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n<input type=\"hidden\" name=\"digest\" value=\"{digest}\">\n<label for=\"passphrase\">Passphrase</label>\n<input type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required>\n<p class=\"note\">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>\n<div class=\"actions\"><button class=\"approve\" type=\"submit\">{button}</button><button type=\"submit\" formaction=\"{root}changes/{id}/reject\">Reject</button></div>\n</form>",
+            button = esc(&button),
             root = esc(root),
             id = esc(&view.change_id),
             csrf = esc(csrf),
@@ -405,11 +621,11 @@ pub fn change_page(view: &ChangeView, csrf: &str, error: Option<&str>, root: &st
 pub fn index_page(database: &str, changes: &[ChangeSummary]) -> String {
     let item = |c: &ChangeSummary| {
         format!(
-            "<li><a href=\"changes/{id}\">{what} to {schema}.{name}</a><div>{reason}</div>\n<div class=\"meta\">{status}<span>{n} {rows} · proposed {at}</span></div></li>",
+            "<li><a href=\"changes/{id}\">{what} to {table}</a><div>{reason}</div>\n<div class=\"meta\">{status}<span>{n} {rows} · {action} · proposed {at}</span></div></li>",
             id = esc(&c.id),
             what = if c.kind == "undo" { "Undo" } else { "Change" },
-            schema = esc(&c.table.schema),
-            name = esc(&c.table.name),
+            action = c.action.unwrap_or_default().as_str(),
+            table = shown_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name)),
             reason = esc(&c.reason),
             status = badge(c.status),
             n = c.row_count,
@@ -474,6 +690,22 @@ mod tests {
         assert_eq!(cell_markup(&Some(String::new())), "<code class=\"empty\" data-text=\"\"></code>");
         assert_eq!(cell_markup(&Some("x  ".into())), "<code data-text=\"\">x  </code>");
         assert_eq!(cell_markup(&Some("\"><img src=x>".into())), "<code data-text=\"\">&quot;&gt;&lt;img src=x&gt;</code>");
+    }
+
+    #[test]
+    fn white_space_at_the_ends_and_in_names_is_told() {
+        // Design section 23.16, S6 and S5.
+        let s = |t: &str| Some(t.to_string());
+        assert!(edge_space_note(&s("viewer"), &s("viewer ")).contains("at the end"));
+        assert!(edge_space_note(&s(" viewer"), &s("viewer\t")).contains("at the start and at the end"));
+        assert_eq!(edge_space_note(&s("viewer"), &s("admin")), "");
+        assert_eq!(edge_space_note(&s("viewer"), &s("viewer")), "");
+        assert_eq!(edge_space_note(&s("a b"), &s("a  b")), "", "inner white space is not this note's");
+        assert_eq!(edge_space_note(&None, &s(" ")), "");
+        assert_eq!(name_unseen("accounts "), vec![' ']);
+        assert_eq!(name_unseen("role\u{200b}"), vec!['\u{200b}']);
+        assert!(name_unseen("accounts").is_empty());
+        assert!(name_markup("accounts ").starts_with("<span class=\"name\">&quot;accounts &quot;</span><span class=\"note flag\" data-unseen=\"U+0020\">"));
     }
 
     #[test]
@@ -554,6 +786,7 @@ mod tests {
             asked: OrderedMap(vec![("v".into(), s("yy"))]),
             before: vec![s("1"), s("x"), s("1")],
             after: vec![s("1"), s("yy"), s("2")],
+            filled: OrderedMap::default(),
         }];
         let view = crate::view::change_view(&change, "http://localhost:7420/changes/x".into());
         assert_eq!((view.counts.asked_cells, view.counts.changed_by_database), (1, 1));
@@ -567,6 +800,48 @@ mod tests {
         for gone in ["accept_unseen_effects", "unseen_code", "unlogged", "automatic_columns", "acknowledged_triggers", "set_at_write_time", "written"] {
             assert!(!json.contains(gone), "{gone} in {json}");
         }
+    }
+
+    #[test]
+    fn a_new_row_and_a_row_to_delete_are_shown_with_the_action_first() {
+        // Design section 23, D8 and A9.
+        use crate::model::{Action, ChangeColumn, OrderedMap, RowImages};
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000013", Status::Pending, "2026-12-12T00:00:00.000Z");
+        change.columns = ["id", "v", "made"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
+        change.action = Some(Action::Insert);
+        let s = |v: &str| Some(v.to_string());
+        let key = OrderedMap(vec![("id".into(), "7".into())]);
+        change.rows = vec![RowImages {
+            key: key.clone(),
+            after_key: key.clone(),
+            asked: OrderedMap(vec![("v".into(), s("<b>"))]),
+            before: vec![],
+            after: vec![s("7"), s("<b>"), s("2026-12-15 10:00:00+00")],
+            filled: OrderedMap(vec![("id".into(), "sequence".into()), ("made".into(), "time".into())]),
+        }];
+        let html = change_page(&crate::view::change_view(&change, "u".into()), "token", None, "../");
+        assert!(html.contains("<div class=\"sheet\"><p class=\"action\" data-action=\"insert\">This change inserts 1 row into <span class=\"name\">public.t</span>.</p>"), "{html}");
+        assert!(html.contains("<h2>New row: <span class=\"name\">id</span> = <code data-text=\"\">7</code></h2>"));
+        assert!(html.contains("<code data-text=\"\">&lt;b&gt;</code><span class=\"note\">Stored as asked.</span>"));
+        assert!(html.contains("data-filled=\"time\">Not asked: the database set it when the change was proposed. Approving stores this same text, not the time of approval.</span>"));
+        assert!(html.contains("data-sequence=\"true\""));
+        assert!(html.contains(">Approve and apply: insert 1 row</button>"));
+        assert!(!html.contains("class=\"before\""));
+        change.action = Some(Action::Delete);
+        change.rows[0].before = change.rows[0].after.clone();
+        change.rows[0].after = vec![];
+        change.rows[0].asked = OrderedMap::default();
+        change.rows[0].filled = OrderedMap::default();
+        change.rows.push(change.rows[0].clone());
+        let html = change_page(&crate::view::change_view(&change, "u".into()), "token", None, "../");
+        assert!(html.contains("This change deletes 2 rows from <span class=\"name\">public.t</span>."));
+        assert!(html.contains("<h2>Row to delete: <span class=\"name\">id</span> = <code data-text=\"\">7</code></h2>"));
+        assert!(html.contains("<tr data-col=\"v\" data-kind=\"deleted\">"));
+        assert!(html.contains(">Approve and apply: delete 2 rows</button>"));
+        assert!(!html.contains("class=\"after\""));
+        let json = serde_json::to_value(crate::view::change_view(&change, "u".into())).unwrap();
+        assert_eq!(json["action"], "delete");
+        assert!(json["rows"][0]["changed"][0].get("after").is_none() && json["rows"][0]["changed"][0]["before"] == "7");
     }
 
     #[test]
