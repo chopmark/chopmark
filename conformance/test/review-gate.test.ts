@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { Browser, decodeHtml, rawRequest } from './helpers/chopmark.ts';
+import { Browser, decodeHtml, rawRequest, type HttpResponse } from './helpers/chopmark.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -149,13 +149,13 @@ test('finding 6: an unlocked session\'s cookie, replayed by another program with
   assert.ok(page.html.includes('gate-test-reason'));
 });
 
-test('finding 6: the private path never leaves the review page: no referrer, no external links, not in error pages, not in the server output', async () => {
+test('finding 6: the private path never leaves the review page: a referrer holds only the origin, no external links, not in error pages, not in the server output', async () => {
   const segment = s.browser.prefix.replace(/^\/s\//, '');
   assert.ok(segment.length >= 43, `no private path was given (prefix ${JSON.stringify(s.browser.prefix)})`);
   const index = await s.browser.get(s.browser.path('/'));
   assert.equal(index.status, 200);
-  assert.equal(index.headers['referrer-policy'], 'no-referrer');
-  assert.match(index.text, /<meta name="referrer" content="no-referrer">/);
+  assert.equal(index.headers['referrer-policy'], 'strict-origin');
+  assert.match(index.text, /<meta name="referrer" content="strict-origin">/);
   assert.doesNotMatch(index.text, /(href|action|src)="https?:/, 'the page links to another origin');
   const missing = await s.browser.get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000'));
   assert.equal(missing.status, 404);
@@ -163,6 +163,81 @@ test('finding 6: the private path never leaves the review page: no referrer, no 
   const garbage = await s.browser.get(s.browser.path('/nothing-here'));
   assert.ok(!garbage.text.includes(segment), 'the error page repeats the private path');
   assert.ok(!s.server.output().includes(segment), 'the server printed the private path');
+});
+
+// Under `no-referrer`, a browser that follows the Fetch standard sends `Origin: null`
+// on the page's own form posts, and the server refuses that: no one could unlock,
+// approve or reject from a browser. Under `strict-origin` a same-origin post carries
+// the page's real Origin, and a referrer never holds more than the origin, so the
+// private path is never in one.
+const REFERRER_META = /<meta name="referrer"[^>]*>/g;
+
+function assertStrictOrigin(r: HttpResponse, what: string): void {
+  assert.equal(r.headers['referrer-policy'], 'strict-origin', `${what} (${r.status}): Referrer-Policy`);
+  if (String(r.headers['content-type'] ?? '').startsWith('text/html')) {
+    assert.deepEqual(r.text.match(REFERRER_META), ['<meta name="referrer" content="strict-origin">'], `${what} (${r.status}): the page's meta referrer`);
+  }
+}
+
+test('every kind of response carries Referrer-Policy: strict-origin, and every page says the same in its meta referrer', async () => {
+  const host = { Host: `localhost:${s.port}` };
+  const seen: [string, HttpResponse, number, string][] = [];
+  const kind = (what: string, r: HttpResponse, status: number, type: string) => seen.push([what, r, status, type]);
+  const locked = new Browser(s.port);
+  kind('the passphrase page', await locked.get('/'), 200, 'text/html');
+  kind('the passphrase page of a change', await locked.get(`/changes/${proposal.change_id}`), 200, 'text/html');
+  kind('the index of an unlocked session', await s.browser.get(s.browser.path('/')), 200, 'text/html');
+  kind('a change page of an unlocked session', await s.browser.get(s.browser.path(`/changes/${proposal.change_id}`)), 200, 'text/html');
+  kind('the change view', await s.browser.get(s.browser.path(`/changes/${proposal.change_id}.json`)), 200, 'application/json');
+  kind('the private path without its slash', await s.browser.get(s.browser.prefix), 303, '');
+  kind('an unknown change under the private path', await s.browser.get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000')), 404, 'text/html');
+  kind('a plain-text refusal', await locked.get(`/changes/${proposal.change_id}.json`), 403, 'text/plain');
+  kind('a plain-text 404', await rawRequest(s.port, 'GET', '/nothing-here', host), 404, 'text/plain');
+  kind('a 405', await rawRequest(s.port, 'GET', '/unlock', host), 405, 'text/plain');
+  kind('a wrong Host', await rawRequest(s.port, 'GET', '/', { Host: 'evil.example' }), 403, 'text/plain');
+  kind('a wrong Origin', await rawRequest(s.port, 'GET', '/', { ...host, Origin: 'http://evil.example' }), 403, 'text/plain');
+  const mcpHeaders = { ...host, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+  const initialize = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'chopmark-tests', version: '1.0.0' } } });
+  kind('the MCP endpoint without a token', await rawRequest(s.port, 'POST', '/mcp', mcpHeaders, initialize), 401, 'text/plain');
+  kind('the MCP endpoint\'s answer', await rawRequest(s.port, 'POST', '/mcp', { ...mcpHeaders, Authorization: `Bearer ${s.token}` }, initialize), 200, 'application/json');
+  for (const [what, r, status, type] of seen) {
+    assert.equal(r.status, status, `${what}: status`);
+    assert.ok(String(r.headers['content-type'] ?? '').startsWith(type), `${what}: content type ${r.headers['content-type']}`);
+    assertStrictOrigin(r, what);
+  }
+});
+
+test('a form post with Origin: null is still refused on unlock, approve and reject, even when everything else is right', async () => {
+  // Unlock: the right anti-forgery token and passphrase, with Origin: null.
+  const browser = new Browser(s.port);
+  const page = await browser.get('/');
+  const csrf = decodeHtml(/name="csrf" value="([^"]*)"/.exec(page.text)![1]!);
+  const form = { csrf, next: '/', passphrase: PASSPHRASE };
+  const nullUnlock = await browser.post('/unlock', form, { Origin: 'null' });
+  assert.equal(nullUnlock.status, 403);
+  assert.equal(nullUnlock.text, 'Origin not allowed.\n');
+  assert.equal(nullUnlock.headers.location, undefined);
+  assert.match((await browser.get('/')).text, /action="\/unlock"/, 'the browser is still locked');
+  // The same form with the page's own Origin unlocks.
+  assert.equal((await browser.post('/unlock', form)).status, 303);
+  // Approve and reject: the session's private path, token, digest and passphrase, with Origin: null.
+  const fresh = await s.agent.call('propose', {
+    table: 'public.secrets',
+    reason: 'A change to approve from a page with Origin: null.',
+    operations: [{ key: { id: '1' }, set: { holder: 'Origin null' } }],
+  });
+  const opened = await browser.open(fresh.change_id);
+  assert.equal(opened.digest, fresh.digest);
+  const decision = { csrf: opened.csrf, digest: opened.digest, passphrase: PASSPHRASE };
+  for (const action of ['approve', 'reject']) {
+    const r = await browser.post(browser.path(`/changes/${fresh.change_id}/${action}`), decision, { Origin: 'null' });
+    assert.equal(r.status, 403, `${action} with Origin: null`);
+    assert.equal(r.text, 'Origin not allowed.\n', `${action} with Origin: null`);
+  }
+  assert.equal((await s.agent.call('status', { change_id: fresh.change_id })).status, 'pending');
+  // The same form with the page's own Origin decides it.
+  assert.equal((await browser.decide(fresh.change_id, 'reject', PASSPHRASE)).status, 303);
+  assert.equal((await s.agent.call('status', { change_id: fresh.change_id })).status, 'rejected');
 });
 
 test('unlocking is rate-limited with approving: once too many wrong passphrases were given, even the right one is refused for a while', async () => {

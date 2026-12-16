@@ -48,6 +48,9 @@ pub struct ChangeSummary {
     pub reason: String,
     pub status: Status,
     pub created_at: String,
+    /// Absent in a record release 0.2 wrote: an update.
+    #[serde(default)]
+    pub action: Option<crate::model::Action>,
     /// How many rows the change has; the rows themselves are skipped.
     #[serde(rename = "rows", deserialize_with = "count_items")]
     pub row_count: usize,
@@ -252,9 +255,14 @@ pub mod tests {
                 extension_code: vec![],
                 unlogged: false,
                 code_search_stopped: vec![],
+                statistics: None,
             },
             columns: vec![],
             primary_key: vec![],
+            action: None,
+            undo_note: None,
+            undo_summary: None,
+            utc_times: None,
             earlier_automatic_columns: vec![],
             earlier_acknowledged_triggers: vec![],
             earlier_accept_unseen_effects: false,
@@ -301,7 +309,14 @@ pub mod tests {
         let dir = temp_dir();
         let store = ChangeStore::new(&dir).unwrap();
         let mut change = sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z");
-        let row = RowImages { key: OrderedMap(vec![]), after_key: OrderedMap(vec![]), asked: OrderedMap(vec![]), before: vec![], after: vec![] };
+        let row = RowImages {
+            key: OrderedMap(vec![]),
+            after_key: OrderedMap(vec![]),
+            asked: OrderedMap(vec![]),
+            before: vec![],
+            after: vec![],
+            filled: OrderedMap::default(),
+        };
         change.rows = vec![row.clone(), row.clone(), row];
         store.save(&change).unwrap();
         store.reads.store(0, std::sync::atomic::Ordering::SeqCst);

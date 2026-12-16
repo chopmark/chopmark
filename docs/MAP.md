@@ -8,7 +8,7 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 |---|---|
 | `src/main.rs` | The program's entry: parses the command line and runs init or serve. |
 | `src/cli.rs` | The command line: options, the help text, usage errors, and the options removed in release 0.1, refused by name. |
-| `src/init.rs` | `chopmark init`: checks what the user can do, reports which tables are supported, prints and runs the SQL, sets the passphrase, writes the configuration. |
+| `src/init.rs` | `chopmark init`: checks what the user can do, reports which actions each table supports, prints and runs the SQL (with each action and sequence granted only where supported and named by `--actions`), sets the passphrase, writes the configuration with what was granted. |
 | `src/replace.rs` | `init --replace` onto another database: moves the old records aside, step by step, so a crash can be undone or finished. |
 | `src/prompt.rs` | Questions in the terminal for init, including hidden input. |
 | `src/config.rs` | The data directory and `config.json`: durable writes, limits, and the refusal of a configuration that holds removed settings. |
@@ -17,13 +17,14 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 | `src/mcp.rs` | The agent's endpoint: the MCP protocol and its five tools. None of them writes. |
 | `src/service.rs` | The change lifecycle: describe, read, propose, approve, reject, apply, recover, undo. It ties the other modules together. |
 | `src/read.rs` | The `read` tool: one query, read only, as the reader role, with time and size limits; the time limit set again before every FETCH, and a cancel when Chopmark stops waiting. |
-| `src/preview.rs` | Propose: checks the input, runs the update in a transaction that is rolled back, and records the before and after images. |
-| `src/apply.rs` | Apply and recovery: the one transaction that writes an approved change, and the decision after a lost reply. |
-| `src/rows.rs` | The SQL that reads and updates target rows by primary key. |
-| `src/catalog.rs` | Reads the catalogs: a table's columns, keys, triggers, code that runs on update, its shape; decides whether it can be changed. |
+| `src/preview.rs` | Propose: checks the input (one action per change), runs the update, insert or delete in a transaction that is rolled back, and records the before and after images. |
+| `src/apply.rs` | Apply and recovery: the one transaction that writes an approved update, insert or delete, and the decision after a lost reply. |
+| `src/rows.rs` | The SQL that reads, updates, inserts and deletes target rows by primary key, and reads where a sequence stands. |
+| `src/catalog.rs` | Reads the catalogs: a table's columns and their effective defaults, keys, triggers, code that runs when a row is written, its shape; decides, per action, whether it can be changed. |
+| `src/defaults.rs` | Which defaults may run in an insert's preview and which sequences may feed one, judged from the stored expression tree and the catalogs (design section 23). Pure logic. |
 | `src/privileges.rs` | What the two roles can actually reach, read from Postgres's own records; refuses any grant Chopmark did not make. |
 | `src/marker.rs` | Checks that `chopmark.applied` and `chopmark.installation` are exactly as init made them. |
-| `src/model.rs` | The change record, its digest, the cell kinds and the allowed status transitions. |
+| `src/model.rs` | The change record (its action, operations and row images), its digest, the cell kinds and the allowed status transitions. |
 | `src/store.rs` | The change records on disk, one file each, and the index of their statuses. |
 | `src/view.rs` | What a change looks like to the person and to the agent (one shape for both). |
 | `src/page.rs` | The review page's HTML and CSS: no script, every value escaped; the flags for characters that do not show and for words that mix alphabets. |
@@ -31,7 +32,7 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 | `src/passphrase.rs` | The approval passphrase: a slow salted hash, and the limit on wrong attempts. |
 | `src/pg.rs` | Chopmark's own Postgres client: connection strings, which address a host means, the encryption rules, the login rules, the wire protocol, the fixed session settings, and the cancel request. |
 | `src/tls.rs` | Encrypted connections: which roots are trusted for which mode, and how certificate errors are said. |
-| `src/sql.rs` | Quoting of names and of the one literal Chopmark writes. |
+| `src/sql.rs` | Quoting of names and of the one literal Chopmark writes; how a name is shown to a person or the agent (`shown_name`). |
 | `src/canonical.rs` | Canonical JSON, the text every digest is taken over. |
 | `src/util.rs` | Small helpers: random bytes, ids, hashes, times, shell quoting. |
 
@@ -43,19 +44,32 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 4. **Apply.** `apply.rs` refuses a record an earlier version previewed under removed rules. Otherwise, in one READ COMMITTED transaction: settings, database identity (a standby refuses), the marker row (present: applied by an earlier attempt; unreadable: unknown), reach, the change's advisory lock, a lock on the table, the shape and support again, the marker tables (`marker.rs`), the marker row, the rows locked and compared byte for byte with the review, the update, the read back, the shape once more, then COMMIT. The reply decides applied, not applied or unknown.
 5. **Recovery.** `serve.rs` runs `service.rs`'s recovery every few seconds. For an unknown change, `apply.rs` takes the same lock on a new connection, checks the database (a standby keeps the change unknown) and the marker tables, and reads the marker row: present is applied, absent is not applied. It never writes the change.
 
-Undo (`propose_undo`) is a new proposal that sets the asked cells back; it goes the same way.
+An insert and a delete go the same way (design section 23). The insert's preview judges every column first (`defaults.rs`: which defaults may run, which sequences may feed it, which key columns must be null), counts the sequence numbers it will take (`service.rs`, `maxSequenceValuesPerHour`), inserts each row in the order given and reads it back; its apply runs no default, but inserts every column that is not generated with the reviewed text, after checking that no row has the key and that each sequence stands at or past its value. The delete's preview reads the rows, deletes the whole key set in one statement that returns them, and confirms they are gone; its apply compares the rows, deletes them in one statement whose returned rows must be the reviewed ones, and confirms they are gone.
+
+Undo (`propose_undo`) is a new proposal of the opposite action: it sets an update's asked cells back, deletes an insert's rows, or inserts a delete's rows whole; it goes the same way.
 
 ## Where each check lives
 
 | Check | Where | When |
 |---|---|---|
-| A table can be changed: plain table, logged, primary key, no inheritance, no row security, no rules, no trigger that runs on update, validated types, no code that is not built in | `catalog.rs`, `compatibility` | init, serve start (listed), propose, apply |
-| The table has not changed since the review (columns, keys, triggers, foreign keys, code and its function digests, inheritance, persistence) | `catalog.rs`, `table_shape` and `shape_difference` | preview (twice), apply (before and after the write) |
+| A table can be changed: plain table, logged, primary key, no inheritance, no row security, no rules, validated types, no code that is not built in; per action, no trigger that runs on it | `catalog.rs`, `compatibility` | init, serve start (listed), propose, apply |
+| The action was granted at init (recorded in the configuration; release 0.2's records grant updates only) | `catalog.rs` (`not_granted`, `action_state`) | describe, propose, apply |
+| A delete: every key that points at the table comes from it or a chosen table without row security, and does nothing on delete; not validated keys and partitions' copies count | `catalog.rs` (`compatibility`) | init, describe, propose, apply |
+| An insert: each column of a key out of reach is proven null; no generated or identity column in such a key | `catalog.rs` (`compatibility`, `null_columns`), `preview.rs`, `apply.rs` | init, describe, propose, apply |
+| An insert: which defaults may run in the preview (the functions and every type they name; casts to a time type around a time function), which sequences may feed it, which columns the agent may give | `defaults.rs` (`judge`), `catalog.rs` (`DEFAULTS_QUERY`), `preview.rs` | describe, propose |
+| An undo of a delete: a number goes back only to a sequence that passes the preview's rule and caches one number; the rows go back in one statement, found by the deleted keys | `defaults.rs` (`undo_may_give`), `preview.rs`, `apply.rs`, `rows.rs` (`insert_rows`) | undo, apply |
+| A delete says before approval when Chopmark could not undo it | `preview.rs` (`undo_blocker`), `view.rs`, `page.rs` | propose |
+| An insert: a value of a column fed by a sequence is at or behind where the sequence stands; no row has the key | `rows.rs` (`sequence_stands_past`), `apply.rs`, `preview.rs` (undo of a delete) | apply, undo of a delete |
+| Sequence numbers taken by insert previews, per hour | `service.rs` (`take_from_window`) | propose, undo |
+| The table has not changed since the review (columns, keys, triggers, foreign keys, code and its function digests, inheritance, persistence, extended statistics in records from release 0.3 on) | `catalog.rs`, `table_shape` and `shape_difference` | preview (twice), apply (before and after the write) |
+| An insert's defaults did not change while its preview ran (a domain's default included) | `preview.rs` (`defaults_difference`) | propose |
+| Names are shown so that two different ones never look the same, and propose takes them as shown | `sql.rs` (`shown_name`), `catalog.rs` (`table_label`), `preview.rs` (`resolve_table`, `resolve_column`), `page.rs` (`name_markup`) | describe, propose, the page |
+| Dates and times without a zone filled in UTC are said to be, with the zone the database's sessions start in | `defaults.rs` (`time_without_zone`), `catalog.rs` (`ordinary_time_zone`), `view.rs`, `page.rs`, `service.rs` | describe, propose, the page |
 | A column referenced with ON UPDATE CASCADE, SET NULL or SET DEFAULT is not changed | `catalog.rs` (`locked_columns`), `preview.rs`, `apply.rs` | propose, preview, apply |
-| A column in a foreign key whose other end is not a chosen table is not changed | `catalog.rs` (`compatibility`, `key_reach`) | describe, propose, preview, apply |
+| A column in a foreign key whose other end is not a chosen table, or is a chosen table with row security, is not changed | `catalog.rs` (`compatibility`, `key_reach`, `KeyReach::reaches_only_readable`) | describe, propose, preview, apply |
 | The server is not a standby | `catalog.rs` (`read_identity`), `serve.rs`, `init.rs`, `preview.rs`, `apply.rs` | init, serve start, preview, apply, recovery |
 | Only the operator is a member of the roles; the marker schema and tables are the operator's | `privileges.rs` (`granted`, `marker owner`); `config.rs` (`operator`) | init, serve start, preview, apply, reads at most once a minute |
-| The roles reach nothing Chopmark did not grant | `privileges.rs` | init (in its transaction), serve start, every preview and apply, reads at most once a minute |
+| The roles reach nothing Chopmark did not grant, the actions and sequences recorded at init included | `privileges.rs` | init (in its transaction), serve start, every preview and apply, reads at most once a minute |
 | The database is the one init saw | `catalog.rs`, `identity_difference` | serve start, preview, apply, recovery |
 | The marker tables are as init made them | `marker.rs` | init, serve start, apply, recovery |
 | Fixed session settings, set and checked | `pg.rs` (`fix_settings_for_transaction`, `settings_changed`) | every connection; before each image read and update, after the last statement and the last read |

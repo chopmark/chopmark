@@ -137,8 +137,8 @@ async function serveStillOnA(project: string): Promise<string> {
 }
 
 for (const c of [
-  { name: 'the reader cannot log in to the new database', database: 'noreader', said: /The role chopmark_reader was created but cannot log in/ },
-  { name: 'the writer cannot log in to the new database', database: 'nowriter', said: /The role chopmark_writer was created but cannot log in/ },
+  { name: 'the reader cannot log in to the new database', database: 'noreader', said: /The role chopmark_reader cannot log in: / },
+  { name: 'the writer cannot log in to the new database', database: 'nowriter', said: /The role chopmark_writer cannot log in: / },
 ]) {
   test(`init --replace onto another database: when ${c.name}, after the SQL committed, the data directory is exactly as it was`, async () => {
     const { project } = copyProject();
@@ -147,6 +147,15 @@ for (const c of [
     const result = await runCli(args, { cwd: project, env });
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.match(result.stderr, c.said);
+    // Design section 23.16, S8: not "Done" first; what is in place, what to change in
+    // pg_hba.conf, and the command to run next, which here keeps --replace.
+    assert.doesNotMatch(result.stdout, /Done: roles/);
+    assert.match(result.stderr, /What is in place now: the roles chopmark_reader, chopmark_writer/);
+    assert.match(result.stderr, /The data directory .* was left as it was\./);
+    assert.match(result.stderr, /scram-sha-256/);
+    assert.match(result.stderr, /pg_reload_conf\(\)/);
+    assert.match(result.stderr, /Then run init again; it gives the roles new passwords:\n {4}\S+ init --dir \S+ --tables public\.customers --role-prefix chopmark --port \d+ --client claude --client-config \S+ --replace/);
+    assert.doesNotMatch(result.stderr, /\.\./);
     await asItWas(project, before, result.stdout + result.stderr);
   });
 }

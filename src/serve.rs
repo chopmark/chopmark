@@ -2,7 +2,7 @@
 // review page on the loopback address, and resolves unknown outcomes in the
 // background.
 
-use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table, table_label};
+use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table};
 use crate::config::{config_path, load_config, save_config};
 use crate::pg::Conn;
 use crate::privileges::{Expected, problem_lines, public_lines};
@@ -77,8 +77,7 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
         for settings in &config.tables {
             let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
             let compat = compatibility(info.as_ref(), &chosen);
-            let label = table_label(&settings.schema, &settings.name);
-            summary.push(if compat.supported { label } else { format!("{label} (unsupported: {})", compat.reasons.join("; ")) });
+            summary.push(crate::catalog::serve_summary(&compat, settings));
         }
         Ok(())
     }
@@ -90,12 +89,7 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     writer.set_catalog_budget(limits.catalog_max_bytes);
     // The identity as the writer reads it (the writer applies changes, and only it may read
     // the installation id); then what both roles can reach (finding 4, section 16.1).
-    let expected = Expected {
-        reader: config.roles.reader.clone(),
-        writer: config.roles.writer.clone(),
-        operator,
-        chosen,
-    };
+    let expected = Expected::new(config.roles.reader.clone(), config.roles.writer.clone(), operator, &config.tables);
     let checked = async {
         let (mut identity, _, standby) = read_identity(&mut writer, &writer_info).await?;
         if standby {

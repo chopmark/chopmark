@@ -75,6 +75,41 @@ pub fn key_text(primary_key: &[String], key: &Key) -> String {
     crate::canonical::canonical_json(&serde_json::Value::Array(cells))
 }
 
+/// What a change does to its rows (design section 23): one action per change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    #[default]
+    Update,
+    Insert,
+    Delete,
+}
+
+impl Action {
+    pub const ALL: [Action; 3] = [Action::Update, Action::Insert, Action::Delete];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Update => "update",
+            Action::Insert => "insert",
+            Action::Delete => "delete",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| a.as_str() == text)
+    }
+
+    /// The SQL privilege the writer needs for it.
+    pub fn privilege(self) -> &'static str {
+        match self {
+            Action::Update => "UPDATE",
+            Action::Insert => "INSERT",
+            Action::Delete => "DELETE",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     #[serde(rename = "pending")]
@@ -128,11 +163,49 @@ pub fn can_transition(from: Status, to: Status) -> bool {
     )
 }
 
-/// One operation as the agent asked: the row with this primary key, set these cells to these texts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// One operation as the agent asked (design section 23, D1): an update is "the row with
+/// this primary key, set these cells to these texts" (`key` and `set`); an insert is "a
+/// new row with these cells" (`insert`); a delete is "the row with this primary key"
+/// (`delete`). An update record keeps exactly the form release 0.2 wrote.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Operation {
+    #[serde(default, skip_serializing_if = "OrderedMap::is_empty")]
     pub key: Key,
+    #[serde(default, skip_serializing_if = "OrderedMap::is_empty")]
     pub set: OrderedMap<Cell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert: Option<OrderedMap<Cell>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<Key>,
+}
+
+impl Operation {
+    pub fn update(key: Key, set: OrderedMap<Cell>) -> Operation {
+        Operation { key, set, ..Operation::default() }
+    }
+
+    pub fn insert(cells: OrderedMap<Cell>) -> Operation {
+        Operation { insert: Some(cells), ..Operation::default() }
+    }
+
+    pub fn delete(key: Key) -> Operation {
+        Operation { delete: Some(key), ..Operation::default() }
+    }
+
+    pub fn action(&self) -> Action {
+        if self.insert.is_some() {
+            Action::Insert
+        } else if self.delete.is_some() {
+            Action::Delete
+        } else {
+            Action::Update
+        }
+    }
+
+    /// The row an update or a delete names.
+    pub fn target(&self) -> &Key {
+        self.delete.as_ref().unwrap_or(&self.key)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +214,11 @@ pub enum CellKind {
     AskedDiffers,
     Database,
     Unchanged,
+    /// A cell of a row an insert adds that the agent left to the database, with how the
+    /// database filled it (design section 23, D8 and A9).
+    Filled(&'static str),
+    /// A cell of a row a delete removes.
+    Deleted,
 }
 
 impl CellKind {
@@ -148,8 +226,9 @@ impl CellKind {
         match self {
             CellKind::Asked => "asked",
             CellKind::AskedDiffers => "asked-differs",
-            CellKind::Database => "database",
+            CellKind::Database | CellKind::Filled(_) => "database",
             CellKind::Unchanged => "unchanged",
+            CellKind::Deleted => "deleted",
         }
     }
 
@@ -159,6 +238,13 @@ impl CellKind {
             CellKind::AskedDiffers => "asked, but the database stored a different text",
             CellKind::Database => "not asked: changed by the database",
             CellKind::Unchanged => "unchanged",
+            CellKind::Deleted => "deleted with the row",
+            CellKind::Filled("default") => "not asked: set by the database, from the column's default",
+            CellKind::Filled("time") => "not asked: set by the database when the change was proposed (the time then); apply stores this same text",
+            CellKind::Filled("uuid") => "not asked: set by the database when the change was proposed (a random uuid); apply stores this same text",
+            CellKind::Filled("sequence") => "not asked: the next number of the column's own sequence, taken when the change was proposed; apply stores this same number",
+            CellKind::Filled("generated") => "not asked: computed by the database (a generated column)",
+            CellKind::Filled(_) => "not asked: the column has no default, so it is null",
         }
     }
 }
@@ -166,16 +252,24 @@ impl CellKind {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RowImages {
-    /// Primary key texts of the row before the change.
+    /// Primary key texts of the row before the change (for an insert, of the new row).
     pub key: Key,
-    /// Primary key texts of the row after the change.
+    /// Primary key texts of the row after the change (for a delete, as before).
     pub after_key: Key,
-    /// Cells asked for this row, as the agent sent them.
+    /// Cells asked for this row, as the agent sent them (none for a delete).
     pub asked: OrderedMap<Cell>,
-    /// Every column's text before, in column order.
+    /// Every column's text before, in column order. Empty for an inserted row: there was
+    /// no row, which is not the same as a row of nulls (design section 23, D3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<Cell>,
-    /// Every column's text after, as Postgres produced it in the preview, in column order.
+    /// Every column's text after, as Postgres produced it in the preview, in column
+    /// order. Empty for a deleted row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<Cell>,
+    /// For an inserted row, how the database filled each column the agent left out:
+    /// "default", "time", "uuid", "sequence", "generated" or "null" (design section 23, D8).
+    #[serde(default, skip_serializing_if = "OrderedMap::is_empty")]
+    pub filled: OrderedMap<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -262,6 +356,22 @@ pub struct Change {
     pub shape: TableShape,
     pub columns: Vec<ChangeColumn>,
     pub primary_key: Vec<String>,
+    /// What the change does (design section 23, D1). Absent from a record release 0.2
+    /// wrote, which is an update; its digest was computed without it and is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+    /// For a delete that Chopmark could not undo by the rules it knows when the change is
+    /// proposed, why (design section 23.15, R10). Shown before approval; not a refusal.
+    #[serde(default, rename = "undoNote", skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
+    /// The same in one short sentence, for the review page (design section 23.16, S8).
+    #[serde(rename = "undoSummary", default, skip_serializing_if = "Option::is_none")]
+    pub undo_summary: Option<String>,
+    /// For an insert that filled a date or time without a time zone from the clock: those
+    /// columns, in UTC, and the time zone an ordinary session of the database starts with
+    /// (design section 23.16, S7).
+    #[serde(rename = "utcTimes", default, skip_serializing_if = "Option::is_none")]
+    pub utc_times: Option<UtcTimes>,
     /// Written only by builds before release 0.1, which allowed automatic columns,
     /// acknowledged triggers and "accept unseen effects" (design section 21.2). This
     /// release never sets them and leaves them out of new records; it reads them only
@@ -293,6 +403,10 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn action(&self) -> Action {
+        self.action.unwrap_or_default()
+    }
+
     /// What a build before release 0.1 recorded for this change that this release does
     /// not support (design section 21.2), as a sentence; None for any other change.
     pub fn earlier_rules(&self) -> Option<String> {
@@ -319,7 +433,37 @@ impl Change {
 /// The fields the change digest covers (interface section 10). Records made before
 /// release 0.1 also covered automaticColumns, acknowledgedTriggers and
 /// acceptUnseenEffects; their digests were computed then and are kept as they are.
-const DIGESTED: [&str; 13] = ["format", "id", "kind", "undoOf", "createdAt", "database", "table", "reason", "shape", "columns", "primaryKey", "operations", "rows"];
+/// `action` is covered from release 0.3 on; a record release 0.2 wrote has none, so its
+/// digest is what it was (design section 23, D9).
+const DIGESTED: [&str; 17] = [
+    "format",
+    "id",
+    "kind",
+    "undoOf",
+    "createdAt",
+    "database",
+    "table",
+    "reason",
+    "shape",
+    "columns",
+    "primaryKey",
+    "action",
+    "undoNote",
+    "undoSummary",
+    "utcTimes",
+    "operations",
+    "rows",
+];
+
+/// Columns of a new row filled with the time in UTC, and the database's ordinary time zone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UtcTimes {
+    pub columns: Vec<String>,
+    /// The zone's name as Postgres gives it, and whether it is UTC all year.
+    pub zone: String,
+    #[serde(rename = "zoneIsUtc")]
+    pub zone_is_utc: bool,
+}
 
 pub fn change_digest(change: &Change) -> String {
     let full = serde_json::to_value(change).expect("a change always serialises");
@@ -341,10 +485,24 @@ pub fn row_digest(cells: &[Cell]) -> String {
 
 /// Classifies every cell of a row from its images.
 pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> {
+    if row.after.is_empty() {
+        return columns.iter().map(|_| CellKind::Deleted).collect();
+    }
     columns
         .iter()
         .enumerate()
         .map(|(i, column)| {
+            if row.before.is_empty() && !row.asked.contains_key(&column.name) {
+                let how = match row.filled.get(&column.name).map(String::as_str) {
+                    Some("default") => "default",
+                    Some("time") => "time",
+                    Some("uuid") => "uuid",
+                    Some("sequence") => "sequence",
+                    Some("generated") => "generated",
+                    _ => "null",
+                };
+                return CellKind::Filled(how);
+            }
             let before = row.before.get(i).cloned().flatten();
             let after = row.after.get(i).cloned().flatten();
             if let Some(asked) = row.asked.get(&column.name) {
@@ -399,9 +557,48 @@ mod tests {
             asked: OrderedMap(vec![("flag".into(), s("true")), ("code".into(), s("ab   ")), ("note".into(), None)]),
             before: vec![s("1"), s("f"), s("zz   "), s("x"), s("2026"), s("1")],
             after: vec![s("1"), s("t"), s("ab   "), None, s("2027"), s("2")],
+            filled: OrderedMap::default(),
         };
         let kinds = classify_row(&columns, &row);
         assert_eq!(kinds, vec![CellKind::Unchanged, CellKind::AskedDiffers, CellKind::Asked, CellKind::Asked, CellKind::Database, CellKind::Database]);
+    }
+
+    #[test]
+    fn a_new_row_and_a_row_to_delete_are_classified_by_what_filled_them() {
+        // Design section 23, D8 and A9.
+        let columns: Vec<ChangeColumn> = ["id", "body", "made", "n"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
+        let s = |v: &str| Some(v.to_string());
+        let inserted = RowImages {
+            key: OrderedMap(vec![("id".into(), "7".into())]),
+            after_key: OrderedMap(vec![("id".into(), "7".into())]),
+            asked: OrderedMap(vec![("body".into(), s("hi")), ("n".into(), s("1.005"))]),
+            before: vec![],
+            after: vec![s("7"), s("hi"), s("2026-12-15 10:00:00+00"), s("1.01")],
+            filled: OrderedMap(vec![("id".into(), "sequence".into()), ("made".into(), "time".into())]),
+        };
+        assert_eq!(classify_row(&columns, &inserted), vec![CellKind::Filled("sequence"), CellKind::Asked, CellKind::Filled("time"), CellKind::AskedDiffers]);
+        assert!(CellKind::Filled("time").note().contains("set by the database when the change was proposed"));
+        assert_eq!(CellKind::Filled("time").as_str(), "database");
+        let deleted = RowImages { after: vec![], before: inserted.after.clone(), asked: OrderedMap::default(), filled: OrderedMap::default(), ..inserted.clone() };
+        assert_eq!(classify_row(&columns, &deleted), vec![CellKind::Deleted; 4]);
+        // Neither image is written when there is none; an update row is written as before.
+        let text = serde_json::to_string(&inserted).unwrap();
+        assert!(!text.contains("\"before\"") && text.contains("\"filled\""));
+        let text = serde_json::to_string(&deleted).unwrap();
+        assert!(!text.contains("\"after\"") && !text.contains("\"filled\""));
+    }
+
+    #[test]
+    fn the_digest_covers_the_action_and_a_record_without_one_is_an_update() {
+        // Design section 23, D1 and D9.
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000031", Status::Pending, "2026-12-12T00:00:00.000Z");
+        let without = change_digest(&change);
+        assert_eq!(change.action(), Action::Update);
+        change.action = Some(Action::Delete);
+        assert_ne!(change_digest(&change), without);
+        change.action = None;
+        assert_eq!(change_digest(&change), without, "a record of release 0.2 keeps its digest");
+        assert!(!serde_json::to_string(&change).unwrap().contains("\"action\""));
     }
 
     #[test]

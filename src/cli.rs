@@ -21,6 +21,7 @@ init options:
   --retention-days <n>               keep decided changes this long (default 30)
   --client claude                    write the MCP client configuration for Claude Code
   --client-config <path>             where to write it (default ./.mcp.json)
+  --actions <update,insert,delete>   the changes the writer may make (default: each one the table supports)
   --apply                            run the SQL without asking you to type \"apply\"
   --replace                          set up again over an existing configuration
 
@@ -34,16 +35,18 @@ Environment:
   CHOPMARK_PORT           port for serve
   CHOPMARK_LIMIT_*        override a limit, for example CHOPMARK_LIMIT_MAX_ROWS=100
 
-In this release Chopmark changes only plain tables. A table with a trigger that runs
-on update, an unlogged table, a table in an inheritance tree, or a table where code
-Chopmark cannot show runs on update can be read but not changed. A database on another
-machine is reached only with sslmode=verify-full.
+In this release Chopmark updates, inserts and deletes rows of plain tables, one kind of
+change at a time. A table with a trigger that runs on an action cannot take that action;
+an unlogged table, a table in an inheritance tree, or a table where code Chopmark cannot
+show runs when a row is written can be read but not changed. A delete is refused when
+another table's key would cascade, or would tell about rows the agent cannot read. A
+database on another machine is reached only with sslmode=verify-full.
 ";
 
 #[derive(Debug, PartialEq)]
 pub struct UsageError(pub String);
 
-const VALUE_OPTIONS: [&str; 8] = ["dir", "tables", "role-prefix", "port", "approver", "retention-days", "client", "client-config"];
+const VALUE_OPTIONS: [&str; 9] = ["dir", "tables", "role-prefix", "port", "approver", "retention-days", "client", "client-config", "actions"];
 const FLAG_OPTIONS: [&str; 2] = ["apply", "replace"];
 
 /// Options of earlier builds that this release refuses by name, each with the reason
@@ -130,6 +133,29 @@ impl Parsed {
     pub fn flag(&self, name: &str) -> bool {
         self.flags.contains(name)
     }
+}
+
+/// The actions --actions names (design section 23, D2): update, insert and delete, each
+/// at most once, at least one.
+pub fn actions(list: &[String]) -> Result<Vec<crate::model::Action>, UsageError> {
+    let mut out: Vec<crate::model::Action> = Vec::new();
+    for name in list {
+        let Some(action) = crate::model::Action::parse(name) else {
+            return Err(UsageError(format!(
+                "--actions takes update, insert and delete, separated by commas; {} is not one of them.",
+                crate::preview::json_string(name)
+            )));
+        };
+        if out.contains(&action) {
+            return Err(UsageError(format!("--actions names {} twice.", action.as_str())));
+        }
+        out.push(action);
+    }
+    if out.is_empty() {
+        return Err(UsageError("--actions needs at least one of update, insert and delete.".into()));
+    }
+    out.sort();
+    Ok(out)
 }
 
 pub fn positive(text: Option<String>, name: &str) -> Result<Option<u64>, UsageError> {

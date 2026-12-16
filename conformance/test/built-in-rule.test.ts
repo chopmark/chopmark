@@ -106,7 +106,7 @@ test('extension code: a table with a pg_trgm index is supported; init and descri
   const t = describedTable('public.docs');
   assert.equal(t.supported, true, JSON.stringify(t.reasons));
   assert.deepEqual(t.extensions, ['pg_trgm (index docs_trgm)']);
-  assert.match(initSection('public.docs'), /^supported(\n|$)/);
+  assert.match(initSection('public.docs'), /^supported \(update, insert, delete\)(\n|$)/);
   assert.match(initSection('public.docs'), /\n    extensions whose code runs when a row is updated: pg_trgm \(index docs_trgm\)(\n|$)/);
   await expectApplied('public.docs');
 });
@@ -139,7 +139,7 @@ for (const [table, what] of [
   test(`range constructors: a table with ${what} is supported`, async () => {
     const t = describedTable(table);
     assert.equal(t.supported, true, JSON.stringify(t.reasons));
-    assert.match(initSection(table), /^supported(\n|$)/);
+    assert.match(initSection(table), /^supported \(update, insert, delete\)(\n|$)/);
     await expectApplied(table);
   });
 }

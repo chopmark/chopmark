@@ -27,3 +27,5 @@ The lost-reply tests put a small TCP proxy between Chopmark and Postgres and cut
 `python3 tools/unicode-tables.py <path to icuexportdata> > src/unicode_tables.rs` writes the tables the review page uses to name characters that do not show and to find words that mix alphabets. It reads Unicode's own data, offline, through ICU's `icuexportdata` (from ICU 78 or later), and the file's first line names the Unicode version.
 
 The standby tests make a real physical standby with `pg_basebackup`, which they find beside `initdb`.
+
+`old-record.test.ts` checks that a pending change made by release 0.2.0 stays approvable (design section 23). It always rewrites a record into release 0.2's form; with `CHOPMARK_TEST_EARLIER_COMMAND` naming a release 0.2.0 binary, it also has that binary make the record itself. The test of virtual generated columns in `defaults.test.ts` runs only against Postgres 18 or later.

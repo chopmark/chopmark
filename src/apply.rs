@@ -35,13 +35,13 @@
 // does not support (acknowledged triggers, automatic columns, accept unseen
 // effects) is never applied; apply refuses it before it connects.
 
-use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape};
+use crate::catalog::{TableSettings, Compatibility, TableInfo, compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape};
 use crate::config::Limits;
-use crate::model::{Attempt, Change, Execution, RowDigest, key_text, row_digest};
+use crate::model::{Action, Attempt, Change, Execution, Key, RowDigest, key_text, row_digest};
 use crate::privileges::{Access, Expected, problems_sentence};
 use crate::pg::{Cell, CommitReply, Conn, ConnInfo, OverBudget, PgError, RowBudget, reply_deadline, row_size};
 use crate::preview::json_string;
-use crate::rows::{key_from_row, select_rows, set_local_timeouts, update_row};
+use crate::rows::{delete_rows, insert_row, insert_rows, key_from_row, select_rows, sequence_stands_past, set_local_timeouts, update_row};
 use crate::sql::qualified;
 use crate::util::{keyed_hash, now_iso, sha256_hex};
 use std::collections::HashMap;
@@ -216,9 +216,27 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
         return Err(Stop::NotApplied(why));
     }
 
-    // 0. Only the database the change was reviewed on.
-    if let Some(why) = other_database(conn, info_now, change).await? {
-        return Err(Stop::NotApplied(why));
+    // 0. Only the database the change was reviewed on: a standby refuses first, before
+    // anything is locked.
+    let (mut now, _, standby) = read_identity(conn, info_now).await?;
+    if standby {
+        return Err(Stop::NotApplied(crate::catalog::standby_sentence(&now.label)));
+    }
+    // The marker tables, locked and checked from the catalogs before either is read
+    // (design section 23.17, T4). When they are not as init made them, their rows are not
+    // read: an attempt that went as far as COMMIT before may have applied the change, so
+    // its outcome is unknown until recovery can read them; otherwise nothing was written.
+    let marker = crate::marker::lock_and_check(conn, "ROW EXCLUSIVE").await?;
+    if !marker.is_empty() {
+        let why = crate::marker::sentence(&marker);
+        return Err(if change.attempt.is_some() { Stop::Unknown(format!("Chopmark cannot read whether an earlier attempt applied this change: {why}")) } else { Stop::NotApplied(why) });
+    }
+    now.installation_id = read_installation_id(conn).await?;
+    if let Some(difference) = identity_difference(&change.database, &now) {
+        return Err(Stop::NotApplied(format!(
+            "this change was reviewed on another database than the one Chopmark is connected to now ({}): {difference}. Chopmark writes a change only to the database it was reviewed on",
+            now.label
+        )));
     }
 
     // 0a. The marker row, before any check that can end the change as stale or not
@@ -265,18 +283,48 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
         return Err(Stop::Stale(format!("the table changed since the review: {difference}")));
     }
     let compat = compatibility(Some(&info), &reach.expected.chosen);
-    if !compat.supported {
-        return Err(Stop::Stale(format!("table {label} is no longer supported: {}", compat.reasons.join("; "))));
+    let action = change.action();
+    let support = compat.action(action);
+    if !support.supported {
+        return Err(Stop::Stale(match action {
+            Action::Update => format!("table {label} is no longer supported: {}", support.reasons.join("; ")),
+            Action::Insert => format!("rows can no longer be inserted into {label}: {}", support.reasons.join("; ")),
+            Action::Delete => format!("rows can no longer be deleted from {label}: {}", support.reasons.join("; ")),
+        }));
     }
-    // The shape check covers foreign keys already; this says it plainly for the columns asked.
-    for row in &change.rows {
-        for column in row.asked.keys() {
-            if let Some(why) = compat.locked(column) {
-                return Err(Stop::Stale(format!("column \"{column}\" can no longer be changed: it is now {why}")));
+    // What init granted (design section 23, D2), as the configuration records it now.
+    if let Some(settings) = reach.expected.tables.iter().find(|t| t.schema == change.table.schema && t.name == change.table.name)
+        && let Some(why) = crate::catalog::not_granted(settings, action)
+    {
+        return Err(Stop::Stale(why));
+    }
+    match action {
+        // The shape check covers foreign keys already; this says it plainly for the columns asked.
+        Action::Update => {
+            for row in &change.rows {
+                for column in row.asked.keys() {
+                    if let Some(why) = compat.locked(column) {
+                        return Err(Stop::Stale(format!("column \"{column}\" can no longer be changed: it is now {why}")));
+                    }
+                }
             }
         }
+        // A key whose other end the agent cannot read whole runs no check only when its
+        // columns are null (design section 23, A4); a peer given row security since the
+        // review counts too (A6).
+        Action::Insert => {
+            for (column, why) in &compat.null_columns {
+                let Some(i) = change.columns.iter().position(|c| c.name == *column) else { continue };
+                if let Some(row) = change.rows.iter().find(|r| r.after.get(i).cloned().flatten().is_some()) {
+                    return Err(Stop::Stale(format!(
+                        "column \"{column}\" of the new row with primary key {} holds a value, and must now be null: it is {why}",
+                        key_text(&change.primary_key, &row.key)
+                    )));
+                }
+            }
+        }
+        Action::Delete => {}
     }
-    let pk = &change.primary_key;
 
     // 3. The marker table, locked so that no ALTER TABLE can change it before this
     // transaction ends, must be as init made it (design section 18, finding 2): an
@@ -307,11 +355,84 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     let transaction_id = marker_row[0].clone().unwrap_or_default();
     let transaction_time = marker_row[1].clone().unwrap_or_default();
 
+    let read_back = match action {
+        Action::Update => write_update(conn, change, &info, &compat, limits).await?,
+        Action::Insert => {
+            let settings = reach.expected.tables.iter().find(|t| t.schema == change.table.schema && t.name == change.table.name);
+            write_insert(conn, change, &info, limits, settings).await?
+        }
+        Action::Delete => write_delete(conn, change, &info, limits).await?,
+    };
+    Ok(Before::Prepared(Prepared { transaction_id, transaction_time, read_back }))
+}
+
+/// The code that ran must be the code that was reviewed (design section 19, item 3): a
+/// function in the stored shape (an extension's, treated as built in) can be replaced or
+/// given another owner by another session after the shape check, and the change is
+/// visible here. So the shape is read again, after the last statement that can run code.
+async fn shape_again(conn: &mut Conn, change: &Change) -> Result<(), Stop> {
+    let label = table_label(&change.table.schema, &change.table.name);
+    let written = read_table(conn, &change.table.schema, &change.table.name).await?.ok_or_else(|| Stop::Stale(format!("table {label} no longer exists")))?;
+    if let Some(difference) = shape_difference(&change.shape, &table_shape(&written)) {
+        return Err(Stop::Stale(format!("the table changed while Chopmark was writing the change: {difference}")));
+    }
+    Ok(())
+}
+
+/// Compares each row read back with its reviewed after-image, every cell byte for byte.
+fn compare_after(change: &Change, info: &TableInfo, read: Vec<Vec<Cell>>) -> Result<Vec<Vec<Cell>>, Stop> {
+    let pk = &change.primary_key;
+    let mut read_by_key: HashMap<String, Vec<Cell>> = HashMap::new();
+    for row in read {
+        read_by_key.insert(key_text(pk, &key_from_row(info, &row)), row);
+    }
+    let mut read_back = Vec::new();
+    for row in &change.rows {
+        let k = key_text(pk, &row.after_key);
+        let Some(now) = read_by_key.remove(&k) else {
+            return Err(Stop::NotApplied(format!("the row with primary key {k} could not be read back after the write")));
+        };
+        for (i, column) in change.columns.iter().enumerate() {
+            if now.get(i) != row.after.get(i) {
+                return Err(Stop::NotApplied(format!(
+                    "the database produced a different result than the review showed: row {k}, column \"{}\": reviewed {}, now {}",
+                    column.name,
+                    show(row.after.get(i)),
+                    show(now.get(i))
+                )));
+            }
+        }
+        read_back.push(now);
+    }
+    Ok(read_back)
+}
+
+/// After the last write: SET CONSTRAINTS ALL IMMEDIATE and the settings (design section 23, A5).
+async fn constraints_now(conn: &mut Conn) -> Result<(), Stop> {
+    conn.execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
+    // That was the last statement that can run code in the database.
+    settings_hold(conn).await
+}
+
+/// Reads rows by key within what is left of the image limit; past it, not applied.
+async fn read_within(conn: &mut Conn, info: &TableInfo, keys: &[Key], left: u64, limit: u64) -> Result<Vec<Vec<Cell>>, Stop> {
+    conn.set_row_budget(Some(RowBudget { bytes: left, over: OverBudget::Stop }));
+    let read = select_rows(conn, info, keys, false).await;
+    conn.set_row_budget(None);
+    match read {
+        // The message names the limit itself (design section 19, item 6), since what was left can be 0.
+        Err(PgError::TooLarge(_)) => Err(Stop::NotApplied(format!("the before and after images came out larger than the limit of {limit} bytes"))),
+        other => Ok(other?),
+    }
+}
+
+async fn write_update(conn: &mut Conn, change: &Change, info: &TableInfo, compat: &Compatibility, limits: &Limits) -> Result<Vec<Vec<Cell>>, Stop> {
+    let pk = &change.primary_key;
     // 5. Lock the rows in primary-key order; compare every column's text, byte for byte.
     let keys: Vec<_> = change.rows.iter().map(|r| r.key.clone()).collect();
     settings_hold(conn).await?;
     conn.set_row_budget(Some(RowBudget { bytes: limits.max_image_bytes, over: OverBudget::Stop }));
-    let current = select_rows(conn, &info, &keys, true).await;
+    let current = select_rows(conn, info, &keys, true).await;
     conn.set_row_budget(None);
     let current = match current {
         Err(PgError::TooLarge(_)) => return Err(Stop::Stale(format!("the target rows are now larger than the limit of {} bytes", limits.max_image_bytes))),
@@ -320,8 +441,51 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
     let before_bytes: u64 = current.iter().map(|r| row_size(r)).sum();
     let mut current_by_key: HashMap<String, Vec<Cell>> = HashMap::new();
     for row in current {
-        current_by_key.insert(key_text(pk, &key_from_row(&info, &row)), row);
+        current_by_key.insert(key_text(pk, &key_from_row(info, &row)), row);
     }
+    compare_before(change, &current_by_key)?;
+
+    // 6. Only the asked columns, by primary key, exactly one row each.
+    for row in &change.rows {
+        let k = key_text(pk, &row.key);
+        settings_hold(conn).await?;
+        let after_key =
+            update_row(conn, info, &row.key, &row.asked).await?.ok_or_else(|| Stop::Stale(format!("the row with primary key {k} was not updated exactly once")))?;
+        if key_text(pk, &after_key) != key_text(pk, &row.after_key) {
+            return Err(Stop::NotApplied(format!(
+                "the row with primary key {k} came out with key {}, but the review showed {}",
+                key_text(pk, &after_key),
+                key_text(pk, &row.after_key)
+            )));
+        }
+    }
+
+    // 7. Deferred constraints now; then read back and compare with the approved after-images.
+    constraints_now(conn).await?;
+    let after_keys: Vec<_> = change.rows.iter().map(|r| r.after_key.clone()).collect();
+    let read = read_within(conn, info, &after_keys, limits.max_image_bytes.saturating_sub(before_bytes), limits.max_image_bytes).await?;
+    // The check follows the last read too (design section 16.1).
+    settings_hold(conn).await?;
+    shape_again(conn, change).await?;
+    // A referenced column with an action must be as it was: a change would cascade.
+    for row in &change.rows {
+        let k = key_text(pk, &row.after_key);
+        let before = current_by_key.get(&key_text(pk, &row.key)).cloned().unwrap_or_default();
+        let Some(now) = read.iter().find(|r| key_text(pk, &key_from_row(info, r)) == k) else { continue };
+        for (column, why) in &compat.locked_columns {
+            if let Some(i) = info.column_index(column)
+                && before.get(i) != now.get(i)
+            {
+                return Err(Stop::NotApplied(format!("the database changed column \"{column}\" of the row with primary key {k}, and it is {why}")));
+            }
+        }
+    }
+    compare_after(change, info, read)
+}
+
+/// Each reviewed row must still be exactly its before-image (a missing or different row: stale).
+fn compare_before(change: &Change, current_by_key: &HashMap<String, Vec<Cell>>) -> Result<(), Stop> {
+    let pk = &change.primary_key;
     for row in &change.rows {
         let k = key_text(pk, &row.key);
         let Some(now) = current_by_key.get(&k) else {
@@ -336,81 +500,156 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, approver
             )));
         }
     }
+    Ok(())
+}
 
-    // 6. Only the asked columns, by primary key, exactly one row each.
-    for row in &change.rows {
-        let k = key_text(pk, &row.key);
-        settings_hold(conn).await?;
-        let after_key = update_row(conn, &info, &row.key, &row.asked)
-            .await?
-            .ok_or_else(|| Stop::Stale(format!("the row with primary key {k} was not updated exactly once")))?;
-        if key_text(pk, &after_key) != key_text(pk, &row.after_key) {
-            return Err(Stop::NotApplied(format!(
-                "the row with primary key {k} came out with key {}, but the review showed {}",
-                key_text(pk, &after_key),
-                key_text(pk, &row.after_key)
-            )));
-        }
-    }
-
-    // 7. Deferred constraints now; then read back and compare with the approved after-images.
-    conn.execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
-    // That was the last statement that can run code in the database.
+/// Insert (design section 23, D3, A3, A5, A8): no default runs again. Every column that is
+/// not generated is given the reviewed after-image's text, so the stored row is the row
+/// the person saw, a sequence's number and a preview's time included.
+async fn write_insert(conn: &mut Conn, change: &Change, info: &TableInfo, limits: &Limits, settings: Option<&TableSettings>) -> Result<Vec<Vec<Cell>>, Stop> {
+    let pk = &change.primary_key;
+    // The reviewed columns are the table's columns now: the shape check said so.
+    let given_columns: Vec<usize> = (0..info.columns.len()).filter(|i| !info.columns[*i].generated).collect();
+    let judged: Vec<crate::defaults::Judged> = info.columns.iter().map(crate::defaults::judge).collect();
+    let keys: Vec<Key> = change.rows.iter().map(|r| r.key.clone()).collect();
+    // A row with a reviewed key there already: stale. Only for a clearer message: the
+    // unique index is the guard against an insert of the same key by another session (A5).
     settings_hold(conn).await?;
-    let after_keys: Vec<_> = change.rows.iter().map(|r| r.after_key.clone()).collect();
-    // Within what the before-images left of the limit; the message names the limit itself
-    // (design section 19, item 6), since what was left can be 0.
-    conn.set_row_budget(Some(RowBudget { bytes: limits.max_image_bytes.saturating_sub(before_bytes), over: OverBudget::Stop }));
-    let read = select_rows(conn, &info, &after_keys, false).await;
-    conn.set_row_budget(None);
-    let read = match read {
-        Err(PgError::TooLarge(_)) => {
-            return Err(Stop::NotApplied(format!("the before and after images came out larger than the limit of {} bytes", limits.max_image_bytes)));
-        }
-        other => other?,
-    };
-    // The check follows the last read too (design section 16.1).
-    settings_hold(conn).await?;
-    // The code that ran must be the code that was reviewed (design section 19, item 3): a
-    // function in the stored shape (an extension's, treated as built in) can be replaced or
-    // given another owner by another session after the shape check above, and the change is
-    // visible here. So the shape is read again, after the last statement that can run code.
-    let written = read_table(conn, &change.table.schema, &change.table.name).await?.ok_or_else(|| Stop::Stale(format!("table {label} no longer exists")))?;
-    if let Some(difference) = shape_difference(&change.shape, &table_shape(&written)) {
-        return Err(Stop::Stale(format!("the table changed while Chopmark was writing the change: {difference}")));
+    let there = read_within(conn, info, &keys, limits.max_image_bytes, limits.max_image_bytes).await?;
+    if let Some(row) = there.first() {
+        return Err(Stop::Stale(format!("a row with primary key {} exists already", key_text(pk, &key_from_row(info, row)))));
     }
-    let mut read_by_key: HashMap<String, Vec<Cell>> = HashMap::new();
-    for row in read {
-        read_by_key.insert(key_text(pk, &key_from_row(&info, &row)), row);
-    }
-    let mut read_back = Vec::new();
+    // A number from a sequence is stored only when the sequence stands at or past it (A3):
+    // a crash, a reset or a number given by hand can leave a sequence behind, and it would
+    // hand the same number out again. Chopmark never calls setval. A number the preview did
+    // not draw itself (an undo of a delete gives one back) needs the rule of an undo too: a
+    // sequence that passes the isolation rule and caches one number (design section 23.15,
+    // R2 and R3).
     for row in &change.rows {
-        let k = key_text(pk, &row.after_key);
-        let Some(now) = read_by_key.remove(&k) else {
-            return Err(Stop::NotApplied(format!("the row with primary key {k} could not be read back after the update")));
-        };
-        // A referenced column with an action must be as it was: a change would cascade.
-        let before = current_by_key.get(&key_text(pk, &row.key)).cloned().unwrap_or_default();
-        for (column, why) in &compat.locked_columns {
-            if let Some(i) = info.column_index(column)
-                && before.get(i) != now.get(i)
-            {
-                return Err(Stop::NotApplied(format!("the database changed column \"{column}\" of the row with primary key {k}, and it is {why}")));
+        for &i in &given_columns {
+            let j = &judged[i];
+            let Some(value) = row.after.get(i).cloned().flatten() else { continue };
+            if j.agent_may_give.is_ok() {
+                continue;
             }
-        }
-        for (i, column) in change.columns.iter().enumerate() {
-            if now.get(i) != row.after.get(i) {
-                return Err(Stop::NotApplied(format!(
-                    "the database produced a different result than the review showed: row {k}, column \"{}\": reviewed {}, now {}",
-                    column.name,
-                    show(row.after.get(i)),
-                    show(now.get(i))
+            let column = &info.columns[i].name;
+            let drawn = row.filled.get(column.as_str()).is_some_and(|f| f == "sequence");
+            if !drawn && let Err(why) = &j.undo_may_give {
+                return Err(Stop::Stale(format!("column \"{column}\" cannot be given the reviewed number: {why}")));
+            }
+            let Some(seq) = &j.sequence else {
+                return Err(Stop::Stale(format!(
+                    "column \"{column}\" takes numbers from a sequence Chopmark can no longer compare the reviewed value with ({})",
+                    j.undo_may_give.clone().err().unwrap_or_default()
+                )));
+            };
+            // What init granted on the sequence (design section 23.15, R11).
+            if let Some(why) = settings.and_then(|t| crate::preview::sequence_not_granted(t, seq, false)) {
+                return Err(Stop::Stale(format!("column \"{column}\" {why}")));
+            }
+            settings_hold(conn).await?;
+            let stands = match sequence_stands_past(conn, &seq.oid, &value).await {
+                Ok(stands) => stands,
+                Err(e) if e.code() == Some("42501") => {
+                    return Err(Stop::Stale(format!(
+                        "column \"{column}\" takes numbers from the sequence {}.{}, which Chopmark's writer role may not read ({e}). To grant it, run chopmark init --replace (with the same --dir)",
+                        crate::sql::quote_shown(&seq.schema),
+                        crate::sql::quote_shown(&seq.name)
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if !stands {
+                return Err(Stop::Stale(format!(
+                    "the sequence {}.{} of column \"{column}\" does not stand at or past {}, the reviewed value of the row with primary key {}, so it could hand that number out again",
+                    crate::sql::quote_shown(&seq.schema),
+                    crate::sql::quote_shown(&seq.name),
+                    json_string(&value),
+                    key_text(pk, &row.key)
                 )));
             }
         }
-        read_back.push(now);
     }
-    Ok(Before::Prepared(Prepared { transaction_id, transaction_time, read_back }))
+    let overriding = given_columns.iter().any(|i| !info.columns[*i].identity.is_empty());
+    if !given_columns.is_empty() && change.rows.len() * given_columns.len() <= crate::rows::MAX_PARAMETERS {
+        // Every row in one statement (design section 23.15, R4): every column that is not
+        // generated is given for every row, so the shape is uniform, and a key of the table
+        // onto itself is checked once all the rows are there. The keys come back as a set.
+        let values: Vec<Vec<Cell>> = change.rows.iter().map(|row| given_columns.iter().map(|i| row.after.get(*i).cloned().flatten()).collect()).collect();
+        settings_hold(conn).await?;
+        let returned = insert_rows(conn, info, &given_columns, &values, overriding)
+            .await?
+            .ok_or_else(|| Stop::NotApplied("the insert did not return exactly one row per reviewed row".into()))?;
+        let mut wanted: Vec<String> = keys.iter().map(|k| key_text(pk, k)).collect();
+        for key in &returned {
+            let k = key_text(pk, key);
+            let Some(at) = wanted.iter().position(|w| *w == k) else {
+                return Err(Stop::NotApplied(format!("a new row came out with primary key {k}, which the review did not show")));
+            };
+            wanted.remove(at);
+        }
+    } else {
+        // Past the protocol's limit of parameters: row by row, in the reviewed order.
+        for row in &change.rows {
+            let k = key_text(pk, &row.key);
+            let given: Vec<(usize, Cell)> = given_columns.iter().map(|i| (*i, row.after.get(*i).cloned().flatten())).collect();
+            settings_hold(conn).await?;
+            let key =
+                insert_row(conn, info, &given, overriding).await?.ok_or_else(|| Stop::NotApplied(format!("the insert of the row with primary key {k} did not return exactly one row")))?;
+            if key_text(pk, &key) != k {
+                return Err(Stop::NotApplied(format!("the new row came out with primary key {}, but the review showed {k}", key_text(pk, &key))));
+            }
+        }
+    }
+    constraints_now(conn).await?;
+    let read = read_within(conn, info, &keys, limits.max_image_bytes, limits.max_image_bytes).await?;
+    settings_hold(conn).await?;
+    shape_again(conn, change).await?;
+    compare_after(change, info, read)
+}
+
+/// Delete (design section 23, D6, A5): the reviewed rows are compared first, without a
+/// row lock (FOR UPDATE needs UPDATE, which a table may not have granted), then one
+/// DELETE for the whole key set locks and removes them and returns each whole: the
+/// returned set must be the reviewed key set exactly, each row byte for byte its
+/// before-image. Returns the deleted rows.
+async fn write_delete(conn: &mut Conn, change: &Change, info: &TableInfo, limits: &Limits) -> Result<Vec<Vec<Cell>>, Stop> {
+    let pk = &change.primary_key;
+    let keys: Vec<Key> = change.rows.iter().map(|r| r.key.clone()).collect();
+    settings_hold(conn).await?;
+    conn.set_row_budget(Some(RowBudget { bytes: limits.max_image_bytes, over: OverBudget::Stop }));
+    let current = select_rows(conn, info, &keys, false).await;
+    conn.set_row_budget(None);
+    let current = match current {
+        Err(PgError::TooLarge(_)) => return Err(Stop::Stale(format!("the target rows are now larger than the limit of {} bytes", limits.max_image_bytes))),
+        other => other?,
+    };
+    let mut current_by_key: HashMap<String, Vec<Cell>> = HashMap::new();
+    for row in current {
+        current_by_key.insert(key_text(pk, &key_from_row(info, &row)), row);
+    }
+    compare_before(change, &current_by_key)?;
+    let before: HashMap<String, Vec<Cell>> = change.rows.iter().map(|r| (key_text(pk, &r.key), r.before.clone())).collect();
+    settings_hold(conn).await?;
+    conn.set_row_budget(Some(RowBudget { bytes: limits.max_image_bytes, over: OverBudget::Stop }));
+    let deleted = delete_rows(conn, info, &keys).await;
+    conn.set_row_budget(None);
+    let deleted = match deleted {
+        Err(PgError::TooLarge(_)) => return Err(Stop::Stale(format!("the target rows are now larger than the limit of {} bytes", limits.max_image_bytes))),
+        other => other?,
+    };
+    crate::preview::check_deleted(pk, info, &before, &deleted).map_err(|why| Stop::Stale(format!("the rows changed as they were deleted: {why}")))?;
+    constraints_now(conn).await?;
+    // Confirm they are gone.
+    let left = read_within(conn, info, &keys, limits.max_image_bytes, limits.max_image_bytes).await?;
+    settings_hold(conn).await?;
+    if let Some(row) = left.first() {
+        return Err(Stop::NotApplied(format!("the row with primary key {} was still there after the delete", key_text(pk, &key_from_row(info, row)))));
+    }
+    shape_again(conn, change).await?;
+    // In the reviewed order, for the receipt and for an undo.
+    let mut by_key: HashMap<String, Vec<Cell>> = deleted.into_iter().map(|row| (key_text(pk, &key_from_row(info, &row)), row)).collect();
+    Ok(change.rows.iter().filter_map(|r| by_key.remove(&key_text(pk, &r.key))).collect())
 }
 
 /// Applies an approved change under the database lock `key` (lock_key). `save_attempt`
@@ -538,13 +777,15 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
     // The marker table, locked against ALTER TABLE until this transaction ends, must be
     // as init made it; otherwise its rows cannot be believed (design section 18, finding 2).
     // Checked from the catalogs before either marker table is read (design section 22.11).
-    if let Err(e) = conn.execute("LOCK TABLE chopmark.applied IN ACCESS SHARE MODE").await {
-        if e.code() == Some("55P03") {
+    // Both marker tables are locked and checked before either is read (design section
+    // 23.17, T4).
+    let marker = match crate::marker::lock_and_check(conn, "ACCESS SHARE").await {
+        Ok(marker) => marker,
+        Err(e) if e.code() == Some("55P03") => {
             return Ok(RecoveryOutcome::Unknown("Recovery cannot decide yet: chopmark.applied is locked by another session. Chopmark will try again.".into()));
         }
-        return Err(e);
-    }
-    let marker = crate::marker::check(conn).await?;
+        Err(e) => return Err(e),
+    };
     if !marker.is_empty() {
         return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&marker))));
     }

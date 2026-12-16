@@ -64,7 +64,7 @@ const fn setting(name: &'static str, sql: &'static str, value: &'static str) -> 
 /// search_path is the system schema, with the temporary schema named last so
 /// that it can never come first; every object Chopmark names is
 /// schema-qualified anyway.
-pub const SESSION_SETTINGS: [Setting; 14] = [
+pub const SESSION_SETTINGS: [Setting; 15] = [
     setting("search_path", "pg_catalog, pg_temp", "pg_catalog, pg_temp"),
     setting("TimeZone", "'UTC'", "UTC"),
     setting("DateStyle", "'ISO, YMD'", "ISO, YMD"),
@@ -79,6 +79,10 @@ pub const SESSION_SETTINGS: [Setting; 14] = [
     setting("standard_conforming_strings", "on", "on"),
     setting("array_nulls", "on", "on"),
     setting("quote_all_identifiers", "off", "off"),
+    // With constraint exclusion on, planning a query (a key's check among them) loads the
+    // table's CHECK constraints and folds their constant parts, which can call a user's
+    // function on a table Chopmark did not judge (design section 23.16, S2).
+    setting("constraint_exclusion", "off", "off"),
 ];
 
 /// Settings the server reports back (ParameterStatus); checked after they are set.

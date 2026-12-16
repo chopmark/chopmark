@@ -5,6 +5,7 @@ mod canonical;
 mod catalog;
 mod cli;
 mod config;
+mod defaults;
 mod init;
 mod marker;
 mod mcp;
@@ -82,6 +83,7 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
             }
             let port_value = port(parsed.single("port")?, "--port")?;
             let retention = positive(parsed.single("retention-days")?, "--retention-days")?;
+            let actions = if parsed.has("actions") { Some(cli::actions(&parsed.list("actions"))?) } else { None };
             let options = init::InitOptions {
                 dir,
                 cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}")))?,
@@ -96,6 +98,7 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
                 client_config: parsed.single("client-config")?,
                 apply: parsed.flag("apply"),
                 replace: parsed.flag("replace"),
+                actions: actions.unwrap_or_else(|| model::Action::ALL.to_vec()),
                 program,
             };
             Ok(init::run_init(options, &prompt::Io::console()).await)

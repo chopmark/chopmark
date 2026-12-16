@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Chopmark: change to public.customers</title><style>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin"><title>Chopmark: change to public.customers</title><style>
 :root{
  color-scheme:light dark;
  --ink:#201922;--paper:#F6F1E8;--accent:#C44129;--secondary:#756873;--applied:#296448;
@@ -27,6 +27,7 @@ a{color:inherit;text-decoration-thickness:1px;text-underline-offset:3px}
 .sheet>*+*{margin-top:var(--s4)}
 .sheet>section{margin-top:var(--s6);padding-top:var(--s5);border-top:1px solid var(--rule)}
 .reason{font-size:18px;line-height:28px;padding-left:var(--s3);border-left:2px solid var(--ink)}
+.action{font-size:18px;line-height:28px;font-weight:600;margin:0 0 var(--s3)}
 .meta{color:var(--muted);font-size:14px;line-height:20px}
 /* Status: a word in a shape of its own, never colour alone. */
 .status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);font-size:14px;line-height:20px}
@@ -60,6 +61,7 @@ tr[data-kind] td.col{border-left:0}
 td.before::before,td.after::before{display:block;font:600 12px/16px var(--sans);letter-spacing:0;color:var(--muted);margin-bottom:var(--s1)}
 td.before::before{content:"Before"}
 td.after::before{content:"After"}
+.name,[data-undo]{white-space:pre-wrap;overflow-wrap:anywhere}
 code{font:400 14px/20px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--tint);border-radius:0;padding:0 var(--s1);color:var(--ink)}
 td.after code{box-shadow:inset 0 -2px 0 var(--ink)}
 code.null,code.empty,table code.null,table code.empty{background:none;box-shadow:none;padding:0}
@@ -106,41 +108,42 @@ ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--
  .sheet{padding:var(--s7)}
  .sheet>section{margin-top:var(--s7)}
 }
-</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:50353</span></div><div class="sheet"><h1>Change to public.customers</h1>
+</style></head><body><main><div class="top"><a href="../">Chopmark: changes</a><span>app on 127.0.0.1:64158</span></div><div class="sheet"><p class="action" data-action="update">This change updates 1 row of <span class="name">public.customers</span>.</p>
+<h1>Change to <span class="name">public.customers</span></h1>
 <p class="status status-stale" data-status="stale"><span class="badge badge-stale">Stale</span><span>The rows or the table changed since the review.</span></p>
 <p class="meta">The row with primary key [&quot;43&quot;] changed since the review: column &quot;email&quot; was &quot;office@lakeside.example&quot; and is now &quot;front-desk@lakeside.example&quot;. Nothing was written.</p>
 <p class="reason">Move customer 43 from the team plan to the pro plan.</p>
 
 
 <dl class="facts">
-<dt>Database</dt><dd>app on 127.0.0.1:50353<span class="note">system identifier 7718464173024889788 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
-<dt>Table</dt><dd>public.customers</dd>
+<dt>Database</dt><dd>app on 127.0.0.1:64158<span class="note">system identifier 7719908120140608208 · database oid 16385 · Postgres 16.15 (Homebrew)</span></dd>
+<dt>Table</dt><dd><span class="name">public.customers</span></dd>
 <dt>Rows</dt><dd>1</dd>
 <dt>Cells asked</dt><dd>1</dd>
 <dt>Stored differently than asked</dt><dd>0</dd>
 <dt>Changed by the database</dt><dd>0</dd>
-<dt>Change id</dt><dd><code>b99bbd0e-1173-4754-9c6d-e104a4b85741</code></dd>
-<dt>Digest</dt><dd><code>b6cb7b12ac6bc7713db5191ab17e77644737c81b3947ad2a490086652cc10912</code></dd>
+<dt>Change id</dt><dd><code>23f2e393-840c-4e2c-8be4-4976f41f47d6</code></dd>
+<dt>Digest</dt><dd><code>60c921c5912b2ca5c0ced42a67bb1b1094274c18202a44b85b28f89b5ca1cbc4</code></dd>
 </dl>
 <section class="row" data-row="0">
-<h2>Row id = <code data-text="">43</code></h2>
+<h2>Row <span class="name">id</span> = <code data-text="">43</code></h2>
 <table class="cells changed"><thead><tr><th class="col">Column</th><th>Before</th><th>After</th></tr></thead><tbody>
 <tr data-col="plan" data-kind="asked">
-<td class="col">plan<span class="type">text</span></td>
+<td class="col"><span class="name">plan</span><span class="type">text</span></td>
 <td class="before" data-label="Before"><code data-text="">team</code></td>
 <td class="after" data-label="After"><code data-text="">pro</code><span class="note">Stored as asked.</span></td>
 </tr>
 </tbody></table>
 <details><summary>5 untouched cells</summary>
-<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col">id<span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">43</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col">name<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Lakeside Clinic</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col">email<span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">office@lakeside.example</code></td></tr><tr data-col="note" data-kind="unchanged"><td class="col">note<span class="type">text</span></td><td class="value" data-label="Value"><code class="empty" data-text=""></code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col">updated_at<span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-02 11:30:00+00</code></td></tr></tbody></table></details>
+<table class="cells untouched"><thead><tr><th class="col">Column</th><th>Value</th></tr></thead><tbody><tr data-col="id" data-kind="unchanged"><td class="col"><span class="name">id</span><span class="type">integer</span></td><td class="value" data-label="Value"><code data-text="">43</code></td></tr><tr data-col="name" data-kind="unchanged"><td class="col"><span class="name">name</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">Lakeside Clinic</code></td></tr><tr data-col="email" data-kind="unchanged"><td class="col"><span class="name">email</span><span class="type">text</span></td><td class="value" data-label="Value"><code data-text="">office@lakeside.example</code></td></tr><tr data-col="note" data-kind="unchanged"><td class="col"><span class="name">note</span><span class="type">text</span></td><td class="value" data-label="Value"><code class="empty" data-text=""></code></td></tr><tr data-col="updated_at" data-kind="unchanged"><td class="col"><span class="name">updated_at</span><span class="type">timestamp with time zone</span></td><td class="value" data-label="Value"><code data-text="">2026-12-02 11:30:00+00</code></td></tr></tbody></table></details>
 </section>
 
 <section class="receipt"><h2>Receipt</h2>
 <h3>Authorisation</h3><dl class="facts">
 <dt>Approver</dt><dd>test reviewer</dd>
 <dt>Method</dt><dd>passphrase</dd>
-<dt>Digest</dt><dd><code>b6cb7b12ac6bc7713db5191ab17e77644737c81b3947ad2a490086652cc10912</code></dd>
-<dt>Approved at</dt><dd>2026-12-12T17:03:04.251Z</dd>
+<dt>Digest</dt><dd><code>60c921c5912b2ca5c0ced42a67bb1b1094274c18202a44b85b28f89b5ca1cbc4</code></dd>
+<dt>Approved at</dt><dd>2026-12-16T14:26:20.700Z</dd>
 <dt>Note</dt><dd>Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed.</dd></dl>
 <h3>Execution</h3><p class="meta">No execution record: the change did not commit, or its outcome is not yet known.</p>
 </section></div></main></body></html>

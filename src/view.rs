@@ -2,19 +2,38 @@
 // change (interface section 5). One shape for both, so the person and the
 // agent see the same text.
 
-use crate::model::{CellKind, Change, HistoryEntry, Key, Status, classify_row};
+use crate::model::{Action, CellKind, Change, HistoryEntry, Key, Status, classify_row};
 use crate::pg::Cell;
 use serde::Serialize;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct CellView {
+    /// The column as Chopmark shows it, quoted unless it is a plain lower-case identifier
+    /// (design section 23.16, S5).
     pub column: String,
+    /// The column's own name, for the page's data-col.
+    #[serde(skip)]
+    pub name: String,
     #[serde(rename = "type")]
     pub type_name: String,
     pub kind: &'static str,
-    pub note: &'static str,
-    pub before: Cell,
-    pub after: Cell,
+    pub note: String,
+    /// For a date or time without a zone that the clock filled: said to be UTC, and the
+    /// warning when the database's sessions start in another zone (design section 23.16,
+    /// S7). The page shows them; the note above holds them for the agent.
+    #[serde(skip)]
+    pub utc: Option<Option<String>>,
+    /// Absent for a row an insert adds: there was no row, which is not a null (design
+    /// section 23, D8). A null cell is present and null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Cell>,
+    /// Absent for a row a delete removes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<Cell>,
+    /// For a cell of a new row that the database filled: how ("default", "time", "uuid",
+    /// "sequence", "generated" or "null").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filled: Option<&'static str>,
     /// Present only for asked cells: the text the agent asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<Cell>,
@@ -86,6 +105,8 @@ pub struct IdentityView {
 pub struct ChangeView {
     pub change_id: String,
     pub kind: String,
+    /// "update", "insert" or "delete" (design section 23, D8).
+    pub action: Action,
     pub undo_of: Option<String>,
     pub status: Status,
     pub status_reason: Option<String>,
@@ -96,12 +117,26 @@ pub struct ChangeView {
     pub table: String,
     pub reason: String,
     pub digest: String,
+    /// For a delete Chopmark could not undo: why (design section 23.15, R10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
+    /// The same in one short sentence, shown on the page (design section 23.16, S8).
+    #[serde(skip)]
+    pub undo_summary: Option<String>,
+    /// The schema and name, for the page's flags on names that hold unseen characters.
+    #[serde(skip)]
+    pub table_parts: (String, String),
     pub counts: Counts,
     pub rows: Vec<RowView>,
     pub receipt: Option<ReceiptView>,
     pub recovery: Option<RecoveryView>,
     pub history: Vec<HistoryEntry>,
     pub review_url: String,
+}
+
+/// A key with its columns as Chopmark shows them (design section 23.16, S5).
+pub fn shown_key(key: &Key) -> Key {
+    crate::model::OrderedMap(key.0.iter().map(|(k, v)| (crate::sql::shown_name(k), v.clone())).collect())
 }
 
 fn receipt_view(change: &Change) -> Option<ReceiptView> {
@@ -122,7 +157,7 @@ fn receipt_view(change: &Change) -> Option<ReceiptView> {
             outcome: e.outcome.clone(),
             transaction_id: e.transaction_id.clone(),
             transaction_time: e.transaction_time.clone(),
-            row_digests: e.row_digests.iter().map(|r| RowDigestView { key: r.key.clone(), digest: r.digest.clone() }).collect(),
+            row_digests: e.row_digests.iter().map(|r| RowDigestView { key: shown_key(&r.key), digest: r.digest.clone() }).collect(),
             learned_from: e.learned_from.clone(),
         }),
     })
@@ -140,14 +175,27 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
             for (i, column) in change.columns.iter().enumerate() {
                 let kind = kinds[i];
                 let mut cell = CellView {
-                    column: column.name.clone(),
+                    column: crate::sql::shown_name(&column.name),
+                    name: column.name.clone(),
                     type_name: column.type_name.clone(),
                     kind: kind.as_str(),
-                    note: kind.note(),
-                    before: row.before.get(i).cloned().flatten(),
-                    after: row.after.get(i).cloned().flatten(),
+                    note: kind.note().to_string(),
+                    utc: None,
+                    before: (!row.before.is_empty()).then(|| row.before.get(i).cloned().flatten()),
+                    after: (!row.after.is_empty()).then(|| row.after.get(i).cloned().flatten()),
+                    filled: match kind {
+                        CellKind::Filled(how) => Some(how),
+                        _ => None,
+                    },
                     asked: None,
                 };
+                if let (CellKind::Filled("time"), Some(utc)) = (kind, &change.utc_times)
+                    && utc.columns.contains(&column.name)
+                {
+                    let warning = zone_warning(utc);
+                    cell.note = format!("{}; the time is in UTC: the column has no time zone{}", cell.note, warning.as_ref().map(|w| format!(". {w}")).unwrap_or_default());
+                    cell.utc = Some(warning);
+                }
                 if matches!(kind, CellKind::Asked | CellKind::AskedDiffers) {
                     cell.asked = Some(row.asked.get(&column.name).cloned().flatten());
                 }
@@ -162,17 +210,25 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                                 counts.stored_differently += 1;
                             }
                             CellKind::Database => counts.changed_by_database += 1,
-                            CellKind::Unchanged => {}
+                            // A cell of a new row counts when the database filled it with a
+                            // value, not when it left it null (design section 23.16, S8).
+                            CellKind::Filled(_) => {
+                                if row.after.get(i).cloned().flatten().is_some() {
+                                    counts.changed_by_database += 1;
+                                }
+                            }
+                            CellKind::Unchanged | CellKind::Deleted => {}
                         }
                     }
                 }
             }
-            RowView { key: row.key.clone(), changed, untouched }
+            RowView { key: shown_key(&row.key), changed, untouched }
         })
         .collect();
     ChangeView {
         change_id: change.id.clone(),
         kind: change.kind.clone(),
+        action: change.action(),
         undo_of: change.undo_of.clone(),
         status: change.status,
         status_reason: change.status_reason.clone(),
@@ -185,9 +241,12 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
             system_identifier: change.database.system_identifier.clone(),
             server_version: change.database.server_version.clone(),
         },
-        table: format!("{}.{}", change.table.schema, change.table.name),
+        table: crate::catalog::table_label(&change.table.schema, &change.table.name),
         reason: change.reason.clone(),
         digest: change.digest.clone(),
+        undo_note: change.undo_note.clone(),
+        undo_summary: change.undo_summary.clone(),
+        table_parts: (change.table.schema.clone(), change.table.name.clone()),
         counts,
         rows,
         receipt: receipt_view(change),
@@ -207,6 +266,7 @@ pub struct StatusView {
     pub status: Status,
     pub status_reason: Option<String>,
     pub kind: String,
+    pub action: Action,
     pub undo_of: Option<String>,
     pub table: String,
     pub review_url: String,
@@ -221,6 +281,7 @@ pub fn status_view(view: ChangeView) -> StatusView {
         status: view.status,
         status_reason: view.status_reason,
         kind: view.kind,
+        action: view.action,
         undo_of: view.undo_of,
         table: view.table,
         review_url: view.review_url,
@@ -241,7 +302,8 @@ pub struct ProposalResult {
     pub change_id: String,
     pub status: Status,
     pub review_url: String,
-    pub message: &'static str,
+    pub message: String,
+    pub action: Action,
     pub table: String,
     pub reason: String,
     pub digest: String,
@@ -249,12 +311,51 @@ pub struct ProposalResult {
     pub rows: Vec<ProposalRow>,
 }
 
+/// What propose says about what happened. An insert that left a column fed by a sequence
+/// to the database says that numbers were taken (design section 23, A3).
+pub fn proposal_message(change: &Change) -> String {
+    let mut message = if change.rows.iter().any(|r| r.filled.0.iter().any(|(_, how)| how == "sequence")) {
+        "Nothing has been written to a table. Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back. A person must review and approve this change at the review address. Use status to follow it.".to_string()
+    } else {
+        "Nothing has been written. A person must review and approve this change at the review address. Use status to follow it.".to_string()
+    };
+    // Dates and times filled in UTC (design section 23.16, S7).
+    if let Some(utc) = &change.utc_times {
+        let names: Vec<String> = utc.columns.iter().map(|c| crate::sql::shown_name(c)).collect();
+        let (word, verb) = if names.len() == 1 { ("Column", "was") } else { ("Columns", "were") };
+        message.push_str(&format!(" {word} {} {verb} filled with the time in UTC, since the column has no time zone.", names.join(", ")));
+        if let Some(w) = zone_warning(utc) {
+            message.push_str(&format!(" {w}."));
+        }
+    }
+    // Said before approval (design section 23.15, R10).
+    if let Some(note) = &change.undo_note {
+        message.push_str(&format!(" {} {note}.", UNDO_NOTE));
+    }
+    message
+}
+
+/// The warning for dates and times filled in UTC when the database's sessions start in
+/// another time zone (design section 23.16, S7), or None when they start in UTC.
+pub fn zone_warning(utc: &crate::model::UtcTimes) -> Option<String> {
+    (!utc.zone_is_utc).then(|| {
+        format!(
+            "Warning: sessions of this database start in the time zone {}, so the application's own rows may hold local time there; the agent can give the column a value instead",
+            utc.zone
+        )
+    })
+}
+
+/// How the page and propose begin the sentence for a delete Chopmark could not undo.
+pub const UNDO_NOTE: &str = "Chopmark will not be able to undo this delete:";
+
 pub fn proposal_result(change: &Change, view: ChangeView) -> ProposalResult {
     ProposalResult {
         change_id: change.id.clone(),
         status: change.status,
         review_url: view.review_url,
-        message: "Nothing has been written. A person must review and approve this change at the review address. Use status to follow it.",
+        message: proposal_message(change),
+        action: view.action,
         table: view.table,
         reason: view.reason,
         digest: view.digest,

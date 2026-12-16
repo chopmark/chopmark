@@ -68,6 +68,16 @@ pub fn has_control(name: &str) -> bool {
     name.chars().any(char::is_control)
 }
 
+/// A name as Chopmark shows it to a person or to the agent (design section 23.16, S5): as
+/// it is when it is a plain lower-case identifier, otherwise in double quotes with inner
+/// double quotes doubled, as Postgres would need it. So two different names never show the
+/// same: "a.b".c and a."b.c", accounts and "accounts ".
+pub fn shown_name(name: &str) -> String {
+    let b = name.as_bytes();
+    let plain = !b.is_empty() && (b[0].is_ascii_lowercase() || b[0] == b'_') && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
+    if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
 pub fn qualified(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(name))
 }
@@ -99,6 +109,21 @@ pub fn quote_literal(value: &str, standard_conforming_strings: bool) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_differ_never_show_the_same() {
+        // Design section 23.16, S5.
+        assert_eq!(shown_name("accounts"), "accounts");
+        assert_eq!(shown_name("_t2"), "_t2");
+        assert_eq!(shown_name("accounts "), "\"accounts \"");
+        assert_eq!(shown_name("Accounts"), "\"Accounts\"");
+        assert_eq!(shown_name("a.b"), "\"a.b\"");
+        assert_eq!(shown_name("2fa"), "\"2fa\"");
+        assert_eq!(shown_name("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(shown_name("role\u{200b}"), "\"role\u{200b}\"");
+        assert_eq!(shown_name(""), "\"\"");
+        assert_ne!(format!("{}.{}", shown_name("a.b"), shown_name("c")), format!("{}.{}", shown_name("a"), shown_name("b.c")));
+    }
 
     #[test]
     fn identifiers_are_double_quoted_with_quotes_doubled() {

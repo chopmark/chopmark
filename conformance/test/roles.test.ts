@@ -1,6 +1,7 @@
 // Section 8, database roles: the reader can only SELECT the chosen tables; the
-// writer can SELECT and UPDATE the chosen (supported) tables and only INSERT and
-// SELECT on chopmark.applied. Checked from the database, with the roles'
+// writer can SELECT the chosen tables and UPDATE, INSERT and DELETE each one that
+// supports that action (design section 23, D2), and only INSERT and SELECT on
+// chopmark.applied. Checked from the database, with the roles'
 // credentials from Chopmark's configuration file.
 
 import assert from 'node:assert/strict';
@@ -71,9 +72,18 @@ test('roles: the writer cannot read or write a table that was not chosen', async
   await denied(writer, "UPDATE other SET v = 'leaked'");
   await denied(writer, 'SELECT * FROM other');
   await denied(reader, 'SELECT * FROM other');
-  await denied(writer, 'DELETE FROM chosen');
+  await denied(writer, 'DELETE FROM other');
   await denied(writer, 'TRUNCATE chosen');
-  await denied(writer, 'INSERT INTO chosen VALUES (2, \'new\')');
+  await denied(writer, 'INSERT INTO other VALUES (2, \'new\')');
+});
+
+test('roles: the writer can insert into and delete from a chosen table that supports it, and not one that does not (design section 23)', async () => {
+  await writer.query('BEGIN');
+  await writer.query("INSERT INTO chosen VALUES (2, 'new')");
+  await writer.query('DELETE FROM chosen WHERE id = 2');
+  await writer.query('ROLLBACK');
+  await denied(writer, "INSERT INTO no_pk VALUES (2, 'new')");
+  await denied(writer, 'DELETE FROM no_pk');
 });
 
 test('roles: the writer can update a chosen supported table, but not a chosen table Chopmark does not support', async () => {
