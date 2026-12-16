@@ -84,14 +84,18 @@ test('a response nobody reads closes its connection after 10 seconds without pro
   for (const sockets of Object.values(globalAgent.freeSockets)) for (const socket of sockets ?? []) socket.destroy();
   await sleep(1000);
   const path = s.browser.path(`/changes/${proposal.change_id}?view=cards`);
+  const asked = Date.now();
   const general = await stall(path);
   await sleep(500);
   const kept = await stall(path);
   await sleep(2500);
   assert.notEqual(await answered(), 200, 'a third request was served while both slots were held');
-  // The deadline is 10 seconds without progress. The socket keeps taking bytes for a few
-  // seconds after the client stops reading, so the general slot comes back some 10 to 20
-  // seconds after the request; without a deadline it never does.
+  // The deadline is 10 seconds without progress. How long the socket keeps taking bytes
+  // after the client stops reading depends on the system (a few seconds on macOS, almost
+  // none on Linux), so the general slot comes back some 10 to 20 seconds after the
+  // request, never sooner than 10; without a deadline it never does. The lower bound is
+  // measured from the request, not from here: the response may have stopped making
+  // progress before this line.
   const stalled = Date.now();
   let back: number | string = '';
   while (Date.now() - stalled < 60_000) {
@@ -100,7 +104,7 @@ test('a response nobody reads closes its connection after 10 seconds without pro
     await sleep(1000);
   }
   assert.equal(back, 200, 'the general slot never came back while its client did not read');
-  assert.ok(Date.now() - stalled >= 10_000, `the slot came back before the deadline (${Date.now() - stalled} ms)`);
+  assert.ok(Date.now() - asked >= 10_000, `the slot came back before the deadline (${Date.now() - asked} ms after the request)`);
   // The kept one asked half a second later; give it the same time, then read what is left.
   await sleep(15_000);
   const [g, k] = await Promise.all([drain(general), drain(kept)]);
