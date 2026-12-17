@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE no_pk (id integer, v text);
@@ -122,11 +122,11 @@ for (const [name, reason] of UNSUPPORTED) {
 
 test('init reported every unsupported table with its reason, and printed no option or command that would make one supported', () => {
   for (const [name, reason] of UNSUPPORTED) {
-    const section = s.initOutput.split(`  ${name}: `)[1]?.split('\n  public.')[0] ?? '';
-    assert.match(section, /NOT SUPPORTED/, `init output for ${name}`);
-    assert.match(section, reason, `init reason for ${name}`);
+    const section = reportOf(s.initOutput, name);
+    assert.doesNotMatch(section.status, /update/, `init output for ${name}`);
+    assert.match(section.text, reason, `init reason for ${name}`);
   }
-  assert.match(s.initOutput, /Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them\. No option of init changes that/);
+  assert.match(unwrapped(s.initOutput), /Only changing the table itself lifts what it does not support; init cannot\./);
   for (const gone of ['--acknowledge-trigger', '--automatic', '--accept-unseen-effects', 'init --replace', 'acknowledge', 'automatic']) {
     assert.ok(!s.initOutput.includes(gone), `init printed ${gone}:\n${s.initOutput}`);
   }

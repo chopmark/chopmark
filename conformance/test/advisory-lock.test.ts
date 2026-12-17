@@ -132,7 +132,7 @@ test('advisory lock: a configuration made before this slice, without a secret, g
   s.browser = await Browser.unlocked(s.port, PASSPHRASE);
   const made = config().lockSecret;
   assert.match(String(made), /^[A-Za-z0-9_-]{43}$/, 'serve did not make a secret');
-  assert.match(s.server.output(), /had no secret for the keys of the database locks apply takes/);
+  assert.match(s.server.output().replace(/\s+/g, ' '), /had no secret for the keys of the database locks apply takes/);
   assert.ok(!s.server.output().includes(made));
   assert.equal(statSync(join(s.dataDir, 'config.json')).mode & 0o777, 0o600);
   // And it is used: a change goes through.

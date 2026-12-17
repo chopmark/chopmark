@@ -21,7 +21,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SUPERUSER = `
 CREATE FUNCTION public.bump_side() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN UPDATE public.side SET n = n + 1 WHERE id = 1; RETURN true; END $$;
@@ -189,9 +189,9 @@ for (const kind of KINDS) {
     const t = describedTable(name);
     assert.equal(t.supported, false, `describe: ${JSON.stringify(t.reasons)}`);
     assert.ok(t.reasons.some((r: string) => named('t', kind).test(r) && /not built into Postgres/.test(r)), JSON.stringify(t.reasons));
-    const section = s.initOutput.split(`  ${name}: `)[1]?.split('\n  public.')[0] ?? '';
-    assert.match(section, /NOT SUPPORTED/);
-    assert.match(section, named('t', kind));
+    const section = reportOf(s.initOutput, name);
+    assert.doesNotMatch(section.status, /update/);
+    assert.match(section.text, named('t', kind));
   });
 }
 
@@ -223,7 +223,7 @@ test('unseen code: a CHECK constraint that calls a built-in volatile function (n
 
 test('unseen code: init prints the reason for each table whose only problem is such code, and no option that would allow it', () => {
   for (const kind of KINDS) {
-    const section = s.initOutput.split(`  public.t_${kind}: `).at(-1) ?? '';
+    const section = reportOf(s.initOutput, `public.t_${kind}`).text;
     assert.match(section, /not supported in this release/, kind);
   }
   assert.doesNotMatch(s.initOutput, /--accept-unseen-effects|To allow changes anyway/);

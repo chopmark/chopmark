@@ -16,7 +16,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer, type RunningServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE, tokenFrom } from './helpers/scenario.ts';
+import { PASSPHRASE, tokenFrom, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text NOT NULL);
@@ -98,13 +98,14 @@ test('finding 1: after init --replace onto a copy of the database, approving a p
 });
 
 test('finding 1: init --replace onto another database moves the old records aside into a dated folder and says so', async () => {
-  assert.match(replaced.stdout, /moved/i);
+  assert.match(unwrapped(replaced.stdout), /\nEarlier records 1 change record was for database app, not copy\. It will not be shown or applied, and is kept in:/);
   assert.ok(!existsSync(join(dir, 'changes', `${oldChange}.json`)), 'the old record is no longer among the changes serve shows');
   const aside = readdirSync(dir).filter((name) => name.startsWith('moved-aside-'));
   assert.equal(aside.length, 1, `folders in ${dir}: ${readdirSync(dir).join(', ')}`);
   assert.match(aside[0]!, /^moved-aside-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$/);
   assert.ok(existsSync(join(dir, aside[0]!, 'changes', `${oldChange}.json`)));
-  assert.ok(replaced.stdout.includes(join(dir, aside[0]!)), 'the folder is named in the output');
+  // Named from the folder init ran in, on a line of its own.
+  assert.ok(replaced.stdout.includes(`\n    ${join('.chopmark', aside[0]!)}\n`), `the folder is named in the output:\n${replaced.stdout}`);
 });
 
 test('finding 1: a record that names another database is refused at apply, with the difference, even if it is put back by hand', async () => {

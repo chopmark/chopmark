@@ -1601,24 +1601,25 @@ pub fn action_state(compat: &Compatibility, settings: &TableSettings, action: cr
     }
 }
 
-/// One table in serve's "Connected:" line: the actions the writer can take on it, and
-/// for each it cannot, why.
-pub fn serve_summary(compat: &Compatibility, settings: &TableSettings) -> String {
-    let label = table_label(&settings.schema, &settings.name);
+/// One table as serve lists it (design section 25): the actions the writer can take on
+/// it now, and each reason it cannot take the others, once, with the actions it stops.
+pub fn serve_state(compat: &Compatibility, settings: &TableSettings) -> (Vec<crate::model::Action>, Vec<(Vec<crate::model::Action>, String)>) {
     let mut can = Vec::new();
-    let mut cannot = Vec::new();
+    let mut why: Vec<(Vec<crate::model::Action>, String)> = Vec::new();
     for action in crate::model::Action::ALL {
         match action_state(compat, settings, action) {
-            Ok(()) => can.push(action.as_str().to_string()),
-            Err(reasons) => cannot.push(format!("no {}: {}", action.as_str(), reasons.join("; "))),
+            Ok(()) => can.push(action),
+            Err(reasons) => {
+                for reason in reasons {
+                    match why.iter_mut().find(|(_, r)| *r == reason) {
+                        Some((actions, _)) => actions.push(action),
+                        None => why.push((vec![action], reason)),
+                    }
+                }
+            }
         }
     }
-    if can.is_empty() && compat.reasons == compat.insert.reasons && compat.reasons == compat.delete.reasons {
-        return format!("{label} (unsupported: {})", compat.reasons.join("; "));
-    }
-    let mut parts = vec![if can.is_empty() { "no changes".to_string() } else { can.join(", ") }];
-    parts.extend(cannot);
-    format!("{label} ({})", parts.join("; "))
+    (can, why)
 }
 
 fn delete_action(action: &str) -> Option<&'static str> {
@@ -2501,9 +2502,13 @@ mod tests {
         assert_eq!(serde_json::to_string(&narrowed).unwrap(), r#"{"schema":"public","name":"t","actions":["delete"]}"#);
         assert!(not_granted(&narrowed, Action::Update).unwrap().starts_with("init did not grant Chopmark's writer role UPDATE on public.t"));
         let c = compatibility(Some(&table()), &[]);
-        let summary = serve_summary(&c, &narrowed);
-        assert!(summary.starts_with("public.t (delete; no update: init did not grant"), "{summary}");
-        assert!(summary.contains("; no insert: init did not grant Chopmark's writer role INSERT on public.t"), "{summary}");
+        let (can, why) = serve_state(&c, &narrowed);
+        assert_eq!(can, vec![Action::Delete]);
+        assert_eq!(why.len(), 2, "{why:?}");
+        assert_eq!(why[0].0, vec![Action::Update]);
+        assert!(why[0].1.starts_with("init did not grant Chopmark's writer role UPDATE on public.t"), "{why:?}");
+        assert_eq!(why[1].0, vec![Action::Insert]);
+        assert!(why[1].1.starts_with("init did not grant Chopmark's writer role INSERT on public.t"), "{why:?}");
     }
 
     #[test]

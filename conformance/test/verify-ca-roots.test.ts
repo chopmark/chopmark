@@ -22,7 +22,7 @@ import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { makeCertificates, type Certificates } from './helpers/certs.ts';
 import { FakePostgres } from './helpers/fake-postgres.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const PASSWORD = 'owner-secret-for-verify-ca';
 
@@ -84,9 +84,9 @@ test('verify-ca with no root certificate file is refused before any connection; 
   assert.ok(!sentPassword(fake), `the password reached a server whose certificate chains to a system authority and names another host: ${fake.events.join(' | ')}`);
   assert.equal(fake.connections, 0, `Chopmark connected before refusing: ${fake.events.join(' | ')}`);
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /sslmode=verify-ca needs a root certificate file/);
-  assert.match(result.stderr, /sslrootcert=<file>/);
-  assert.match(result.stderr, /sslmode=verify-full/);
+  assert.match(unwrapped(result.stderr), /sslmode=verify-ca needs a root certificate file/);
+  assert.match(unwrapped(result.stderr), /sslrootcert=<file>/);
+  assert.match(unwrapped(result.stderr), /sslmode=verify-full/);
 });
 
 for (const mode of ['verify-ca', 'require']) {
@@ -96,7 +96,7 @@ for (const mode of ['verify-ca', 'require']) {
     assert.ok(!sentPassword(fake), fake.events.join(' | '));
     assert.ok(!fake.events.includes('startup'), `Chopmark went on past the handshake: ${fake.events.join(' | ')}`);
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, /not issued by a certificate authority Chopmark trusts/);
+    assert.match(unwrapped(result.stderr), /not issued by a certificate authority Chopmark trusts/);
   });
 }
 
@@ -105,5 +105,5 @@ test('verify-ca with the per-user root file trusts only that file: a certificate
   assert.ok(!sentPassword(fake), fake.events.join(' | '));
   assert.ok(!fake.events.includes('startup'), `Chopmark went on past the handshake: ${fake.events.join(' | ')}`);
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /not issued by a certificate authority Chopmark trusts/);
+  assert.match(unwrapped(result.stderr), /not issued by a certificate authority Chopmark trusts/);
 });

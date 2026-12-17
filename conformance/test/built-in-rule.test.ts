@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SUPERUSER = `
 CREATE EXTENSION pg_trgm;
@@ -70,8 +70,8 @@ function describedTable(name: string): any {
   return described.tables.find((t: { table: string }) => t.table === name);
 }
 
-function initSection(name: string): string {
-  return s.initOutput.split(`  ${name}: `)[1]?.split('\n  public.')[0] ?? '';
+function initSection(name: string): { status: string; text: string } {
+  return reportOf(s.initOutput, name);
 }
 
 function propose(table: string): Promise<{ isError: boolean; text: string }> {
@@ -98,16 +98,15 @@ async function expectRefused(table: string, said: RegExp): Promise<void> {
   const t = describedTable(table);
   assert.equal(t.supported, false);
   assert.ok(t.reasons.some((r: string) => said.test(r)), JSON.stringify(t.reasons));
-  assert.match(initSection(table), /NOT SUPPORTED/);
-  assert.match(initSection(table), said);
+  assert.doesNotMatch(initSection(table).status, /update/, 'init does not list update among what the agent can propose');
+  assert.match(initSection(table).text, said);
 }
 
 test('extension code: a table with a pg_trgm index is supported; init and describe list pg_trgm for it', async () => {
   const t = describedTable('public.docs');
   assert.equal(t.supported, true, JSON.stringify(t.reasons));
   assert.deepEqual(t.extensions, ['pg_trgm (index docs_trgm)']);
-  assert.match(initSection('public.docs'), /^supported \(update, insert, delete\)(\n|$)/);
-  assert.match(initSection('public.docs'), /\n    extensions whose code runs when a row is updated: pg_trgm \(index docs_trgm\)(\n|$)/);
+  assert.deepEqual(initSection('public.docs'), { status: 'update, insert, delete', text: 'Extensions whose code runs when a row is updated: pg_trgm (index docs_trgm)' });
   await expectApplied('public.docs');
 });
 
@@ -139,7 +138,7 @@ for (const [table, what] of [
   test(`range constructors: a table with ${what} is supported`, async () => {
     const t = describedTable(table);
     assert.equal(t.supported, true, JSON.stringify(t.reasons));
-    assert.match(initSection(table), /^supported \(update, insert, delete\)(\n|$)/);
+    assert.deepEqual(initSection(table), { status: 'update, insert, delete', text: '' });
     await expectApplied(table);
   });
 }
@@ -162,7 +161,7 @@ test('unlogged: the option that allowed an unlogged table is refused by name, be
     env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE },
   });
   assert.equal(result.code, 2, result.stdout + result.stderr);
-  assert.match(result.stderr, /^chopmark: The option --accept-unseen-effects was removed: changing a table where code Chopmark cannot show runs on update is not supported in this release\.\nRun "chopmark help" for usage\.\n$/);
+  assert.match(unwrapped(result.stderr), /^chopmark: The option --accept-unseen-effects was removed: changing a table where code Chopmark cannot show runs on update is not supported in this release\. Run "[^"]+ help" for usage\.\n$/);
   assert.equal(result.stdout, '');
 });
 

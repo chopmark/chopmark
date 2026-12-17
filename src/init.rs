@@ -18,9 +18,10 @@ use crate::catalog::{
 use crate::config::{Config, Limits, Roles, config_path, process_env, save_config, write_atomic, write_new_private};
 use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::pg::{Conn, ConnInfo, Login, PgError, role_url};
-use crate::privileges::{problem_lines, public_lines};
+use crate::privileges::{problem_parts, public_lines};
 use crate::prompt::Io;
-use crate::sql::{Ident, qualified, quote_ident, quote_literal, quote_own_name};
+use crate::sql::{Ident, qualified_visible, quote_literal, quote_own_name, quote_visible};
+use crate::term::{Line, Printer, Program, Refusal, and_list, columns, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,8 +44,8 @@ pub struct InitOptions {
     /// The actions the writer may take (--actions; design section 23, D2): each is
     /// granted on a table only when the table supports it.
     pub actions: Vec<crate::model::Action>,
-    /// The program's absolute path, for printing commands that work as printed.
-    pub program: String,
+    /// How the person started Chopmark, for printing commands that work as printed.
+    pub program: Program,
 }
 
 struct Statement {
@@ -52,30 +53,70 @@ struct Statement {
     run: String,
 }
 
-/// What init says when a role it made cannot log in (design section 23.16, S8): what is
-/// in place now, what to change in pg_hba.conf, and the command to run next.
-fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, options: &InitOptions, tables: &[TableSettings]) -> String {
-    let error = error.trim_end_matches('.');
+/// One table as init reports it: its settings, what the catalogs say of it, and
+/// what it supports.
+type Entry = (TableSettings, Option<TableInfo>, Compatibility);
+
+/// A path as the person reads it: from the folder init runs in when it is inside it
+/// (`.chopmark/config.json`), else whole.
+pub fn shown_path(path: &Path, cwd: &Path) -> String {
+    crate::term::relative_to(path, cwd).unwrap_or_else(|| path.display().to_string())
+}
+
+/// Whether the data directory is the default one, `./.chopmark` (real paths compared).
+fn default_dir(options: &InitOptions) -> bool {
+    crate::term::relative_to(&options.dir, &options.cwd).as_deref() == Some(".chopmark")
+}
+
+/// What init says on standard error when a role it made cannot log in (design section
+/// 23.16, S8): why, what is already done, and how to fix it, ending with the command to
+/// run next.
+fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, options: &InitOptions, tables: &[TableSettings]) -> Vec<Line> {
     let both = format!("{},{}", roles.reader, roles.writer);
     let db = &info.database;
-    let lines = if info.host.starts_with('/') {
-        format!("    local  {db}  {both}  scram-sha-256")
+    let hba: Vec<String> = if info.host.starts_with('/') {
+        vec![format!("local  {db}  {both}  scram-sha-256")]
     } else if ["localhost", "127.0.0.1", "::1"].contains(&info.host.as_str()) {
-        format!("    host  {db}  {both}  127.0.0.1/32  scram-sha-256\n    host  {db}  {both}  ::1/128  scram-sha-256")
+        // The address column aligned, so the two lines read as one table.
+        vec![format!("host  {db}  {both}  127.0.0.1/32  scram-sha-256"), format!("host  {db}  {both}  ::1/128       scram-sha-256")]
     } else {
-        format!("    hostssl  {db}  {both}  <this machine's address>/32  scram-sha-256")
+        vec![format!("hostssl  {db}  {both}  <this machine's address>/32  scram-sha-256")]
     };
-    format!(
-        "The role {role} cannot log in: {error}.\n\nWhat is in place now: the roles {}, {} and their grants, and the tables chopmark.applied and chopmark.installation, in database {db}. {}\n\nWhat to change: Chopmark's roles log in only with scram-sha-256. In pg_hba.conf, put lines like these above any line that would match the two roles first:\n{lines}\nThen reload the server's configuration (SELECT pg_reload_conf(); as a superuser).\n\nThen run init again; it gives the roles new passwords:\n    {}",
-        roles.reader,
-        roles.writer,
-        if options.replace {
-            format!("The data directory {} was left as it was.", options.dir.display())
+    let dir = shown_path(&options.dir, &options.cwd);
+    // The fix follows as To fix, so the detail does not say it again (design section 25).
+    let error = match error.find("Set the method for ") {
+        Some(at) => {
+            let rest = &error[at..];
+            let after = rest.find("pg_hba.conf.").map(|end| &rest[end + "pg_hba.conf.".len()..]).unwrap_or("");
+            format!("{}{}", error[..at].trim_end(), after)
+        }
+        None => error.to_string(),
+    };
+    let mut out = crate::term::error(&format!("The role {role} cannot log in."), &error);
+    out.extend([Line::blank(), Line::heading("Already done")]);
+    out.extend(wrap(
+        &format!(
+            "The roles {} and {} with their grants, and the tables chopmark.applied and chopmark.installation, in database {db}.",
+            roles.reader, roles.writer
+        ),
+        2,
+        2,
+    ));
+    out.extend(wrap(
+        &if options.replace {
+            format!("The data directory {dir} was left as it was.")
         } else {
-            format!("Nothing was written to {}, so no token or configuration exists yet.", options.dir.display())
+            format!("Nothing was written to {dir}: no agent token or configuration yet.")
         },
-        next_init_command(options, tables)
-    )
+        2,
+        2,
+    ));
+    out.extend(crate::term::fix(&[
+        ("In pg_hba.conf, above any line that would match these roles first:".into(), hba),
+        ("Reload the server's configuration, as a superuser:".into(), vec!["SELECT pg_reload_conf();".into()]),
+        ("Run init again. It gives the roles new passwords:".into(), vec![next_init_command(options, tables)]),
+    ]));
+    out
 }
 
 /// The init command to run again, with the options of this run. The connection string
@@ -83,17 +124,26 @@ fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, option
 /// prompt.
 fn next_init_command(options: &InitOptions, tables: &[TableSettings]) -> String {
     let quote = shell_word;
-    let mut parts = vec![quote(&options.program), "init".to_string(), "--dir".into(), quote(&options.dir.display().to_string())];
+    // Options at their defaults are left out; --dir only when it is not ./.chopmark.
+    let mut parts = vec![options.program.command.clone(), "init".to_string()];
+    if !default_dir(options) {
+        parts.push("--dir".into());
+        parts.push(quote(&shown_path(&options.dir, &options.cwd)));
+    }
     // --tables takes schema.table with no dot or comma inside a name; other names are
     // asked again.
     if !tables.is_empty() && tables.iter().all(|t| ![&t.schema, &t.name].iter().any(|x| x.contains('.') || x.contains(',') || x.is_empty())) {
         parts.push("--tables".into());
         parts.push(quote(&tables.iter().map(|t| format!("{}.{}", t.schema, t.name)).collect::<Vec<_>>().join(",")));
     }
-    parts.push("--role-prefix".into());
-    parts.push(quote(&options.role_prefix));
-    parts.push("--port".into());
-    parts.push(options.port.to_string());
+    if options.role_prefix != "chopmark" {
+        parts.push("--role-prefix".into());
+        parts.push(quote(&options.role_prefix));
+    }
+    if options.port != crate::config::DEFAULT_PORT {
+        parts.push("--port".into());
+        parts.push(options.port.to_string());
+    }
     if options.actions.len() != crate::model::Action::ALL.len() {
         parts.push("--actions".into());
         parts.push(options.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(","));
@@ -104,7 +154,7 @@ fn next_init_command(options: &InitOptions, tables: &[TableSettings]) -> String 
     }
     if let Some(path) = &options.client_config {
         parts.push("--client-config".into());
-        parts.push(quote(path));
+        parts.push(quote(&shown_path(&options.cwd.join(path), &options.cwd)));
     }
     if options.replace {
         parts.push("--replace".into());
@@ -129,20 +179,136 @@ async fn one_row(conn: &mut Conn, sql: &str, params: &[Option<&str>]) -> Result<
     result.rows.into_iter().next().ok_or_else(|| "A catalog query returned no row.".to_string())
 }
 
+/// Set once init has printed its title: an error after it starts after a blank line.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once the heading Database is printed, with the first line under it.
+static DATABASE_HEADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub async fn run_init(options: InitOptions, io: &Io) -> i32 {
     match init(&options, io).await {
         Ok(code) => code,
-        Err(message) => {
-            io.err(&format!("chopmark init: {message}"));
+        Err(Refusal(lines)) => {
+            if STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+                Printer::err().line(Line::blank());
+            }
+            Printer::err().lines(&lines);
             1
         }
     }
 }
 
-async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
+/// What stops init, as an error: the first line, each problem on its own lines, what
+/// that means, then how to fix it: each problem's own fix with its SQL alone on a line,
+/// and the way that fixes them all.
+fn stops(first: &str, problems: &[(String, Option<(String, String)>)], after: &str, otherwise: &str) -> Vec<Line> {
+    let mut out = crate::term::error(first, "");
+    for (text, _) in problems {
+        out.extend(wrap(text, 2, 4));
+    }
+    out.extend(wrap(after, 2, 2));
+    let steps: Vec<(String, Vec<String>)> = problems.iter().filter_map(|(_, fix)| fix.clone()).map(|(text, sql)| (text, vec![sql])).collect();
+    if steps.is_empty() {
+        out.extend([Line::blank(), Line::heading("To fix")]);
+    } else {
+        out.extend(crate::term::fix(&steps));
+    }
+    out.extend(wrap(otherwise, 2, 2));
+    out
+}
+
+/// An answer to the question of tables that does not name tables of the list: the
+/// error's first line and detail, and the short line said before the question is asked again.
+struct Wrong {
+    first: String,
+    detail: String,
+    short: String,
+}
+
+/// The tables an answer names, by number or as listed. "a.b".c and a."b.c" read the
+/// same: a name that fits more than one table is refused, never guessed (design section
+/// 22.11); its number still works.
+fn pick(answer: &str, visible: &[crate::catalog::ListedTable]) -> Result<Vec<(String, String)>, Wrong> {
+    let n = visible.len();
+    let mut chosen = Vec::new();
+    for part in answer.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let by_number = part.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| visible.get(i));
+        let named: Vec<_> = visible.iter().filter(|tb| table_label(&tb.schema, &tb.name) == part).collect();
+        let shown = crate::preview::json_string(part);
+        if by_number.is_none() && named.len() > 1 {
+            return Err(Wrong {
+                first: format!("More than one table reads as {shown}."),
+                detail: "Give its number instead. Nothing was changed.".into(),
+                short: format!("More than one table reads as {shown}: give its number."),
+            });
+        }
+        let Some(tb) = by_number.or(named.first().copied()) else {
+            let what = match part.parse::<usize>() {
+                Ok(number) => number.to_string(),
+                Err(_) => shown,
+            };
+            return Err(Wrong {
+                first: format!("There is no table {what} in the list."),
+                detail: format!("The list goes from 1 to {n}. Nothing was changed."),
+                short: format!("There is no table {what}: give 1 to {n}, or a name as schema.table."),
+            });
+        };
+        chosen.push((tb.schema.clone(), tb.name.clone()));
+    }
+    if chosen.is_empty() {
+        return Err(Wrong {
+            first: "Choose at least one table.".into(),
+            detail: "Nothing was changed.".into(),
+            short: format!("Give at least one table: 1 to {n}, or a name as schema.table."),
+        });
+    }
+    Ok(chosen)
+}
+
+/// Whether a connection string is a URL Chopmark reads (the rest is checked by parsing).
+fn is_url(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("postgres://") || text.starts_with("postgresql://")
+}
+
+/// A connection that could not be made: which, then why. A sentence of Chopmark's that
+/// starts by naming the address again starts after it; a server's own message is said
+/// to be the server's.
+fn could_not_connect(info: &ConnInfo, e: &PgError) -> Refusal {
+    let said = e.to_string();
+    let prefix = format!("Could not connect to {}:{}: ", info.host, info.port);
+    // Nothing ran: say so, and what to do where it is clear. The error's code stays with
+    // its word on one line.
+    let mut server = said.replace("(SQLSTATE ", "(SQLSTATE\u{a0}");
+    if !server.ends_with('.') {
+        server.push('.');
+    }
+    let why = match e {
+        PgError::Db(db) if db.code == "28P01" => {
+            format!("The server said: {server} Check the password for {} in the connection string. Nothing was changed.", info.user)
+        }
+        PgError::Db(_) => format!("The server said: {server} Nothing was changed."),
+        _ => match said.strip_prefix(&prefix) {
+            // The address was not reached: the fix is said once, here.
+            Some(rest) => {
+                let rest = rest.replace("; is Postgres running on that host and port?", ".");
+                let mut chars = rest.chars();
+                let rest = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+                format!("{rest} Start Postgres or correct the host and port. Nothing was changed.")
+            }
+            None => format!("{said} Nothing was changed."),
+        },
+    };
+    Refusal(crate::term::error(&format!("Could not connect to {}.", info.describe()), &why))
+}
+
+async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     let dir = &options.dir;
     if config_path(dir).exists() && !options.replace {
-        return Err(format!("{} already exists. Pass --replace to set Chopmark up again (the old roles' passwords are replaced).", config_path(dir).display()));
+        return Err(Refusal(crate::term::error(
+            &format!("{} already exists.", shown_path(&config_path(dir), &options.cwd)),
+            "Pass --replace to set Chopmark up again: it replaces the roles' passwords, the passphrase and the agent token.",
+        )));
     }
     let roles = Roles { reader: format!("{}_reader", options.role_prefix), writer: format!("{}_writer", options.role_prefix) };
     quote_own_name(&roles.reader)?;
@@ -150,20 +316,54 @@ async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
     if let Some(p) = &options.passphrase
         && !long_enough(p)
     {
-        return Err(format!("The passphrase in CHOPMARK_PASSPHRASE must be at least {MIN_PASSPHRASE_LENGTH} characters. Nothing was changed."));
+        return Err(Refusal(crate::term::error(
+            &format!("The passphrase in CHOPMARK_PASSPHRASE is shorter than {MIN_PASSPHRASE_LENGTH} characters."),
+            "Nothing was changed.",
+        )));
     }
+    let out = Printer::out();
+    // The title alone: the next section, or an error, starts after one blank line.
+    out.line(Line::heading(format!("Chopmark {} setup", env!("CARGO_PKG_VERSION"))));
+    STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    // The connection string: from the environment, or a hidden prompt.
+    // The connection string: from the environment, or a hidden prompt. It is not
+    // stored: the roles' strings keep where the database is, never this user or password.
     let url = match &options.database_url {
         Some(u) => u.clone(),
         None => {
             if !io.interactive {
-                return Err("No connection string. Set CHOPMARK_DATABASE_URL or run init in a terminal.".into());
+                return Err(Refusal(crate::term::error("No connection string.", "Set CHOPMARK_DATABASE_URL, or run init in a terminal.")));
             }
-            io.ask_hidden("Postgres connection string (postgres://user:password@host:port/database; hidden): ")?
+            // The heading Database comes with the first line under it, here or once connected.
+            out.lines(&[Line::blank(), Line::heading("Database")]);
+            DATABASE_HEADING.store(true, std::sync::atomic::Ordering::SeqCst);
+            out.lines(&wrap(
+                "Connect as the database owner, or a user who can create roles and grant on your tables. The connection string and your password are used for this setup only and are not stored.",
+                2,
+                2,
+            ));
+            // The form alone on its line, so that "your tables:" is not read as the URL.
+            out.lines(&[Line::plain("    postgres://user:password@host:port/database")]);
+            // A text that is not a URL is asked again, in place, up to three tries.
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let answer = io.ask_hidden("  Connection string (hidden): ")?;
+                if is_url(&answer) || tries == 3 {
+                    break answer;
+                }
+                out.text("  Not a postgres:// or postgresql:// URL.");
+            }
         }
     };
     let url = url.trim().to_string();
+    if !is_url(&url) {
+        // Where the text came from, and the form it takes, alone on its line.
+        let from = if options.database_url.is_some() { "CHOPMARK_DATABASE_URL" } else { "What you typed" };
+        let mut said = crate::term::error(&format!("{from} is not a postgres:// or postgresql:// URL."), "Nothing was changed. A connection string looks like:");
+        said.push(Line::plain("    postgres://user:password@host:port/database"));
+        return Err(Refusal(said));
+    }
     let mut info = ConnInfo::parse(&url)?;
     // The owner's connection: the login rules for it are those of design section 16.1.
     info.login = Login::Owner;
@@ -173,11 +373,11 @@ async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
     let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
     // A move of another database's records left half-finished is settled first (design section 17).
     if let Some(why) = crate::replace::pending(&options.dir) {
-        return Err(why);
+        return Err(Refusal(crate::term::error_with_lines(&why)));
     }
     // Said from the parsed fields that are not secret; the connection string itself is
     // never printed, redacted or not (design section 18, finding 6).
-    let mut admin = Conn::connect(&info, "init", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect to {}: {e}", info.describe()))?;
+    let mut admin = Conn::connect(&info, "init", Duration::from_secs(10)).await.map_err(|e| could_not_connect(&info, &e))?;
     // A person is watching init, and its SQL may wait on other sessions' locks: no deadline, as before.
     admin.set_reply_timeout(None);
     admin.set_catalog_budget(limits.catalog_max_bytes);
@@ -186,16 +386,20 @@ async fn init(options: &InitOptions, io: &Io) -> Result<i32, String> {
     result
 }
 
-async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, roles: &Roles, limits: &Limits, io: &Io) -> Result<i32, String> {
+async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, roles: &Roles, limits: &Limits, io: &Io) -> Result<i32, Refusal> {
+    let out = Printer::out();
     let (database, version_num, standby) = read_identity(admin, info).await.map_err(|e| e.to_string())?;
     // A standby cannot take init's SQL, and is never the judge of a change (design section 22.6).
     if standby {
-        return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&database.label)));
+        return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&database.label)).into());
     }
     if version_num < 130000 {
-        return Err(format!("Postgres {} is too old; Chopmark needs 13 or later.", database.server_version));
+        return Err(format!("Postgres {} is too old; Chopmark needs 13 or later.", database.server_version).into());
     }
-    io.out(&format!("Connected to {} (Postgres {}).", database.label, database.server_version));
+    if !DATABASE_HEADING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        out.lines(&[Line::blank(), Line::heading("Database")]);
+    }
+    out.line(Line::plain(format!("  {}, Postgres {}", database.label, database.server_version)));
 
     // The roles' connection strings, built now and read back as serve will read them:
     // one that Chopmark would refuse stops init here, before any SQL runs (design
@@ -218,7 +422,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     let me_name = me[0].clone().unwrap_or_default();
     let superuser = t(&me[1]);
     if me_name == roles.reader || me_name == roles.writer {
-        return Err(format!("Connect as the database owner or an administrator, not as {me_name}."));
+        return Err(Refusal(crate::term::error(&format!("init cannot run as {me_name}, one of Chopmark's own roles."), "Connect as the database owner or an administrator.")));
     }
     let existing = admin
         .query(
@@ -228,21 +432,25 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .await
         .map_err(|e| e.to_string())?;
     let existing_roles: Vec<String> = existing.rows.iter().filter_map(|r| r[0].clone()).collect();
-    let mut problems = Vec::new();
+    // Each problem, with what fixes it and the SQL for that, where there is some.
+    let mut problems: Vec<(String, Option<(String, String)>)> = Vec::new();
     let mut checks = Vec::new();
     if !superuser && !t(&me[2]) {
-        problems.push(format!(
-            "{me_name} cannot create roles. A superuser can allow it with: ALTER ROLE {} CREATEROLE;",
-            quote_ident(&Ident::from_catalog(me_name.clone()))
+        problems.push((
+            format!("{me_name} cannot create roles."),
+            Some(("A superuser can allow it:".into(), format!("ALTER ROLE {} CREATEROLE;", quote_visible(&Ident::from_catalog(me_name.clone()))))),
         ));
     } else {
-        checks.push("can create roles".to_string());
+        checks.push("create roles".to_string());
     }
     for row in &existing.rows {
         if t(&row[1]) {
-            problems.push(format!(
-                "role {} already exists with SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; Chopmark will not run as such a role. Drop it or choose another --role-prefix.",
-                row[0].clone().unwrap_or_default()
+            problems.push((
+                format!(
+                    "The role {} already exists with SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; Chopmark will not run as such a role. Drop it or choose another --role-prefix.",
+                    row[0].clone().unwrap_or_default()
+                ),
+                None,
             ));
         }
     }
@@ -252,7 +460,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
         let ok = one_row(admin, "SELECT pg_catalog.pg_has_role(CURRENT_USER, $1, 'USAGE WITH ADMIN OPTION')", &[Some(role)]).await?;
         if !t(&ok[0]) {
-            problems.push(format!("role {role} already exists and {me_name} cannot change it (no ADMIN OPTION)."));
+            problems.push((format!("The role {role} already exists and {me_name} cannot change it (no ADMIN OPTION)."), None));
         }
     }
     let schema = one_row(
@@ -263,9 +471,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     if schema[0].is_none() {
         if !t(&schema[2]) {
-            problems.push(format!("{me_name} cannot create the schema \"chopmark\" (needs CREATE on database {}).", database.database));
+            problems.push((format!("{me_name} cannot create the schema \"chopmark\" (it needs CREATE on database {}).", database.database), None));
         } else {
-            checks.push("can create the schema \"chopmark\"".into());
+            checks.push("create the schema \"chopmark\"".into());
         }
     } else {
         let own = one_row(
@@ -275,14 +483,14 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         )
         .await?;
         if !t(&own[0]) || !t(&own[1]) {
-            problems.push(format!("the schema \"chopmark\" exists and {me_name} cannot create in it or grant on it."));
+            problems.push((format!("The schema \"chopmark\" exists and {me_name} cannot create in it or grant on it."), None));
         } else {
-            checks.push("can use the existing schema \"chopmark\"".into());
+            checks.push("use the existing schema \"chopmark\"".into());
         }
         if schema[1].is_some() {
             let grant = one_row(admin, "SELECT pg_catalog.has_table_privilege('chopmark.applied', 'INSERT WITH GRANT OPTION')", &[]).await?;
             if !t(&grant[0]) {
-                problems.push(format!("chopmark.applied exists and {me_name} cannot grant on it."));
+                problems.push((format!("chopmark.applied exists and {me_name} cannot grant on it."), None));
             }
         }
     }
@@ -298,33 +506,42 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     let grant_control = !t(&control[0]);
     if grant_control {
         if t(&control[1]) {
-            checks.push("can let the writer read the server's system identifier (pg_control_system() is not granted to everyone)".into());
+            checks.push("let the writer read the server's system identifier (pg_control_system() is not granted to everyone)".into());
         } else {
-            problems.push(format!(
-                "{me_name} cannot let the writer read the server's system identifier: pg_control_system() is not granted to everyone, and {me_name} cannot grant it. Chopmark needs it to tell this server from another. Run init as a superuser, or have one run: GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC;"
+            problems.push((
+                format!(
+                    "{me_name} cannot let the writer read the server's system identifier: pg_control_system() is not granted to everyone, and {me_name} cannot grant it. Chopmark needs it to tell this server from another."
+                ),
+                Some(("Run init as a superuser, or have one run:".into(), "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC;".into())),
             ));
         }
     }
-    io.out("");
-    io.out(&format!("Checking what {me_name} can do:"));
-    for line in &checks {
-        io.out(&format!("  yes: {line}"));
-    }
-    for line in &problems {
-        io.out(&format!("  NO:  {line}"));
-    }
     if !problems.is_empty() {
-        io.out("");
-        io.out("Nothing was changed. Connect as a user who can do the above (the database owner usually can, with CREATEROLE).");
-        return Ok(1);
+        return Err(Refusal(stops(
+            &format!("{me_name} cannot set Chopmark up in {}.", database.database),
+            &problems,
+            "Nothing was changed.",
+            "Or connect as a user who can do all of this: the database owner usually can, with CREATEROLE.",
+        )));
     }
+    // An existing schema is a fact, not an ability: said after the abilities.
+    let existing = "use the existing schema \"chopmark\"";
+    let schema_exists = checks.iter().any(|c| c == existing);
+    checks.retain(|c| c != existing);
+    let connected = match (checks.is_empty(), schema_exists) {
+        (false, true) => format!("Connected as {me_name}, who can {}; the schema \"chopmark\" exists.", and_list(&checks)),
+        (false, false) => format!("Connected as {me_name}, who can {}.", and_list(&checks)),
+        (true, true) => format!("Connected as {me_name}; the schema \"chopmark\" exists."),
+        (true, false) => format!("Connected as {me_name}."),
+    };
+    out.lines(&wrap(&connected, 2, 2));
     // A chopmark schema made before this init is checked before anything reads or writes it
     // (design section 22.11): its owner, and the owner and shape of each marker table in it,
     // from the catalogs only. Init's SQL would otherwise insert into a table someone else
     // made, and that table's trigger, rule or default would run as this role.
     let before = crate::marker::check_before_init(admin, &me_name).await.map_err(|e| e.to_string())?;
     if !before.is_empty() {
-        return Err(crate::marker::before_init_refusal(&before));
+        return Err(Refusal(crate::marker::before_init_refusal(&before)));
     }
 
     // 2. Which tables.
@@ -335,8 +552,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             if visible.is_empty() {
                 return Err("This user can see no tables.".into());
             }
-            io.out("");
-            io.out("Tables:");
+            out.lines(&[Line::blank(), Line::heading(format!("Tables in {}", database.database))]);
+            let digits = visible.len().to_string().len();
             for (i, tb) in visible.iter().enumerate() {
                 let kind = match tb.relkind.as_str() {
                     "r" => "",
@@ -345,22 +562,26 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     "f" => " (foreign)",
                     _ => " (materialized view)",
                 };
-                io.out(&format!("  {:>3}. {}{kind}", i + 1, table_label(&tb.schema, &tb.name)));
+                out.text(&format!("  {:>digits$}. {}{kind}", i + 1, table_label(&tb.schema, &tb.name)));
             }
-            let answer = io.ask("Tables to give Chopmark (numbers or schema.table, separated by commas): ")?;
-            let mut out = Vec::new();
-            for part in answer.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                let by_number = part.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| visible.get(i));
-                // "a.b".c and a."b.c" read the same: a name that fits more than one table is
-                // refused, never guessed (design section 22.11); its number still works.
-                let named: Vec<_> = visible.iter().filter(|tb| table_label(&tb.schema, &tb.name) == part).collect();
-                if by_number.is_none() && named.len() > 1 {
-                    return Err(format!("More than one table reads as {}; give its number instead.", crate::preview::json_string(part)));
+            // A wrong answer is asked again, in place, up to three tries (design section 25).
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let answer = io.ask("  Tables to give Chopmark (numbers or schema.table, separated by commas): ")?;
+                match pick(&answer, &visible) {
+                    Ok(chosen) => break chosen,
+                    Err(wrong) if tries < 3 && io.interactive => out.text(&format!("  {}", wrong.short)),
+                    Err(wrong) => {
+                        let mut said = crate::term::error(&wrong.first, &wrong.detail);
+                        said.extend(crate::term::fix(&[(
+                            "Run init again, and give numbers from the list or names as schema.table:".into(),
+                            vec![next_init_command(options, &[])],
+                        )]));
+                        return Err(Refusal(said));
+                    }
                 }
-                let tb = by_number.or(named.first().copied()).ok_or_else(|| format!("No table {}.", crate::preview::json_string(part)))?;
-                out.push((tb.schema.clone(), tb.name.clone()));
             }
-            out
         }
         None => return Err("Name the tables with --tables schema.table,... (standard input is not a terminal).".into()),
     };
@@ -376,37 +597,16 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
 
     // 3. The compatibility report. Nothing is asked per table: no option of init makes
     // an unsupported table supported (design section 21.1).
-    let mut entries: Vec<(TableSettings, Option<TableInfo>, Compatibility)> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     for (schema, name) in &unique {
         let info = read_table(admin, schema, name).await.map_err(|e| e.to_string())?;
         let compat = compatibility(info.as_ref(), &unique);
         entries.push((TableSettings { schema: schema.clone(), name: name.clone(), actions: None, sequences: Vec::new() }, info, compat));
     }
-
-    io.out("");
-    io.out("Compatibility report");
-    for (settings, info, report) in &entries {
-        let label = table_label(&settings.schema, &settings.name);
-        for line in report_lines(&label, report, &options.actions) {
-            io.out(&line);
-        }
-        // Functions of extensions, treated as built in, that run on update (design section 19).
-        let places = info.as_ref().map(crate::catalog::extension_places).unwrap_or_default();
-        if !places.is_empty() {
-            io.out(&format!("    extensions whose code runs when a row is updated: {}", places.join("; ")));
-        }
-        for (column, why) in &report.locked_columns {
-            io.out(&format!("    column \"{column}\" cannot be changed: {why}"));
-        }
-        if report.insert.supported {
-            for (column, why) in &report.null_columns {
-                io.out(&format!("    column \"{column}\" must be null in an inserted row: {why}"));
-            }
-        }
-    }
+    out.lines(&report(&entries, &options.actions));
 
     // 4. Can this user grant what the roles need on these tables?
-    let mut grant_problems = Vec::new();
+    let mut grant_problems: Vec<(String, Option<(String, String)>)> = Vec::new();
     let mut schemas_needing_usage: BTreeMap<String, Ident> = BTreeMap::new();
     for (settings, info, report) in &entries {
         let Some(info) = info else { continue };
@@ -418,12 +618,13 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             &[Some(&info.oid)],
         )
         .await?;
+        let mut cannot = |what: String| grant_problems.push((format!("{me_name} cannot grant {what}."), None));
         if !t(&p[0]) {
-            grant_problems.push(format!("cannot grant SELECT on {label}"));
+            cannot(format!("SELECT on {label}"));
         }
         for (i, action) in crate::model::Action::ALL.into_iter().enumerate() {
             if granted_actions(report, &options.actions).contains(&action) && !t(&p[i + 1]) {
-                grant_problems.push(format!("cannot grant {} on {label}", action.privilege()));
+                cannot(format!("{} on {label}", action.privilege()));
             }
         }
         if granted_actions(report, &options.actions).contains(&crate::model::Action::Insert) {
@@ -435,7 +636,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                 )
                 .await?;
                 if !t(&q[0]) {
-                    grant_problems.push(format!("cannot grant {} on the sequence {}.{}", grant.privilege, grant.schema, grant.name));
+                    grant_problems.push((format!("{me_name} cannot grant {} on the sequence {}.{}.", grant.privilege, grant.schema, grant.name), None));
                 }
             }
         }
@@ -449,7 +650,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .await?;
         if !t(&usage[0]) {
             if !t(&usage[1]) {
-                grant_problems.push(format!("cannot grant USAGE on schema {}", settings.schema));
+                grant_problems.push((format!("{me_name} cannot grant USAGE on schema {}.", settings.schema), None));
             }
             schemas_needing_usage.insert(settings.schema.clone(), info.schema.clone());
         }
@@ -464,18 +665,71 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     let grant_connect = !t(&connect[0]);
     if grant_connect && !t(&connect[1]) {
-        grant_problems.push(format!("cannot grant CONNECT on database {}", database.database));
+        grant_problems.push((format!("{me_name} cannot grant CONNECT on database {}.", database.database), None));
     }
     if !grant_problems.is_empty() {
-        io.out("");
-        for p in &grant_problems {
-            io.out(&format!("  NO:  {me_name} {p}"));
-        }
-        io.out("Nothing was changed. Run init as the owner of these tables, or a user holding these privileges WITH GRANT OPTION.");
-        return Ok(1);
+        return Err(Refusal(stops(
+            &format!("{me_name} cannot grant what Chopmark's roles need."),
+            &grant_problems,
+            "Nothing was changed.",
+            "Run init as the owner of these tables, or as a user who holds these privileges WITH GRANT OPTION.",
+        )));
     }
 
-    // 5. The SQL, shown in full and run only after "apply".
+    // The approval passphrase, asked right after the tables and before the SQL is shown,
+    // so that apply is the last thing typed (design section 25); hashed before any SQL
+    // runs, so that a mistyped one changes nothing.
+    // The tables chosen, for a command that runs init again.
+    let rerun_tables: Vec<TableSettings> = entries.iter().map(|(settings, _, _)| settings.clone()).collect();
+    let passphrase = match &options.passphrase {
+        Some(p) => p.clone(),
+        None => {
+            if !io.interactive {
+                return Err(Refusal(crate::term::error("No passphrase.", "Set CHOPMARK_PASSPHRASE, or run init in a terminal. Nothing was changed.")));
+            }
+            out.lines(&[Line::blank(), Line::heading("Passphrase")]);
+            out.lines(&wrap(
+                &format!(
+                    "Unlocks the review page, and approves or rejects a change. It is not a database password, and the agent never sees it. At least {MIN_PASSPHRASE_LENGTH} characters. Forgotten: run init again with --replace."
+                ),
+                2,
+                2,
+            ));
+            let rerun = || crate::term::fix(&[("Run init again:".into(), vec![next_init_command(options, &rerun_tables)])]);
+            // A wrong one is asked again, in place, up to three tries; the length is
+            // checked as soon as the first is typed.
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let first = io.ask_hidden("  Passphrase: ")?;
+                if !long_enough(&first) {
+                    if tries < 3 {
+                        out.text(&format!("  Too short: at least {MIN_PASSPHRASE_LENGTH} characters."));
+                        continue;
+                    }
+                    let mut said = crate::term::error(&format!("The passphrase is shorter than {MIN_PASSPHRASE_LENGTH} characters."), "Nothing was changed.");
+                    said.extend(rerun());
+                    return Err(Refusal(said));
+                }
+                let again = io.ask_hidden("  Passphrase again: ")?;
+                if again != first {
+                    if tries < 3 {
+                        out.text("  The two differ: type the same passphrase twice.");
+                        continue;
+                    }
+                    let mut said = crate::term::error("The two passphrases differ.", "Nothing was changed. Type the same passphrase twice.");
+                    said.extend(rerun());
+                    return Err(Refusal(said));
+                }
+                break first;
+            }
+        }
+    };
+    let passphrase_hash = tokio::task::spawn_blocking(move || hash_passphrase(&passphrase)).await.map_err(|e| e.to_string())??;
+
+    // 5. The SQL, shown in full and run only after "apply". What is shown is what runs:
+    // each statement as it is sent, after two spaces, with its semicolon (design
+    // section 25); only the password verifier is shown as a placeholder.
     let tables: Vec<(&TableInfo, Vec<crate::model::Action>)> =
         entries.iter().filter_map(|(_, info, report)| info.as_ref().map(|i| (i, granted_actions(report, &options.actions)))).collect();
     let statements = build_statements(
@@ -490,45 +744,35 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         &tables,
     )
     .await?;
-    io.out("");
-    io.out(&format!("Chopmark will run this SQL as {me_name}:"));
-    io.out("");
-    for s in &statements {
-        io.out(&format!("  {};", s.show));
-    }
-    io.out("");
-    if !options.apply {
-        let answer = io
-            .ask("Type apply to run it, anything else to stop: ")
-            .map_err(|_| "No answer was typed. Nothing was changed. (Pass --apply to run the SQL without being asked.)".to_string())?;
-        if answer != "apply" {
-            io.out("Nothing was changed.");
-            return Ok(1);
-        }
-    }
-    // The approval passphrase, before any SQL runs, so that a mistyped one changes nothing.
-    let passphrase = match &options.passphrase {
-        Some(p) => p.clone(),
-        None => {
-            if !io.interactive {
-                return Err("No passphrase. Set CHOPMARK_PASSPHRASE or run init in a terminal. Nothing was changed.".into());
-            }
-            io.out("");
-            io.out(&format!(
-                "Choose the approval passphrase (at least {MIN_PASSPHRASE_LENGTH} characters). You type it on the review page to see and approve changes."
-            ));
-            let first = io.ask_hidden("Passphrase: ")?;
-            let again = io.ask_hidden("Passphrase again: ")?;
-            if again != first {
-                return Err("The two passphrases differ. Nothing was changed; run init again.".into());
-            }
-            if !long_enough(&first) {
-                return Err(format!("The passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters. Nothing was changed; run init again."));
-            }
-            first
-        }
+    let lead = SqlLead {
+        database: database.database.clone(),
+        me: me_name.clone(),
+        roles: roles.clone(),
+        new_roles: [&roles.reader, &roles.writer].iter().filter(|r| !existing_roles.contains(r)).count(),
+        takes_back: statements.iter().any(|s| s.run.starts_with("REVOKE ALL ON TABLE ") && !s.run.contains(" chopmark.")),
+        schema_exists: schema[0].is_some(),
     };
-    let passphrase_hash = tokio::task::spawn_blocking(move || hash_passphrase(&passphrase)).await.map_err(|e| e.to_string())??;
+    out.lines(&sql_section(&lead, &statements));
+    if options.replace || !options.apply {
+        out.line(Line::blank());
+    }
+    if options.replace {
+        out.lines(&crate::term::wrap_bold(
+            "This replaces both roles' passwords, the passphrase and the agent token. Start serve again afterwards, and restart your agent so it uses the new agent token.",
+            0,
+            0,
+        ));
+    }
+    if !options.apply {
+        out.text("Nothing has changed yet.");
+        let question = format!("Type apply to run {}, anything else to stop: ", if statements.len() == 1 { "this statement".to_string() } else { format!("these {} statements", statements.len()) });
+        let answer = io.ask(&question).map_err(|_| {
+            Refusal(crate::term::error("Nothing was changed: no answer was typed.", "To run the SQL without being asked, pass --apply."))
+        })?;
+        if answer != "apply" {
+            return Err(Refusal(crate::term::error("Nothing was changed.", "The SQL runs only when you type apply. Run init again when you are ready.")));
+        }
+    }
 
     // The SQL, then (in the same transaction) what the roles can actually reach, and the
     // database's installation id. Whether records of another database must be moved aside
@@ -548,8 +792,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         })
         .collect();
     let mut database = database;
-    let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>), String> = async {
-        let sql = |e: PgError| format!("The SQL failed and was rolled back: {e}");
+    let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>), Refusal> = async {
+        let sql = |e: PgError| Refusal(crate::term::error("The SQL failed and was rolled back.", &e.to_string()));
         admin.execute("BEGIN").await.map_err(sql)?;
         for s in &statements {
             admin.execute(&s.run).await.map_err(sql)?;
@@ -559,7 +803,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let marker = crate::marker::check(admin).await.map_err(sql)?;
         if !marker.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
-            return Err(crate::marker::init_refusal(&marker));
+            return Err(Refusal(crate::marker::init_refusal(&marker)));
         }
         let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
         if !access.problems.is_empty() {
@@ -589,12 +833,13 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
     };
     if !access.problems.is_empty() {
-        io.out("Checking what the roles can reach, as Postgres decides it:");
-        for line in problem_lines(&access.problems) {
-            io.out(&line);
-        }
-        io.out("Nothing was changed: the SQL was rolled back. The agent's roles must reach nothing but the tables you chose. Remove the above, then run init again.");
-        return Ok(1);
+        let (texts, fixes) = problem_parts(&access.problems);
+        let mut said = crate::term::error("Chopmark's roles could reach more than the tables you chose.", "");
+        said.extend(texts.iter().flat_map(|t| wrap(t, 2, 4)));
+        said.extend(wrap("This is what Postgres says the roles can reach. Nothing was changed: the SQL was rolled back.", 2, 2));
+        let remove = if fixes.is_empty() { "Remove what is listed above.".to_string() } else { "Remove what is listed above. An administrator can run:".to_string() };
+        said.extend(crate::term::fix(&[(remove, fixes), ("Run init again:".into(), vec![next_init_command(options, &rerun_tables)])]));
+        return Err(Refusal(said));
     }
     // The roles must be able to log in, with the connection strings built at the start,
     // before init says it is done (design section 23.16, S8).
@@ -610,7 +855,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     if seen.system_identifier.is_none() {
                         return Err(format!(
                             "The role {role} cannot read the server's system identifier, which Chopmark needs to tell this server from another. Give it EXECUTE on pg_catalog.pg_control_system(), then run init again with --replace."
-                        ));
+                        )
+                        .into());
                     }
                     if database.system_identifier.is_none() {
                         database.system_identifier = seen.system_identifier;
@@ -619,19 +865,11 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     c.close().await;
                 }
             }
-            Err(e) => {
-                return Err(login_failure(role, &e.to_string(), &roles, role_info, &options, &settings_list));
-            }
+            Err(e) => return Err(Refusal(login_failure(role, &e.to_string(), roles, role_info, options, &settings_list))),
         }
     }
-    io.out("Done: roles, grants, chopmark.applied and chopmark.installation are in place, and both roles can log in.");
-    let reach = public_lines(&access);
-    if !reach.is_empty() {
-        io.out("");
-        for line in reach {
-            io.out(&line);
-        }
-    }
+    out.lines(&[Line::blank(), Line::done("Roles, grants and the schema \"chopmark\" are in place."), Line::done("Both roles can log in.")]);
+    out.lines(&public_lines(&access));
 
     let token = random_token();
     // The secret apply's lock keys are derived with (design section 17): kept when this
@@ -669,32 +907,113 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
         None => save_config(&options.dir, &config)?,
     }
-    io.out("");
-    io.out(&format!("Configuration written to {} (it holds the roles' passwords; keep it private).", config_path(&options.dir).display()));
-    if let Some(plan) = &plan {
-        io.out(&plan.message());
-    }
+    let cwd = &options.cwd;
+    let mut written = vec![(shown_path(&config_path(&options.dir), cwd), "the roles' passwords; keep it private and out of git".to_string())];
+    let mut after: Vec<Line> = Vec::new();
 
     // 9. The MCP client configuration, kept out of git.
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    if options.client.as_deref() == Some("claude") {
-        let path = options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json"));
-        write_client_config(&path, &mcp_url, &token)?;
-        io.out(&format!("Claude Code configuration written to {} (server \"chopmark\").", path.display()));
-        io.out("  It contains the agent token, which allows reading and proposing on this machine. Do not commit it.");
-        for line in ignore_in_git(&path)? {
-            io.out(&format!("  {line}"));
-        }
-    } else {
-        io.out("");
-        io.out("MCP client settings (shown once):");
-        io.out(&format!("  URL:    {mcp_url}"));
-        io.out(&format!("  Header: Authorization: Bearer {token}"));
+    let client_path = options.client.as_deref().filter(|c| *c == "claude").map(|_| options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json")));
+    if let Some(path) = &client_path {
+        write_client_config(path, &mcp_url, &token)?;
+        written.push((shown_path(path, cwd), "settings with the agent token; keep it out of git".into()));
+        let git = ignore_in_git(path)?;
+        let (value, lines) = git_lines(&git, path, cwd);
+        written.push((shown_path(&git.file, cwd), value));
+        after = lines;
+    }
+    let mut lines = vec![Line::blank(), Line::heading("Files")];
+    lines.extend(columns(2, &written, 32));
+    lines.extend(after);
+    if let Some(plan) = &plan {
+        let (records, from, from_database, why, folder) = plan.moved();
+        // Which database they were for, as briefly as tells the two apart.
+        let what = if !from_database.is_empty() && from_database != database.database {
+            format!("database {from_database}, not {}", database.database)
+        } else if from != database.label {
+            format!("{from}, not {}", database.label)
+        } else {
+            format!("another database named like this one ({why})")
+        };
+        lines.extend([Line::blank(), Line::heading("Earlier records")]);
+        lines.extend(wrap(
+            &if records == 1 {
+                format!("1 change record was for {what}. It will not be shown or applied, and is kept in:")
+            } else {
+                format!("{records} change records were for {what}. They will not be shown or applied, and are kept in:")
+            },
+            2,
+            2,
+        ));
+        lines.push(Line::plain(format!("    {}", shown_path(folder, cwd))));
+    }
+    if client_path.is_none() {
+        // Two values to paste, each alone on its line; the agent token only inside the header.
+        lines.extend([
+            Line::blank(),
+            Line::heading("Agent"),
+            Line::plain("  Shown once. Chopmark keeps only a hash of the agent token. Copy both now."),
+            Line::plain("  Address"),
+            Line::command(4, mcp_url.clone()),
+            Line::plain("  Header"),
+            Line::command(4, format!("Authorization: Bearer {token}")),
+            Line::plain("  Lost the agent token: run init again with --replace."),
+            Line::plain("  With Claude Code, init --client claude writes these settings for you."),
+        ]);
     }
 
     // 10. What to do next, as commands that work as printed.
-    next_steps(options, &entries, io);
+    lines.extend(next_steps(options, &entries, client_path.as_deref()));
+    out.lines(&lines);
     Ok(0)
+}
+
+/// What the lead before the SQL says: where and as whom it runs, the roles (made now,
+/// or there already), whether it takes back grants, and whether the schema is there.
+struct SqlLead {
+    database: String,
+    me: String,
+    roles: Roles,
+    new_roles: usize,
+    takes_back: bool,
+    schema_exists: bool,
+}
+
+/// The SQL init will run, as printed (design section 25, rule 6): a lead that says what
+/// it does, how many statements, and what it does not touch; then each statement after
+/// two spaces, with its semicolon, in the order it runs. Every statement is sent on its
+/// own, so the count is the number of statements sent. A statement's own line breaks
+/// stay; nothing is wrapped, shortened, styled or reordered.
+fn sql_section(lead: &SqlLead, statements: &[Statement]) -> Vec<Line> {
+    let (reader, writer) = (&lead.roles.reader, &lead.roles.writer);
+    let both = format!("{reader} (reads the tables above) and {writer} (previews and writes the changes you approve)");
+    let mut items = vec![match lead.new_roles {
+        2 => format!("create {both}"),
+        0 => format!("give the existing roles new passwords: {both}"),
+        _ => format!("create or give new passwords to {both}"),
+    }];
+    items.push(if lead.takes_back {
+        "take back what the roles were granted before, then grant them what they need on the tables above".into()
+    } else {
+        "grant them what they need on those tables".into()
+    });
+    items.push(if lead.schema_exists {
+        "make sure the existing schema \"chopmark\" holds its two small tables".into()
+    } else {
+        "create the schema \"chopmark\" with two small tables".into()
+    });
+    let count = crate::term::count(statements.len(), "statement", "statements");
+    let mut out = vec![Line::blank(), Line::heading("SQL")];
+    out.extend(wrap(&format!("{count} as {} on {}. No column or row of your tables changes.", lead.me, lead.database), 2, 2));
+    for item in items {
+        out.extend(wrap(&format!("- {item}"), 2, 4));
+    }
+    out.extend(wrap("Chopmark makes the roles' passwords; a placeholder stands where each goes.", 2, 2));
+    out.push(Line::blank());
+    for s in statements {
+        out.extend(crate::term::plain_lines(&format!("  {};", s.show)));
+    }
+    out
 }
 
 /// The actions init grants on a table: those it supports that --actions names.
@@ -724,33 +1043,104 @@ pub fn sequence_grants(info: &TableInfo) -> Vec<crate::catalog::SequenceGrant> {
     out
 }
 
-/// The report's lines for one table: which actions it supports, why not the others, and
-/// what --actions left out (design section 23, D2).
-pub fn report_lines(label: &str, report: &Compatibility, requested: &[crate::model::Action]) -> Vec<String> {
-    use crate::model::Action;
-    let (yes, no): (Vec<Action>, Vec<Action>) = Action::ALL.into_iter().partition(|a| report.action(*a).supported);
-    let names = |list: &[Action]| list.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
-    let mut lines = vec![if no.is_empty() {
-        format!("  {label}: supported ({})", names(&yes))
-    } else if yes.is_empty() {
-        format!("  {label}: NOT SUPPORTED (the agent can read it; Chopmark will refuse changes to it)")
-    } else {
-        format!("  {label}: NOT SUPPORTED for {} (Chopmark will refuse {}); supported for {}", names(&no), if no.len() == 1 { "it" } else { "them" }, names(&yes))
-    }];
-    let mut said: Vec<String> = Vec::new();
-    for action in &no {
-        for reason in report.action_reasons(*action) {
-            if !said.contains(&reason) {
-                said.push(reason);
+fn action_names(list: &[crate::model::Action]) -> String {
+    list.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// "No update", "No insert or delete", or "Not supported" when the reason stops all three.
+pub(crate) fn stopped(actions: &[crate::model::Action]) -> String {
+    if actions.len() == crate::model::Action::ALL.len() {
+        return "Not supported".into();
+    }
+    let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
+    match names.as_slice() {
+        [one] => format!("No {one}"),
+        [rest @ .., last] => format!("No {} or {last}", rest.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// Each reason why the table does not take an action, once, with the actions it stops,
+/// in the order found.
+pub fn reasons_by_action(report: &Compatibility) -> Vec<(Vec<crate::model::Action>, String)> {
+    let mut out: Vec<(Vec<crate::model::Action>, String)> = Vec::new();
+    for action in crate::model::Action::ALL {
+        if report.action(action).supported {
+            continue;
+        }
+        for reason in report.action_reasons(action) {
+            match out.iter_mut().find(|(_, r)| *r == reason) {
+                Some((actions, _)) => actions.push(action),
+                None => out.push((vec![action], reason)),
             }
         }
     }
-    lines.extend(said.iter().map(|r| format!("    - {r}")));
-    let left_out: Vec<Action> = yes.iter().copied().filter(|a| !requested.contains(a)).collect();
-    if !left_out.is_empty() {
-        lines.push(format!("    not granted, because --actions leaves it out: {}", names(&left_out)));
+    out
+}
+
+/// The compatibility report, per table and per action (design section 23, D2): what the
+/// agent can propose on each table, and, in one column under that, why not the rest,
+/// what --actions left out, the extensions whose code runs on it, and the columns it may
+/// not change or must leave null. A reason is the text `describe` gives the agent. No
+/// option or command that would make a table supported is printed (design section 21.2).
+pub fn report(entries: &[Entry], requested: &[crate::model::Action]) -> Vec<Line> {
+    use crate::model::Action;
+    let labels: Vec<String> = entries.iter().map(|(s, _, _)| table_label(&s.schema, &s.name)).collect();
+    // As wide as the widest name as shown, so every row lines up (design section 25);
+    // only a name so wide that no room would be left for the actions is not counted.
+    let left = crate::term::column_width(&labels, TABLE_COLUMN_CAP);
+    let mut out = vec![Line::blank(), Line::heading("Tables for the agent")];
+    let mut limited = false;
+    for ((_, info, report), label) in entries.iter().zip(&labels) {
+        let granted = granted_actions(report, requested);
+        let value = if !granted.is_empty() {
+            action_names(&granted)
+        } else if info.is_some() {
+            "nothing (it can read the table)".into()
+        } else {
+            "nothing".into()
+        };
+        out.extend(crate::term::row(2, label, &value, left));
+        let mut notes: Vec<String> = Vec::new();
+        for (actions, reason) in reasons_by_action(report) {
+            limited = true;
+            notes.push(format!("{}: {reason}", stopped(&actions)));
+        }
+        let left_out: Vec<Action> = Action::ALL.into_iter().filter(|a| report.action(*a).supported && !requested.contains(a)).collect();
+        if !left_out.is_empty() {
+            notes.push(format!("Left out by --actions: {}", action_names(&left_out)));
+        }
+        // Functions of extensions, treated as built in, that run on update (design section 19).
+        let places = info.as_ref().map(crate::catalog::extension_places).unwrap_or_default();
+        if !places.is_empty() {
+            notes.push(format!("Extensions whose code runs when a row is updated: {}", places.join("; ")));
+        }
+        for (column, why) in &report.locked_columns {
+            notes.push(format!("Column \"{column}\" cannot be changed: {why}"));
+        }
+        if report.insert.supported {
+            for (column, why) in &report.null_columns {
+                notes.push(format!("Column \"{column}\" must be null in an inserted row: {why}"));
+            }
+        }
+        out.extend(notes.iter().flat_map(|n| note(n, left)));
     }
-    lines
+    if limited {
+        out.push(Line::blank());
+        out.extend(wrap("Only changing the table itself lifts what it does not support; init cannot.", 2, 2));
+    }
+    out
+}
+
+/// The widest name the column of tables is made wide enough for: wider would leave
+/// fewer than 20 of 78 columns for the actions and the reasons.
+pub const TABLE_COLUMN_CAP: usize = 53;
+
+/// A note under a row of tables: in the column of the actions, wrapped so that it
+/// continues under its own first character.
+pub fn note(text: &str, left_width: usize) -> Vec<Line> {
+    let column = 2 + left_width + 3;
+    wrap(text, column, column)
 }
 
 /// Said when a connection string for one of Chopmark's roles would be refused, so that
@@ -768,62 +1158,99 @@ fn role_string_refused(info: &ConnInfo, root_cert: Option<&str>, why: &str) -> S
     format!("The connection strings for Chopmark's roles, made from this one, would be refused: {why} Nothing was changed.")
 }
 
-/// What init says about the tables it cannot support: each with its reasons, and no
-/// command or option, since none makes such a table supported (design section 21.2).
-pub fn unsupported_lines(entries: &[(TableSettings, Option<TableInfo>, Compatibility)]) -> Vec<String> {
-    use crate::model::Action;
-    let reasons = |compat: &Compatibility, actions: &[Action]| {
-        let mut said: Vec<String> = Vec::new();
-        for action in actions {
-            for reason in compat.action_reasons(*action) {
-                if !said.contains(&reason) {
-                    said.push(reason);
-                }
-            }
-        }
-        said.join("; ")
+/// The row of the Files section for the .gitignore: what init did to it, and in a few
+/// words what that means for the client file; then, when git tracks the client file,
+/// how to fix that (design section 22.8).
+fn git_lines(git: &GitIgnore, client: &Path, cwd: &Path) -> (String, Vec<Line>) {
+    let name = client.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // What happened, in three or four words (design section 25).
+    let did = match &git.did {
+        Did::Created => "created",
+        Did::Added => "updated",
+        Did::Listed => "unchanged",
     };
-    let mut lines = Vec::new();
-    let none: Vec<_> = entries.iter().filter(|(_, _, c)| Action::ALL.iter().all(|a| !c.action(*a).supported)).collect();
-    if !none.is_empty() {
-        lines.push(String::new());
-        lines.push(
-            "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
-        );
-        for (settings, _, compat) in none {
-            lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), reasons(compat, &Action::ALL)));
+    let mut value = format!("{did}; ");
+    let mut after = Vec::new();
+    match &git.says {
+        // Said only when git says so (design section 22.8).
+        GitSays::Ignored => value.push_str(&format!("{name} ignored")),
+        GitSays::NotRepository => value.push_str("no git repository"),
+        GitSays::NoGit(_) => value.push_str("git could not run"),
+        GitSays::Unknown => value.push_str("git did not answer"),
+        GitSays::NotIgnored => {
+            value.push_str(&format!("{name} not ignored"));
+            after = crate::term::fix(&[(
+                format!("Another rule in .gitignore undoes the entry, so {name} could be committed. Remove that rule, or do not commit {name}."),
+                vec![],
+            )]);
+        }
+        GitSays::Tracked => {
+            value.push_str(&format!("{name} is tracked"));
+            // The command runs from the folder init ran in.
+            let folder = client.parent().unwrap_or(Path::new("."));
+            let command = if folder == cwd {
+                format!("git rm --cached {}", shell_word(&name))
+            } else {
+                format!("git -C {} rm --cached {}", shell_word(&folder.display().to_string()), shell_word(&name))
+            };
+            after = crate::term::fix(&[(
+                format!(
+                    "git tracks {name}, so the next commit of it would record the agent token: a .gitignore entry does not apply to a tracked file. Stop tracking it before you commit, or move the client file with --client-config:"
+                ),
+                vec![command],
+            )]);
         }
     }
-    // Design section 23, D2: support is decided per action.
-    let some: Vec<_> = entries
-        .iter()
-        .filter(|(_, _, c)| Action::ALL.iter().any(|a| c.action(*a).supported) && Action::ALL.iter().any(|a| !c.action(*a).supported))
-        .collect();
-    if !some.is_empty() {
-        lines.push(String::new());
-        lines.push(
-            "Some tables support only some changes: Chopmark will refuse the others, for the reasons below. No option of init changes that; only a change to the table itself can.".to_string(),
-        );
-        for (settings, _, compat) in some {
-            let no: Vec<Action> = Action::ALL.into_iter().filter(|a| !compat.action(*a).supported).collect();
-            lines.push(format!("  {}: {}.", table_label(&settings.schema, &settings.name), reasons(compat, &no)));
-        }
-    }
-    lines
+    (value, after)
 }
 
-fn next_steps(options: &InitOptions, entries: &[(TableSettings, Option<TableInfo>, Compatibility)], io: &Io) {
-    for line in unsupported_lines(entries) {
-        io.out(&line);
-    }
-    io.out("");
-    let default_dir = options.cwd.join(".chopmark");
-    let serve = if options.dir == default_dir {
-        format!("{} serve", shell_word(&options.program))
+/// The numbered steps that end init: start serve (the command as the person runs
+/// Chopmark), point the agent at it, try it on a real table, review. A step names only
+/// the client --client supports; without it, the agent is pointed at the settings above.
+fn next_steps(options: &InitOptions, entries: &[Entry], client: Option<&Path>) -> Vec<Line> {
+    let serve = if default_dir(options) {
+        format!("{} serve", options.program.command)
     } else {
-        format!("{} serve --dir {}", shell_word(&options.program), shell_word(&options.dir.to_string_lossy()))
+        format!("{} serve --dir {}", options.program.command, shell_word(&shown_path(&options.dir, &options.cwd)))
     };
-    io.out(&format!("Next: {serve}"));
+    // Step 3 names a table whose name needs no quotes and holds no token: the first that
+    // takes an update, else the first that takes any change, else, when none does, the
+    // first one (design section 25).
+    let plain = |(settings, _, _): &&Entry| !table_label(&settings.schema, &settings.name).contains('"');
+    let granted = |(_, _, report): &&Entry| granted_actions(report, &options.actions);
+    let proposes = entries.iter().any(|e| !granted(&e).is_empty());
+    let named = if proposes {
+        let updates = entries.iter().filter(|e| plain(e)).find(|e| granted(e).contains(&crate::model::Action::Update));
+        updates.or_else(|| entries.iter().filter(|e| plain(e)).find(|e| !granted(e).is_empty()))
+    } else {
+        entries.iter().find(plain)
+    }
+    .map(|(settings, _, _)| table_label(&settings.schema, &settings.name));
+    let row = match &named {
+        Some(table) => format!("a row of {table}"),
+        None => "a row of one of the tables above".to_string(),
+    };
+    let mut out = vec![Line::blank(), Line::heading("Next"), Line::plain("  1. Start Chopmark and leave it running:"), Line::command(7, serve)];
+    let agent = match client {
+        Some(path) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match path.parent() {
+                Some(folder) if folder == options.cwd => format!("Start Claude Code in this folder, or restart it, so it reads {name}."),
+                Some(folder) => format!("Start Claude Code in {}, or restart it, so it reads {name}.", folder.display()),
+                None => format!("Start Claude Code, or restart it, so it reads {name}."),
+            }
+        }
+        None => "In your agent's MCP settings, add an HTTP server with the address and header above.".into(),
+    };
+    let step = |text: String| wrap(&text, 2, 5);
+    out.extend(step(format!("2. {agent}")));
+    if proposes {
+        out.extend(step(format!("3. Ask it to read {row}, then to propose one small change to it.")));
+        out.extend(step("4. Open the review page that serve prints, and approve or reject the change with your passphrase.".into()));
+    } else {
+        out.extend(step(format!("3. Ask it to read {row}. It can only read: no table here takes a change.")));
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -874,22 +1301,22 @@ async fn build_statements(
                 .map_err(|e| e.to_string())?;
             for g in &granted.rows {
                 let (schema, table) = (Ident::from_catalog(g[0].clone().unwrap_or_default()), Ident::from_catalog(g[1].clone().unwrap_or_default()));
-                plain(&mut out, format!("REVOKE ALL ON TABLE {} FROM {name}", qualified(&schema, &table)));
+                plain(&mut out, format!("REVOKE ALL ON TABLE {} FROM {name}", qualified_visible(&schema, &table)));
             }
         }
     }
     if grant_connect {
-        plain(&mut out, format!("GRANT CONNECT ON DATABASE {} TO {reader}, {writer}", quote_ident(database)));
+        plain(&mut out, format!("GRANT CONNECT ON DATABASE {} TO {reader}, {writer}", quote_visible(database)));
     }
     if grant_control {
         // pg_control_system() is not granted to everyone here; the writer reads the system identifier with it.
         plain(&mut out, format!("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {writer}"));
     }
     for schema in schemas {
-        plain(&mut out, format!("GRANT USAGE ON SCHEMA {} TO {reader}, {writer}", quote_ident(schema)));
+        plain(&mut out, format!("GRANT USAGE ON SCHEMA {} TO {reader}, {writer}", quote_visible(schema)));
     }
     for (info, actions) in tables {
-        let table = qualified(&info.schema, &info.name);
+        let table = qualified_visible(&info.schema, &info.name);
         plain(&mut out, format!("GRANT SELECT ON TABLE {table} TO {reader}"));
         // Each action only where the table supports it and --actions names it (design section 23, D2).
         if !actions.is_empty() {
@@ -898,21 +1325,23 @@ async fn build_statements(
         }
         if actions.contains(&crate::model::Action::Insert) {
             for grant in sequence_grants(info) {
-                let sequence = qualified(&Ident::from_catalog(grant.schema.clone()), &Ident::from_catalog(grant.name.clone()));
+                let sequence = qualified_visible(&Ident::from_catalog(grant.schema.clone()), &Ident::from_catalog(grant.name.clone()));
                 plain(&mut out, format!("GRANT {} ON SEQUENCE {sequence} TO {writer}", grant.privilege));
             }
         }
     }
     plain(&mut out, "CREATE SCHEMA IF NOT EXISTS chopmark".into());
     plain(&mut out, "REVOKE ALL ON SCHEMA chopmark FROM PUBLIC".into());
+    // Printed after two spaces, a table's columns stand four further in and its closing
+    // bracket under the statement: the spaces are part of the statement that is sent.
     plain(
         &mut out,
-        "CREATE TABLE IF NOT EXISTS chopmark.applied (\n     change_id  pg_catalog.text PRIMARY KEY,\n     digest     pg_catalog.text NOT NULL,\n     applied_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),\n     approver   pg_catalog.text NOT NULL,\n     xact_id    pg_catalog.xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id()\n   )".into(),
+        "CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY,\n      digest     pg_catalog.text NOT NULL,\n      applied_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),\n      approver   pg_catalog.text NOT NULL,\n      xact_id    pg_catalog.xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id()\n  )".into(),
     );
     plain(&mut out, "COMMENT ON TABLE chopmark.applied IS 'One row per change Chopmark applied, written in the same transaction as the change.'".into());
     plain(
         &mut out,
-        "CREATE TABLE IF NOT EXISTS chopmark.installation (\n     only_row   pg_catalog.bool PRIMARY KEY DEFAULT true CHECK (only_row),\n     id         pg_catalog.text NOT NULL,\n     created_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now()\n   )".into(),
+        "CREATE TABLE IF NOT EXISTS chopmark.installation (\n      only_row   pg_catalog.bool PRIMARY KEY DEFAULT true CHECK (only_row),\n      id         pg_catalog.text NOT NULL,\n      created_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now()\n  )".into(),
     );
     plain(&mut out, "INSERT INTO chopmark.installation (id) VALUES (pg_catalog.gen_random_uuid()::pg_catalog.text) ON CONFLICT (only_row) DO NOTHING".into());
     plain(
@@ -965,67 +1394,77 @@ enum GitSays {
     Tracked,
     Ignored,
     NotIgnored,
-    NoAnswer(String),
+    /// The folder is not in a git repository.
+    NotRepository,
+    /// git could not be run, with why.
+    NoGit(String),
+    /// In a repository, but git did not answer the question.
+    Unknown,
 }
 
-/// Asks git, in the client file's directory, whether it tracks the file and whether it
-/// ignores it. Nothing is changed; no hook runs for these questions.
+/// Asks git, in the client file's directory, whether the folder is in a repository,
+/// whether git tracks the file, and whether it ignores it. Nothing is changed; no hook
+/// runs for these questions.
 fn ask_git(path: &Path) -> GitSays {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    let ask = |question: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "core.fsmonitor=false"])
-            .args(question)
-            .arg("--")
-            .arg(&name)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+    let ask = |question: &[&str], about_file: bool| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(dir).args(["-c", "core.fsmonitor=false"]).args(question);
+        if about_file {
+            command.arg("--").arg(&name);
+        }
+        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
     };
-    match ask(&["ls-files", "--error-unmatch"]) {
+    match ask(&["rev-parse", "--is-inside-work-tree"], false) {
+        Ok(status) if status.success() => {}
+        Ok(_) => return GitSays::NotRepository,
+        Err(e) => return GitSays::NoGit(e.to_string()),
+    }
+    match ask(&["ls-files", "--error-unmatch"], true) {
         Ok(status) if status.success() => return GitSays::Tracked,
         Ok(status) if status.code() == Some(1) => {}
-        Ok(_) => return GitSays::NoAnswer("the directory is not in a git repository, or git refused the question".into()),
-        Err(e) => return GitSays::NoAnswer(format!("git could not be run: {e}")),
+        Ok(_) => return GitSays::Unknown,
+        Err(e) => return GitSays::NoGit(e.to_string()),
     }
-    match ask(&["check-ignore", "-q"]) {
+    match ask(&["check-ignore", "-q"], true) {
         Ok(status) if status.success() => GitSays::Ignored,
         Ok(status) if status.code() == Some(1) => GitSays::NotIgnored,
-        Ok(_) => GitSays::NoAnswer("git refused the question".into()),
-        Err(e) => GitSays::NoAnswer(format!("git could not be run: {e}")),
+        Ok(_) => GitSays::Unknown,
+        Err(e) => GitSays::NoGit(e.to_string()),
     }
+}
+
+/// What init did to the .gitignore beside the client file.
+#[derive(Debug, PartialEq)]
+pub enum Did {
+    Created,
+    Added,
+    /// It lists the file already.
+    Listed,
+}
+
+/// The .gitignore beside the client file, what init did to it, and what git
+/// says about the client file afterwards (design section 22.8).
+#[derive(Debug)]
+pub struct GitIgnore {
+    pub file: PathBuf,
+    pub did: Did,
+    says: GitSays,
 }
 
 /// Adds the client file to the .gitignore beside it (creating it if absent), so the
 /// token is not committed, then asks git what it makes of the file (design section
-/// 22.8). Says that git will not pick the file up only when git says so; warns when
-/// git tracks it already, since a .gitignore entry does not apply to a tracked file.
-pub fn ignore_in_git(path: &Path) -> Result<Vec<String>, String> {
-    let done = add_to_gitignore(path)?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(match ask_git(path) {
-        GitSays::Ignored => vec![format!("{done}, so git will not pick it up.")],
-        GitSays::Tracked => vec![
-            format!("{done}."),
-            format!(
-                "WARNING: git already tracks {}, so the agent token is now in a tracked file, and the next commit of it would record the token. A .gitignore entry does not apply to a tracked file. Stop tracking it (git rm --cached {name}) before you commit, or move the client file with --client-config.",
-                path.display()
-            ),
-        ],
-        GitSays::NotIgnored => vec![
-            format!("{done}."),
-            format!("git does not ignore {name} all the same (another rule may undo the entry), so it could be committed. Do not commit it."),
-        ],
-        GitSays::NoAnswer(why) => vec![format!("{done}. git gave no answer about the file ({why}).")],
-    })
+/// 22.8). init says that git will not pick the file up only when git says so, and
+/// warns when git tracks it already, since a .gitignore entry does not apply to a
+/// tracked file.
+pub fn ignore_in_git(path: &Path) -> Result<GitIgnore, String> {
+    let (file, did) = add_to_gitignore(path)?;
+    Ok(GitIgnore { file, did, says: ask_git(path) })
 }
 
 /// Adds `/<name>` to the .gitignore beside the file, and says what it did.
-fn add_to_gitignore(path: &Path) -> Result<String, String> {
+fn add_to_gitignore(path: &Path) -> Result<(PathBuf, Did), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let entry = format!("/{name}");
@@ -1038,7 +1477,7 @@ fn add_to_gitignore(path: &Path) -> Result<String, String> {
     if let Some(text) = &existing
         && text.lines().map(str::trim).any(|l| l == name || l == entry)
     {
-        return Ok(format!("{} already lists {name}", ignore.display()));
+        return Ok((ignore, Did::Listed));
     }
     let mut text = existing.clone().unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
@@ -1048,12 +1487,13 @@ fn add_to_gitignore(path: &Path) -> Result<String, String> {
     text.push_str(&entry);
     text.push('\n');
     std::fs::write(&ignore, text).map_err(|e| format!("Could not write {}: {e}", ignore.display()))?;
-    Ok(if existing.is_some() { format!("Added {entry} to {}", ignore.display()) } else { format!("Created {} with {entry}", ignore.display()) })
+    Ok((ignore, if existing.is_some() { Did::Added } else { Did::Created }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::Style;
 
     #[test]
     fn init_names_every_reason_and_offers_no_option_or_command_for_an_unsupported_table() {
@@ -1112,29 +1552,225 @@ mod tests {
             (TableSettings { schema: "public".into(), name: info.name.to_string(), actions: None, sequences: vec![] }, Some(info), compat)
         };
         let entries = vec![entry(table("audited", true, vec![touch])), entry(table("loose", false, vec![])), entry(table("plain", true, vec![]))];
-        let lines = unsupported_lines(&entries);
+        let text = crate::term::render(&report(&entries, &crate::model::Action::ALL), Style::PLAIN);
         // Design section 23, D2: a trigger that runs on update stops updates only; the table
-        // still takes inserts and deletes, so it is listed with the tables that support only
-        // some changes.
+        // still takes inserts and deletes. The reasons stand in one column, under the
+        // actions, as describe gives them.
         assert_eq!(
-            lines,
-            vec![
-                String::new(),
-                "Some tables are not supported: the agent can read them, but Chopmark will refuse changes to them. No option of init changes that; only a change to the table itself can.".to_string(),
-                "  public.loose: it has no primary key.".to_string(),
-                String::new(),
-                "Some tables support only some changes: Chopmark will refuse the others, for the reasons below. No option of init changes that; only a change to the table itself can.".to_string(),
-                "  public.audited: trigger \"touch\" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release.".to_string(),
-            ]
+            text,
+            "\n\
+Tables for the agent
+  public.audited   insert, delete
+                   No update: trigger \"touch\" runs on update (a row trigger);
+                   changing a table with a trigger that runs on update is not
+                   supported in this release
+  public.loose     nothing (it can read the table)
+                   Not supported: it has no primary key
+  public.plain     update, insert, delete
+
+  Only changing the table itself lifts what it does not support; init cannot.
+"
         );
-        let report = report_lines("public.audited", &entries[0].2, &crate::model::Action::ALL);
-        assert_eq!(report[0], "  public.audited: NOT SUPPORTED for update (Chopmark will refuse it); supported for insert, delete");
-        assert_eq!(report_lines("public.plain", &entries[2].2, &[crate::model::Action::Update])[1], "    not granted, because --actions leaves it out: insert, delete");
-        let text = lines.join("\n");
-        for gone in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "init --replace", "To set Chopmark up again"] {
+        let narrowed = crate::term::render(&report(&entries[2..], &[crate::model::Action::Update]), Style::PLAIN);
+        assert!(narrowed.contains("\n  public.plain   update\n                 Left out by --actions: insert, delete\n"), "{narrowed}");
+        assert!(!narrowed.contains("Only a change"), "nothing is unsupported there: {narrowed}");
+        for gone in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "init --replace", "To set Chopmark up again", "automatic"] {
             assert!(!text.contains(gone), "{gone}");
         }
-        assert!(unsupported_lines(&entries[2..]).is_empty());
+        // Every line fits, styling adds only codes, and there is no dim.
+        assert!(text.lines().all(|l| l.chars().count() <= 78), "{text}");
+        let styled = crate::term::render(&report(&entries, &crate::model::Action::ALL), Style { styled: true, ..Style::PLAIN });
+        assert!(styled.contains("\x1b[1mTables for the agent\x1b[0m"), "{styled}");
+        assert!(!styled.contains("\x1b[2m"), "{styled}");
+        // A narrower terminal wraps the same text narrower.
+        let narrow = crate::term::render(&report(&entries, &crate::model::Action::ALL), Style { width: 58, ..Style::PLAIN });
+        assert!(narrow.lines().all(|l| l.chars().count() <= 58), "{narrow}");
+    }
+
+    fn options(dir: &str, program: Program) -> InitOptions {
+        InitOptions {
+            dir: PathBuf::from(dir),
+            cwd: PathBuf::from("/home/me/shop"),
+            database_url: None,
+            passphrase: None,
+            tables: None,
+            role_prefix: "chopmark".into(),
+            port: 7420,
+            approver: "me".into(),
+            retention_days: 30,
+            client: None,
+            client_config: None,
+            apply: false,
+            replace: false,
+            actions: crate::model::Action::ALL.to_vec(),
+            program,
+        }
+    }
+
+    fn entry(name: &str, supported: bool) -> Entry {
+        let mut compat = compatibility(None, &[]);
+        if supported {
+            compat.supported = true;
+            compat.reasons.clear();
+            compat.insert = crate::catalog::ActionSupport { supported: true, reasons: vec![] };
+            compat.delete = crate::catalog::ActionSupport { supported: true, reasons: vec![] };
+        }
+        (TableSettings { schema: "public".into(), name: name.into(), actions: None, sequences: vec![] }, None, compat)
+    }
+
+    #[test]
+    fn the_next_steps_name_the_program_as_it_was_started_and_a_real_table() {
+        let npx = Program::from(Some("npx chopmark"), Some("/home/me/.npm/_npx/abc/node_modules/@chopmark/darwin-arm64/bin/chopmark"), false, None);
+        let o = options("/home/me/shop/.chopmark", npx);
+        let entries = vec![entry("notes", false), entry("customers", true)];
+        let text = crate::term::render(&next_steps(&o, &entries, Some(Path::new("/home/me/shop/.mcp.json"))), Style::PLAIN);
+        assert!(text.contains("\n  1. Start Chopmark and leave it running:\n       npx chopmark serve\n"), "{text}");
+        assert!(!text.contains("_npx"), "{text}");
+        assert!(text.contains("\n  2. Start Claude Code in this folder, or restart it, so it reads .mcp.json.\n"), "{text}");
+        assert!(text.contains("\n  3. Ask it to read a row of public.customers, then to propose one small\n     change to it.\n"), "{text}");
+        // A table whose name needs quotes is not the one step 3 names.
+        let quoted = vec![entry("Mixed Case", true), entry("orders", true)];
+        let text = crate::term::render(&next_steps(&o, &quoted, None), Style::PLAIN);
+        assert!(text.contains("3. Ask it to read a row of public.orders,"), "{text}");
+        assert!(text.lines().all(|l| l.chars().count() <= 78), "{text}");
+        // The first table that takes an update, though another that takes only inserts
+        // and deletes comes first (as audit_log, with a trigger on update, does).
+        let inserts_only = |name: &str| {
+            let mut e = entry(name, true);
+            e.2.supported = false;
+            e.2.reasons = vec!["trigger \"touch\" runs on update".into()];
+            e
+        };
+        let mixed = vec![entry("notes", false), inserts_only("audit_log"), entry("customers", true)];
+        let text = crate::term::render(&next_steps(&o, &mixed, None), Style::PLAIN);
+        assert!(text.contains("3. Ask it to read a row of public.customers,"), "{text}");
+        // None takes an update: the first that takes any change.
+        let no_update = vec![entry("notes", false), inserts_only("audit_log")];
+        let text = crate::term::render(&next_steps(&o, &no_update, None), Style::PLAIN);
+        assert!(text.contains("3. Ask it to read a row of public.audit_log, then to propose"), "{text}");
+        let none = vec![entry("notes", false)];
+        let text = crate::term::render(&next_steps(&o, &none, None), Style::PLAIN);
+        assert!(text.contains("\n  3. Ask it to read a row of public.notes. It can only read: no table here\n     takes a change.\n"), "{text}");
+        assert!(text.contains("\n  2. In your agent's MCP settings, add an HTTP server with the address and\n     header above.\n"), "{text}");
+        // Run directly from elsewhere, the program names itself by its path, quoted, with --dir.
+        let direct = options("/srv/data dir", Program::from(None, Some("/opt/chop mark/chopmark"), false, Some(Path::new("/home/me/shop"))));
+        let text = crate::term::render(&next_steps(&direct, &entries, None), Style::PLAIN);
+        assert!(text.contains("\n       '/opt/chop mark/chopmark' serve --dir '/srv/data dir'\n"), "{text}");
+        let styled = crate::term::render(&next_steps(&direct, &entries, None), Style { styled: true, ..Style::PLAIN });
+        assert!(styled.contains("       \x1b[1m'/opt/chop mark/chopmark' serve --dir '/srv/data dir'\x1b[0m\n"), "{styled}");
+    }
+
+    #[test]
+    fn a_role_that_cannot_log_in_is_said_with_what_is_done_and_how_to_fix_it() {
+        let o = options("/home/me/shop/.chopmark", Program::from(Some("npx chopmark"), None, false, None));
+        let roles = Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into() };
+        let info = ConnInfo::parse("postgresql://owner@127.0.0.1:5432/shop?sslmode=disable").unwrap();
+        let tables = vec![TableSettings { schema: "public".into(), name: "customers".into(), actions: None, sequences: vec![] }];
+        let lines = login_failure("chopmark_reader", "The server let chopmark_reader in without asking for its password.\u{1b}[1A", &roles, &info, &o, &tables);
+        let text = crate::term::render(&lines, Style::PLAIN);
+        assert_eq!(
+            text,
+            "\
+chopmark: The role chopmark_reader cannot log in.
+  The server let chopmark_reader in without asking for
+  its password.<U+001B>[1A
+
+Already done
+  The roles chopmark_reader and chopmark_writer with their grants, and the
+  tables chopmark.applied and chopmark.installation, in database shop.
+  Nothing was written to .chopmark: no agent token or configuration yet.
+
+To fix
+  1. In pg_hba.conf, above any line that would match these roles first:
+       host  shop  chopmark_reader,chopmark_writer  127.0.0.1/32  scram-sha-256
+       host  shop  chopmark_reader,chopmark_writer  ::1/128       scram-sha-256
+  2. Reload the server's configuration, as a superuser:
+       SELECT pg_reload_conf();
+  3. Run init again. It gives the roles new passwords:
+       npx chopmark init --tables public.customers
+"
+        );
+    }
+
+    fn lead() -> SqlLead {
+        SqlLead {
+            database: "shop".into(),
+            me: "own\u{1b}[31mer".into(),
+            roles: Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into() },
+            new_roles: 2,
+            takes_back: false,
+            schema_exists: false,
+        }
+    }
+
+    #[test]
+    fn the_sql_says_what_it_does_and_hostile_names_cannot_reach_the_terminal_raw() {
+        let statements = vec![Statement {
+            show: format!("GRANT SELECT ON TABLE {} TO \"r\"", crate::sql::qualified_visible(&Ident::from_catalog("public".into()), &Ident::from_catalog("evil\u{1b}[2J\nReview page: x".into()))),
+            run: String::new(),
+        }];
+        let text = crate::term::render(&sql_section(&lead(), &statements), Style::PLAIN);
+        assert_eq!(
+            text,
+            "\
+\nSQL
+  1 statement as own<U+001B>[31mer on shop. No column or row of your
+  tables changes.
+  - create chopmark_reader (reads the tables above) and chopmark_writer
+    (previews and writes the changes you approve)
+  - grant them what they need on those tables
+  - create the schema \"chopmark\" with two small tables
+  Chopmark makes the roles' passwords; a placeholder stands where each goes.
+
+  GRANT SELECT ON TABLE \"public\".U&\"evil\\001B[2J\\000AReview page: x\" TO \"r\";
+"
+        );
+        let replace = SqlLead { new_roles: 0, takes_back: true, schema_exists: true, ..lead() };
+        let text = crate::term::render(&sql_section(&replace, &statements), Style::PLAIN);
+        assert!(text.contains("\n  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n"), "{text}");
+        assert!(text.contains("\n  - take back what the roles were granted before, then grant them what they\n    need on the tables above\n"), "{text}");
+        assert!(text.contains("\n  - make sure the existing schema \"chopmark\" holds its two small tables\n"), "{text}");
+    }
+
+    #[test]
+    fn a_wrong_table_answer_says_in_one_short_line_what_was_wrong() {
+        let listed = |schema: &str, name: &str| crate::catalog::ListedTable { schema: schema.into(), name: name.into(), relkind: "r".into() };
+        let visible = vec![listed("public", "customers"), listed("a.b", "c"), listed("a", "b.c"), listed("public", "notes")];
+        assert_eq!(pick("1, public.notes", &visible).ok().unwrap(), vec![("public".to_string(), "customers".to_string()), ("public".to_string(), "notes".to_string())]);
+        let wrong = pick("9", &visible).err().unwrap();
+        assert_eq!(wrong.short, "There is no table 9: give 1 to 4, or a name as schema.table.");
+        assert_eq!((wrong.first.as_str(), wrong.detail.as_str()), ("There is no table 9 in the list.", "The list goes from 1 to 4. Nothing was changed."));
+        assert_eq!(pick("public.nope", &visible).err().unwrap().short, "There is no table \"public.nope\": give 1 to 4, or a name as schema.table.");
+        assert_eq!(pick(" , ", &visible).err().unwrap().first, "Choose at least one table.");
+        // "a.b".c and a."b.c" both read as such names: refused, never guessed; the number works.
+        assert!(pick("a.b.c", &visible).is_err() || pick("\"a.b\".c", &visible).is_ok());
+        assert!(pick("2", &visible).is_ok());
+        // Every short line fits one line at 78 columns, after its indent of two.
+        for answer in ["9", "public.nope", "", "1, 99"] {
+            if let Err(wrong) = pick(answer, &visible) {
+                assert!(wrong.short.chars().count() + 2 <= 78, "{}", wrong.short);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_shown_of_the_sql_is_what_runs() {
+        // Each statement is printed as two spaces, the statement as it is sent, and its
+        // semicolon; its own line breaks stay. Read back from the printed text, every
+        // statement is byte for byte the one sent (the role passwords are shown as a
+        // placeholder; the conformance suite compares with the server's log).
+        let statements = vec![
+            Statement { show: "CREATE SCHEMA IF NOT EXISTS chopmark".into(), run: "CREATE SCHEMA IF NOT EXISTS chopmark".into() },
+            Statement { show: "CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY\n  )".into(), run: "CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY\n  )".into() },
+            Statement { show: "GRANT SELECT ON TABLE \"public\".U&\"a\\001Bb\" TO \"r\"".into(), run: "GRANT SELECT ON TABLE \"public\".U&\"a\\001Bb\" TO \"r\"".into() },
+        ];
+        let text = crate::term::render(&sql_section(&SqlLead { me: "owner".into(), ..lead() }, &statements), Style { styled: true, ..Style::PLAIN });
+        let block = text.split_once("goes.\n\n").unwrap().1;
+        assert!(!block.contains('\u{1b}'), "nothing inside the SQL is styled: {block:?}");
+        let shown: Vec<&str> = block.strip_prefix("  ").unwrap().strip_suffix(";\n").unwrap().split(";\n  ").collect();
+        let sent: Vec<&str> = statements.iter().map(|s| s.run.as_str()).collect();
+        assert_eq!(shown, sent);
+        assert!(text.contains("\n  3 statements as owner on shop. No column or row of your tables changes.\n"), "{text}");
     }
 
     #[test]
@@ -1142,10 +1778,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".mcp.json");
-        assert!(ignore_in_git(&file).unwrap()[0].starts_with("Created"));
-        assert!(ignore_in_git(&file).unwrap()[0].contains("already lists"));
+        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Created);
+        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Listed);
         std::fs::write(dir.join(".gitignore"), "node_modules/").unwrap();
-        assert!(ignore_in_git(&file).unwrap()[0].starts_with("Added"));
+        let added = ignore_in_git(&file).unwrap();
+        assert_eq!((added.did, added.file.clone()), (Did::Added, dir.join(".gitignore")));
+        // Outside a repository, the row says so in a few words, and nothing follows.
+        let (value, after) = git_lines(&ignore_in_git(&file).unwrap(), &file, &dir);
+        assert_eq!(value, "unchanged; no git repository");
+        assert!(after.is_empty(), "{after:?}");
         assert_eq!(
             std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
             "node_modules/\n# The agent token for Chopmark (written by chopmark init)\n/.mcp.json\n"

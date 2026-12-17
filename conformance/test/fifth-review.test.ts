@@ -14,7 +14,7 @@ import { after, before, test } from 'node:test';
 import { Browser, runCli, startServer } from './helpers/chopmark.ts';
 import { makeCertificates } from './helpers/certs.ts';
 import { createAppDatabase } from './helpers/cluster.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE notes (id integer PRIMARY KEY, body text NOT NULL);
@@ -48,10 +48,10 @@ test('init: sslmode=prefer with a per-user root certificate file stops init befo
   });
   const output = `${result.stdout}\n${result.stderr}`;
   assert.equal(result.code, 1, output);
-  assert.doesNotMatch(result.stdout, /Done: roles, grants/, `init committed the SQL, then stopped: ${result.stderr.trim()}`);
-  assert.match(result.stderr, /^chopmark init: .*sslmode=prefer/m);
-  assert.match(result.stderr, /root\.crt/);
-  assert.match(result.stderr, /Nothing was changed\./);
+  assert.doesNotMatch(result.stdout, /are in place/, `init committed the SQL, then stopped: ${result.stderr.trim()}`);
+  assert.match(unwrapped(result.stderr), /^chopmark: .*sslmode=prefer/m);
+  assert.match(unwrapped(result.stderr), /root\.crt/);
+  assert.match(unwrapped(result.stderr), /Nothing was changed\./);
 
   const db = await s.cluster.connect('fresh');
   try {

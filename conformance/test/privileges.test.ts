@@ -17,7 +17,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE chosen (id integer PRIMARY KEY, v text);
@@ -81,7 +81,7 @@ test('finding 4: init refuses a reused role that is a member of another role or 
     }
   }
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  const said = result.stdout + result.stderr;
+  const said = unwrapped(result.stdout + result.stderr);
   assert.match(said, /leftover_reader is a member of readers_club/);
   assert.match(said, /REVOKE "readers_club" FROM "leftover_reader"/);
   assert.match(said, /column grant/);
@@ -135,7 +135,7 @@ test('finding 4: serve refuses to start when a membership or a column grant was 
       const refused = await runCli(['serve', '--dir', dir, '--port', String(port)], { cwd: project, timeoutMs: 8_000 }).catch((error: Error) => ({ code: -1, stdout: '', stderr: String(error) }));
       if (refused.code === -1) assert.fail(`serve started and kept running after "${grant}": ${refused.stderr.slice(0, 300)}`);
       assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-      assert.match(refused.stderr, said);
+      assert.match(unwrapped(refused.stderr), said);
       assert.doesNotMatch(refused.stdout, /Review page:/);
     } finally {
       await owner.query(undo);

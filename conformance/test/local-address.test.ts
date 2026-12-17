@@ -16,7 +16,7 @@ import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { TEMP_PREFIX } from './helpers/cluster.ts';
 import { FakePostgres, type FakeBehaviour, type FakeOptions } from './helpers/fake-postgres.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const PASSWORD = 'owner-secret-for-the-fake';
 let work: string;
@@ -61,8 +61,8 @@ for (const [what, url] of [
       const result = await initAgainst(url(port));
       assert.equal(result.code, 1, result.stdout + result.stderr);
       assert.equal(fake.connections, 0, `Chopmark connected to ::1 although the host was not written as ::1: ${fake.events.join(' | ')}`);
-      assert.match(result.stderr, new RegExp(`nothing answers at 127\\.0\\.0\\.1:${port}`));
-      assert.match(result.stderr, /\[::1\]/);
+      assert.match(unwrapped(result.stderr), new RegExp(`[Nn]othing answers at 127\\.0\\.0\\.1:${port}`));
+      assert.match(unwrapped(result.stderr), /\[::1\]/);
     });
   });
 }
@@ -81,8 +81,8 @@ test('login: a server that asks for fewer than 4096 SCRAM iterations is refused 
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.includes('sasl initial'), `the login did not start: ${fake.events.join(' | ')}`);
     assert.ok(!fake.events.includes('sasl response'), `Chopmark sent a proof to a server that asked for 4095 iterations: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /4095 iterations/);
-    assert.match(result.stderr, /4096/);
+    assert.match(unwrapped(result.stderr), /4095 iterations/);
+    assert.match(unwrapped(result.stderr), /4096/);
   });
 });
 

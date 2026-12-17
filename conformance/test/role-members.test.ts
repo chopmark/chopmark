@@ -15,7 +15,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort } from './helpers/cluster.ts';
-import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE t (id integer PRIMARY KEY, v text);
@@ -65,7 +65,7 @@ test('members: a member of the writer that is not the operator stops serve start
 two"`);
   try {
     const said = await s.agent.refusal('propose', { table: 'public.t', reason: 'Another change.', operations: [{ key: { id: '2' }, set: { v: 'dos' } }] });
-    assert.match(said, /"spy�two" is a member of "chopmark_writer"/);
+    assert.match(said, /"spy<U\+000A>two" is a member of "chopmark_writer"/);
     const response = await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE);
     assert.equal(response.status, 303);
     const status = await s.agent.call('status', { change_id: proposal.change_id });
@@ -76,9 +76,9 @@ two"`);
     const refused = await serveOnce(s.dataDir, await freePort());
     if (refused.code === -1) assert.fail(`serve started although "spy two" is a member of the writer: ${refused.stderr.slice(0, 300)}`);
     assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-    assert.match(refused.stderr, /"spy�two" is a member of "chopmark_writer"/);
-    assert.match(refused.stderr, /Revoke the membership/);
-    assert.doesNotMatch(refused.stderr, /spy\ntwo/);
+    assert.match(unwrapped(refused.stderr), /"spy<U\+000A>two" is a member of "chopmark_writer"/);
+    assert.match(unwrapped(refused.stderr), /Revoke the membership/);
+    assert.doesNotMatch(unwrapped(refused.stderr), /spy\ntwo/);
   } finally {
     await superuser.query(`REVOKE chopmark_writer FROM "spy
 two"`);
@@ -111,7 +111,7 @@ test('marker owner: chopmark.applied given to another owner stops apply and serv
     const refused = await serveOnce(s.dataDir, await freePort());
     if (refused.code === -1) assert.fail(`serve started although squatter owns chopmark.applied: ${refused.stderr.slice(0, 300)}`);
     assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-    assert.match(refused.stderr, /"chopmark"\."applied" is owned by "squatter", not by "app_owner"/);
+    assert.match(unwrapped(refused.stderr), /"chopmark"\."applied" is owned by "squatter", not by "app_owner"/);
   } finally {
     await superuser.query(`ALTER TABLE chopmark.applied OWNER TO ${APP_OWNER}`);
     await restart();
@@ -129,8 +129,8 @@ test('operator: a configuration without the operator is refused at serve start, 
     const refused = await serveOnce(s.dataDir, await freePort());
     if (refused.code === -1) assert.fail(`serve started with no operator in its configuration: ${refused.stderr.slice(0, 300)}`);
     assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-    assert.match(refused.stderr, /init --replace/);
-    assert.match(refused.stderr, /role that ran init/);
+    assert.match(unwrapped(refused.stderr), /init --replace/);
+    assert.match(unwrapped(refused.stderr), /role that ran init/);
   } finally {
     writeFileSync(path, text);
     await restart();
@@ -150,7 +150,7 @@ test('init: a reused role with a member that is not the operator is refused, nam
     env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE },
   });
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  const said = result.stdout + result.stderr;
+  const said = unwrapped(result.stdout + result.stderr);
   assert.match(said, /"squatter" is a member of "taken_reader"/);
   assert.match(said, /Nothing was changed/);
   assert.equal((await s.db.query("SELECT count(*)::text AS n FROM pg_roles WHERE rolname = 'taken_writer'")).rows[0].n, '0');
@@ -163,7 +163,7 @@ test('init: a chopmark schema owned by another role is refused, naming the owner
     env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE },
   });
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  const said = result.stdout + result.stderr;
+  const said = unwrapped(result.stdout + result.stderr);
   assert.match(said, /schema "chopmark" is owned by "squatter", not by "app_owner"/);
   assert.match(said, /Nothing was changed/);
 });

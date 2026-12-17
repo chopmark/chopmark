@@ -22,7 +22,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { chopmarkCommand, connectAgent, runCli, startServer, waitFor } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE, tokenFrom } from './helpers/scenario.ts';
+import { PASSPHRASE, tokenFrom, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text NOT NULL);
@@ -129,7 +129,7 @@ async function serveStillOnA(project: string): Promise<string> {
     } finally {
       await agent.close();
     }
-    assert.match(server.output(), new RegExp(`Connected: app on 127\\.0\\.0\\.1:${a.port} /`));
+    assert.match(server.output(), new RegExp(`\\nDatabase\\n {2}app on 127\\.0\\.0\\.1:${a.port}, Postgres `));
     return server.output();
   } finally {
     await server.stop();
@@ -137,8 +137,8 @@ async function serveStillOnA(project: string): Promise<string> {
 }
 
 for (const c of [
-  { name: 'the reader cannot log in to the new database', database: 'noreader', said: /The role chopmark_reader cannot log in: / },
-  { name: 'the writer cannot log in to the new database', database: 'nowriter', said: /The role chopmark_writer cannot log in: / },
+  { name: 'the reader cannot log in to the new database', database: 'noreader', said: /^chopmark: The role chopmark_reader cannot log in\.$/m },
+  { name: 'the writer cannot log in to the new database', database: 'nowriter', said: /^chopmark: The role chopmark_writer cannot log in\.$/m },
 ]) {
   test(`init --replace onto another database: when ${c.name}, after the SQL committed, the data directory is exactly as it was`, async () => {
     const { project } = copyProject();
@@ -149,13 +149,13 @@ for (const c of [
     assert.match(result.stderr, c.said);
     // Design section 23.16, S8: not "Done" first; what is in place, what to change in
     // pg_hba.conf, and the command to run next, which here keeps --replace.
-    assert.doesNotMatch(result.stdout, /Done: roles/);
-    assert.match(result.stderr, /What is in place now: the roles chopmark_reader, chopmark_writer/);
-    assert.match(result.stderr, /The data directory .* was left as it was\./);
-    assert.match(result.stderr, /scram-sha-256/);
-    assert.match(result.stderr, /pg_reload_conf\(\)/);
-    assert.match(result.stderr, /Then run init again; it gives the roles new passwords:\n {4}\S+ init --dir \S+ --tables public\.customers --role-prefix chopmark --port \d+ --client claude --client-config \S+ --replace/);
-    assert.doesNotMatch(result.stderr, /\.\./);
+    assert.doesNotMatch(result.stdout, /are in place|can log in/);
+    assert.match(result.stderr, /\nAlready done\n {2}The roles chopmark_reader and chopmark_writer with their grants/);
+    assert.match(unwrapped(result.stderr), /The data directory \S+ was left as it was\./);
+    assert.match(unwrapped(result.stderr), /scram-sha-256/);
+    assert.match(result.stderr, /\n {7}SELECT pg_reload_conf\(\);\n/);
+    assert.match(result.stderr, /\n {2}3\. Run init again\. It gives the roles new passwords:\n {7}\S+ init --tables public\.customers --client claude --client-config \.mcp\.json --replace\n/);
+    assert.doesNotMatch(unwrapped(result.stderr), /\.\./);
     await asItWas(project, before, result.stdout + result.stderr);
   });
 }
@@ -228,12 +228,13 @@ async function serveRefusesOn(project: string): Promise<string> {
   return refused.stderr;
 }
 
-/** The shell commands serve printed after "<label>:", on the next line, indented. */
+/** The shell commands serve printed after "<label> ... run:", on a line of their own, indented four. */
 function commandAfter(said: string, label: RegExp): string {
   const lines = said.split('\n');
   const i = lines.findIndex((l) => label.test(l));
-  assert.ok(i >= 0 && lines[i + 1]?.startsWith('  '), `no command after ${label} in:\n${said}`);
-  return lines[i + 1]!.trim();
+  const j = lines.findIndex((l, k) => k > i && l.startsWith('    '));
+  assert.ok(i >= 0 && j > i, `no command after ${label} in:\n${said}`);
+  return lines[j]!.trim();
 }
 
 test('a move left half-finished: serve refuses and says how to undo it; undoing it gives back A with its change waiting', async () => {
@@ -241,7 +242,7 @@ test('a move left half-finished: serve refuses and says how to undo it; undoing 
   const said = await serveRefusesOn(project);
   assert.match(said, /init --replace stopped/);
   assert.ok(said.includes(folder), said);
-  const undo = commandAfter(said, /^To go back to app on 127\.0\.0\.1:\d+/);
+  const undo = commandAfter(said, /^ {2}To go back to app on 127\.0\.0\.1:\d+/);
   const ran = spawnSync('sh', ['-c', undo], { encoding: 'utf8' });
   assert.equal(ran.status, 0, `${undo}\n${ran.stderr}`);
   assert.ok(!existsSync(join(dir, 'moving-aside.json')));
@@ -251,12 +252,12 @@ test('a move left half-finished: serve refuses and says how to undo it; undoing 
 test('a move left half-finished: following serve\'s instructions to finish it gives a data directory set up for B', async () => {
   const { project } = await halfFinished();
   const said = await serveRefusesOn(project);
-  const finish = commandAfter(said, /^To finish setting up for ok on 127\.0\.0\.1:\d+/);
+  const finish = commandAfter(said, /^ {2}To finish setting up for ok on 127\.0\.0\.1:\d+/);
   const ran = spawnSync('sh', ['-c', finish], { encoding: 'utf8' });
   assert.equal(ran.status, 0, `${finish}\n${ran.stderr}`);
   const server = await startServer({ cwd: project, dir: join(project, '.chopmark'), port: await freePort() });
   try {
-    assert.match(server.output(), new RegExp(`Connected: ok on 127\\.0\\.0\\.1:${b.port} /`));
+    assert.match(server.output(), new RegExp(`\\nDatabase\\n {2}ok on 127\\.0\\.0\\.1:${b.port}, Postgres `));
   } finally {
     await server.stop();
   }

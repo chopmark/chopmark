@@ -4,7 +4,7 @@
 // Hidden input turns off echo and signals while a secret is typed, handles
 // backspace and Ctrl-C itself, and always restores the terminal.
 
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{BufRead, IsTerminal, Read};
 
 pub struct Io {
     pub interactive: bool,
@@ -15,20 +15,9 @@ impl Io {
         Io { interactive: std::io::stdin().is_terminal() }
     }
 
-    pub fn out(&self, line: &str) {
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{line}");
-        let _ = stdout.flush();
-    }
-
-    pub fn err(&self, line: &str) {
-        let _ = writeln!(std::io::stderr().lock(), "{line}");
-    }
-
+    /// The question, on standard output, with the answer typed after it on the same line.
     fn prompt(&self, question: &str) {
-        let mut stdout = std::io::stdout().lock();
-        let _ = write!(stdout, "{question}");
-        let _ = stdout.flush();
+        crate::term::Printer::out().prompt(question);
     }
 
     fn read_line(&self) -> Result<String, String> {
@@ -43,17 +32,26 @@ impl Io {
         Ok(line)
     }
 
-    /// Asks a question and returns the answer without surrounding space.
+    /// Asks a question and returns the answer without surrounding space. When standard
+    /// input is not a terminal, nothing echoes the answer, so it is written after the
+    /// question as a terminal would show it, and what follows starts on its own line.
     pub fn ask(&self, question: &str) -> Result<String, String> {
         self.prompt(question);
-        Ok(self.read_line()?.trim().to_string())
+        let answer = self.read_line();
+        if !self.interactive {
+            crate::term::Printer::out().text(answer.as_deref().unwrap_or(""));
+        }
+        Ok(answer?.trim().to_string())
     }
 
-    /// Asks for a secret. In a terminal nothing typed is shown.
+    /// Asks for a secret. In a terminal nothing typed is shown; from a pipe it is not
+    /// written either, only the end of the line.
     pub fn ask_hidden(&self, question: &str) -> Result<String, String> {
         self.prompt(question);
         if !self.interactive {
-            return self.read_line();
+            let answer = self.read_line();
+            crate::term::Printer::out().text("");
+            return answer;
         }
         hidden_line()
     }

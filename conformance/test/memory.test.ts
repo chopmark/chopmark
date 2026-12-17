@@ -13,7 +13,7 @@ import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { TEMP_PREFIX } from './helpers/cluster.ts';
 import { FakePostgres } from './helpers/fake-postgres.ts';
-import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE parent (id integer PRIMARY KEY, v text);
@@ -55,7 +55,7 @@ test('limits: thousands of different parameter messages from the server are refu
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.includes('sasl response'), `the login did not get that far: ${fake.events.join(' | ')}`);
     assert.ok(!fake.events.some((e) => e.startsWith('query ')), `Chopmark kept the parameter messages and went on: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /parameter/);
+    assert.match(unwrapped(result.stderr), /parameter/);
   } finally {
     await fake.stop();
   }
@@ -79,6 +79,6 @@ test('limits: a catalog answer larger than catalogMaxBytes is refused, not kept 
   }).catch((error: Error) => ({ code: -1, stdout: '', stderr: String(error) }));
   assert.notEqual(result.code, -1, `serve read the whole catalog answer and kept running: ${result.stderr.slice(0, 300)}`);
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /catalogMaxBytes/);
+  assert.match(unwrapped(result.stderr), /catalogMaxBytes/);
   assert.doesNotMatch(result.stdout, /Review page:/);
 });
