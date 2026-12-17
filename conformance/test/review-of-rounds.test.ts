@@ -224,9 +224,10 @@ test('T7: names that differ only in the number of spaces keep their spaces on th
     reason: 'Change both.',
     operations: [{ key: { id: '1' }, set: { '"a b"': 'x2', '"a  b"': 'y2' } }],
   });
-  const page = await s.browser.open(proposal.change_id);
+  const page = await s.browser.open(proposal.change_id, '?view=cards');
   assert.match(page.html, /\.name,\[data-undo\]\{white-space:pre-wrap/);
   // Design section 24: the column heads its row; the title names the table, and the sentence is the h1.
+  // Read in the cards view, where a column heads its row (the table is the default, 24.14, D5).
   assert.match(page.html, /<th scope="row" class="c1 col" role="rowheader"><span class="name">&quot;a b&quot;<\/span>/);
   assert.match(page.html, /<th scope="row" class="c1 col" role="rowheader"><span class="name">&quot;a  b&quot;<\/span>/);
   assert.match(page.html, /<h1 class="sentence action" data-action="update" id="sentence" tabindex="-1">This change updates 1 row of <span class="name">public\.&quot;two  spaces&quot;<\/span>\.<\/h1>/);

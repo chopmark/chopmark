@@ -285,8 +285,9 @@ test('S5: names that print the same are told apart, and what describe shows is w
   // A column whose name holds a character that does not show is shown quoted, and flagged.
   const hidden = await s.agent.call('propose', { table: 'public.accounts', reason: 'Promote.', operations: [{ key: { id: '1' }, set: { [`role${ZW}`]: 'admin' } }] });
   assert.equal(hidden.rows[0].cells.find((c: any) => c.kind === 'asked').column, `"role${ZW}"`);
-  const page = await s.browser.open(hidden.change_id);
+  const page = await s.browser.open(hidden.change_id, '?view=cards');
   // Design section 24: the column heads its row; the hidden character is the token, in place.
+  // Read in the cards view, where a column heads its row (the table is the default, 24.14, D5).
   const row = new RegExp(`<tr data-col="role${ZW}" data-kind="asked" role="row"><th scope="row" class="c1 col" role="rowheader">([\\s\\S]*?)</th>`).exec(page.html)?.[1] ?? '';
   assert.match(row, new RegExp(`^<span class="name">&quot;role<span class="tok" data-u="U\\+200B"[^>]*><span class="vh">${ZW}</span></span>&quot;</span>`), row);
   assert.match(row, /data-unseen="U\+200B"/, row);

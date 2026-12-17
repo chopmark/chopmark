@@ -151,20 +151,28 @@ pub struct ChangeView {
     /// there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person_message: Option<String>,
-    /// For a stale change, the row whose values had changed, for the page only (design
-    /// section 24.13, M3).
+    /// For a stale change, the rows whose values had changed or that were gone, for the page
+    /// only (design section 24.15, M2).
     #[serde(skip)]
     pub stale: Option<StaleView>,
 }
 
-/// The row of a stale change that had changed, with each kept cell's text when the change
-/// was proposed (its before-image) and when the person approved.
+/// The rows of a stale change that had changed or were gone, as the record names them (at
+/// most 20), and how many more.
 #[derive(Clone, Debug)]
 pub struct StaleView {
+    pub rows: Vec<StaleRowView>,
+    pub more_rows: usize,
+}
+
+/// One row of a stale change, with each kept cell's text when the change was proposed (its
+/// before-image) and when the person approved; a row that is gone has no cells.
+#[derive(Clone, Debug)]
+pub struct StaleRowView {
     pub row: usize,
+    pub gone: bool,
     pub cells: Vec<StaleCellView>,
     pub more_cells: usize,
-    pub more_rows: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -176,22 +184,43 @@ pub struct StaleCellView {
     pub now_chars: Option<usize>,
 }
 
-/// The stale row's facts, when the record holds them and they fit its rows and columns.
+/// The stale rows' facts, when the record holds them and every row fits its rows and
+/// columns: `staleRows`, or the one row of `staleRow` that the build before this one wrote
+/// (design section 24.15, M2). Facts that do not fit are not used.
 fn stale_view(change: &Change) -> Option<StaleView> {
-    let facts = change.stale_row.as_ref().filter(|_| change.status == Status::Stale && change.action() != Action::Insert)?;
-    let before = &change.rows.get(facts.row)?.before;
-    let fits = before.len() == change.columns.len()
-        && !facts.cells.is_empty()
-        && facts.cells.iter().all(|c| c.column < before.len())
-        && facts.cells.windows(2).all(|w| w[0].column < w[1].column);
+    if change.status != Status::Stale || change.action() == Action::Insert {
+        return None;
+    }
+    let facts = match (&change.stale_rows, &change.stale_row) {
+        (Some(rows), _) => rows.clone(),
+        (None, Some(one)) => crate::model::StaleRows::from_earlier(one),
+        (None, None) => return None,
+    };
+    let fits = !facts.rows.is_empty()
+        && facts.rows.len() <= crate::model::STALE_ROWS
+        && facts.rows.windows(2).all(|w| w[0].row < w[1].row)
+        && facts.rows.iter().all(|e| {
+            let Some(row) = change.rows.get(e.row) else { return false };
+            row.before.len() == change.columns.len()
+                && e.gone == e.cells.is_empty()
+                && e.cells.len() <= crate::model::STALE_CELLS
+                && e.cells.iter().all(|c| c.column < row.before.len())
+                && e.cells.windows(2).all(|w| w[0].column < w[1].column)
+        });
     fits.then(|| StaleView {
-        row: facts.row,
-        cells: facts
-            .cells
+        rows: facts
+            .rows
             .iter()
-            .map(|c| StaleCellView { index: c.column, was: before[c.column].clone(), now: c.now.clone(), now_chars: c.now_chars })
+            .map(|e| {
+                let before = &change.rows[e.row].before;
+                StaleRowView {
+                    row: e.row,
+                    gone: e.gone,
+                    cells: e.cells.iter().map(|c| StaleCellView { index: c.column, was: before[c.column].clone(), now: c.now.clone(), now_chars: c.now_chars }).collect(),
+                    more_cells: e.more_cells,
+                }
+            })
             .collect(),
-        more_cells: facts.more_cells,
         more_rows: facts.more_rows,
     })
 }

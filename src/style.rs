@@ -64,6 +64,7 @@ a:hover{text-decoration-color:currentColor}
 [tabindex="-1"]:focus:not(:focus-visible){outline:none}
 :target{outline:2px solid var(--text);outline-offset:2px}
 #main:target{outline:none}
+h2:target{outline:none}
 [id]{scroll-margin-top:var(--s5)}
 code,.mono{font-family:var(--mono);font-size:var(--t14);line-height:var(--l20);font-weight:400}
 code,.v,.name{white-space:pre-wrap;overflow-wrap:anywhere}
@@ -96,8 +97,9 @@ code,.v,.name{white-space:pre-wrap;overflow-wrap:anywhere}
 .dh{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--s1) var(--s3);padding-bottom:var(--s3);border-bottom:1px solid var(--rule)}
 .dh h2{font:500 var(--t16)/var(--l24) var(--sans)}
 .line{margin-top:var(--s3);max-width:var(--measure);color:var(--text-2)}
-.badge{display:inline-flex;align-items:center;gap:var(--s1);height:20px;min-width:104px;padding:0 var(--s2);border:1px solid var(--text-2);border-radius:var(--r1);font:500 var(--t12)/var(--l16) var(--sans);color:var(--text);white-space:nowrap;flex:none}
+.badge{display:inline-flex;align-items:center;gap:var(--s1);height:20px;padding:0 var(--s2);border:1px solid var(--text-2);border-radius:var(--r1);font:500 var(--t12)/var(--l16) var(--sans);color:var(--text);white-space:nowrap;flex:none}
 .badge .g{width:12px;text-align:center;flex:none}
+.ht .badge{min-width:104px}
 .badge-pending{border-color:var(--edge);color:var(--text-2)}
 .badge-approved{border-style:dotted}
 .badge-stale{border-style:dashed}
@@ -115,9 +117,14 @@ code.null::before,code.empty::before{display:inline-block;padding:0 var(--s1);bo
 code.null::before{content:"null"}
 code.empty::before{content:"empty text"}
 .ell{color:var(--text-3)}
+.nw{white-space:nowrap}
+.digest{display:inline-block;max-width:32ch;overflow-wrap:anywhere}
 .len{margin-left:var(--s2);font-size:var(--t13);color:var(--text-3);white-space:nowrap}
 .more{margin-top:var(--s1)}
 .more .disc-body{margin-top:var(--s2)}
+:has(> details.more[open]) > code.cut{display:none}
+details.more .c,details.more[open] .o{display:none}
+details.more[open] .c{display:inline}
 .fw{display:inline-flex;align-items:center;height:20px;padding:0 var(--s1);border:1px solid var(--text);border-radius:var(--r1);font:500 var(--t12)/var(--l16) var(--sans);color:var(--text);white-space:nowrap;vertical-align:1px}
 .btn{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 var(--s4);border:1px solid var(--edge);border-radius:var(--r2);background:transparent;color:var(--text);font:500 var(--t14)/var(--l20) var(--sans);text-decoration:none;white-space:nowrap;cursor:pointer}
 .btn.sm{height:32px;padding:0 var(--s3)}
@@ -172,6 +179,9 @@ details[open]>summary .dbox::after{display:none}
 .l2{grid-column:2;max-width:var(--measure);color:var(--text-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .irow .when{grid-column:3;grid-row:1;white-space:nowrap}
 .irow .when .go{margin-left:var(--s2)}
+.irow.wait{grid-template-columns:minmax(0,1fr) auto}
+.irow.wait .l1,.irow.wait .l2{grid-column:1}
+.irow.wait .when{grid-column:2}
 .empty{padding-top:var(--s7);max-width:var(--measure)}
 .empty .lede{margin-top:var(--s2);color:var(--text-2)}
 .empty .meta{margin-top:var(--s2)}
@@ -185,10 +195,10 @@ details[open]>summary .dbox::after{display:none}
 .lg{display:grid;grid-template-columns:var(--label) minmax(0,1fr);column-gap:var(--s4);row-gap:var(--s2);align-items:baseline}
 .lg>dt{font:500 var(--t12)/var(--l16) var(--sans);color:var(--text-3)}
 .lg>dd{min-width:0;overflow-wrap:anywhere}
-.s-top{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:var(--s4);align-items:start}
+.s-top{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:var(--s4);align-items:baseline}
 .s-top .to{font-weight:500}
 .to-m{display:none}
-.sentence{margin-top:var(--s5);max-width:var(--measure);font:500 var(--t24)/var(--l32) var(--sans);letter-spacing:-.01em}
+.sentence{max-width:var(--measure);font:500 var(--t24)/var(--l32) var(--sans);letter-spacing:-.01em}
 .sentence .name{font-size:.9em;font-weight:400;letter-spacing:0}
 .undo-of{margin-top:var(--s2);color:var(--text-2)}
 .status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);margin-top:var(--s3)}
@@ -240,9 +250,16 @@ details[open]>summary .dbox::after{display:none}
 .tw{border-top:1px solid var(--top)}
 .tabs+.tw{border-top:0}
 .tabs+.card{margin-top:var(--s4)}
-.region{overflow-x:auto;scroll-padding-left:88px}
+.region{overflow-x:auto;scroll-padding-left:88px;container-type:inline-size}
 .dt{width:100%}
-.dt tr>:last-child{width:100%}
+.dt tr::after{content:"";display:table-cell;width:100%;border-bottom:1px solid var(--row)}
+.dt tr.has-sub::after{border-bottom-color:transparent}
+.dt tr.flagrow::after{background:var(--fill)}
+.dt td code,.dt th code,.dt thead .name{white-space:pre;overflow-wrap:normal}
+.dt td.stk code{white-space:pre-wrap;overflow-wrap:break-word}
+.dt tr.flagrow code{white-space:pre-wrap;overflow-wrap:anywhere}
+.dt .sub{width:0}
+.dt .sub>p{width:min(var(--measure),100cqi - 100px)}
 .dt th,.dt td{padding:var(--s2) var(--s3);border-bottom:1px solid var(--row);vertical-align:top;white-space:nowrap;text-align:left}
 .dt thead th{vertical-align:bottom;color:var(--text)}
 .dt thead .hl2{display:block;font:500 var(--t12)/var(--l16) var(--sans);color:var(--text-3)}
@@ -259,7 +276,9 @@ details[open]>summary .dbox::after{display:none}
 .dt tr.flagrow .name{margin-right:var(--s2)}
 .dt tr.flagrow .note{display:inline;margin-right:var(--s2)}
 .dt .stk{white-space:normal}
-.dt .stk code.b,.dt .stk .ag{display:block;max-width:var(--measure)}
+.dt .stk code.b,.dt .stk .ag,.dt td.after.stk code,.dt td.before.stk code{display:block;width:40ch}
+.dt .stk .ag{font-family:var(--mono)}
+.dt .stk .ag .arr{font-family:var(--sans)}
 .dt .stk .ag .arr{padding-left:0}
 .dt .note{display:block;font-size:var(--t13);line-height:var(--l20);color:var(--text-3)}
 .dt td.flag .note,.dt .note.flag{color:var(--text-2)}
@@ -267,10 +286,14 @@ details[open]>summary .dbox::after{display:none}
 .dt .pm{display:inline-block;width:var(--s4);margin-right:var(--s2);color:var(--text-2);text-align:left}
 .after-rows{margin-top:var(--s3)}
 .sbody .help,.after-rows,.receipt dd{max-width:var(--measure)}
+.card{width:fit-content;max-width:100%}
 .card+.card{margin-top:var(--s5)}
-.card-h{font:500 var(--t14)/var(--l20) var(--sans)}
+.card-h{padding-bottom:var(--s2);border-bottom:1px solid var(--top);font:500 var(--t14)/var(--l20) var(--sans)}
 .card-h code{font-weight:600}
-.ct{width:100%;table-layout:fixed;margin-top:var(--s2);border-top:1px solid var(--top)}
+.ct{width:auto;margin-top:var(--s2);border-top:1px solid var(--top)}
+.card-h+.ct{margin-top:0;border-top:0}
+.ct .cw-n{width:224px}
+.ct .cw-v{width:320px}
 .ct th,.ct td{padding:var(--s2) var(--s3);border-bottom:1px solid var(--row);vertical-align:top;overflow-wrap:anywhere}
 .ct .c1{width:224px;padding-left:0;padding-right:var(--s4)}
 .ct thead th{font:500 var(--t12)/var(--l16) var(--sans);color:var(--text-3)}
@@ -281,7 +304,9 @@ details[open]>summary .dbox::after{display:none}
 .ct .note{display:block;margin-top:var(--s1);font-size:var(--t13);line-height:var(--l20);color:var(--text-3)}
 .ct td.flag .note,.ct .note.flag{color:var(--text-2)}
 .ct td.flag .fw{margin-left:var(--s2)}
+.ct td.flag>.fw:first-child{margin-left:0}
 .ut{margin-top:var(--s4)}
+.ut+.ut{margin-top:var(--s1)}
 .ut .ct{border-top-color:var(--row)}
 .tech{margin-top:var(--s6)}
 .tl>dt{font:400 var(--t14)/var(--l20) var(--mono);color:var(--text-2)}
@@ -297,9 +322,9 @@ details[open]>summary .dbox::after{display:none}
 .dform{margin-top:var(--s5)}
 .dform .lab{margin-bottom:var(--s1)}
 .dform .hint{margin-bottom:var(--s2)}
-.dform .msg{width:100%;max-width:var(--measure);height:auto;min-height:88px;margin-bottom:var(--s4);padding:var(--s2) 0;border:0;border-bottom:1px solid var(--edge);border-radius:0;background:transparent;line-height:var(--l20);resize:vertical}
+.dform .msg{width:100%;max-width:calc(var(--measure) + 2 * var(--s3));height:auto;min-height:88px;margin:0 -12px var(--s4);padding:var(--s2) var(--s3);border:0;border-bottom:1px solid var(--edge);border-radius:0;background:var(--fill);line-height:var(--l20);resize:none;field-sizing:content}
 .dform .msg:hover,.dform .msg:focus{background:var(--fill);box-shadow:inset 0 -1px 0 var(--text)}
-.pp{display:flex;align-items:baseline;gap:var(--s3);width:400px;max-width:100%;height:40px;padding:var(--s3) 0 var(--s2);border-bottom:1px solid var(--text)}
+.pp{display:flex;align-items:baseline;gap:var(--s3);width:calc(400px + 2 * var(--s3));max-width:calc(100% + 2 * var(--s3));height:40px;margin-inline:-12px;padding:var(--s3) var(--s3) var(--s2);border-bottom:1px solid var(--text);background:var(--fill)}
 .pp label{flex:none;font-weight:500;color:var(--text-2)}
 .pp input{flex:1 1 auto;min-width:0;height:20px;padding:0;border:0;background:transparent;color:var(--text);font:400 var(--t14)/var(--l20) var(--sans);outline:none}
 .pp:hover,.pp:focus-within{background:var(--fill);box-shadow:inset 0 -1px 0 var(--text)}
@@ -311,7 +336,7 @@ details[open]>summary .dbox::after{display:none}
 .how{margin-top:var(--s4)}
 .how p{max-width:var(--measure);color:var(--text-2)}
 .copyline{margin-top:var(--s3);max-width:var(--measure)}
-.copyline .field{height:auto;max-width:var(--measure);padding:var(--s2) var(--s3);resize:none;white-space:pre-wrap}
+.copyline .field{height:auto;max-width:var(--measure);padding:var(--s2) var(--s3);resize:none;white-space:pre-wrap;field-sizing:content}
 .tbl{width:100%}
 .tbl th,.tbl td{padding:var(--s2) var(--s3);border-bottom:1px solid var(--row);vertical-align:top}
 .tbl th:first-child,.tbl td:first-child{padding-left:0}
@@ -376,13 +401,21 @@ details[open]>summary .dbox::after{display:none}
  .irow{grid-template-columns:104px minmax(0,1fr);column-gap:var(--s3)}
  .l1{grid-column:1/-1;grid-row:2}
  .l2{grid-column:1/-1;grid-row:3;display:block;-webkit-line-clamp:none;overflow:visible}
+ .l1 .dot{display:none}
  .irow .when{grid-column:2;grid-row:1;text-align:right;white-space:normal}
+ .irow.wait .l1{grid-row:1}
+ .irow.wait .l2{grid-column:1/-1;grid-row:2}
  .look a{grid-template-columns:minmax(0,1fr) var(--s4);row-gap:var(--s1)}
  .look .where,.look .what{grid-column:1}
  .look .go{grid-column:2;grid-row:1}
  .rows .tabs{display:none}
  .tabs+.tw{border-top:1px solid var(--top)}
  .region{overflow:visible}
+ .dt tr::after{display:none}
+ .dt .sub,.dt .sub>p{width:auto}
+ .dt td code,.dt th code,.dt td.stk code{white-space:pre-wrap;overflow-wrap:anywhere}
+ .dt .stk code.b,.dt .stk .ag,.dt td.after.stk code,.dt td.before.stk code{width:auto;max-width:var(--measure)}
+ .dt td.after.stk code,.dt td.before.stk code{display:inline}
  .dt,.dt tbody,.dt tr,.dt th,.dt td{display:block}
  .dt{width:100%}
  .dt thead{display:none}
@@ -398,11 +431,12 @@ details[open]>summary .dbox::after{display:none}
  .dt code{overflow-wrap:anywhere}
  .dt .pstk code.b,.dt .pstk .ag{display:block}
  .dt .pstk .ag .arr{padding-left:0}
- .dt td.flag{padding:var(--s1) var(--s3)}
+ .dt td.flag{margin-left:-12px;padding:var(--s1) var(--s3)}
  .dt tr.flagrow td.flag{padding:var(--s2) var(--s3)}
  .dt .pm{margin-right:var(--s1)}
+ .card{width:auto}
  .ct,.ct tbody,.ct tr,.ct th,.ct td{display:block;width:auto}
- .ct thead{display:none}
+ .ct thead,.ct colgroup{display:none}
  .ct .c1{width:auto}
  .ct tr{padding:var(--s2) 0;border-bottom:1px solid var(--row)}
  .ct th,.ct td{padding:var(--s1) 0;border:0}
@@ -411,9 +445,10 @@ details[open]>summary .dbox::after{display:none}
  .ct td.flag{padding:var(--s1) var(--s3)}
  .ct.upd td.after::before{content:"\2192";padding-right:var(--s2);color:var(--text-3)}
  .pager .pg-t{flex-basis:100%;margin-right:0}
- .dform .msg,.pp{width:100%}
+ .dform .msg,.pp{width:calc(100% + 2 * var(--s3))}
  .decide .btn{width:100%}
  .paging{width:100%;justify-content:space-between}
+ .status-links{flex-wrap:nowrap;overflow-x:auto;gap:0 var(--s4);scrollbar-width:none}
  .ht thead{display:none}
  .ht,.ht tbody{display:block}
  .ht tr.r{display:grid;grid-template-columns:104px minmax(0,1fr) auto;column-gap:var(--s3);row-gap:var(--s1);padding:var(--s3) 0;border-bottom:1px solid var(--row)}
@@ -811,6 +846,90 @@ mod tests {
         ] {
             assert!(forced.contains(rule), "{rule}");
         }
+    }
+
+    #[test]
+    fn the_rules_of_the_reopened_decisions_are_in_the_stylesheet() {
+        // Design section 24.14.
+        let all = rules(CSS);
+        let has = |selector: &str, property: &str, value: &str| all.iter().any(|(s, d)| s == selector && d.iter().any(|(p, v)| p == property && v == value));
+        // D10: no ring around a section heading reached by a link; cells keep theirs (A8).
+        assert!(has("h2:target", "outline", "none"), "D10");
+        assert!(has(":target", "outline", "2px solid var(--text)") && has(":target", "outline-offset", "2px"), "the ring on other targets");
+        // S3: cards as wide as their columns, 224, 320 and 320 pixels by classes, the top rule
+        // on the heading, and no colgroup in the phone's blocks.
+        assert!(has(".ct", "width", "auto") && !all.iter().any(|(s, d)| s == ".ct" && d.iter().any(|(p, _)| p == "table-layout")), "S3: .ct{{width:auto}}");
+        assert!(has(".ct .cw-n", "width", "224px") && has(".ct .cw-v", "width", "320px"), "S3: the widths");
+        assert!(has(".card-h", "border-bottom", "1px solid var(--top)") && has(".card-h", "padding-bottom", "var(--s2)"), "S3: the rule on the heading");
+        assert!(has(".card-h+.ct", "border-top", "0") && has(".card-h+.ct", "margin-top", "0"), "S3: none on the table under it");
+        assert!(has(".ct thead,.ct colgroup", "display", "none"), "S3: the phone's blocks have no header row and no columns");
+        // D1: the sentence opens the sheet, level with what is at its right.
+        assert!(has(".s-top", "align-items", "baseline"));
+        assert!(!all.iter().any(|(s, d)| s == ".sentence" && d.iter().any(|(p, _)| p.starts_with("margin"))), "D1: nothing above the sentence to keep a space from");
+        // D4: a Waiting row has no badge column.
+        assert!(has(".irow.wait", "grid-template-columns", "minmax(0,1fr) auto"));
+    }
+
+    /// The rules inside one @media block, as written.
+    fn block(css: &str, head: &str) -> String {
+        let at = css.find(head).unwrap_or_else(|| panic!("no {head}"));
+        let rest = &css[at..];
+        rest[..rest.find("\n}\n").expect("closed")].to_string()
+    }
+
+    #[test]
+    fn the_rules_of_the_second_review_of_the_built_pages_are_in_the_stylesheet() {
+        // Design section 24.15.
+        let all = rules(CSS);
+        let has = |selector: &str, property: &str, value: &str| all.iter().any(|(s, d)| s == selector && d.iter().any(|(p, v)| p == property && v == value));
+        let phone = block(CSS, "@media (max-width:719px){");
+        // M1: no real column takes the slack; a generated filler does, with the row's rule, the
+        // sub-row's fill and no rule under a row with sub-rows. Short values and column names stay
+        // on one line; a long value wraps at word boundaries inside 40 characters; a sub-row's
+        // note wraps anywhere. The phone has no filler and wraps every value as before.
+        assert!(!CSS.contains(".dt tr>:last-child{width:100%}"), "M1: the last column no longer takes the slack");
+        assert!(CSS.contains("\n.dt tr::after{content:\"\";display:table-cell;width:100%;border-bottom:1px solid var(--row)}\n"), "M1: the filler");
+        assert!(has(".dt tr.has-sub::after", "border-bottom-color", "transparent") && has(".dt tr.flagrow::after", "background", "var(--fill)"));
+        assert!(has(".dt td code,.dt th code,.dt thead .name", "white-space", "pre") && has(".dt td code,.dt th code,.dt thead .name", "overflow-wrap", "normal"));
+        assert!(has(".dt td.stk code", "white-space", "pre-wrap") && has(".dt td.stk code", "overflow-wrap", "break-word"));
+        assert!(has(".dt tr.flagrow code", "white-space", "pre-wrap") && has(".dt tr.flagrow code", "overflow-wrap", "anywhere"));
+        // A sub-row's words take no width from the columns and wrap at the measure, within the
+        // rows' scroll region.
+        assert!(has(".dt .sub", "width", "0") && has(".dt .sub>p", "width", "min(var(--measure),100cqi - 100px)"));
+        assert!(has(".region", "container-type", "inline-size"));
+        assert!(has(".dt .stk code.b,.dt .stk .ag,.dt td.after.stk code,.dt td.before.stk code", "width", "40ch"), "M1: 40 characters");
+        assert!(has(".dt .stk .ag", "font-family", "var(--mono)"), "M1: the 40 characters of the after side are the value's own");
+        for rule in [
+            " .dt tr::after{display:none}\n",
+            " .dt .sub,.dt .sub>p{width:auto}\n",
+            " .dt td code,.dt th code,.dt td.stk code{white-space:pre-wrap;overflow-wrap:anywhere}\n",
+            " .dt .stk code.b,.dt .stk .ag,.dt td.after.stk code,.dt td.before.stk code{width:auto;max-width:var(--measure)}\n",
+            " .dt td.after.stk code,.dt td.before.stk code{display:inline}\n",
+        ] {
+            assert!(phone.contains(rule), "M1, the phone: {rule}");
+        }
+        // M3: the preview hides while its disclosure is open, which then says Show less.
+        assert!(has(":has(> details.more[open]) > code.cut", "display", "none"));
+        assert!(has("details.more .c,details.more[open] .o", "display", "none") && has("details.more[open] .c", "display", "inline"));
+        // S1: a badge is as wide as its word, except in History's column.
+        assert!(!all.iter().any(|(s, d)| s == ".badge" && d.iter().any(|(p, _)| p == "min-width")) && has(".ht .badge", "min-width", "104px"));
+        // S2: a card is as wide as its rows, so its heading rule ends where they do.
+        assert!(has(".card", "width", "fit-content") && has(".card", "max-width", "100%"));
+        assert!(phone.contains(" .card{width:auto}\n"), "S2: the phone's cards stay as wide as the sheet");
+        // S4: the fields are filled and their fill and ring reach 12 pixels past the text.
+        assert!(has(".pp", "margin-inline", "-12px") && has(".pp", "padding", "var(--s3) var(--s3) var(--s2)") && has(".pp", "background", "var(--fill)"));
+        assert!(has(".dform .msg", "margin", "0 -12px var(--s4)") && has(".dform .msg", "background", "var(--fill)") && has(".dform .msg", "resize", "none") && has(".dform .msg", "field-sizing", "content"));
+        assert!(has(".copyline .field", "field-sizing", "content"), "S4: the sentence for the agent is as tall as its text");
+        // S7, S8 and S13 on the phone.
+        assert!(phone.contains(" .dt td.flag{margin-left:-12px;"), "S7");
+        assert!(phone.contains(" .status-links{flex-wrap:nowrap;overflow-x:auto;gap:0 var(--s4);scrollbar-width:none}\n"), "S8");
+        assert!(phone.contains(" .l1 .dot{display:none}\n"), "S13");
+        // S9, S10 and S11.
+        assert!(has(".ut+.ut", "margin-top", "var(--s1)"));
+        assert!(has(".digest", "display", "inline-block") && has(".digest", "max-width", "32ch") && has(".digest", "overflow-wrap", "anywhere"));
+        assert!(has(".nw", "white-space", "nowrap"));
+        // A row that is gone, at the top of its card: its word box at the start of the cell.
+        assert!(has(".ct td.flag>.fw:first-child", "margin-left", "0"));
     }
 
     #[test]

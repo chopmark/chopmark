@@ -718,9 +718,9 @@ impl ChangeService {
                 change.applied_rows = applied_rows;
                 (Status::Applied, note)
             }
-            ApplyOutcome::Stale(reason, row) => {
-                // For the page only (design section 24.13, M3); the digest does not cover it.
-                change.stale_row = row;
+            ApplyOutcome::Stale(reason, rows) => {
+                // For the page only (design section 24.15, M2); the digest does not cover it.
+                change.stale_rows = rows;
                 (Status::Stale, reason)
             }
             ApplyOutcome::NotApplied(reason) => (Status::NotApplied, reason),

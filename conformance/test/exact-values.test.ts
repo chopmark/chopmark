@@ -131,9 +131,10 @@ test('exact values: the preview, the page data and the page show every cell as P
   }
 
   // The page itself: the same texts, escaped, folded away under "untouched". The key is
-  // in the row's heading and not listed again (design section 24.13, S15).
-  const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<details class="ut"><summary class="disc" id="ut-0"><span class="dbox" aria-hidden="true"><\/span>18 untouched cells of row <code>1<\/code><\/summary>/);
+  // in the row's heading and not listed again (design section 24.13, S15). The cells are
+  // read from the cards view (the table is the default since design section 24.14, D5).
+  const page = await s.browser.open(proposal.change_id, '?view=cards');
+  assert.match(page.html, /<details class="ut"><summary class="disc" id="ut-0"><span class="dbox" aria-hidden="true"><\/span><span>18 untouched cells of row <span class="v">1<\/span><\/span><\/summary>/);
   assert.match(page.html, /<h3 class="card-h" id="row-0-h">Row <span class="name">id<\/span> = <code data-text="">1<\/code><\/h3>/);
   const cells = pageCells(page.html);
   assert.equal(cells.get('id'), undefined, 'the key is not an untouched cell');
@@ -171,7 +172,7 @@ test('asked value stored differently: 1.005 into numeric(10,2) shows both texts,
     asked: '1.005',
   });
   assert.equal(proposal.counts.stored_differently, 1);
-  const page = await s.browser.open(proposal.change_id);
+  const page = await s.browser.open(proposal.change_id, '?view=cards');
   assert.match(page.html, /Asked for <code data-text="">1\.005<\/code>\. The database stores <code data-text="">1\.01<\/code>\./);
   assert.deepEqual(pageCells(page.html).get('price'), { before: '2.50', after: '1.01' });
 

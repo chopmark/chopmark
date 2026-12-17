@@ -29,12 +29,14 @@ after(async () => {
  * themselves inside it), a flagged cell has the word Flagged before its notes, and a code
  * point named in a note is the token too. Since design section 24.13 a letter from another
  * alphabet is drawn as itself in the same dashed mark (`tokg`), and its note names the word.
+ * Since design section 24.15 the code points in brackets are kept with them (`nw`).
  */
 function flagsAfter(html: string, text: string): string[][] {
   const flags: string[][] = [];
   const glyph = '<span class="tokg"[^>]*>[^<]*<\\/span>';
+  const bracketed = '<span class="nw">(?:[^<]|<span class="tok">[^<]*<\\/span>)*<\\/span>';
   const pattern = new RegExp(
-    `<code data-text="">((?:[^<]|<span class="tok"[^>]*><span class="vh">[^<]*<\\/span><\\/span>|${glyph})*)<\\/code>(?:<span class="fw">Flagged<\\/span>)?((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">(?:[^<]|<span class="tok">[^<]*<\\/span>|${glyph}|<\\/?code>)*<\\/span>)*)`,
+    `<code data-text="">((?:[^<]|<span class="tok"[^>]*><span class="vh">[^<]*<\\/span><\\/span>|${glyph})*)<\\/code>(?:<span class="fw">Flagged<\\/span>)?((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">(?:[^<]|<span class="tok">[^<]*<\\/span>|${bracketed}|${glyph}|<\\/?code>)*<\\/span>)*)`,
     'g',
   );
   for (const m of html.matchAll(pattern)) {
@@ -55,7 +57,8 @@ test('page flags: blank and unassigned format characters are named; a word mixin
     d: 'Αdmin',
   };
   const proposal = await s.agent.call('propose', { table: 'public.notes', reason: 'Values a person must look at closely.', operations: [{ key: { id: '1' }, set: values }] });
-  const { html } = await s.browser.open(proposal.change_id);
+  // The notes follow the value in the cards view (the table is the default, design section 24.14, D5).
+  const { html } = await s.browser.open(proposal.change_id, '?view=cards');
   const a = flagsAfter(html, values.a);
   assert.ok(a.length > 0, 'no flag after the blank characters');
   assert.deepEqual(a[0]!.slice(0, 2), ['unseen', 'U+2800 U+FFF0']);

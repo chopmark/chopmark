@@ -435,6 +435,7 @@ pub mod tests {
             keyed_lock: false,
             reject_message: None,
             stale_row: None,
+            stale_rows: None,
         }
     }
 

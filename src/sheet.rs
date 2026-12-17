@@ -1,10 +1,11 @@
 // The change sheet (design section 24.4): one change on one raised panel. In order: the
-// facts row (database, change id); the sentence, which is the page's h1; the status, with
-// an explanation and a next step for every status but Pending and Applied (an applied
-// change has the stamp); the agent's reason, checked like a cell; then, on a change that
-// waits for a decision, three numbered sections: 1 Look at these first, 2 Rows (with the
-// patterns first on a change of more than 3 rows), 3 Decide. Technical details, with the
-// Timeline, sit folded before Decide.
+// sentence, which is the page's h1, with the way to the decision or the stamp at its right
+// (the facts row is gone, design section 24.14, D1); the status, with an explanation and a
+// next step for every status but Pending and Applied (an applied change has the stamp); the
+// agent's reason, checked like a cell; then, on a change that waits for a decision, three
+// numbered sections: 1 Look at these first, 2 Rows (opening with the patterns on a change
+// of more than 3 rows when they summarise), 3 Decide. Technical details, with the Timeline,
+// sit folded before Decide.
 //
 // The Decide block shows one form at a time, chosen by a link (?decide=approve or
 // ?decide=reject): so the page never has more than one passphrase field or more than one
@@ -17,13 +18,18 @@ use crate::page::{
     plain_value, prose_markup, shown_markup, status_word, text_markup, thousands, unseen_note, unseen_words, value_markup, value_notes,
 };
 use crate::pg::Cell;
-use crate::view::{CellView, ChangeView, RowView, StaleCellView};
+use crate::view::{CellView, ChangeView, RowView, StaleCellView, StaleRowView};
 use std::collections::HashMap;
 
 /// Rows on one page of the Rows section.
 pub const ROWS_PAGE: usize = 50;
 /// More distinct patterns than this are not listed; they are grouped per column.
 pub const MAX_PATTERNS: usize = 20;
+/// The Rows section opens in the table view, except for a change of at most this many rows
+/// whose table would show more than CARDS_COLUMNS value columns: then in the cards view
+/// (design section 24.14, D5).
+pub const CARDS_ROWS: usize = 3;
+pub const CARDS_COLUMNS: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -113,6 +119,15 @@ fn is_number(type_name: &str) -> bool {
     ["smallint", "integer", "bigint", "numeric", "real", "double precision", "money", "oid"].iter().any(|t| type_name.starts_with(t))
 }
 
+/// Values longer than this wrap at word boundaries inside a column of 40 characters; shorter
+/// ones, and column names, stay on one line (design section 24.15, M1).
+pub const ONE_LINE: usize = 32;
+
+/// Whether a value in the rows table is longer than ONE_LINE characters, or holds a line break.
+fn long_value(value: &Cell) -> bool {
+    value.as_deref().is_some_and(|t| t.contains('\n') || t.chars().count() > ONE_LINE)
+}
+
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -120,6 +135,13 @@ fn short(id: &str) -> String {
 /// A key's values as one line: "42", "42, eu".
 fn key_values(row: &RowView) -> String {
     row.key.0.iter().map(|(_, v)| plain_value(&Some(v.clone()), "")).collect::<Vec<_>>().join(", ")
+}
+
+/// A key's values in the line's own font, not as code, each still escaped, with its white
+/// space kept and the token in place (design section 24.15, S9): "42", "42, eu". The line is
+/// one span, so the summary's gap does not open before the number.
+fn key_line(row: &RowView) -> String {
+    row.key.0.iter().map(|(_, v)| prose_markup(v)).collect::<Vec<_>>().join(", ")
 }
 
 /// A key's values as plain text, for names of tables.
@@ -139,6 +161,40 @@ fn key_markup(row: &RowView) -> String {
 
 fn value(cell: &Option<Cell>) -> Cell {
     cell.clone().flatten()
+}
+
+/// The places of the key's columns.
+fn key_columns(view: &ChangeView) -> Vec<usize> {
+    view.primary_key.iter().filter_map(|k| view.columns.iter().position(|c| &c.0 == k)).collect()
+}
+
+/// The value columns the rows table shows across for the rows `rows`: for an update, those
+/// changed in them, with any column of those rows that had changed since (design sections
+/// 24.13, M3, and 24.15, M2); for an insert or a delete, every column but the key, which
+/// heads each row.
+fn table_columns(view: &ChangeView, rows: &[usize]) -> Vec<usize> {
+    match view.action {
+        Action::Update => {
+            let mut cols: Vec<usize> = rows.iter().flat_map(|r| view.rows[*r].changed.iter().map(|c| c.index)).collect();
+            cols.extend(rows.iter().flat_map(|r| stale_cells(view, *r).iter().map(|s| s.index)));
+            cols.sort_unstable();
+            cols.dedup();
+            cols
+        }
+        _ => {
+            let key = key_columns(view);
+            (0..view.columns.len()).filter(|i| !key.contains(i)).collect()
+        }
+    }
+}
+
+/// The view the Rows section opens in when the address does not choose one (design section
+/// 24.14, D5): the table, for any number of rows and any action, except when the change has
+/// at most 3 rows and its table would show more than 6 value columns, where a wide table
+/// would scroll sideways for a few rows. Under 720 pixels either view is drawn as blocks.
+fn default_view(view: &ChangeView) -> View {
+    let all: Vec<usize> = (0..view.rows.len()).collect();
+    if view.rows.len() <= CARDS_ROWS && table_columns(view, &all).len() > CARDS_COLUMNS { View::Cards } else { View::Table }
 }
 
 /// The links of this page: its own address with a query, and a fragment.
@@ -374,14 +430,16 @@ fn provenance_lines(view: &ChangeView) -> String {
         .collect()
 }
 
-// ---- the row that had changed (design section 24.13, M3) ---------------------------
+// ---- the rows that had changed (design sections 24.13, M3, and 24.15, M2) ----------
 
-/// The kept cells of the row of a stale change that had changed, when that is row `r`.
+/// Row `r` among the rows of a stale change that had changed or were gone, if it is one.
+fn stale_entry(view: &ChangeView, r: usize) -> Option<&StaleRowView> {
+    view.stale.as_ref().and_then(|s| s.rows.iter().find(|e| e.row == r))
+}
+
+/// The kept cells of row `r` of a stale change, when it had changed.
 fn stale_cells(view: &ChangeView, r: usize) -> &[StaleCellView] {
-    match &view.stale {
-        Some(s) if s.row == r => &s.cells,
-        _ => &[],
-    }
+    stale_entry(view, r).map(|e| e.cells.as_slice()).unwrap_or(&[])
 }
 
 /// A value in the sentence on a changed cell, cut when long as Patterns cut it (never in a
@@ -397,25 +455,26 @@ fn since_value(value: &Cell, chars: Option<usize>) -> String {
 }
 
 /// "Changed since", then "`v` was `one` when proposed and `changed behind back` when you
-/// approved.", and after the last kept cell, how many more cells of the row had changed.
-fn since_note(view: &ChangeView, cell: &StaleCellView) -> String {
+/// approved.", and after the last kept cell of the row, how many more cells of it had changed.
+fn since_note(view: &ChangeView, entry: &StaleRowView, cell: &StaleCellView) -> String {
     let mut out = format!(
         "<span class=\"fw\">Changed since</span><span class=\"note flag\" data-changed=\"since\">{} was {} when proposed and {} when you approved.</span>",
         shown_markup(&crate::sql::shown_name(&view.columns[cell.index].0)),
         since_value(&cell.was, None),
         since_value(&cell.now, cell.now_chars)
     );
-    if let Some(s) = &view.stale
-        && s.more_cells > 0
-        && s.cells.last().is_some_and(|last| last.index == cell.index)
-    {
+    if entry.more_cells > 0 && entry.cells.last().is_some_and(|last| last.index == cell.index) {
         out.push_str(&format!(
             "<span class=\"note flag\" data-changed=\"more\">{} of this row had changed too.</span>",
-            plural(s.more_cells, "more cell", "more cells")
+            plural(entry.more_cells, "more cell", "more cells")
         ));
     }
     out
 }
+
+/// What a row that is gone says, in the table's sub-row and at the top of its card (design
+/// section 24.15, M2).
+const GONE_NOTE: &str = "<span class=\"fw\">Changed since</span><span class=\"note flag\" data-changed=\"gone\">This row no longer exists, or its key changed.</span>";
 
 // ---- rows -------------------------------------------------------------------------
 
@@ -439,11 +498,20 @@ impl Rows<'_> {
     // The tables of rows become blocks under 720 pixels, so they say their roles in the
     // markup too (design section 24.13, AR7): a browser may drop a table's roles when it
     // is not drawn as a table.
+    //
+    // A card's columns are 224, 320 and 320 pixels wide, set by classes, and its top rule is
+    // on its heading. The header row "Column, Before, After" is seen on the first card of
+    // the page only; on the others it is kept for screen readers (design section 24.14, S3).
     fn cards(&self) -> String {
         let action = self.view.action;
         let status = self.view.status;
+        let cols = match action {
+            Action::Update => "<colgroup><col class=\"cw-n\"><col class=\"cw-v\"><col class=\"cw-v\"></colgroup>",
+            _ => "<colgroup><col class=\"cw-n\"><col class=\"cw-v\"></colgroup>",
+        };
         let mut out = String::new();
-        for &r in &self.shown {
+        for (n, &r) in self.shown.iter().enumerate() {
+            let head_row = if n == 0 { "<tr role=\"row\">" } else { "<tr class=\"vh\" role=\"row\">" };
             let row = &self.view.rows[r];
             let class = match action {
                 Action::Update => "upd",
@@ -460,6 +528,15 @@ impl Rows<'_> {
                 Action::Delete => "<th scope=\"col\" class=\"c1\" role=\"columnheader\">Column</th><th scope=\"col\" role=\"columnheader\">Before</th>",
             };
             let mut body = String::new();
+            // A row that is gone says so first, flagged (design section 24.15, M2).
+            let entry = stale_entry(self.view, r);
+            if entry.is_some_and(|e| e.gone) {
+                body.push_str(&format!(
+                    "<tr class=\"since\" role=\"row\"><th scope=\"row\" class=\"c1\" role=\"rowheader\"><span class=\"vh\">Row {}, changed since</span></th><td class=\"flag\" colspan=\"{}\" id=\"gone-{r}\" tabindex=\"-1\" role=\"cell\">{GONE_NOTE}</td></tr>",
+                    esc(&key_text(row)),
+                    if action == Action::Update { 2 } else { 1 }
+                ));
+            }
             // A cell the change leaves as it is but that had changed since is shown too, in
             // its place, flagged (design section 24.13, M3).
             let stale = stale_cells(self.view, r);
@@ -468,7 +545,7 @@ impl Rows<'_> {
             for cell in cells {
                 let id = format!("c-{r}-{}", cell.index);
                 let kinds = self.kinds_of(r, cell.index);
-                let since = stale.iter().find(|s| s.index == cell.index).map(|s| since_note(self.view, s)).unwrap_or_default();
+                let since = entry.and_then(|e| e.cells.iter().find(|s| s.index == cell.index).map(|s| since_note(self.view, e, s))).unwrap_or_default();
                 let flagged = !kinds.is_empty() || !since.is_empty();
                 let flag = if flagged { " flag" } else { "" };
                 let fw = format!("{since}{}", if kinds.is_empty() { "" } else { "<span class=\"fw\">Flagged</span>" });
@@ -493,7 +570,7 @@ impl Rows<'_> {
                 body.push_str(&format!("<tr data-col=\"{}\" data-kind=\"{}\" role=\"row\">{column}{cells}</tr>", esc(&cell.name), esc(cell.kind)));
             }
             out.push_str(&format!(
-                "<div class=\"card row\" data-row=\"{r}\" data-action=\"{action}\" id=\"row-{r}\"><h3 class=\"card-h\" id=\"row-{r}-h\">{heading}</h3><table class=\"ct {class}\" aria-labelledby=\"row-{r}-h\" role=\"table\"><thead><tr role=\"row\">{head}</tr></thead><tbody>{body}</tbody></table>{}</div>",
+                "<div class=\"card row\" data-row=\"{r}\" data-action=\"{action}\" id=\"row-{r}\"><h3 class=\"card-h\" id=\"row-{r}-h\">{heading}</h3><table class=\"ct {class}\" aria-labelledby=\"row-{r}-h\" role=\"table\">{cols}<thead>{head_row}{head}</tr></thead><tbody>{body}</tbody></table>{}</div>",
                 self.untouched(r),
                 action = action.as_str(),
             ));
@@ -514,9 +591,9 @@ impl Rows<'_> {
             return String::new();
         }
         format!(
-            "<details class=\"ut\"><summary class=\"disc\" id=\"ut-{r}\"><span class=\"dbox\" aria-hidden=\"true\"></span>{} of row {}</summary><div class=\"disc-body\"><table class=\"ct\" aria-labelledby=\"ut-{r}\" role=\"table\"><tbody>{}</tbody></table></div></details>",
+            "<details class=\"ut\"><summary class=\"disc\" id=\"ut-{r}\"><span class=\"dbox\" aria-hidden=\"true\"></span><span>{} of row {}</span></summary><div class=\"disc-body\"><table class=\"ct\" aria-labelledby=\"ut-{r}\" role=\"table\"><tbody>{}</tbody></table></div></details>",
             plural(cells.len(), "untouched cell", "untouched cells"),
-            key_values(row),
+            key_line(row),
             cells
                 .iter()
                 .map(|c| format!(
@@ -537,29 +614,20 @@ impl Rows<'_> {
     fn table(&self) -> String {
         let view = self.view;
         let action = view.action;
-        let key_columns: Vec<usize> = view.primary_key.iter().filter_map(|k| view.columns.iter().position(|c| &c.0 == k)).collect();
+        let key_columns = key_columns(view);
         // The columns across: for an update, those changed in the rows shown; for an insert
         // or a delete, every column but the key, which heads each row.
-        let columns: Vec<usize> = match action {
-            // With any column of the row that had changed since (design section 24.13, M3).
-            Action::Update => {
-                let mut cols: Vec<usize> = self.shown.iter().flat_map(|r| view.rows[*r].changed.iter().map(|c| c.index)).collect();
-                cols.extend(self.shown.iter().flat_map(|r| stale_cells(view, *r).iter().map(|s| s.index)));
-                cols.sort_unstable();
-                cols.dedup();
-                cols
-            }
-            _ => (0..view.columns.len()).filter(|i| !key_columns.contains(i)).collect(),
-        };
+        let columns = table_columns(view, &self.shown);
         let key_head = key_columns.iter().map(|i| shown_markup(&crate::sql::shown_name(&view.columns[*i].0))).collect::<Vec<_>>().join(", ");
         let key_types = key_columns.iter().map(|i| esc(&view.columns[*i].1)).collect::<Vec<_>>().join(", ");
         let mut head = format!("<th scope=\"col\" class=\"k\" role=\"columnheader\">{key_head}<span class=\"hl2\"><span class=\"type\">{key_types}</span></span></th>");
         for &c in &columns {
             let (name, ty) = &view.columns[c];
             let num = if is_number(ty) { " class=\"num\"" } else { "" };
-            let sides = if action == Action::Update { " <span class=\"dot\" aria-hidden=\"true\">·</span> before → after" } else { "" };
+            // The second line is the type only; the Rows meta says "before → after" once
+            // (design section 24.15, S6).
             head.push_str(&format!(
-                "<th scope=\"col\"{num} role=\"columnheader\">{}<span class=\"hl2\"><span class=\"type\">{}</span>{sides}</span></th>",
+                "<th scope=\"col\"{num} role=\"columnheader\">{}<span class=\"hl2\"><span class=\"type\">{}</span></span></th>",
                 shown_markup(&crate::sql::shown_name(name)),
                 esc(ty)
             ));
@@ -607,7 +675,8 @@ impl Rows<'_> {
                     let before = same.map(|x| value(&x.before)).unwrap_or(None);
                     let (flag, target) = if since { (" flag", format!(" id=\"c-{r}-{c}\" tabindex=\"-1\"")) } else { ("", String::new()) };
                     cells.push_str(&format!(
-                        "<td class=\"cell same{num}{flag}\" data-col=\"{}\" data-kind=\"unchanged\"{target} role=\"cell\">{}<span class=\"side\">Unchanged</span>{}</td>",
+                        "<td class=\"cell same{num}{flag}{}\" data-col=\"{}\" data-kind=\"unchanged\"{target} role=\"cell\">{}<span class=\"side\">Unchanged</span>{}</td>",
+                        if long_value(&before) { " stk" } else { "" },
                         esc(&view.columns[c].0),
                         self.column_name(c),
                         value_markup(&before, "b", since)
@@ -626,7 +695,9 @@ impl Rows<'_> {
                         let length = b.as_deref().map_or(4, |t| t.chars().count()) + a.as_deref().map_or(4, |t| t.chars().count());
                         // A value with a line break stacks too: its lines are shown as they are.
                         let breaks = [&b, &a].iter().any(|v| v.as_deref().is_some_and(|t| t.contains('\n')));
-                        let stack = if length > 60 || breaks { " stk pstk" } else if length > 22 { " pstk" } else { "" };
+                        // A value over 32 characters stacks and wraps at word boundaries inside
+                        // 40 characters; a shorter one stays on one line (design section 24.15, M1).
+                        let stack = if length > 60 || breaks || long_value(&b) || long_value(&a) { " stk pstk" } else if length > 22 { " pstk" } else { "" };
                         format!(
                             "<td class=\"cell{num}{flag}{stack}\" data-col=\"{}\" data-kind=\"{}\" id=\"{id}\" tabindex=\"-1\" role=\"cell\">{}<span class=\"side\">Before</span>{}<span class=\"ag\"><span class=\"arr\" aria-hidden=\"true\">→</span><span class=\"side\">After</span>{}</span></td>",
                             esc(&cell.name),
@@ -637,7 +708,8 @@ impl Rows<'_> {
                         )
                     }
                     Action::Insert => format!(
-                        "<td class=\"after{num}{flag}\" data-col=\"{}\" data-kind=\"{}\" data-label=\"After\" id=\"{id}\" tabindex=\"-1\" role=\"cell\">{}<span class=\"side\">After</span>{}{}</td>",
+                        "<td class=\"after{num}{flag}{}\" data-col=\"{}\" data-kind=\"{}\" data-label=\"After\" id=\"{id}\" tabindex=\"-1\" role=\"cell\">{}<span class=\"side\">After</span>{}{}</td>",
+                        if long_value(&a) { " stk" } else { "" },
                         esc(&cell.name),
                         esc(cell.kind),
                         self.column_name(c),
@@ -645,7 +717,8 @@ impl Rows<'_> {
                         provenance_word(cell)
                     ),
                     Action::Delete => format!(
-                        "<td class=\"before{num}{flag}\" data-col=\"{}\" data-kind=\"deleted\" data-label=\"Before\" id=\"{id}\" tabindex=\"-1\" role=\"cell\">{}<span class=\"side\">Before</span>{}</td>",
+                        "<td class=\"before{num}{flag}{}\" data-col=\"{}\" data-kind=\"deleted\" data-label=\"Before\" id=\"{id}\" tabindex=\"-1\" role=\"cell\">{}<span class=\"side\">Before</span>{}</td>",
+                        if long_value(&b) { " stk" } else { "" },
                         esc(&cell.name),
                         self.column_name(c),
                         value_markup(&b, "", flagged)
@@ -653,29 +726,33 @@ impl Rows<'_> {
                 });
             }
             // Each flagged cell's reason in a row of its own under the row (design section
-            // 24.4, revision 2, R5), the key columns' too. Every sub-row but the last keeps
+            // 24.4, revision 2, R5), the key columns' too. Its words are in a box that takes no
+            // width from the columns, so they wrap at a readable measure across the whole row
+            // and never widen a column (design section 24.15, M1). Every sub-row but the last keeps
             // the rule below it hidden, so each reads as part of its row (design section
             // 24.13, M7).
             let mut noted: Vec<&CellView> = columns.iter().filter_map(|c| by_column.get(c).copied()).collect();
             noted.extend(row.changed.iter().filter(|x| key_columns.contains(&x.index)));
-            // What had changed since comes first (design section 24.13, M3).
-            let mut subs: Vec<String> = stale
-                .iter()
-                .map(|s| {
-                    format!(
-                        "<th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row {}, changed since</span></th><td class=\"flag\" colspan=\"{}\" role=\"cell\">{}</td></tr>",
-                        esc(&key_text(row)),
-                        columns.len().max(1),
-                        since_note(view, s)
-                    )
-                })
-                .collect();
+            // What had changed since comes first (design section 24.13, M3); a row that is gone
+            // says so (design section 24.15, M2).
+            let since_row = |inner: String, target: &str| {
+                format!(
+                    "<th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row {}, changed since</span></th><td class=\"flag\" colspan=\"{}\"{target} role=\"cell\"><div class=\"sub\"><p>{inner}</p></div></td></tr>",
+                    esc(&key_text(row)),
+                    columns.len().max(1),
+                )
+            };
+            let mut subs: Vec<String> = match stale_entry(view, r) {
+                Some(e) if e.gone => vec![since_row(GONE_NOTE.to_string(), &format!(" id=\"gone-{r}\" tabindex=\"-1\""))],
+                Some(e) => e.cells.iter().map(|s| since_row(since_note(view, e, s), "")).collect(),
+                None => Vec::new(),
+            };
             subs.extend(noted.into_iter().filter_map(|cell| {
                 let kinds = self.kinds_of(r, cell.index);
                 let notes = cell_notes(view.status, cell, kinds);
                 (!notes.is_empty()).then(|| {
                     format!(
-                        "<th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row {}, flag</span></th><td class=\"flag\" colspan=\"{}\" role=\"cell\"><span class=\"fw\">Flagged</span>{}{notes}</td></tr>",
+                        "<th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row {}, flag</span></th><td class=\"flag\" colspan=\"{}\" role=\"cell\"><div class=\"sub\"><p><span class=\"fw\">Flagged</span>{}{notes}</p></div></td></tr>",
                         esc(&key_text(row)),
                         columns.len().max(1),
                         shown_markup(&crate::sql::shown_name(&cell.name)),
@@ -768,7 +845,9 @@ fn status_line(view: &ChangeView, now_ms: i64) -> String {
         // phone the way to the decision is at the end of this line (S12).
         Status::Pending => (String::new(), format!("Proposed {} · {}", crate::page::ago(&view.created_at, now_ms), clock(&view.created_at, now_ms))),
         Status::Approved => (format!("Approved at {approved}. Chopmark is applying it now."), String::new()),
-        Status::Applied => return format!("<p class=\"status\"><span>Approved by passphrase at {}.</span></p>", esc(&approved)),
+        // The stamp is the summary and the receipt the record: no line of its own (design
+        // section 24.15, S12).
+        Status::Applied => return String::new(),
         Status::Rejected => {
             let at = view.history.iter().rev().find(|h| h.status == Status::Rejected).map(|h| clock(&h.at, now_ms)).unwrap_or_default();
             (format!("Rejected at {at}."), String::new())
@@ -802,9 +881,12 @@ fn check_yourself(view: &ChangeView) -> String {
     }
 }
 
-/// The status band (design section 24.4): what happened, and the safe next step. `stale_at`
-/// is where the row of a stale change that had changed is shown.
-fn band(view: &ChangeView, cx: &Context, stale_at: Option<String>) -> String {
+/// The rows of a stale change named in the band, as links; past this many, a count.
+const BAND_ROWS: usize = 5;
+
+/// The status band (design section 24.4): what happened, and the safe next step.
+/// `stale_links` are where the rows of a stale change that had changed are shown, in order.
+fn band(view: &ChangeView, cx: &Context, stale_links: &[String]) -> String {
     let reason = view.status_reason.clone().unwrap_or_default();
     let refresh = format!("<a href=\"{}changes/{}\">Refresh</a>", esc(cx.shell.root), esc(&view.change_id));
     let inner = match view.status {
@@ -825,24 +907,33 @@ fn band(view: &ChangeView, cx: &Context, stale_at: Option<String>) -> String {
         // and can be read whole (M4, F1).
         Status::Stale => {
             let approved = approved_at(view).map(|a| format!("You approved it at {}, but", clock(a, cx.now_ms)));
-            // The row, when the record says which one (design section 24.13, M3).
-            let row = view.stale.as_ref().and_then(|s| view.rows.get(s.row).map(|row| (s, row)));
-            let what = match row {
-                Some((s, row)) => {
-                    let named = format!("row {}", key_values(row));
-                    let named = match &stale_at {
-                        Some(href) => format!("<a href=\"{href}\">{named}</a>"),
-                        None => named,
+            // Every row the record names, each a link to where it is shown, the first five
+            // by name (design section 24.15, M2).
+            let what = match &view.stale {
+                Some(s) if stale_links.len() == s.rows.len() => {
+                    let key = |e: &StaleRowView| key_values(&view.rows[e.row]);
+                    let rest = s.rows.len().saturating_sub(BAND_ROWS) + s.more_rows;
+                    let named = if s.rows.len() == 1 {
+                        let one = format!("<a href=\"{}\">row {}</a>", stale_links[0], key(&s.rows[0]));
+                        if rest > 0 { format!("{one} and {}", plural(rest, "more row", "more rows")) } else { one }
+                    } else {
+                        let links: Vec<String> = s.rows.iter().zip(stale_links).take(BAND_ROWS).map(|(e, href)| format!("<a href=\"{href}\">{}</a>", key(e))).collect();
+                        if rest > 0 {
+                            format!("rows {} and {rest} more", links.join(", "))
+                        } else {
+                            let (last, first) = links.split_last().expect("two rows or more");
+                            format!("rows {} and {last}", first.join(", "))
+                        }
                     };
-                    let more = if s.more_rows > 0 { format!(" and {}", plural(s.more_rows, "more row", "more rows")) } else { String::new() };
                     let since = if approved.is_some() { "" } else { " since the agent proposed it" };
-                    format!("{named}{more} had changed{since}")
+                    format!("{named} had changed{since}")
                 }
-                None => "a row or the table had changed since the agent proposed it".to_string(),
+                _ => "a row or the table had changed since the agent proposed it".to_string(),
             };
             let approved = approved.unwrap_or_else(|| "But".into());
+            // The sentence for the agent is as tall as its text (design section 24.15, S4).
             format!(
-                "<p class=\"lead\">Stale: not applied.</p><p>{approved} {what}, so nothing was written.</p><div class=\"copyline\"><label class=\"lab\" for=\"tell\">A sentence to give the agent</label><textarea class=\"field copy\" id=\"tell\" readonly rows=\"3\">\nChange {} went stale. Propose it again from the current data.</textarea></div><p><a href=\"{}\">Back to the Inbox</a></p>",
+                "<p class=\"lead\">Not applied.</p><p>{approved} {what}, so nothing was written.</p><div class=\"copyline\"><label class=\"lab\" for=\"tell\">A sentence to give the agent</label><textarea class=\"field copy\" id=\"tell\" readonly rows=\"2\">\nChange {} went stale. Propose it again from the current data.</textarea></div><p><a href=\"{}\">Back to the Inbox</a></p>",
                 esc(&short(&view.change_id)),
                 esc(cx.shell.root)
             )
@@ -891,8 +982,11 @@ fn receipt(view: &ChangeView, now_ms: i64) -> String {
     // One zone and one precision on the visible page: local time, whole seconds (design
     // section 24.13, M5). The database's own text is in Technical details.
     let committed = committed_ms(view).map(crate::util::local_full).unwrap_or_else(|| e.transaction_time.clone());
+    // The database first, in the words the bar uses, so the receipt is a whole record
+    // without the facts row (design section 24.14, D1).
     let mut rows = format!(
-        "<dt>Outcome</dt><dd>{learned}</dd><dt>Transaction id</dt><dd><code>{}</code></dd><dt>Committed</dt><dd><code>{}</code></dd>",
+        "<dt>Database</dt><dd>{}</dd><dt>Outcome</dt><dd>{learned}</dd><dt>Transaction id</dt><dd><code>{}</code></dd><dt>Committed</dt><dd><code>{}</code></dd>",
+        database_words(&view.database_identity.database, &view.database_host, &view.database_port),
         esc(&e.transaction_id),
         esc(&committed)
     );
@@ -905,7 +999,7 @@ fn receipt(view: &ChangeView, now_ms: i64) -> String {
             prose_markup(&a.note)
         };
         rows.push_str(&format!(
-            "<dt>Approved</dt><dd>By passphrase, as {}, at <code>{}</code></dd><dt>Approved digest</dt><dd><code>{}</code></dd><dt>Note</dt><dd>{note}</dd>",
+            "<dt>Approved</dt><dd>By passphrase, as {}, at <code>{}</code></dd><dt>Approved digest</dt><dd><code class=\"digest\">{}</code></dd><dt>Note</dt><dd>{note}</dd>",
             esc(&a.approver),
             esc(&clock(&a.approved_at, now_ms)),
             esc(&a.digest),
@@ -916,7 +1010,7 @@ fn receipt(view: &ChangeView, now_ms: i64) -> String {
         .iter()
         .map(|d| {
             let key = d.key.0.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
-            format!("<dt>{}</dt><dd><code>{}</code></dd>", esc(&key), esc(&d.digest))
+            format!("<dt>{}</dt><dd><code class=\"digest\">{}</code></dd>", esc(&key), esc(&d.digest))
         })
         .collect();
     rows.push_str(&format!(
@@ -947,7 +1041,7 @@ fn technical(view: &ChangeView, now_ms: i64) -> String {
         ));
     }
     format!(
-        "<div class=\"tech\"><details><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Technical details</summary><div class=\"disc-body\"><dl class=\"lg facts\"><dt>Change id</dt><dd><code>{change}</code></dd><dt>Digest</dt><dd><code>{digest}</code></dd><dt>Database identity</dt><dd>system identifier <code>{system}</code>, database oid <code>{oid}</code>, Postgres {version}</dd><dt>Table</dt><dd>{table}</dd><dt>Rows</dt><dd>{rows}</dd><dt>Cells asked</dt><dd>{asked}</dd><dt>Stored differently than asked</dt><dd>{differs}</dd><dt>{by}</dt><dd>{by_database}</dd>{more}<dt>Timeline, Chopmark's clock</dt><dd><dl class=\"lg tl\">{timeline}</dl></dd></dl></div></details></div>",
+        "<div class=\"tech\"><details><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Technical details</summary><div class=\"disc-body\"><dl class=\"lg facts\"><dt>Change id</dt><dd><code>{change}</code></dd><dt>Digest</dt><dd><code class=\"digest\">{digest}</code></dd><dt>Database identity</dt><dd>system identifier <code>{system}</code>, database oid <code>{oid}</code>, Postgres {version}</dd><dt>Table</dt><dd>{table}</dd><dt>Rows</dt><dd>{rows}</dd><dt>Cells asked</dt><dd>{asked}</dd><dt>Stored differently than asked</dt><dd>{differs}</dd><dt>{by}</dt><dd>{by_database}</dd>{more}<dt>Timeline, Chopmark's clock</dt><dd><dl class=\"lg tl\">{timeline}</dl></dd></dl></div></details></div>",
         change = esc(&view.change_id),
         digest = esc(&view.digest),
         system = esc(id.system_identifier.as_deref().unwrap_or("not readable")),
@@ -1022,8 +1116,16 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
         }
     }
     let flagged_cells: std::collections::HashSet<(usize, usize)> = kinds.keys().copied().collect();
-    let show_patterns = view.action == Action::Update && view.rows.len() > 3;
-    let (patterns, too_many) = if show_patterns { patterns(view, &row_flags, &|r, c| flagged_cells.contains(&(r, c))) } else { (Vec::new(), None) };
+    let (mut patterns, mut too_many) =
+        if view.action == Action::Update && view.rows.len() > 3 { patterns(view, &row_flags, &|r, c| flagged_cells.contains(&(r, c))) } else { (Vec::new(), None) };
+    // Patterns only when they summarise: fewer patterns than rows (design section 24.14,
+    // D8). When every row is a pattern of its own the list would repeat the rows, so it is
+    // not shown, and an address that names a pattern shows all rows. Every flag a pattern
+    // would carry is still in Look at these first and in its row.
+    if too_many.unwrap_or(patterns.len()) >= view.rows.len() {
+        (patterns, too_many) = (Vec::new(), None);
+    }
+    let show_patterns = !patterns.is_empty();
     // A pattern that covers every row shows nothing more than all rows: it is not a filter
     // (design section 24.13, M9).
     let chosen = cx.asked.pattern.as_deref().and_then(|p| patterns.iter().find(|x| x.id == p)).filter(|p| p.rows.len() < view.rows.len());
@@ -1034,28 +1136,28 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
     let pages = filtered.len().div_ceil(ROWS_PAGE).max(1);
     let page = cx.asked.page.clamp(1, pages);
     let shown: Vec<usize> = filtered.iter().skip((page - 1) * ROWS_PAGE).take(ROWS_PAGE).copied().collect();
-    let default_view = match view.action {
-        Action::Update if view.rows.len() > 3 => View::Table,
-        Action::Update => View::Cards,
-        _ if view.columns.len() <= 12 => View::Table,
-        _ => View::Cards,
-    };
+    // A view the address names wins over the rule (design section 24.14, D5).
+    let default_view = default_view(view);
     let rows_view = cx.asked.view.unwrap_or(default_view);
     let pattern_param = chosen.map(|p| p.id.as_str());
 
-    // Where a flag's cell is: on this page, or on another one.
+    // Where something in a row is: on this page, or on another one.
     let shown_set: std::collections::HashSet<usize> = shown.iter().copied().collect();
-    let cell_href = |row: usize, col: usize| {
+    let at_row = |row: usize, fragment: String| {
         if shown_set.contains(&row) {
-            format!("#c-{row}-{col}")
+            fragment
         } else {
             let page_of = row / ROWS_PAGE + 1;
-            here.href(cx.asked.mode, cx.asked.view, page_of, None, &format!("#c-{row}-{col}"))
+            here.href(cx.asked.mode, cx.asked.view, page_of, None, &fragment)
         }
     };
+    let cell_href = |row: usize, col: usize| at_row(row, format!("#c-{row}-{col}"));
 
     let mut sheet = String::new();
-    // The facts row, and the way to the decision or the stamp.
+    // The sheet opens with the sentence; at its right, the way to the decision (720 pixels
+    // and wider; on a phone it ends the status line) or the stamp. The facts row is gone:
+    // the database is in the bar, the Decide scope and the Receipt, the id in the crumb, the
+    // title and Technical details (design section 24.14, D1).
     let top_right = match view.status {
         Status::Pending => "<a class=\"to\" href=\"#decide-h\">Go to the decision</a>".to_string(),
         Status::Applied => {
@@ -1069,28 +1171,32 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
         }
         _ => String::new(),
     };
-    sheet.push_str(&format!(
-        "<div class=\"s-top\"><dl class=\"lg facts\"><dt>Database</dt><dd>{}</dd><dt>Change</dt><dd><code>{}</code></dd></dl>{top_right}</div>",
-        database_words(&view.database_identity.database, &view.database_host, &view.database_port),
-        esc(&short(&view.change_id))
-    ));
-    sheet.push_str(&format!(
+    // The lines under the sentence sit in its column, so the stamp, taller than one line of
+    // the sentence, stands beside them and never pushes them down or covers them.
+    let mut lead = format!(
         "<h1 class=\"sentence action\" data-action=\"{}\" id=\"sentence\" tabindex=\"-1\">{}</h1>",
         view.action.as_str(),
         sentence(view)
-    ));
+    );
     let (schema, name) = &view.table_parts;
     let table_notes = format!("{}{}", name_notes(schema), name_notes(name));
     if !table_notes.is_empty() {
-        sheet.push_str(&format!("<p class=\"flagline\">{table_notes}</p>"));
+        lead.push_str(&format!("<p class=\"flagline\">{table_notes}</p>"));
     }
-    sheet.push_str(&undo_of(view, root));
-    sheet.push_str(&status_line(view, cx.now_ms));
+    lead.push_str(&undo_of(view, root));
+    lead.push_str(&status_line(view, cx.now_ms));
     if let Some((e, crate::sheet::ErrorAt::Top)) = &cx.error {
-        sheet.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", esc(e)));
+        lead.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", esc(e)));
     }
-    let stale_at = view.stale.as_ref().map(|s| cell_href(s.row, s.cells[0].index));
-    sheet.push_str(&band(view, cx, stale_at));
+    sheet.push_str(&format!("<div class=\"s-top\"><div class=\"s-lead\">{lead}</div>{top_right}</div>"));
+    // A changed row links to its first changed cell; a row that is gone, to the line that
+    // says so (design section 24.15, M2).
+    let stale_links: Vec<String> = view
+        .stale
+        .as_ref()
+        .map(|s| s.rows.iter().map(|e| e.cells.first().map(|c| cell_href(e.row, c.index)).unwrap_or_else(|| at_row(e.row, format!("#gone-{}", e.row)))).collect())
+        .unwrap_or_default();
+    sheet.push_str(&band(view, cx, &stale_links));
     // The agent's reason, checked like a cell; a flag on it is shown once, under it.
     let reason_notes = value_notes(&view.reason);
     let flagline = if reason_notes.is_empty() { String::new() } else { format!("<span class=\"flagline\"><span class=\"fw\">Flagged</span>{reason_notes}</span>") };
@@ -1109,15 +1215,23 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
     // 1 Look at these first.
     if pending {
         let n = all_flags.len();
+        // With nothing flagged, the heading says what the section is: the checks (design
+        // section 24.15, S3).
         let mut look = format!(
-            "<section class=\"ssec\" id=\"look\" aria-labelledby=\"look-h\"><div class=\"sh\"><h2 id=\"look-h\" tabindex=\"-1\">{}Look at these first</h2>",
-            number(1)
+            "<section class=\"ssec\" id=\"look\" aria-labelledby=\"look-h\"><div class=\"sh\"><h2 id=\"look-h\" tabindex=\"-1\">{}{}</h2>",
+            number(1),
+            if n == 0 { "Checks" } else { "Look at these first" }
         );
         if n == 0 {
             let cells: usize = view.rows.iter().map(|r| r.changed.len()).sum();
+            // Worded for the action: the cells it changes, the new cells, the cells it deletes.
+            let (checked, what) = match view.action {
+                Action::Update => (plural(cells, "changed cell", "changed cells"), "hidden characters, mixed alphabets and values stored differently than asked"),
+                Action::Insert => (if cells == 1 { "the one new cell".to_string() } else { format!("the {cells} new cells") }, "hidden characters, mixed alphabets and values stored differently than asked"),
+                Action::Delete => (if cells == 1 { "the one cell it deletes".to_string() } else { format!("the {cells} cells it deletes") }, "hidden characters and mixed alphabets"),
+            };
             look.push_str(&format!(
-                "</div><div class=\"sbody\"><p>Nothing on this change is flagged.</p><p class=\"help\">Checked the reason and {} for hidden characters, mixed alphabets and values stored differently than asked.</p></div></section>",
-                plural(cells, "changed cell", "changed cells")
+                "</div><div class=\"sbody\"><p>Nothing flagged.</p><p class=\"help\">Checked the reason and {checked} for {what}.</p></div></section>"
             ));
         } else {
             look.push_str(&format!("<span class=\"meta\">{}</span></div><div class=\"sbody\"><ol class=\"look\">", plural(n, "thing to look at", "things to look at")));
@@ -1160,19 +1274,23 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
             if rows_view == v { " aria-current=\"true\"" } else { "" }
         )
     };
+    // An update's legend, once (design section 24.15, S6); inserts and deletes have none.
+    let legend = if view.action == Action::Update { " <span class=\"dot\" aria-hidden=\"true\">·</span> before → after" } else { "" };
     let mut rows = format!(
-        "<section class=\"ssec rows\" id=\"rows\" aria-labelledby=\"rows-h\"><div class=\"sh\"><h2 id=\"rows-h\" tabindex=\"-1\">{}{rows_title}</h2><span class=\"meta\">{}</span></div><div class=\"sbody\">",
+        "<section class=\"ssec rows\" id=\"rows\" aria-labelledby=\"rows-h\"><div class=\"sh\"><h2 id=\"rows-h\" tabindex=\"-1\">{}{rows_title}</h2><span class=\"meta\">{}{legend}</span></div><div class=\"sbody\">",
         number(2),
         plural(view.rows.len(), "row", "rows")
     );
     if show_patterns {
-        let listed = match too_many {
-            None => format!("{}, {}", plural(patterns.len(), "pattern", "patterns"), plural(view.rows.len(), "row", "rows")),
-            Some(d) => format!("{d} different patterns, too many to list. Grouped per column instead."),
+        // One pattern of every row is not a link, so the page does not ask the person to open
+        // it (design section 24.15, M4).
+        let one = !patterns.iter().any(|p| p.rows.len() < view.rows.len());
+        let (title, listed, help) = match too_many {
+            _ if one => ("Pattern", format!("all {}", plural(view.rows.len(), "row", "rows")), "Every row makes this one change."),
+            None => ("Patterns", format!("{}, {}", plural(patterns.len(), "pattern", "patterns"), plural(view.rows.len(), "row", "rows")), "Open a pattern to read its rows. The rows are what you approve."),
+            Some(d) => ("Patterns", format!("{d} different patterns, too many to list. Grouped per column instead."), "Open a pattern to read its rows. The rows are what you approve."),
         };
-        rows.push_str(&format!(
-            "<div class=\"patterns\"><h3 class=\"sub-h\">Patterns <span class=\"meta\">{listed}</span></h3><p class=\"help\">Open a pattern to read its rows. The rows are what you approve.</p><ol class=\"pat\">"
-        ));
+        rows.push_str(&format!("<div class=\"patterns\"><h3 class=\"sub-h\">{title} <span class=\"meta\">{listed}</span></h3><p class=\"help\">{help}</p><ol class=\"pat\">"));
         let mut per_column: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut hidden_per_column: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         for p in &patterns {
@@ -1235,10 +1353,11 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
         column_index: view.columns.iter().enumerate().map(|(i, c)| (c.0.as_str(), i)).collect(),
         label: format!("Rows {first} to {last} of {}", filtered.len()),
     };
+    // The table is the first view, Cards the second (design section 24.14, D5).
     rows.push_str(&format!(
         "<nav class=\"tabs\" aria-label=\"Show the rows as\">{}{}</nav>{}",
-        tab(View::Cards, "Cards"),
         tab(View::Table, "Table"),
+        tab(View::Cards, "Cards"),
         if rows_view == View::Table { renderer.table() } else { renderer.cards() }
     ));
     // What each word in the cells means, once (design section 24.13, M7).
@@ -1306,7 +1425,8 @@ pub fn change_page(view: &ChangeView, cx: &Context) -> String {
     crumb.push_str("</nav>");
     let main = format!("<div class=\"page\">{crumb}<article class=\"sheet\">{sheet}</article></div>");
     // The title says the view and the rows too, so each page of a change has its own
-    // (design section 24.13, BP).
+    // (design section 24.13, BP). It names the view only when it is not this change's
+    // default (design section 24.14, D5).
     let mut title = format!(
         "{} {} to {}, {}",
         if view.kind == "undo" { "Undo" } else { "Change" },
@@ -1419,7 +1539,8 @@ fn decide(view: &ChangeView, cx: &Context, here: &Here, number: &str, flag_count
         current(Mode::Reject)
     ));
     let Some(mode) = mode else {
-        out.push_str("</section>");
+        // A delete with neither tab chosen says what the tabs are for (design section 24.15, D3).
+        out.push_str("<p class=\"d-sent\">Choose one to see its form.</p></section>");
         return out;
     };
     let error = match &cx.error {
@@ -1447,7 +1568,7 @@ fn decide(view: &ChangeView, cx: &Context, here: &Here, number: &str, flag_count
                 Action::Update => "Approving writes this to the database now, in one transaction, and only if every row still holds the values shown.",
             };
             out.push_str(&format!(
-                "<p class=\"d-sent\">{sentence}</p><form class=\"dform\" method=\"post\" action=\"{action}\" role=\"group\" aria-labelledby=\"decide-h\">{hidden}{passphrase}{err}<button class=\"btn primary approve\" type=\"submit\"><span>{button}</span></button></form><details class=\"how\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>How this approval is checked</summary><div class=\"disc-body\"><p>Anyone who has the passphrase can approve a change, a script included. Keep it from the agent.</p></div></details>"
+                "<p class=\"d-sent\">{sentence}</p><form class=\"dform\" method=\"post\" action=\"{action}\" role=\"group\" aria-labelledby=\"decide-h\">{hidden}{passphrase}{err}<button class=\"btn primary approve\" type=\"submit\"><span>{button}</span></button></form><details class=\"how\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Who can approve</summary><div class=\"disc-body\"><p>Anyone who has the passphrase can approve a change, a script included. Keep it from the agent.</p></div></details>"
             ));
         }
         Mode::Reject => {
@@ -1456,7 +1577,7 @@ fn decide(view: &ChangeView, cx: &Context, here: &Here, number: &str, flag_count
             // one space before it counts the characters. The line feed after the opening
             // tag keeps a message that starts with one: the parser drops only that first.
             out.push_str(&format!(
-                "<p class=\"d-sent\">Rejecting writes nothing to the database. The agent sees that you rejected it, and your message.</p><form class=\"dform\" method=\"post\" action=\"{action}\" role=\"group\" aria-labelledby=\"decide-h\">{hidden}<label class=\"lab\" for=\"message\">Message to the agent <span class=\"opt\">(optional)</span></label><p class=\"help hint\" id=\"message-hint\">Up to {max} characters.</p><textarea class=\"field msg\" id=\"message\" name=\"message\" rows=\"3\" maxlength=\"{max}\" autocomplete=\"off\" aria-describedby=\"message-hint\">\n{}</textarea>{passphrase}{err}<button class=\"btn primary\" type=\"submit\"><span>Reject</span></button></form>",
+                "<p class=\"d-sent\">Rejecting writes nothing to the database. The agent sees that you rejected it, and your message.</p><form class=\"dform\" method=\"post\" action=\"{action}\" role=\"group\" aria-labelledby=\"decide-h\">{hidden}<label class=\"lab\" for=\"message\">Message to the agent <span class=\"opt\">(optional, up to {max} characters)</span></label><textarea class=\"field msg\" id=\"message\" name=\"message\" rows=\"3\" maxlength=\"{max}\" autocomplete=\"off\">\n{}</textarea>{passphrase}{err}<button class=\"btn primary\" type=\"submit\"><span>Reject</span></button></form>",
                 esc(&cx.message),
                 max = crate::service::MESSAGE_MAX_CHARS,
             ));
@@ -1540,12 +1661,17 @@ mod tests {
         let change = update_change(1);
         let view = crate::view::change_view(&change, "http://localhost:7420/changes/x".into());
         assert_eq!((view.counts.asked_cells, view.counts.changed_by_database), (1, 1));
-        let html = render(&change, Asked::default(), None);
+        // In the table, the default view (design section 24.14, D5), and in the cards.
+        let table = render(&change, Asked::default(), None);
+        assert!(table.contains("<td class=\"cell flag\" data-col=\"v_length\" data-kind=\"database\" id=\"c-0-2\""), "{table}");
+        let html = render(&change, Asked { view: Some(View::Cards), ..Asked::default() }, None);
         assert!(html.contains("<tr data-col=\"v_length\" data-kind=\"database\" role=\"row\">"), "{html}");
-        assert!(html.contains("Not asked: changed by the database."));
-        assert!(html.contains("<li data-flag=\"database\">"));
-        for gone in ["Accept unseen effects", "acknowledged", "data-covers", "data-unlogged", "automatic", "data-written", "write time", "Stored as asked", "Approve and apply"] {
-            assert!(!html.contains(gone), "{gone}");
+        for html in [&table, &html] {
+            assert!(html.contains("Not asked: changed by the database."));
+            assert!(html.contains("<li data-flag=\"database\">"));
+            for gone in ["Accept unseen effects", "acknowledged", "data-covers", "data-unlogged", "automatic", "data-written", "write time", "Stored as asked", "Approve and apply"] {
+                assert!(!html.contains(gone), "{gone}");
+            }
         }
         let json = serde_json::to_string(&view).unwrap();
         for gone in ["accept_unseen_effects", "unseen_code", "unlogged", "automatic_columns", "acknowledged_triggers", "set_at_write_time", "written"] {
@@ -1674,7 +1800,10 @@ mod tests {
         let field = html.find("type=\"password\"").unwrap();
         let err = html.find("<p class=\"pp-err\" id=\"decide-err\" role=\"alert\"><span class=\"fw\">Not rejected</span>").unwrap();
         assert!(field < err, "the error is under the field");
-        assert!(html.contains("aria-describedby=\"message-hint\">\nkept</textarea>"), "the message is kept");
+        assert!(html.contains("autocomplete=\"off\">\nkept</textarea>"), "the message is kept");
+        // The hint is in the label (design section 24.15, S4).
+        assert!(html.contains("<label class=\"lab\" for=\"message\">Message to the agent <span class=\"opt\">(optional, up to 500 characters)</span></label><textarea"), "{html}");
+        assert!(!html.contains("message-hint"));
     }
 
     /// The words the page itself writes: the markup without its head, its values (code,
@@ -1794,14 +1923,14 @@ mod tests {
         change.rows[1].after[1] = Some(marked.clone());
         change.rows[1].asked = OrderedMap(vec![("v".into(), Some(marked.clone()))]);
         let html = render(&change, Asked::default(), None);
-        assert!(html.contains("Show all 3,000 characters</summary>"), "folded in the table");
+        assert!(html.contains("<span class=\"o\">Show all 3,000 characters</span><span class=\"c\">Show less</span></summary>"), "folded in the table, and says Show less when open (design section 24.15, M3)");
         assert!(html.contains(&format!("<code data-text=\"\" class=\"a\">{long}</code>")), "the whole value, in the fold");
         assert!(html.contains(&format!("<code class=\"a\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><span class=\"len\">3,000 characters</span>", "L".repeat(120))), "cut in the pattern");
         assert!(!html.contains("Show all 2,001 characters"), "a flagged value is never folded");
         assert!(html.contains(&format!("{}<span class=\"tok\" data-u=\"U+200B\"", "M".repeat(2000))), "shown whole, in the rows and the pattern");
         assert_eq!(html.matches(&"L".repeat(3000)).count(), 1, "the long value is printed once, in its fold");
         let cards = render(&change, Asked { view: Some(View::Cards), ..Asked::default() }, None);
-        assert!(cards.contains("Show all 3,000 characters</summary>"), "folded in the cards");
+        assert!(cards.contains("Show all 3,000 characters</span><span class=\"c\">Show less</span></summary>"), "folded in the cards");
         // Two long values that differ only past the cut are two patterns.
         let other = format!("{}X", "L".repeat(2999));
         change.rows[2].after[1] = Some(other.clone());
@@ -1904,9 +2033,11 @@ mod tests {
         let html = render(&change, Asked::default(), None);
         let band = &html[html.find("<div class=\"band\">").unwrap()..];
         let band = &band[..band.find("</div><dl").unwrap()];
-        assert!(band.contains("<p class=\"lead\">Stale: not applied.</p><p>But a row or the table had changed since the agent proposed it, so nothing was written.</p>"), "{band}");
+        // The badge says Stale; the lead says what that did (design section 24.15, S5).
+        assert!(band.contains("<p class=\"lead\">Not applied.</p><p>But a row or the table had changed since the agent proposed it, so nothing was written.</p>"), "{band}");
         assert!(!band.contains("primary key"), "Chopmark's own message is in Technical details");
-        assert!(band.contains("<textarea class=\"field copy\" id=\"tell\" readonly rows=\"3\">\nChange 00000000 went stale. Propose it again from the current data.</textarea>"));
+        // As tall as its text, two rows where that cannot be measured (design section 24.15, S4).
+        assert!(band.contains("<textarea class=\"field copy\" id=\"tell\" readonly rows=\"2\">\nChange 00000000 went stale. Propose it again from the current data.</textarea>"));
         assert!(html.contains("<dt>What changed</dt><dd><span class=\"v\">The row with primary key"), "{html}");
         assert!(html.contains("<span class=\"tok\" data-u=\"U+200B\""), "a value in it is drawn like any other");
         assert_eq!(band.matches("othing was written").count(), 1, "said once in the band");
@@ -1914,7 +2045,8 @@ mod tests {
 
     #[test]
     fn a_stale_row_is_named_in_the_band_and_flagged_in_its_row_in_both_views() {
-        // Design section 24.13, M3: from the record's facts, never from the message.
+        // Design section 24.13, M3: from the record's facts, never from the message. The record
+        // here is one the build of 24.13 wrote (`staleRow`, one row): it still shows (24.15, M2).
         let mut change = update_change(5);
         let s = |v: &str| Some(v.to_string());
         change.columns.push(ChangeColumn { name: "note".into(), type_name: "text".into() });
@@ -1948,7 +2080,7 @@ mod tests {
         // sub-row for each, first under the row.
         assert!(table.contains("<td class=\"cell flag\" data-col=\"v\" data-kind=\"asked\" id=\"c-2-1\""), "{table}");
         assert!(table.contains("<td class=\"cell same flag\" data-col=\"note\" data-kind=\"unchanged\" id=\"c-2-3\" tabindex=\"-1\""), "{table}");
-        assert!(table.contains(&format!("<tr class=\"flagrow has-sub\" role=\"row\"><th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row 2, changed since</span></th><td class=\"flag\" colspan=\"3\" role=\"cell\">{said}</td></tr>")), "{table}");
+        assert!(table.contains(&format!("<tr class=\"flagrow has-sub\" role=\"row\"><th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row 2, changed since</span></th><td class=\"flag\" colspan=\"3\" role=\"cell\"><div class=\"sub\"><p>{said}</p></div></td></tr>")), "{table}");
         assert!(table.contains(&cut), "{table}");
         assert_eq!(table.matches("Changed since").count(), 2);
         // The cards: the After cell flagged, the other cell in its place, not in the fold.
@@ -1968,6 +2100,232 @@ mod tests {
         assert!(!plain.contains("Changed since"));
     }
 
+    /// An update of 5 rows (or `rows`) with a column `note` it leaves as it is, gone stale.
+    fn stale_update(rows: usize) -> crate::model::Change {
+        let mut change = update_change(rows);
+        change.columns.push(ChangeColumn { name: "note".into(), type_name: "text".into() });
+        for row in &mut change.rows {
+            row.before.push(Some("n".into()));
+            row.after.push(Some("n".into()));
+        }
+        change.status = Status::Stale;
+        change.status_reason = Some("The row with primary key [\"1\"] changed since the review: column \"v\" was \"x\" and is now \"y\". Nothing was written.".into());
+        change
+    }
+
+    fn changed(row: usize, cells: &[(usize, &str)]) -> crate::model::StaleEntry {
+        crate::model::StaleEntry { row, gone: false, cells: cells.iter().map(|(c, v)| crate::model::StaleCell { column: *c, now: Some(v.to_string()), now_chars: None }).collect(), more_cells: 0 }
+    }
+
+    fn gone(row: usize) -> crate::model::StaleEntry {
+        crate::model::StaleEntry { row, gone: true, cells: vec![], more_cells: 0 }
+    }
+
+    fn band_of(html: &str) -> &str {
+        let band = &html[html.find("<div class=\"band\">").unwrap()..];
+        &band[..band.find("</div><dl").unwrap()]
+    }
+
+    #[test]
+    fn every_changed_row_is_named_in_the_band_and_marked_in_both_views_a_gone_row_too() {
+        // Design section 24.15, M2: every row the record names, changed or gone.
+        let mut change = stale_update(5);
+        change.stale_rows = Some(crate::model::StaleRows { rows: vec![changed(1, &[(3, "a\u{200b}b")]), gone(3)], more_rows: 0 });
+        let table = render(&change, Asked::default(), None);
+        assert_structure(&table, "two stale rows, table");
+        assert!(
+            band_of(&table).contains("<p class=\"lead\">Not applied.</p><p>But rows <a href=\"#c-1-3\"><code>1</code></a> and <a href=\"#gone-3\"><code>3</code></a> had changed since the agent proposed it, so nothing was written.</p>"),
+            "{}",
+            band_of(&table)
+        );
+        // The changed row: its cell flagged in its place, the value now drawn with its token.
+        assert!(table.contains("<td class=\"cell same flag\" data-col=\"note\" data-kind=\"unchanged\" id=\"c-1-3\" tabindex=\"-1\" role=\"cell\">"), "{table}");
+        assert!(table.contains("<span class=\"vh\">Row 1, changed since</span></th><td class=\"flag\" colspan=\"3\" role=\"cell\"><div class=\"sub\"><p><span class=\"fw\">Changed since</span><span class=\"note flag\" data-changed=\"since\"><span class=\"name\">note</span> was <code>n</code> when proposed and <code>a<span class=\"tok\" data-u=\"U+200B\""), "{table}");
+        // The row that is gone: a sub-row that says so, the target of its link.
+        // First under its row, before the row's other flag (v_length, changed by the database).
+        assert!(table.contains("<tr class=\"flagrow has-sub\" role=\"row\"><th scope=\"row\" class=\"k\" role=\"rowheader\"><span class=\"vh\">Row 3, changed since</span></th><td class=\"flag\" colspan=\"3\" id=\"gone-3\" tabindex=\"-1\" role=\"cell\"><div class=\"sub\"><p><span class=\"fw\">Changed since</span><span class=\"note flag\" data-changed=\"gone\">This row no longer exists, or its key changed.</span></p></div></td></tr>"), "{table}");
+        assert!(table.contains("<tr data-row=\"3\" id=\"row-3\" class=\"has-sub\" role=\"row\">"));
+        assert!(!table.contains("id=\"c-3-3\""), "nothing else of the gone row is flagged");
+        // The cards: the same marks, the gone row's at the top of its card.
+        let cards = render(&change, Asked { view: Some(View::Cards), ..Asked::default() }, None);
+        assert_structure(&cards, "two stale rows, cards");
+        assert_eq!(band_of(&cards), band_of(&table));
+        let card = |r: usize| {
+            let at = cards.find(&format!("id=\"row-{r}\"")).unwrap();
+            cards[at..at + cards[at..].find("</div>").unwrap()].to_string()
+        };
+        assert!(card(1).contains("<tr data-col=\"note\" data-kind=\"unchanged\" role=\"row\">") && card(1).contains("id=\"c-1-3\" tabindex=\"-1\" role=\"cell\"><span class=\"side\">After</span><code data-text=\"\">n</code><span class=\"fw\">Changed since</span>"), "{}", card(1));
+        assert!(card(3).contains("<tbody><tr class=\"since\" role=\"row\"><th scope=\"row\" class=\"c1\" role=\"rowheader\"><span class=\"vh\">Row 3, changed since</span></th><td class=\"flag\" colspan=\"2\" id=\"gone-3\" tabindex=\"-1\" role=\"cell\"><span class=\"fw\">Changed since</span><span class=\"note flag\" data-changed=\"gone\">This row no longer exists, or its key changed.</span></td></tr>"), "{}", card(3));
+        assert_eq!(cards.matches("Changed since").count(), 2);
+        // A gone row alone: "row 3".
+        change.stale_rows = Some(crate::model::StaleRows { rows: vec![gone(3)], more_rows: 0 });
+        assert!(band_of(&render(&change, Asked::default(), None)).contains("<p>But <a href=\"#gone-3\">row <code>3</code></a> had changed since the agent proposed it"));
+    }
+
+    #[test]
+    fn the_band_names_five_rows_then_a_count_and_links_to_rows_on_other_pages() {
+        // Design section 24.15, M2: more than five rows, the first five and "N more".
+        let mut change = stale_update(60);
+        let s = crate::model::StaleRows { rows: (0..7).map(|r| changed(r, &[(1, "z")])).collect(), more_rows: 0 };
+        change.stale_rows = Some(s.clone());
+        let links = (0..5).map(|r| format!("<a href=\"#c-{r}-1\"><code>{r}</code></a>")).collect::<Vec<_>>().join(", ");
+        assert!(band_of(&render(&change, Asked::default(), None)).contains(&format!("But rows {links} and 2 more had changed since")));
+        // Rows past the 20 the record names are counted with them.
+        change.stale_rows = Some(crate::model::StaleRows { more_rows: 13, ..s });
+        assert!(band_of(&render(&change, Asked::default(), None)).contains(&format!("But rows {links} and 15 more had changed")));
+        // Three rows, one of them on the second page of rows.
+        change.stale_rows = Some(crate::model::StaleRows { rows: vec![changed(2, &[(1, "z")]), changed(7, &[(1, "z")]), changed(55, &[(1, "z")])], more_rows: 0 });
+        let html = render(&change, Asked::default(), None);
+        assert!(band_of(&html).contains("But rows <a href=\"#c-2-1\"><code>2</code></a>, <a href=\"#c-7-1\"><code>7</code></a> and <a href=\"../changes/00000000-0000-4000-8000-000000000012?page=2#c-55-1\"><code>55</code></a> had changed"), "{}", band_of(&html));
+        assert_eq!(html.matches("data-changed=\"since\"").count(), 2, "the rows of this page are marked");
+        assert!(render(&change, Asked { page: 2, ..Asked::default() }, None).contains("<td class=\"cell flag\" data-col=\"v\" data-kind=\"asked\" id=\"c-55-1\""));
+        // Facts that do not fit the record are not used: the plain sentence, no mark.
+        change.stale_rows = Some(crate::model::StaleRows { rows: vec![changed(2, &[(1, "z")]), changed(99, &[(1, "z")])], more_rows: 0 });
+        let plain = render(&change, Asked::default(), None);
+        assert!(band_of(&plain).contains("<p>But a row or the table had changed since the agent proposed it, so nothing was written.</p>"));
+        assert!(!plain.contains("Changed since"));
+        change.stale_rows = Some(crate::model::StaleRows { rows: vec![crate::model::StaleEntry { cells: vec![], ..changed(2, &[]) }], more_rows: 0 });
+        assert!(!render(&change, Asked::default(), None).contains("Changed since"), "a changed row with no cells does not fit");
+    }
+
+    #[test]
+    fn one_pattern_of_every_row_says_every_row_makes_this_one_change() {
+        // Design section 24.15, M4: nothing to open, so the page does not ask the person to.
+        let html = render(&update_change(5), Asked::default(), None);
+        assert!(html.contains("<h3 class=\"sub-h\">Pattern <span class=\"meta\">all 5 rows</span></h3><p class=\"help\">Every row makes this one change.</p>"), "{html}");
+        assert!(!html.contains("Open a pattern"));
+        let mut two = update_change(5);
+        two.rows[4].after[1] = Some("zz".into());
+        two.rows[4].asked = OrderedMap(vec![("v".into(), Some("zz".into()))]);
+        let html = render(&two, Asked::default(), None);
+        assert!(html.contains("<h3 class=\"sub-h\">Patterns <span class=\"meta\">2 patterns, 5 rows</span></h3><p class=\"help\">Open a pattern to read its rows. The rows are what you approve.</p>"), "{html}");
+    }
+
+    #[test]
+    fn with_nothing_flagged_the_first_section_is_checks_worded_for_the_action() {
+        // Design section 24.15, S3.
+        let mut change = wide_update(2, 2);
+        let html = render(&change, Asked::default(), None);
+        assert!(html.contains("<h2 id=\"look-h\" tabindex=\"-1\"><span class=\"sn\" aria-hidden=\"true\">1</span>Checks</h2></div><div class=\"sbody\"><p>Nothing flagged.</p><p class=\"help\">Checked the reason and 4 changed cells for hidden characters, mixed alphabets and values stored differently than asked.</p>"), "{html}");
+        assert!(!html.contains("Look at these first") && !html.contains("Nothing on this change is flagged"));
+        change.action = Some(Action::Insert);
+        for row in change.rows.iter_mut() {
+            row.before = vec![];
+            row.asked = OrderedMap(vec![("c1".into(), Some("b".into())), ("c2".into(), Some("b".into()))]);
+        }
+        assert!(render(&change, Asked::default(), None).contains("<p class=\"help\">Checked the reason and the 6 new cells for hidden characters, mixed alphabets and values stored differently than asked.</p>"));
+        change.action = Some(Action::Delete);
+        for row in change.rows.iter_mut() {
+            row.before = row.after.clone();
+            row.after = vec![];
+            row.asked = OrderedMap::default();
+        }
+        assert!(render(&change, Asked { mode: Some(Mode::Approve), ..Asked::default() }, None).contains("<p class=\"help\">Checked the reason and the 6 cells it deletes for hidden characters and mixed alphabets.</p>"));
+        change.rows.truncate(1);
+        let mut one = wide_update(1, 0);
+        one.action = Some(Action::Delete);
+        one.rows[0].before = one.rows[0].after.clone();
+        one.rows[0].after = vec![];
+        one.rows[0].asked = OrderedMap::default();
+        assert!(render(&one, Asked { mode: Some(Mode::Approve), ..Asked::default() }, None).contains("Checked the reason and the one cell it deletes for"));
+        // A flag keeps the heading that asks for a look.
+        assert!(render(&update_change(1), Asked::default(), None).contains("Look at these first</h2>"));
+    }
+
+    #[test]
+    fn the_rows_say_before_and_after_once_and_each_header_says_its_type() {
+        // Design section 24.15, S6.
+        let html = render(&wide_update(4, 3), Asked::default(), None);
+        assert!(html.contains("<h2 id=\"rows-h\" tabindex=\"-1\"><span class=\"sn\" aria-hidden=\"true\">2</span>Rows</h2><span class=\"meta\">4 rows <span class=\"dot\" aria-hidden=\"true\">·</span> before → after</span>"), "{html}");
+        assert_eq!(html.matches("before → after").count(), 1);
+        assert!(html.contains("<th scope=\"col\" role=\"columnheader\"><span class=\"name\">c1</span><span class=\"hl2\"><span class=\"type\">text</span></span></th>"), "{html}");
+        let mut insert = wide_update(2, 3);
+        insert.action = Some(Action::Insert);
+        for row in insert.rows.iter_mut() {
+            row.before = vec![];
+        }
+        let html = render(&insert, Asked::default(), None);
+        assert!(html.contains("New rows</h2><span class=\"meta\">2 rows</span>") && !html.contains("before → after"), "inserts and deletes have no legend");
+    }
+
+    #[test]
+    fn a_value_over_32_characters_stacks_and_a_shorter_one_stays_on_one_line() {
+        // Design section 24.15, M1: the server marks the cell; the stylesheet keeps short values
+        // and column names on one line and wraps a long one inside 40 characters.
+        let mut change = wide_update(4, 2);
+        let long = "a value of exactly thirty-three c";
+        assert_eq!(long.chars().count(), ONE_LINE + 1);
+        change.rows[0].after[1] = Some(long.into());
+        change.rows[0].asked = OrderedMap(vec![("c1".into(), Some(long.into())), ("c2".into(), Some("b".into()))]);
+        let edge = "x".repeat(ONE_LINE);
+        change.rows[1].after[1] = Some(edge.clone());
+        change.rows[1].asked = OrderedMap(vec![("c1".into(), Some(edge.clone())), ("c2".into(), Some("b".into()))]);
+        let html = render(&change, Asked::default(), None);
+        assert!(html.contains("<td class=\"cell stk pstk\" data-col=\"c1\" data-kind=\"asked\" id=\"c-0-1\""), "{html}");
+        assert!(html.contains("<td class=\"cell pstk\" data-col=\"c1\" data-kind=\"asked\" id=\"c-1-1\""), "32 characters stay on one line on a wide screen: {html}");
+        assert!(html.contains("<td class=\"cell\" data-col=\"c1\" data-kind=\"asked\" id=\"c-2-1\""));
+        // Inserts and deletes: the cell of a long value is marked the same way.
+        change.action = Some(Action::Insert);
+        for row in change.rows.iter_mut() {
+            row.before = vec![];
+        }
+        let html = render(&change, Asked::default(), None);
+        assert!(html.contains("<td class=\"after stk\" data-col=\"c1\""), "{html}");
+        assert!(html.contains("<td class=\"after\" data-col=\"c1\" data-kind=\"asked\" data-label=\"After\" id=\"c-1-1\""));
+        change.action = Some(Action::Delete);
+        for row in change.rows.iter_mut() {
+            row.before = std::mem::take(&mut row.after);
+            row.asked = OrderedMap::default();
+        }
+        assert!(render(&change, Asked { mode: Some(Mode::Approve), ..Asked::default() }, None).contains("<td class=\"before stk\" data-col=\"c1\" data-kind=\"deleted\""));
+    }
+
+    #[test]
+    fn small_items_of_the_second_review_of_the_built_pages() {
+        // Design section 24.15: S9, S10, S12, S13 and D3.
+        let mut change = update_change(2);
+        for row in change.rows.iter_mut() {
+            row.after[2] = Some("1".into());
+        }
+        let html = render(&change, Asked::default(), None);
+        // S9: the row's number in the line's own font, still escaped and kept as it is.
+        assert!(html.contains("<summary class=\"disc\" id=\"ut-0\"><span class=\"dbox\" aria-hidden=\"true\"></span><span>1 untouched cell of row <span class=\"v\">0</span></span></summary>"), "{html}");
+        // S13: the approval's disclosure says what it holds.
+        assert!(html.contains("<span class=\"dbox\" aria-hidden=\"true\"></span>Who can approve</summary>") && !html.contains("How this approval is checked"));
+        // S10: digests in two even lines.
+        assert!(html.contains("<dt>Digest</dt><dd><code class=\"digest\">"));
+        // S12: an applied sheet has no line of its own under the sentence; the stamp and the
+        // receipt say when.
+        change.status = Status::Applied;
+        change.authorisation = Some(crate::model::Authorisation {
+            change_id: change.id.clone(),
+            digest: change.digest.clone(),
+            database: "app".into(),
+            approver: "ada".into(),
+            method: "passphrase".into(),
+            approved_at: "2026-12-17T05:58:04.100Z".into(),
+            note: crate::service::PASSPHRASE_NOTE.into(),
+        });
+        change.execution = Some(crate::model::Execution {
+            outcome: "applied".into(),
+            transaction_id: "791".into(),
+            transaction_time: "2026-12-17 05:58:05.910032+00".into(),
+            row_digests: vec![crate::model::RowDigest { key: OrderedMap(vec![("id".into(), "0".into())]), digest: "d".repeat(64) }],
+            learned_from: "commit reply".into(),
+        });
+        let applied = render(&change, Asked::default(), None);
+        assert!(!applied.contains("class=\"status") && !applied.contains("Approved by passphrase at"), "{applied}");
+        assert!(applied.contains("<span class=\"g\" aria-hidden=\"true\">\u{2713}</span> Applied</span>"));
+        assert!(applied.contains("<dt>Approved digest</dt><dd><code class=\"digest\">") && applied.contains(&format!("<dt>id 0</dt><dd><code class=\"digest\">{}</code></dd>", "d".repeat(64))));
+        // D3: a delete with no tab chosen says what the tabs are for.
+        let mut del = update_change(1);
+        del.action = Some(Action::Delete);
+        del.rows[0].after = vec![];
+        del.rows[0].asked = OrderedMap::default();
+        assert!(render(&del, Asked::default(), None).contains("<nav class=\"tabs choose\" aria-label=\"Approve or reject\"><a href=\"../changes/00000000-0000-4000-8000-000000000012?decide=approve#decide-h\">Approve</a><a href=\"../changes/00000000-0000-4000-8000-000000000012?decide=reject#decide-h\">Reject</a></nav><p class=\"d-sent\">Choose one to see its form.</p></section>"));
+        assert!(!render(&del, Asked { mode: Some(Mode::Approve), ..Asked::default() }, None).contains("Choose one"));
+    }
+
     #[test]
     fn a_pattern_of_every_row_has_a_title_of_its_own() {
         let change = update_change(5);
@@ -1980,6 +2338,197 @@ mod tests {
         assert_ne!(all, pattern);
         assert!(pattern.ends_with(", all 5 rows of one pattern · Chopmark"), "{pattern}");
         assert_eq!(title(Asked { pattern: Some("r9".into()), ..Asked::default() }), all, "a pattern that is not there");
+    }
+
+    /// An update of `rows` rows that changes `changed` text columns, c1 to cN, in every row.
+    fn wide_update(rows: usize, changed: usize) -> crate::model::Change {
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000014", Status::Pending, "2026-12-12T00:00:00.000Z");
+        change.columns = std::iter::once("id".to_string()).chain((1..=changed).map(|i| format!("c{i}"))).map(|name| ChangeColumn { name, type_name: "text".into() }).collect();
+        change.primary_key = vec!["id".into()];
+        change.rows = (0..rows)
+            .map(|i| RowImages {
+                key: OrderedMap(vec![("id".into(), i.to_string())]),
+                after_key: OrderedMap(vec![("id".into(), i.to_string())]),
+                asked: OrderedMap((1..=changed).map(|c| (format!("c{c}"), Some("b".to_string()))).collect()),
+                before: std::iter::once(Some(i.to_string())).chain((1..=changed).map(|_| Some("a".to_string()))).collect(),
+                after: std::iter::once(Some(i.to_string())).chain((1..=changed).map(|_| Some("b".to_string()))).collect(),
+                filled: OrderedMap::default(),
+            })
+            .collect();
+        change
+    }
+
+    fn title_of(html: &str) -> &str {
+        &html[html.find("<title>").unwrap() + 7..html.find("</title>").unwrap()]
+    }
+
+    #[test]
+    fn the_sheet_opens_with_the_sentence_and_names_the_database_the_table_and_the_id_elsewhere() {
+        // Design section 24.14, D1: no facts row. The database is in the bar, the Decide scope
+        // and the Receipt; the table in the sentence; the id in the crumb, the title and
+        // Technical details.
+        let db = "<code>app</code> on <code>h:1</code>";
+        for status in [Status::Pending, Status::Applied, Status::Rejected, Status::Stale, Status::NotApplied, Status::Unknown, Status::Approved] {
+            let mut change = update_change(1);
+            change.status = status;
+            if status == Status::Applied {
+                change.authorisation = Some(crate::model::Authorisation {
+                    change_id: change.id.clone(),
+                    digest: change.digest.clone(),
+                    database: "app".into(),
+                    approver: "ada".into(),
+                    method: "passphrase".into(),
+                    approved_at: "2026-12-17T05:58:04.100Z".into(),
+                    note: crate::service::PASSPHRASE_NOTE.into(),
+                });
+                change.execution = Some(crate::model::Execution {
+                    outcome: "applied".into(),
+                    transaction_id: "791".into(),
+                    transaction_time: "2026-12-17 05:58:05.910032+00".into(),
+                    row_digests: vec![],
+                    learned_from: "commit reply".into(),
+                });
+            }
+            let html = render(&change, Asked::default(), None);
+            let what = format!("{status:?}");
+            assert!(html.contains("<article class=\"sheet\"><div class=\"s-top\"><div class=\"s-lead\"><h1 class=\"sentence action\" data-action=\"update\" id=\"sentence\" tabindex=\"-1\">"), "{what}: the sentence first: {html}");
+            // What stands at the sentence's right, beside the lines under it.
+            let top = &html[html.find("<div class=\"s-top\">").unwrap()..html.find("<dl class=\"lg reason\"").unwrap()];
+            let right = &top[top.find("<div class=\"s-lead\">").unwrap()..];
+            let right = &right[right.find("</div>").map(|i| i + 6).unwrap_or(0)..];
+            assert!(!html.contains("<dt>Change</dt>"), "{what}: no facts row");
+            assert!(html.contains(&format!("<span class=\"dbl\">{db}</span>")), "{what}: the bar names the database");
+            assert!(html.contains("<h1 class=\"sentence action\" data-action=\"update\" id=\"sentence\" tabindex=\"-1\">This change"), "{what}");
+            assert!(html.contains("<span class=\"name\">public.t</span>.</h1>"), "{what}: the sentence names the table");
+            assert!(html.contains("<code class=\"here\">00000000</code>"), "{what}: the crumb holds the id");
+            assert!(title_of(&html).contains("Change 00000000 to public.t"), "{what}: the title holds the id");
+            assert!(html.contains("<dt>Change id</dt><dd><code>00000000-0000-4000-8000-000000000012</code></dd>"), "{what}: Technical details keep the full id");
+            match status {
+                Status::Pending => {
+                    assert!(top.contains("tabindex=\"-1\">This change updates 1 row of <span class=\"name\">public.t</span>.</h1><p class=\"status status-pending\""), "{top}");
+                    assert!(right.starts_with("<a class=\"to\" href=\"#decide-h\">Go to the decision</a></div>"), "{right}");
+                    assert!(html.contains(&format!("<p class=\"scope\">Applies to {db} ")), "the Decide scope names the database");
+                    assert!(!html.contains("<dt>Database</dt>"));
+                }
+                Status::Applied => {
+                    assert!(right.starts_with("<p class=\"stamp\" data-status=\"applied\">"), "the stamp at the sentence's right: {right}");
+                    assert!(html.contains(&format!("<h2 id=\"receipt-h\">Receipt</h2></div><div class=\"sbody\"><dl class=\"lg\"><dt>Database</dt><dd>{db}</dd><dt>Outcome</dt>")), "the receipt's first row: {html}");
+                    assert_eq!(html.matches("<dt>Database</dt>").count(), 1);
+                }
+                _ => assert!(!top.contains("class=\"to\"") && !top.contains("class=\"stamp\""), "{what}: nothing at the sentence's right: {top}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_rows_open_in_the_table_except_for_a_few_rows_of_many_columns_and_the_address_wins() {
+        // Design section 24.14, D5: the table for any number of rows, except when the change has
+        // at most 3 rows and the table would show more than 6 value columns.
+        let current = |html: &str| -> &'static str {
+            if html.contains("aria-current=\"true\">Table</a>") {
+                assert!(html.contains("<table class=\"dt "), "the table view shows the table");
+                "table"
+            } else {
+                assert!(html.contains("aria-current=\"true\">Cards</a>") && html.contains("<div class=\"card row\""), "the cards view shows cards");
+                "cards"
+            }
+        };
+        let cases = [(update_change(1), "table"), (wide_update(3, 7), "cards"), (wide_update(3, 6), "table"), (wide_update(4, 7), "table"), (wide_update(1, 7), "cards"), (update_change(60), "table")];
+        for (change, default) in &cases {
+            let what = format!("{} rows, {} columns", change.rows.len(), change.columns.len() - 1);
+            let other = if *default == "table" { View::Cards } else { View::Table };
+            let html = render(change, Asked::default(), None);
+            assert_eq!(current(&html), *default, "{what}");
+            // The tabs: Table, then Cards.
+            assert!(html.contains("<nav class=\"tabs\" aria-label=\"Show the rows as\"><a href=\"../changes/"), "{what}");
+            assert!(html.find(">Table</a>").unwrap() < html.find(">Cards</a>").unwrap(), "{what}: Table before Cards");
+            assert!(!title_of(&html).contains(" view"), "{what}: the default view is not named: {}", title_of(&html));
+            // An explicit choice wins; the default asked for is the same page.
+            let chosen = render(change, Asked { view: Some(other), ..Asked::default() }, None);
+            assert_eq!(current(&chosen), other.as_str(), "{what}");
+            assert!(title_of(&chosen).contains(&format!(", {} view", other.as_str())), "{what}: {}", title_of(&chosen));
+            let same = render(change, Asked { view: Some(if *default == "table" { View::Table } else { View::Cards }), ..Asked::default() }, None);
+            assert_eq!(title_of(&same), title_of(&html), "{what}");
+            // Links that keep the view: the Decide tabs, and paging.
+            let q = format!("view={}", other.as_str());
+            assert!(chosen.contains(&format!("?decide=reject&amp;{q}#decide-h\">Reject</a>")), "{what}: the Decide tab keeps the view");
+            assert!(html.contains("?decide=reject#decide-h\">Reject</a>"), "{what}: the default adds nothing");
+            if change.rows.len() > ROWS_PAGE {
+                assert!(chosen.contains(&format!("?{q}&amp;page=2#rows-h\">Next</a>")), "{what}: paging keeps the view");
+                assert!(html.contains("?page=2#rows-h\">Next</a>"), "{what}");
+            }
+        }
+        // Inserts and deletes: the value columns are every column but the key.
+        for (action, changed, default) in [(Action::Insert, 7, "cards"), (Action::Insert, 6, "table"), (Action::Delete, 7, "cards"), (Action::Delete, 6, "table")] {
+            let mut change = wide_update(1, changed);
+            change.action = Some(action);
+            for row in change.rows.iter_mut() {
+                if action == Action::Insert {
+                    row.before = vec![];
+                } else {
+                    row.after = vec![];
+                    row.asked = OrderedMap::default();
+                }
+            }
+            assert_eq!(current(&render(&change, Asked::default(), None)), default, "{action:?} of {changed} columns");
+        }
+    }
+
+    #[test]
+    fn a_card_shows_its_header_row_once_and_keeps_it_for_screen_readers() {
+        // Design section 24.14, S3: widths by classes, the header seen on the first card only.
+        let change = update_change(3);
+        let html = render(&change, Asked { view: Some(View::Cards), ..Asked::default() }, None);
+        assert_structure(&html, "cards");
+        let head = "<th scope=\"col\" class=\"c1\" role=\"columnheader\">Column</th><th scope=\"col\" role=\"columnheader\">Before</th><th scope=\"col\" role=\"columnheader\">After</th></tr></thead>";
+        let cols = "<colgroup><col class=\"cw-n\"><col class=\"cw-v\"><col class=\"cw-v\"></colgroup>";
+        assert_eq!(html.matches(&format!("{cols}<thead><tr role=\"row\">{head}")).count(), 1, "seen on the first card: {html}");
+        assert_eq!(html.matches(&format!("{cols}<thead><tr class=\"vh\" role=\"row\">{head}")).count(), 2, "kept for screen readers on the others");
+        let first = html.find("id=\"row-0\"").unwrap();
+        assert!(html[first..].starts_with("id=\"row-0\"><h3 class=\"card-h\" id=\"row-0-h\">") && html[first..html.find("id=\"row-1\"").unwrap()].contains("<thead><tr role=\"row\">"));
+        assert!(!html.contains(" style="), "no inline style");
+        // An insert's card has two columns.
+        let mut insert = wide_update(1, 7);
+        insert.action = Some(Action::Insert);
+        insert.rows[0].before = vec![];
+        let html = render(&insert, Asked::default(), None);
+        assert!(html.contains("<colgroup><col class=\"cw-n\"><col class=\"cw-v\"></colgroup><thead><tr role=\"row\"><th scope=\"col\" class=\"c1\" role=\"columnheader\">Column</th><th scope=\"col\" role=\"columnheader\">After</th></tr></thead>"), "{html}");
+    }
+
+    #[test]
+    fn patterns_are_shown_only_when_fewer_than_the_rows_and_a_flag_stays_in_the_rows_and_look() {
+        // Design section 24.14, D8.
+        let mut change = update_change(5);
+        for (i, row) in change.rows.iter_mut().enumerate() {
+            let v = if i == 3 { "y\u{200b}".to_string() } else { format!("y{i}") };
+            row.after[1] = Some(v.clone());
+            row.asked = OrderedMap(vec![("v".into(), Some(v))]);
+        }
+        let html = render(&change, Asked::default(), None);
+        assert!(!html.contains("class=\"patterns\"") && !html.contains("<ol class=\"pat\">"), "every row a pattern of its own: no list");
+        assert!(html.contains("<li data-flag=\"unseen\"><a href=\"#c-3-1\">"), "the flag in Look at these first: {html}");
+        assert!(html.contains("<td class=\"cell flag\" data-col=\"v\" data-kind=\"asked\" id=\"c-3-1\""), "the flag in its row");
+        assert!(html.contains("<span class=\"vh\">Row 3, flag</span></th><td class=\"flag\" colspan=\"2\" role=\"cell\"><div class=\"sub\"><p><span class=\"fw\">Flagged</span><span class=\"name\">v</span><span class=\"note flag\" data-unseen="), "and its reason");
+        // An address that names a pattern shows all rows under the plain title.
+        let asked = render(&change, Asked { pattern: Some("r0".into()), ..Asked::default() }, None);
+        assert!(!asked.contains("class=\"showing\""));
+        assert_eq!(title_of(&asked), title_of(&html));
+        // Two rows alike: 4 patterns for 5 rows, so the list is shown.
+        change.rows[4].after[1] = change.rows[0].after[1].clone();
+        change.rows[4].asked = change.rows[0].asked.clone();
+        let html = render(&change, Asked::default(), None);
+        assert!(html.contains("<h3 class=\"sub-h\">Patterns <span class=\"meta\">4 patterns, 5 rows</span></h3>"), "{html}");
+        // Grouped per column: shown only when the different patterns are fewer than the rows.
+        let distinct = |rows: usize, kinds: usize| {
+            let mut change = update_change(rows);
+            for (i, row) in change.rows.iter_mut().enumerate() {
+                row.after[1] = Some(format!("y{}", i % kinds));
+                row.asked = OrderedMap(vec![("v".into(), row.after[1].clone())]);
+            }
+            render(&change, Asked::default(), None)
+        };
+        assert!(!distinct(22, 22).contains("<ol class=\"pat\">"));
+        assert!(distinct(24, 22).contains("22 different patterns, too many to list. Grouped per column instead."));
     }
 
     #[test]

@@ -44,6 +44,23 @@ pub fn code_point_tokens(chars: &[char]) -> String {
     chars.iter().map(|c| format!("<span class=\"tok\">{}</span>", code_point(*c))).collect::<Vec<_>>().join(", ")
 }
 
+/// The same list in brackets, "(U+200B, U+202E)", that never comes loose from them: each
+/// token is kept on one line with the bracket or the comma beside it (design section 24.15,
+/// S11). A line may still break between two tokens, so a long list fits a phone.
+pub fn bracketed_tokens(chars: &[char]) -> String {
+    let n = chars.len();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let open = if i == 0 { "(" } else { "" };
+            let close = if i + 1 == n { ")" } else { "," };
+            format!("<span class=\"nw\">{open}<span class=\"tok\">{}</span>{close}</span>", code_point(*c))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The label of a run of `n` white space characters `c`, as its token shows it.
 fn white_label(c: char, n: usize) -> String {
     let (one, many) = match c {
@@ -221,7 +238,7 @@ pub fn unseen_words(chars: &[char], side: Side) -> String {
         Side::Before => "The text before holds",
         Side::Both => "Before and after hold",
     };
-    format!("{who} {what} ({}).", code_point_tokens(chars))
+    format!("{who} {what} {}.", bracketed_tokens(chars))
 }
 
 /// Joins words as a sentence lists them: "a", "a and b", "a, b and c".
@@ -274,7 +291,7 @@ pub fn mixed_words(texts: &[&str], chars: &[char], side: Side) -> String {
     if scripts.len() > 1 {
         scripts = vec!["Cyrillic", "Greek"];
     }
-    let letters: Vec<String> = chars.iter().map(|c| format!("the {} is {} (<span class=\"tok\">{}</span>)", glyph_token(*c), script(*c), code_point(*c))).collect();
+    let letters: Vec<String> = chars.iter().map(|c| format!("the {} is {} {}", glyph_token(*c), script(*c), bracketed_tokens(&[*c]))).collect();
     let verb = if words.len() == 1 { "mixes" } else { "mix" };
     let what = format!("{verb} Latin and {} letters: {}.", scripts.join(" and "), letters.join(", "));
     let words = if shown.is_empty() { "A word".to_string() } else { listed(&shown) };
@@ -343,13 +360,14 @@ pub fn code_markup(value: &Cell, class: &str) -> String {
 /// M2): the first FOLD_AT characters and an ellipsis, then a disclosure, "Show all 3,000
 /// characters", that holds the whole value as its exact code element. `whole` keeps a
 /// flagged cell's value whole, and a value with anything marked in the part that would be
-/// folded is never folded (`fold_point`).
+/// folded is never folded (`fold_point`). While the disclosure is open, the stylesheet hides
+/// the first part and the summary says "Show less" (design section 24.15, M3).
 pub fn value_markup(value: &Cell, class: &str, whole: bool) -> String {
     if let (Some(t), false) = (value, whole)
         && let Some(at) = fold_point(t)
     {
         return format!(
-            "<code class=\"{}\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Show all {} characters</summary><div class=\"disc-body\">{}</div></details>",
+            "<code class=\"{}\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span><span class=\"o\">Show all {} characters</span><span class=\"c\">Show less</span></summary><div class=\"disc-body\">{}</div></details>",
             format!("cut {class}").trim(),
             text_markup_to(t, at),
             thousands(t.chars().count()),
@@ -740,12 +758,16 @@ pub fn not_found_page() -> String {
 // ---- Inbox --------------------------------------------------------------------
 
 /// Why a change needs attention, in one sentence (design section 24.6).
+/// What a stale change says in the Inbox and in History.
+const STALE_LINE: &str = "A row or the table changed after the agent proposed this. Nothing was written.";
+
 fn attention_sentence(c: &ChangeSummary) -> String {
     let table = table_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name));
     match c.status {
         Status::Unknown => format!("Chopmark does not know if this change was saved. Open it before you approve anything that touches {table}."),
         Status::Approved => "Approved. Chopmark is applying it now.".into(),
-        Status::Stale => "Stale: not applied. A row or the table changed after the agent proposed it, so nothing was written.".into(),
+        // The same sentence as History's (design section 24.15, S5).
+        Status::Stale => STALE_LINE.into(),
         Status::NotApplied => "Not applied. Nothing was written.".into(),
         _ => prose_markup(&c.reason),
     }
@@ -780,11 +802,13 @@ fn inbox_row(root: &str, c: &ChangeSummary, now_ms: i64, attention: bool) -> Str
         (prose_markup(&c.reason), c.created_at.as_str(), "")
     };
     let when_text = if said.is_empty() { when(at, now_ms) } else { format!("{said} {}", when(at, now_ms)) };
+    // No badge in the Waiting list: every row there is Pending, and its heading says so once.
+    // Needs attention keeps one per row, where the statuses differ (design section 24.14, D4).
+    let (class, badge) = if attention { ("irow", badge(c.status)) } else { ("irow wait", String::new()) };
     format!(
-        "<li><a class=\"irow\" href=\"{root}changes/{id}\">{badge}<span class=\"l1\">{l1}</span><span class=\"l2\">{l2}</span><span class=\"when meta\">{when_text}<span class=\"go\" aria-hidden=\"true\">→</span></span></a></li>",
+        "<li><a class=\"{class}\" href=\"{root}changes/{id}\">{badge}<span class=\"l1\">{l1}</span><span class=\"l2\">{l2}</span><span class=\"when meta\">{when_text}<span class=\"go\" aria-hidden=\"true\">→</span></span></a></li>",
         root = esc(root),
         id = esc(&c.id),
-        badge = badge(c.status),
     )
 }
 
@@ -864,7 +888,7 @@ fn history_line(c: &ChangeSummary) -> String {
             Some(m) => format!("You rejected it: “{}”", prose_markup(m)),
             None => "You rejected it, with no message to the agent.".into(),
         },
-        Status::Stale => "A row or the table changed after the agent proposed this. Nothing was written.".into(),
+        Status::Stale => STALE_LINE.into(),
         Status::NotApplied => "Not applied. Nothing was written.".into(),
         Status::Unknown => "Chopmark does not know if this change was saved.".into(),
         _ => prose_markup(&c.reason),
@@ -934,13 +958,20 @@ pub fn history_page(shell: &Shell, listing: Listing, page: usize, total: usize, 
     } else {
         "<span class=\"btn sm\" aria-disabled=\"true\">Next</span>".into()
     };
+    // Filtered to what needs attention, which no status link marks, the count says so and
+    // leads back to all (design section 24.15, S13).
+    let attention = if listing == Listing::Attention {
+        format!(" {} <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"{root}history\">Show all</a>", if total == 1 { "needs attention" } else { "need attention" })
+    } else {
+        String::new()
+    };
     // One page: only the count, no buttons that do nothing (design section 24.13, S9).
     let paging = if items.is_empty() {
         String::new()
     } else if pages == 1 && page == 1 {
-        format!("<p class=\"paging meta\">{total} {}</p>", if total == 1 { "change" } else { "changes" })
+        format!("<p class=\"paging meta\">{total} {}{attention}</p>", if total == 1 { "change" } else { "changes" })
     } else {
-        format!("<nav class=\"paging\" aria-label=\"Pages of History\"><span>{first} to {last} of {total}</span>{prev}{next}</nav>")
+        format!("<nav class=\"paging\" aria-label=\"Pages of History\"><span>{first} to {last} of {total}{attention}</span>{prev}{next}</nav>")
     };
     let mut main = format!(
         "<div class=\"page\"><div class=\"head\"><h1 class=\"h1\" id=\"history-h\">History</h1></div><div class=\"toolbar\"><nav class=\"status-links\" aria-label=\"Status\">{links}</nav>{paging}</div>"
@@ -1101,7 +1132,13 @@ mod tests {
         assert_eq!(unseen_characters("\u{202e}gnp.exe\u{a0}\u{202e}\r"), vec!['\u{202e}', '\u{a0}', '\r']);
         assert_eq!(
             cell_markup(&Some("pro\u{200b}".into())),
-            "<code data-text=\"\">pro<span class=\"tok\" data-u=\"U+200B\" title=\"a character that does not show\"><span class=\"vh\">\u{200b}</span></span></code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds a character that does not show (<span class=\"tok\">U+200B</span>).</span>"
+            "<code data-text=\"\">pro<span class=\"tok\" data-u=\"U+200B\" title=\"a character that does not show\"><span class=\"vh\">\u{200b}</span></span></code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds a character that does not show <span class=\"nw\">(<span class=\"tok\">U+200B</span>)</span>.</span>"
+        );
+        // A list in brackets never comes loose from them, and may still break between tokens
+        // (design section 24.15, S11).
+        assert_eq!(
+            unseen_words(&['\u{200b}', '\u{202e}', '\u{2060}'], Side::This),
+            "This text holds characters that do not show <span class=\"nw\">(<span class=\"tok\">U+200B</span>,</span> <span class=\"nw\"><span class=\"tok\">U+202E</span>,</span> <span class=\"nw\"><span class=\"tok\">U+2060</span>)</span>."
         );
     }
 
@@ -1145,12 +1182,12 @@ mod tests {
         // code point (design section 24.13, S2).
         let glyph = "<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>";
         assert!(cell_markup(&Some("p\u{430}ypal".into())).ends_with(&format!(
-            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is Cyrillic (<span class=\"tok\">U+0430</span>).</span>"
+            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is Cyrillic <span class=\"nw\">(<span class=\"tok\">U+0430</span>)</span>.</span>"
         )));
         let both = mixed_words(&["p\u{430}ypal and \u{391}dmin"], &['\u{430}', '\u{391}'], Side::Before);
         assert!(both.starts_with("The value before holds <code>p"), "{both}");
         assert!(both.contains("dmin</code>, which mix Latin and Cyrillic and Greek letters: the "), "{both}");
-        assert!(both.ends_with("is Greek (<span class=\"tok\">U+0391</span>)."), "{both}");
+        assert!(both.ends_with("is Greek <span class=\"nw\">(<span class=\"tok\">U+0391</span>)</span>."), "{both}");
         let many = mixed_words(&["p\u{430}y b\u{430}y c\u{430}y d\u{430}y e\u{430}y"], &['\u{430}'], Side::This);
         assert!(many.contains("</code> and 2 more words mix Latin and Cyrillic letters"), "{many}");
         assert!(name_markup("p\u{430}y").contains("data-mixed=\"U+0430\">In this name, <code>p"));
@@ -1164,7 +1201,7 @@ mod tests {
         assert_eq!(fold_point(&"a".repeat(120)), None, "120 characters are shown whole");
         assert_eq!(fold_point(&"a".repeat(121)), Some(120));
         let html = value_markup(&Some(long.clone()), "b", false);
-        assert!(html.starts_with(&format!("<code class=\"cut b\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Show all 3,000 characters</summary>", "a".repeat(120))), "{}", &html[..300]);
+        assert!(html.starts_with(&format!("<code class=\"cut b\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span><span class=\"o\">Show all 3,000 characters</span><span class=\"c\">Show less</span></summary>", "a".repeat(120))), "{}", &html[..300]);
         assert!(html.contains(&format!("<code data-text=\"\" class=\"b\">{long}</code></div></details>")), "the whole value, exact, in the fold");
         assert_eq!(html.matches("data-text").count(), 1, "only the whole value is the cell's exact text");
         // Flagged, or marked past the cut: whole.
@@ -1224,7 +1261,6 @@ mod tests {
         let html = inbox_page(&shell, &waiting, &[], 0, now);
         assert!(html.contains("<div class=\"hg\"><h1 class=\"h1\">1 waiting for review</h1><span class=\"meta\">Newest first</span></div>"), "{html}");
         assert!(!html.contains("<h2"), "no second heading that says the same");
-        assert!(html.contains("<span class=\"badge badge-pending\">Pending</span>"), "no empty glyph");
         let attention = vec![summary("00000000-0000-4000-8000-000000000003", None, Status::Stale, "2026-12-16T10:00:00.000Z")];
         let html = inbox_page(&shell, &waiting, &attention, 1, now);
         assert!(html.contains("<h1 class=\"h1\">1 waiting for review <span class=\"dot\" aria-hidden=\"true\">·</span> 1 needs attention</h1>"), "{html}");
@@ -1233,6 +1269,39 @@ mod tests {
         assert!(!html.contains("Previous") && !html.contains("Next"));
         assert!(html.contains("<table class=\"tbl ht\" aria-labelledby=\"history-h\" role=\"table\">"));
         assert!(html.contains("<td class=\"id\" role=\"cell\"><code>00000000</code>"));
+        assert!(html.contains("<td class=\"st\" role=\"cell\"><span class=\"badge badge-pending\">Pending</span></td>"), "no empty glyph");
+    }
+
+    #[test]
+    fn the_waiting_list_has_no_badge_and_needs_attention_and_history_have_one_per_row() {
+        // Design section 24.14, D4: every row of the Waiting list is Pending and its heading says
+        // so once; the statuses differ in Needs attention and History.
+        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
+        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 3, place: Place::Inbox };
+        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
+        let waiting: Vec<ChangeSummary> = (2..5).map(|i| summary(&format!("00000000-0000-4000-8000-00000000000{i}"), None, Status::Pending, "2026-12-16T10:00:00.000Z")).collect();
+        let attention = vec![
+            summary("00000000-0000-4000-8000-000000000006", None, Status::Stale, "2026-12-16T10:00:00.000Z"),
+            summary("00000000-0000-4000-8000-000000000007", None, Status::Unknown, "2026-12-16T10:00:00.000Z"),
+        ];
+        for attention in [&attention[..0], &attention[..]] {
+            let html = inbox_page(&shell, &waiting, attention, attention.len(), now);
+            let list = &html[html.find("data-list=\"pending\"").unwrap()..];
+            let list = &list[..list.find("</ul>").unwrap()];
+            assert_eq!(list.matches("<a class=\"irow wait\"").count(), 3, "{list}");
+            assert!(!list.contains("class=\"badge"), "no badge in the Waiting list: {list}");
+            if !attention.is_empty() {
+                let needs = &html[html.find("id=\"needs\"").unwrap()..];
+                let needs = &needs[..needs.find("</section>").unwrap()];
+                assert_eq!(needs.matches("<a class=\"irow\" ").count(), 2);
+                assert_eq!(needs.matches("<span class=\"badge ").count(), 2, "one badge per row in Needs attention: {needs}");
+                assert!(needs.contains("<span class=\"badge badge-stale\">Stale</span>") && needs.contains(">?</span>Unknown</span>"));
+            }
+        }
+        let all: Vec<ChangeSummary> = waiting.iter().chain(attention.iter()).cloned().collect();
+        let html = history_page(&shell, Listing::All, 1, all.len(), &all, 30, now);
+        assert_eq!(html.matches("<tr class=\"r\" role=\"row\">").count(), 5);
+        assert_eq!(html.matches("<td class=\"st\" role=\"cell\"><span class=\"badge ").count(), 5, "one badge per row in History");
     }
 
     #[test]
@@ -1242,6 +1311,29 @@ mod tests {
         assert!(text_markup("a\rb").contains("<span class=\"vh\">&#13;</span>"));
         assert!(!cell_markup(&Some("x\r\ny".into())).contains('\r'));
         assert!(!name_markup("odd\rname").contains('\r'));
+    }
+
+    #[test]
+    fn a_stale_change_says_one_sentence_and_history_filtered_to_attention_says_so() {
+        // Design section 24.15, S5 and S13.
+        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
+        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
+        let stale = vec![summary("00000000-0000-4000-8000-000000000006", None, Status::Stale, "2026-12-16T10:00:00.000Z")];
+        let said = "A row or the table changed after the agent proposed this. Nothing was written.";
+        let inbox = inbox_page(&Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox }, &[], &stale, 1, now);
+        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::History };
+        let history = history_page(&shell, Listing::All, 1, 1, &stale, 30, now);
+        for html in [&inbox, &history] {
+            assert_eq!(html.matches(said).count(), 1, "{html}");
+            assert!(!html.contains("Stale: not applied"));
+        }
+        // Filtered to what needs attention: the count says so and leads back to all.
+        let attention = history_page(&shell, Listing::Attention, 1, 1, &stale, 30, now);
+        assert!(attention.contains("<p class=\"paging meta\">1 change needs attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></p>"), "{attention}");
+        let two: Vec<ChangeSummary> = (6..8).map(|i| summary(&format!("00000000-0000-4000-8000-00000000000{i}"), None, Status::Stale, "2026-12-16T10:00:00.000Z")).collect();
+        assert!(history_page(&shell, Listing::Attention, 1, 2, &two, 30, now).contains(">2 changes need attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></p>"));
+        assert!(history_page(&shell, Listing::Attention, 1, 60, &two, 30, now).contains("<span>1 to 2 of 60 need attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></span>"));
+        assert!(!history.contains("need attention") && !history.contains("Show all"), "not on the unfiltered list");
     }
 
     fn summary(id: &str, undo_of: Option<&str>, status: Status, at: &str) -> ChangeSummary {
