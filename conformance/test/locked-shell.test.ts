@@ -47,3 +47,30 @@ test('the passphrase page shows no database: at /, at a change\'s address, after
   assert.equal((await person.post(person.path('/lock'), { csrf: token })).status, 303);
   assertNoDatabase((await person.get('/')).text, 'after Lock');
 });
+
+test('an address that is not there is a page in the Unlock shell: a title, a language, one way back, no database and no private path', async () => {
+  // Design section 24.13, S10.
+  const person = await Browser.unlocked(s.port, PASSPHRASE);
+  const answers: [string, { status: number; text: string; headers: Record<string, unknown> }][] = [
+    ['locked', await new Browser(s.port).get('/nonexistent')],
+    ['unlocked, outside the private path', await person.get('/nonexistent')],
+    ['unlocked, inside the private path', await person.get(person.path('/nothing-here'))],
+  ];
+  const segment = person.prefix.replace(/^\/s\//, '');
+  for (const [what, r] of answers) {
+    assert.equal(r.status, 404, what);
+    assert.match(String(r.headers['content-type']), /^text\/html/, what);
+    assert.equal(r.headers['cache-control'], 'no-store', what);
+    assert.equal(r.headers['referrer-policy'], 'strict-origin', what);
+    assert.match(String(r.headers['content-security-policy']), /^default-src 'none'; style-src 'sha256-/, what);
+    assert.match(r.text, /^<!doctype html>\n<html lang="en">/, what);
+    assert.match(r.text, /<title>Not found · Chopmark<\/title>/, what);
+    assert.match(r.text, /<main id="main" tabindex="-1"><div class="page"><div class="head"><h1 class="h1">Not found<\/h1><\/div>/, what);
+    assert.match(r.text, /<a href="\/">Back to Chopmark<\/a>/, what);
+    assertNoDatabase(r.text, `not found, ${what}`);
+    assert.ok(!r.text.includes(segment), `${what}: the private path`);
+    assert.doesNotMatch(r.text, /class="nav"|\/s\//, what);
+  }
+  // Any other method still has a plain answer.
+  assert.equal((await new Browser(s.port).post('/nonexistent', {})).status, 404);
+});

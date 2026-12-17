@@ -87,16 +87,98 @@ fn mixed_positions(chars: &[char]) -> Vec<bool> {
     out
 }
 
+/// The name of the alphabet of a Cyrillic or Greek letter.
+fn script(c: char) -> &'static str {
+    if in_table(crate::unicode_tables::CYRILLIC, c) { "Cyrillic" } else { "Greek" }
+}
+
+/// A Cyrillic or Greek letter inside a Latin word: the letter itself, in the same dashed
+/// mark as the token, so the person sees the word as a customer would (design section
+/// 24.13, S2). Its code point is named in the flag line.
+fn glyph_token(c: char) -> String {
+    format!("<span class=\"tokg\" title=\"a {} letter inside a Latin word\">{}</span>", script(c), esc(&c.to_string()))
+}
+
+/// Which characters of a text are drawn marked: white space at either end, a tab, a
+/// character that does not show, a Cyrillic or Greek letter inside a Latin word.
+struct Marks {
+    chars: Vec<char>,
+    lead: usize,
+    trail: usize,
+    mixed: Vec<bool>,
+}
+
+impl Marks {
+    fn of(text: &str) -> Marks {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+        let trail = if lead == n { 0 } else { chars.iter().rev().take_while(|c| c.is_whitespace()).count() };
+        let mixed = mixed_positions(&chars);
+        Marks { chars, lead, trail, mixed }
+    }
+
+    fn at_edge(&self, i: usize) -> bool {
+        i < self.lead || i >= self.chars.len() - self.trail
+    }
+
+    fn marked(&self, i: usize) -> bool {
+        let c = self.chars[i];
+        self.at_edge(i) || c == '\t' || (c != '\n' && in_table(crate::unicode_tables::UNSEEN, c)) || self.mixed[i]
+    }
+}
+
+/// Values longer than this many characters show this many, then fold the rest (design
+/// section 24.13, M2).
+pub const FOLD_AT: usize = 120;
+
+/// Where a long value is folded: after FOLD_AT characters, when nothing from there on is
+/// drawn marked. A value with a token or a marked letter in the part that would be folded
+/// is shown whole, so nothing flagged is folded away.
+pub fn fold_point(text: &str) -> Option<usize> {
+    if text.chars().count() <= FOLD_AT {
+        return None;
+    }
+    let marks = Marks::of(text);
+    (FOLD_AT..marks.chars.len()).all(|i| !marks.marked(i)).then_some(FOLD_AT)
+}
+
+/// Whether anything in a text is drawn marked: a token, or a letter of a mixed word.
+pub fn anything_marked(text: &str) -> bool {
+    let marks = Marks::of(text);
+    (0..marks.chars.len()).any(|i| marks.marked(i))
+}
+
+/// "3,000": a count with thousands separated by commas.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 /// A text, escaped, with each thing that cannot be seen shown as the token, in place: a
-/// character that does not show, a Cyrillic or Greek letter inside a Latin word, a tab,
-/// and white space at either end. The element's text is still exactly `text`.
+/// character that does not show, a tab, and white space at either end; a Cyrillic or Greek
+/// letter inside a Latin word is drawn as itself in the same dashed mark. The element's
+/// text is still exactly `text`.
 pub fn text_markup(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
-    let trail = if lead == n { 0 } else { chars.iter().rev().take_while(|c| c.is_whitespace()).count() };
-    let at_edge = |i: usize| i < lead || i >= n - trail;
-    let mixed = mixed_positions(&chars);
+    text_markup_to(text, usize::MAX)
+}
+
+/// The first `limit` characters of `text`, marked as `text_markup` marks them in the whole
+/// text (white space at the cut is not the end of the value).
+fn text_markup_to(text: &str, limit: usize) -> String {
+    let marks = Marks::of(text);
+    let chars = &marks.chars;
+    let n = chars.len().min(limit);
+    let at_edge = |i: usize| marks.at_edge(i);
+    let mixed = &marks.mixed;
+    let (lead, total) = (marks.lead, chars.len());
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < n {
@@ -109,7 +191,7 @@ pub fn text_markup(text: &str) -> String {
             let run: String = chars[i..j].iter().collect();
             let title = if !at_edge(i) {
                 "a tab"
-            } else if i < lead && lead < n {
+            } else if i < lead && lead < total {
                 "white space at the start"
             } else {
                 "white space at the end"
@@ -121,7 +203,7 @@ pub fn text_markup(text: &str) -> String {
         if c != '\n' && in_table(crate::unicode_tables::UNSEEN, c) {
             out.push_str(&token(&code_point(c), "a character that does not show", &c.to_string()));
         } else if mixed[i] {
-            out.push_str(&token(&code_point(c), "a letter from another alphabet, inside a Latin word", &c.to_string()));
+            out.push_str(&glyph_token(c));
         } else {
             out.push_str(&esc(&c.to_string()));
         }
@@ -142,14 +224,65 @@ pub fn unseen_words(chars: &[char], side: Side) -> String {
     format!("{who} {what} ({}).", code_point_tokens(chars))
 }
 
-/// "This text has a word that mixes letters from two alphabets ...", likewise.
-pub fn mixed_words(chars: &[char], side: Side) -> String {
-    let who = match side {
-        Side::This => "This text has a word",
-        Side::Before => "The text before has a word",
-        Side::Both => "Before and after have a word",
-    };
-    format!("{who} that mixes letters from two alphabets (Latin with Cyrillic or Greek): {}.", code_point_tokens(chars))
+/// Joins words as a sentence lists them: "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The words of `texts` (runs of letters and marks) that mix Latin with one of `chars`,
+/// each once, in order.
+fn mixed_words_of(texts: &[&str], chars: &[char]) -> Vec<String> {
+    use crate::unicode_tables::WORD;
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        let all: Vec<char> = text.chars().collect();
+        let mixed = mixed_positions(&all);
+        let mut start = 0;
+        for end in 0..=all.len() {
+            if end < all.len() && in_table(WORD, all[end]) {
+                continue;
+            }
+            if (start..end).any(|i| mixed[i] && chars.contains(&all[i])) {
+                let word: String = all[start..end].iter().collect();
+                if !out.contains(&word) {
+                    out.push(word);
+                }
+            }
+            start = end + 1;
+        }
+    }
+    out
+}
+
+/// "`pаypal` mixes Latin and Cyrillic letters: the `а` is Cyrillic (U+0430)." for the
+/// words of `texts` that hold the letters `chars` (design section 24.13, S2): the words as
+/// the page draws them, each letter in its dashed mark, its alphabet and its code point.
+pub fn mixed_words(texts: &[&str], chars: &[char], side: Side) -> String {
+    const SHOWN: usize = 3;
+    let words = mixed_words_of(texts, chars);
+    let mut shown: Vec<String> = words.iter().take(SHOWN).map(|w| format!("<code>{}</code>", text_markup(w))).collect();
+    if words.len() > SHOWN {
+        let more = words.len() - SHOWN;
+        shown.push(format!("{more} more {}", if more == 1 { "word" } else { "words" }));
+    }
+    let mut scripts: Vec<&str> = chars.iter().map(|c| script(*c)).collect();
+    scripts.dedup();
+    if scripts.len() > 1 {
+        scripts = vec!["Cyrillic", "Greek"];
+    }
+    let letters: Vec<String> = chars.iter().map(|c| format!("the {} is {} (<span class=\"tok\">{}</span>)", glyph_token(*c), script(*c), code_point(*c))).collect();
+    let verb = if words.len() == 1 { "mixes" } else { "mix" };
+    let what = format!("{verb} Latin and {} letters: {}.", scripts.join(" and "), letters.join(", "));
+    let words = if shown.is_empty() { "A word".to_string() } else { listed(&shown) };
+    match side {
+        Side::This => format!("{words} {what}"),
+        Side::Before => format!("The value before holds {words}, which {what}"),
+        Side::Both => format!("Before and after hold {words}, which {what}"),
+    }
 }
 
 fn codes(chars: &[char]) -> String {
@@ -161,9 +294,9 @@ pub fn unseen_note(chars: &[char], side: Side) -> String {
     format!("<span class=\"note flag\" data-unseen=\"{}\">{}</span>", codes(chars), unseen_words(chars, side))
 }
 
-/// The note on a value with a word that mixes alphabets.
-pub fn mixed_note(chars: &[char], side: Side) -> String {
-    format!("<span class=\"note flag\" data-mixed=\"{}\">{}</span>", codes(chars), mixed_words(chars, side))
+/// The note on a value with a word that mixes alphabets; `texts` are the values it is about.
+pub fn mixed_note(texts: &[&str], chars: &[char], side: Side) -> String {
+    format!("<span class=\"note flag\" data-mixed=\"{}\">{}</span>", codes(chars), mixed_words(texts, chars, side))
 }
 
 /// The notes that follow a text holding characters that do not show, or a word that mixes
@@ -176,7 +309,7 @@ pub fn value_notes(text: &str) -> String {
     }
     let mixed = mixed_alphabet_letters(text);
     if !mixed.is_empty() {
-        out.push_str(&mixed_note(&mixed, Side::This));
+        out.push_str(&mixed_note(&[text], &mixed, Side::This));
     }
     out
 }
@@ -206,9 +339,29 @@ pub fn code_markup(value: &Cell, class: &str) -> String {
     }
 }
 
-/// A cell's value with the notes that name what does not show.
+/// A cell's value as `code_markup` writes it, folded when it is long (design section 24.13,
+/// M2): the first FOLD_AT characters and an ellipsis, then a disclosure, "Show all 3,000
+/// characters", that holds the whole value as its exact code element. `whole` keeps a
+/// flagged cell's value whole, and a value with anything marked in the part that would be
+/// folded is never folded (`fold_point`).
+pub fn value_markup(value: &Cell, class: &str, whole: bool) -> String {
+    if let (Some(t), false) = (value, whole)
+        && let Some(at) = fold_point(t)
+    {
+        return format!(
+            "<code class=\"{}\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Show all {} characters</summary><div class=\"disc-body\">{}</div></details>",
+            format!("cut {class}").trim(),
+            text_markup_to(t, at),
+            thousands(t.chars().count()),
+            code_markup(value, class)
+        );
+    }
+    code_markup(value, class)
+}
+
+/// A cell's value with the notes that name what does not show; folded when long.
 pub fn cell_markup(value: &Cell) -> String {
-    let mut out = code_markup(value, "");
+    let mut out = value_markup(value, "", false);
     if let Some(t) = value {
         out.push_str(&value_notes(t));
     }
@@ -224,6 +377,24 @@ pub fn plain_value(value: &Cell, class: &str) -> String {
         Some(t) if t.is_empty() => format!("<code{c}>{}</code>", token("empty text", "empty text", "")),
         Some(t) => format!("<code{c}>{}</code>", text_markup(t)),
     }
+}
+
+/// A value in a pattern, cut when long (design section 24.13, M2): its first FOLD_AT
+/// characters, an ellipsis and its length, "3,000 characters". The cut is display only:
+/// patterns are grouped by the whole value. `whole` keeps a flagged value whole, as does
+/// anything marked in the part that would be cut.
+pub fn cut_value(value: &Cell, class: &str, whole: bool) -> String {
+    if let (Some(t), false) = (value, whole)
+        && let Some(at) = fold_point(t)
+    {
+        let c = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") };
+        return format!(
+            "<code{c}>{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><span class=\"len\">{} characters</span>",
+            text_markup_to(t, at),
+            thousands(t.chars().count())
+        );
+    }
+    plain_value(value, class)
 }
 
 /// When two texts differ only in white space at their start or end, where (design
@@ -284,12 +455,7 @@ pub fn name_notes(name: &str) -> String {
     }
     let mixed = mixed_alphabet_letters(name);
     if !mixed.is_empty() {
-        let codes: Vec<String> = mixed.iter().map(|c| code_point(*c)).collect();
-        out.push_str(&format!(
-            "<span class=\"note flag\" data-mixed=\"{}\">This name has a word that mixes letters from two alphabets: {}.</span>",
-            codes.join(" "),
-            code_point_tokens(&mixed)
-        ));
+        out.push_str(&format!("<span class=\"note flag\" data-mixed=\"{}\">In this name, {}</span>", codes(&mixed), mixed_words(&[name], &mixed, Side::This)));
     }
     out
 }
@@ -388,15 +554,12 @@ pub fn status_class(status: Status) -> String {
     status.as_str().replacen(' ', "-", 1)
 }
 
-/// A badge: one geometry, a shape of its own per status, the word as text and the glyph
-/// hidden from screen readers (design section 24.2).
+/// A badge: one geometry, a shape of its own per status, the word as text and the glyph,
+/// where the status has one, hidden from screen readers (design section 24.2).
 pub fn badge(status: Status) -> String {
-    format!(
-        "<span class=\"badge badge-{}\"><span class=\"g\" aria-hidden=\"true\">{}</span>{}</span>",
-        status_class(status),
-        glyph(status),
-        status_word(status)
-    )
+    let g = glyph(status);
+    let g = if g.is_empty() { String::new() } else { format!("<span class=\"g\" aria-hidden=\"true\">{g}</span>") };
+    format!("<span class=\"badge badge-{}\">{g}{}</span>", status_class(status), status_word(status))
 }
 
 /// "Update 40 rows", "Insert 1 row"; an undo says so first.
@@ -421,7 +584,15 @@ fn local(iso: &str) -> Option<LocalTime> {
 
 /// "14:02:11" in local time, with the date before it when it is not today.
 pub fn clock(iso: &str, now_ms: i64) -> String {
-    let Some(t) = local(iso) else { return esc(iso) };
+    match ms_from_iso(iso) {
+        Some(ms) => clock_ms(ms, now_ms),
+        None => esc(iso),
+    }
+}
+
+/// The same for a moment in milliseconds.
+pub fn clock_ms(ms: i64, now_ms: i64) -> String {
+    let t = local_time(ms);
     let today = local_time(now_ms);
     let hms = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
     if t.days == today.days { hms } else { format!("{} {} {hms}", t.day, &MONTHS[(t.month - 1) as usize][..3]) }
@@ -547,12 +718,23 @@ pub fn unlock_page(csrf: &str, next: &str, error: Option<&str>) -> String {
         None => (String::new(), ""),
     };
     let main = format!(
-        "<div class=\"unlock\"><div class=\"unlock-in\"><div class=\"unlock-col\">{MARK}<h1 class=\"h1\">Unlock this browser</h1><p class=\"lede\">Chopmark shows the changes your agent proposes. Type your passphrase to see them.</p><form method=\"post\" action=\"/unlock\">{err}<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"next\" value=\"{next}\"><label class=\"lab\" for=\"passphrase\">Passphrase</label><input class=\"field\" type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required{field}><button class=\"btn primary\" type=\"submit\">Unlock</button></form><p class=\"help\">You stay unlocked for 12 hours. Approving or rejecting a change asks again.</p><p class=\"help\">Anyone who has the passphrase can approve a change, a script included. Keep it from the agent.</p></div></div><div class=\"glow\" aria-hidden=\"true\"></div></div>",
+        "<div class=\"unlock\"><div class=\"unlock-in\"><div class=\"unlock-col\"><h1 class=\"h1\">Unlock this browser</h1><p class=\"lede\">Chopmark shows the changes your agent proposes. Type your passphrase to see them.</p><form method=\"post\" action=\"/unlock\">{err}<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"next\" value=\"{next}\"><label class=\"lab\" for=\"passphrase\">Passphrase</label><input class=\"field\" type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required{field}><button class=\"btn primary\" type=\"submit\">Unlock</button></form><p class=\"help\">You stay unlocked for 12 hours. Approving or rejecting a change asks again.</p><p class=\"help\">Anyone who has the passphrase can approve a change, a script included. Keep it from the agent.</p></div></div><div class=\"glow\" aria-hidden=\"true\"></div></div>",
         csrf = esc(csrf),
         next = esc(next),
     );
     let title = if error.is_some() { "Wrong passphrase · Unlock" } else { "Unlock" };
     document(title, None, &main)
+}
+
+/// An address that is not there, outside an unlocked session's private path (design
+/// section 24.13, S10): the Unlock page's shell, a heading and one way back. It names no
+/// database and no private path.
+pub fn not_found_page() -> String {
+    document(
+        "Not found",
+        None,
+        "<div class=\"page\"><div class=\"head\"><h1 class=\"h1\">Not found</h1></div><p class=\"line\">There is nothing at this address.</p><p class=\"line\"><a href=\"/\">Back to Chopmark</a></p></div>",
+    )
 }
 
 // ---- Inbox --------------------------------------------------------------------
@@ -627,14 +809,17 @@ pub fn inbox_page(shell: &Shell, waiting: &[ChangeSummary], attention: &[ChangeS
         ));
         return document("Inbox, nothing waiting", Some(shell), &main);
     }
-    let needs = if attention.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"#needs\">{needing} {}</a>",
-            if needing == 1 { "needs attention" } else { "need attention" }
-        )
-    };
+    // One heading when the waiting list is the only list: "Newest first" sits beside it
+    // (design section 24.13, S5). The count of what needs attention is text, not a link.
+    if attention.is_empty() {
+        main.push_str(&format!(
+            "<div class=\"head\"><div class=\"hg\"><h1 class=\"h1\">{} waiting for review</h1><span class=\"meta\">Newest first</span></div>{updated}</div><ul class=\"ilist only\" data-list=\"pending\">{}</ul></div>",
+            waiting.len(),
+            waiting.iter().map(|c| inbox_row(shell.root, c, now_ms, false)).collect::<String>()
+        ));
+        return document(&format!("Inbox, {} waiting", waiting.len()), Some(shell), &main);
+    }
+    let needs = format!(" <span class=\"dot\" aria-hidden=\"true\">·</span> {needing} {}", if needing == 1 { "needs attention" } else { "need attention" });
     main.push_str(&format!("<div class=\"head\"><h1 class=\"h1\">{} waiting for review{needs}</h1>{updated}</div>", waiting.len()));
     if !attention.is_empty() {
         let more = needing - attention.len();
@@ -705,7 +890,7 @@ fn history_row(root: &str, c: &ChangeSummary, undo: bool, has_undo: bool) -> Str
     );
     let inner = if undo || has_undo { format!("<span class=\"nest\">{inner}</span>") } else { inner };
     format!(
-        "<tr class=\"{class}\"><td class=\"t\">{time}</td><td class=\"st\">{badge}</td><td class=\"c\">{inner}</td><td class=\"id\"><code>{short}</code><span class=\"go\" aria-hidden=\"true\">→</span></td></tr>",
+        "<tr class=\"{class}\" role=\"row\"><td class=\"t\" role=\"cell\">{time}</td><td class=\"st\" role=\"cell\">{badge}</td><td class=\"c\" role=\"cell\">{inner}</td><td class=\"id\" role=\"cell\"><code>{short}</code><span class=\"go\" aria-hidden=\"true\">→</span></td></tr>",
         time = hour_minute(&c.updated_at),
         badge = badge(c.status),
         short = esc(&short),
@@ -749,8 +934,11 @@ pub fn history_page(shell: &Shell, listing: Listing, page: usize, total: usize, 
     } else {
         "<span class=\"btn sm\" aria-disabled=\"true\">Next</span>".into()
     };
+    // One page: only the count, no buttons that do nothing (design section 24.13, S9).
     let paging = if items.is_empty() {
         String::new()
+    } else if pages == 1 && page == 1 {
+        format!("<p class=\"paging meta\">{total} {}</p>", if total == 1 { "change" } else { "changes" })
     } else {
         format!("<nav class=\"paging\" aria-label=\"Pages of History\"><span>{first} to {last} of {total}</span>{prev}{next}</nav>")
     };
@@ -786,7 +974,7 @@ pub fn history_page(shell: &Shell, listing: Listing, page: usize, total: usize, 
                 if day.is_some() {
                     body.push_str("</tbody>");
                 }
-                body.push_str(&format!("<tbody><tr class=\"day\"><th scope=\"rowgroup\" colspan=\"4\">{}</th></tr>", day_label(&t, &today)));
+                body.push_str(&format!("<tbody><tr class=\"day\" role=\"row\"><th scope=\"rowgroup\" colspan=\"4\" role=\"rowheader\">{}</th></tr>", day_label(&t, &today)));
                 day = Some(t.days);
             }
             let undos = children.get(c.id.as_str()).cloned().unwrap_or_default();
@@ -797,7 +985,7 @@ pub fn history_page(shell: &Shell, listing: Listing, page: usize, total: usize, 
         }
         body.push_str("</tbody>");
         main.push_str(&format!(
-            "<table class=\"tbl ht\" aria-labelledby=\"history-h\"><thead><tr><th scope=\"col\">Updated</th><th scope=\"col\">Status</th><th scope=\"col\">Change</th><th scope=\"col\" class=\"num\">Id</th></tr></thead>{body}</table>"
+            "<table class=\"tbl ht\" aria-labelledby=\"history-h\" role=\"table\"><thead><tr role=\"row\"><th scope=\"col\" role=\"columnheader\">Updated</th><th scope=\"col\" role=\"columnheader\">Status</th><th scope=\"col\" role=\"columnheader\">Change</th><th scope=\"col\" class=\"num\" role=\"columnheader\">Id</th></tr></thead>{body}</table>"
         ));
     }
     main.push_str(&format!(
@@ -877,7 +1065,10 @@ mod tests {
             assert_eq!(text_of(&markup), text, "{markup}");
         }
         assert!(text_markup("pro\u{200b}").contains("data-u=\"U+200B\""));
-        assert!(text_markup("p\u{430}ypal").contains("data-u=\"U+0430\""));
+        // A letter from another alphabet keeps its glyph in the dashed mark (design section
+        // 24.13, S2); a character that does not show keeps its code point.
+        assert_eq!(text_markup("p\u{430}ypal"), "p<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>ypal");
+        assert!(text_markup("\u{391}dmin").starts_with("<span class=\"tokg\" title=\"a Greek letter inside a Latin word\">\u{391}</span>"));
         assert!(text_markup("a\tb").contains("data-u=\"tab\""));
         assert!(text_markup("  lead").contains("data-u=\"2 spaces\" title=\"white space at the start\""));
         assert!(!text_markup("line one\nline two").contains("tok"), "a line feed inside a text shows as itself");
@@ -950,14 +1141,55 @@ mod tests {
         assert_eq!(mixed_alphabet_letters("admin привет"), Vec::<char>::new());
         // A combining mark does not end the word.
         assert_eq!(mixed_alphabet_letters("e\u{301}\u{435}"), vec!['\u{435}']);
-        assert!(cell_markup(&Some("p\u{430}ypal".into())).ends_with(
-            "<span class=\"note flag\" data-mixed=\"U+0430\">This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): <span class=\"tok\">U+0430</span>.</span>"
-        ));
+        // The flag line names the word as the page draws it, the letter, its alphabet and its
+        // code point (design section 24.13, S2).
+        let glyph = "<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>";
+        assert!(cell_markup(&Some("p\u{430}ypal".into())).ends_with(&format!(
+            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is Cyrillic (<span class=\"tok\">U+0430</span>).</span>"
+        )));
+        let both = mixed_words(&["p\u{430}ypal and \u{391}dmin"], &['\u{430}', '\u{391}'], Side::Before);
+        assert!(both.starts_with("The value before holds <code>p"), "{both}");
+        assert!(both.contains("dmin</code>, which mix Latin and Cyrillic and Greek letters: the "), "{both}");
+        assert!(both.ends_with("is Greek (<span class=\"tok\">U+0391</span>)."), "{both}");
+        let many = mixed_words(&["p\u{430}y b\u{430}y c\u{430}y d\u{430}y e\u{430}y"], &['\u{430}'], Side::This);
+        assert!(many.contains("</code> and 2 more words mix Latin and Cyrillic letters"), "{many}");
+        assert!(name_markup("p\u{430}y").contains("data-mixed=\"U+0430\">In this name, <code>p"));
+    }
+
+    #[test]
+    fn a_long_value_folds_after_120_characters_unless_something_marked_is_in_the_fold() {
+        // Design section 24.13, M2 and rule 4.
+        let long = "a".repeat(3000);
+        assert_eq!(fold_point(&long), Some(FOLD_AT));
+        assert_eq!(fold_point(&"a".repeat(120)), None, "120 characters are shown whole");
+        assert_eq!(fold_point(&"a".repeat(121)), Some(120));
+        let html = value_markup(&Some(long.clone()), "b", false);
+        assert!(html.starts_with(&format!("<code class=\"cut b\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span>Show all 3,000 characters</summary>", "a".repeat(120))), "{}", &html[..300]);
+        assert!(html.contains(&format!("<code data-text=\"\" class=\"b\">{long}</code></div></details>")), "the whole value, exact, in the fold");
+        assert_eq!(html.matches("data-text").count(), 1, "only the whole value is the cell's exact text");
+        // Flagged, or marked past the cut: whole.
+        assert_eq!(value_markup(&Some(long.clone()), "b", true), code_markup(&Some(long.clone()), "b"));
+        for marked in [format!("{}\u{200b}{}", "a".repeat(200), "a".repeat(100)), format!("{}\ta", "a".repeat(200)), format!("{} ", "a".repeat(200)), format!("{} p\u{430}ypal", "a".repeat(200))] {
+            assert_eq!(fold_point(&marked), None, "{marked:?}");
+            assert!(!value_markup(&Some(marked.clone()), "", false).contains("<details"));
+        }
+        // Marked before the cut: folded, and the token is in the part shown.
+        let early = format!("a\u{200b}{}", "a".repeat(300));
+        assert_eq!(fold_point(&early), Some(120));
+        assert!(value_markup(&Some(early), "", false).starts_with("<code class=\"cut\">a<span class=\"tok\" data-u=\"U+200B\""));
+        // White space at the cut is not the end of the value.
+        let spaced = format!("{} {}", "a".repeat(119), "b".repeat(200));
+        assert!(!text_markup_to(&spaced, 120).contains("tok"), "{}", text_markup_to(&spaced, 120));
+        // In a pattern, the cut side says its length.
+        assert_eq!(cut_value(&Some(long.clone()), "a", false), format!("<code class=\"a\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><span class=\"len\">3,000 characters</span>", "a".repeat(120)));
+        assert_eq!(cut_value(&Some(long.clone()), "a", true), plain_value(&Some(long), "a"));
+        assert_eq!((thousands(7), thousands(1000), thousands(1_234_567)), ("7".into(), "1,000".into(), "1,234,567".into()));
     }
 
     #[test]
     fn the_unlock_page_shows_no_change_data_and_has_no_script() {
-        let html = unlock_page("tok\"en", "/changes/x", Some("That passphrase is not right. Nothing is shown until it is."));
+        let html = unlock_page("tok\"en", "/changes/x", Some("That passphrase is not right."));
+        assert_eq!(html.matches("class=\"mark\"").count(), 1, "one mark, in the bar (design section 24.13, S15)");
         assert!(html.contains("action=\"/unlock\""));
         assert!(html.contains("value=\"tok&quot;en\""));
         assert!(!html.to_ascii_lowercase().contains("<script"));
@@ -965,6 +1197,42 @@ mod tests {
         assert!(html.contains("<title>Wrong passphrase · Unlock · Chopmark</title>"));
         assert_eq!(html.matches("<h1").count(), 1);
         assert_eq!(html.matches("<main").count(), 1);
+    }
+
+    #[test]
+    fn an_address_that_is_not_there_has_the_unlock_shell_and_names_nothing_private() {
+        // Design section 24.13, S10.
+        let html = not_found_page();
+        assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">"));
+        assert!(html.contains("<title>Not found · Chopmark</title>"));
+        assert!(html.contains("<h1 class=\"h1\">Not found</h1>"));
+        assert!(html.contains("<a class=\"brand\" href=\"/\">"));
+        assert_eq!(html.matches("<a ").count(), 3, "the skip link, the brand and one way back");
+        assert!(html.contains("<a href=\"/\">Back to Chopmark</a>"));
+        for private in ["class=\"dbl\"", "class=\"nav\"", "/s/", "Lock"] {
+            assert!(!html.contains(private), "{private}");
+        }
+    }
+
+    #[test]
+    fn the_inbox_has_one_heading_when_it_has_one_list_and_history_one_count_on_one_page() {
+        // Design section 24.13, S5 and S9.
+        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
+        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 2, place: Place::Inbox };
+        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
+        let waiting = vec![summary("00000000-0000-4000-8000-000000000002", None, Status::Pending, "2026-12-16T10:00:00.000Z")];
+        let html = inbox_page(&shell, &waiting, &[], 0, now);
+        assert!(html.contains("<div class=\"hg\"><h1 class=\"h1\">1 waiting for review</h1><span class=\"meta\">Newest first</span></div>"), "{html}");
+        assert!(!html.contains("<h2"), "no second heading that says the same");
+        assert!(html.contains("<span class=\"badge badge-pending\">Pending</span>"), "no empty glyph");
+        let attention = vec![summary("00000000-0000-4000-8000-000000000003", None, Status::Stale, "2026-12-16T10:00:00.000Z")];
+        let html = inbox_page(&shell, &waiting, &attention, 1, now);
+        assert!(html.contains("<h1 class=\"h1\">1 waiting for review <span class=\"dot\" aria-hidden=\"true\">·</span> 1 needs attention</h1>"), "{html}");
+        let html = history_page(&shell, Listing::All, 1, 1, &waiting, 30, now);
+        assert!(html.contains("<p class=\"paging meta\">1 change</p>"));
+        assert!(!html.contains("Previous") && !html.contains("Next"));
+        assert!(html.contains("<table class=\"tbl ht\" aria-labelledby=\"history-h\" role=\"table\">"));
+        assert!(html.contains("<td class=\"id\" role=\"cell\"><code>00000000</code>"));
     }
 
     #[test]

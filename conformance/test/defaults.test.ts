@@ -116,7 +116,7 @@ test('defaults: the listed time and uuid functions and keywords, and immutable c
   assert.deepEqual(filled, { id: 'asked', d: 'time', t0: 'time', lt: 'time', c: 'time', u: 'uuid', n: 'default', tags: 'default', local_now: 'time', later: 'asked' });
   // Design section 24: an insert of up to 12 columns shows as a table; the cards view keeps a row per column.
   const page = await s.browser.open(proposal.change_id, '?view=cards');
-  assert.match(page.html, /<tr data-col="t0" data-kind="database">[\s\S]*?data-filled="time"/);
+  assert.match(page.html, /<tr data-col="t0" data-kind="database" role="row">[\s\S]*?data-filled="time"/);
   await new Promise((r) => setTimeout(r, 1100));
   assert.equal((await approve(proposal.change_id)).status, 'applied');
   const stored = (await rowsAsText(s.db, 'times'))[0]!;

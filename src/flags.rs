@@ -57,7 +57,7 @@ pub enum Kind {
     EdgeSpace(&'static str),
     /// A new row's cell the database filled with the time when the change was proposed.
     Time,
-    /// The warning that the database's sessions start in another time zone.
+    /// The database's sessions start in another time zone: its name.
     Zone(String),
 }
 
@@ -145,8 +145,8 @@ pub fn cell_flags(action: Action, cell: &CellView) -> Vec<Kind> {
             }
             if cell.filled == Some("time") {
                 out.push(Kind::Time);
-                if let Some(Some(warning)) = &cell.utc {
-                    out.push(Kind::Zone(warning.clone()));
+                if let Some(Some(zone)) = &cell.utc {
+                    out.push(Kind::Zone(zone.clone()));
                 }
             }
         }

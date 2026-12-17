@@ -20,7 +20,7 @@
 // passphrase, which is rate-limited. The agent token is refused on them.
 
 use crate::mcp;
-use crate::page::{Place, Shell, css_hash, history_page, inbox_page, message_page, unlock_page};
+use crate::page::{Place, Shell, css_hash, history_page, inbox_page, message_page, not_found_page, unlock_page};
 use crate::sheet::{Asked, Context, ErrorAt, Mode, change_page};
 use crate::passphrase::{AttemptLimiter, verify_passphrase};
 use crate::service::{ChangeService, Decision, MESSAGE_MAX_CHARS, one_line_message};
@@ -113,6 +113,13 @@ fn text(status: u16, message: &str) -> Response<Body> {
 
 fn html(status: u16, body: String) -> Response<Body> {
     respond(status, "text/html; charset=utf-8", body)
+}
+
+/// An address that is not there: a page for a browser's GET, in the Unlock page's shell,
+/// which names no database and no private path (design section 24.13, S10); plain text
+/// for any other method.
+fn not_found(method: &Method) -> Response<Body> {
+    if method == Method::GET { html(404, not_found_page()) } else { text(404, "Not found.") }
 }
 
 fn with_header(mut r: Response<Body>, name: &'static str, value: &str) -> Response<Body> {
@@ -350,7 +357,7 @@ impl Web {
                     // Without the private path no session is unlocked for it: the form checks, then "unlock first".
                     return self.decide(req, "", id.to_string(), action == "approve").await;
                 }
-                return text(404, "Not found.");
+                return not_found(&method);
             }
             if method == Method::GET {
                 if rest.ends_with(".json") {
@@ -363,7 +370,7 @@ impl Web {
         if path == "/" && method == Method::GET {
             return self.locked_page(&req, "/");
         }
-        text(404, "Not found.")
+        not_found(&method)
     }
 
     /// Everything under /s/<segment>/: for the session whose private path it is, and nobody else.
@@ -398,7 +405,7 @@ impl Web {
             }
             return self.lock(req, segment).await;
         }
-        let Some(rest) = inner.strip_prefix("/changes/") else { return text(404, "Not found.") };
+        let Some(rest) = inner.strip_prefix("/changes/") else { return not_found(&method) };
         if let Some((id, action)) = rest.split_once('/') {
             if action == "approve" || action == "reject" {
                 if method != Method::POST {
@@ -409,7 +416,7 @@ impl Web {
                 }
                 return self.decide(req, segment, id.to_string(), action == "approve").await;
             }
-            return text(404, "Not found.");
+            return not_found(&method);
         }
         if method != Method::GET {
             return text(404, "Not found.");
@@ -612,7 +619,7 @@ impl Web {
                     html(429, unlock_page(&csrf, &next, Some(&format!("Too many wrong passphrases. Try again in {wait} seconds."))));
                 return with_header(page, "Retry-After", &wait.to_string());
             }
-            Ok(false) => return html(401, unlock_page(&csrf, &next, Some("That passphrase is not right. Nothing is shown until it is."))),
+            Ok(false) => return html(401, unlock_page(&csrf, &next, Some("That passphrase is not right."))),
             Ok(true) => {}
         }
         // A fresh session for the unlocked browser, with its private path; the old one ends.
@@ -648,7 +655,7 @@ impl Web {
         // Only a rejection carries a message to the agent; an approval that holds one, even
         // an empty one, is not a form this page sends.
         if approve && form.contains_key("message") {
-            return text(400, "An approval carries no message to the agent; only a rejection does. Nothing was approved.");
+            return text(400, "An approval carries no message to the agent. Only a rejection does. Nothing was approved.");
         }
         let change = match self.service.store.get(&id) {
             Ok(Some(c)) => c,
@@ -659,7 +666,7 @@ impl Web {
         let typed = form.get("message").cloned().unwrap_or_default();
         let message = if approve { None } else { one_line_message(&typed) };
         if message.as_ref().is_some_and(|m| m.chars().count() > MESSAGE_MAX_CHARS) {
-            let said = format!("The message is longer than {MESSAGE_MAX_CHARS} characters. Shorten it; nothing was rejected.");
+            let said = format!("The message is longer than {MESSAGE_MAX_CHARS} characters. Shorten it. Nothing was rejected.");
             return html(400, self.decide_page(&change, &csrf, mode, Some((said, ErrorAt::Form)), typed));
         }
         match self.try_passphrase(form.get("passphrase").cloned().unwrap_or_default()).await {
@@ -693,7 +700,13 @@ impl Web {
             }
             Err(Decision::Conflict(message)) => {
                 let current = self.service.store.get(&id).ok().flatten().unwrap_or(change);
-                html(409, self.decide_page(&current, &csrf, mode, Some((message, ErrorAt::Top)), typed))
+                // A change already decided, in the page's own words (design section 24.13, M6).
+                let said = if current.status != Status::Pending {
+                    format!("This change is {}. Only a pending change can be {}.", current.status.as_str(), if approve { "approved" } else { "rejected" })
+                } else {
+                    message
+                };
+                html(409, self.decide_page(&current, &csrf, mode, Some((said, ErrorAt::Top)), typed))
             }
             Err(Decision::NotFound) => text(404, "No such change."),
             Err(Decision::Unrecorded { status, error }) => html(
@@ -702,7 +715,7 @@ impl Web {
                     &self.shell("../../", &csrf, Place::None),
                     "Not recorded yet",
                     &format!(
-                        "The change is {}, but Chopmark could not record that in its data directory ({error}). It keeps the outcome and records it as soon as it can; this change's page will then show it.",
+                        "The change is {}, but Chopmark could not record that in its data directory ({error}). It keeps the outcome and records it as soon as it can. This change's page will then show it.",
                         status.as_str()
                     ),
                 ),

@@ -27,14 +27,22 @@ after(async () => {
  * The flags that follow the cell holding exactly this text, as [kind, value]. Since design
  * section 24 the value holds the token for what cannot be seen (with the characters
  * themselves inside it), a flagged cell has the word Flagged before its notes, and a code
- * point named in a note is the token too.
+ * point named in a note is the token too. Since design section 24.13 a letter from another
+ * alphabet is drawn as itself in the same dashed mark (`tokg`), and its note names the word.
  */
 function flagsAfter(html: string, text: string): string[][] {
   const flags: string[][] = [];
-  const pattern = /<code data-text="">((?:[^<]|<span class="tok"[^>]*><span class="vh">[^<]*<\/span><\/span>)*)<\/code>(?:<span class="fw">Flagged<\/span>)?((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">(?:[^<]|<span class="tok">[^<]*<\/span>)*<\/span>)*)/g;
+  const glyph = '<span class="tokg"[^>]*>[^<]*<\\/span>';
+  const pattern = new RegExp(
+    `<code data-text="">((?:[^<]|<span class="tok"[^>]*><span class="vh">[^<]*<\\/span><\\/span>|${glyph})*)<\\/code>(?:<span class="fw">Flagged<\\/span>)?((?:<span class="note flag" data-(?:unseen|mixed)="[^"]*">(?:[^<]|<span class="tok">[^<]*<\\/span>|${glyph}|<\\/?code>)*<\\/span>)*)`,
+    'g',
+  );
   for (const m of html.matchAll(pattern)) {
     if (decodeHtml(m[1]!.replace(/<[^>]*>/g, '')) !== text) continue;
-    for (const f of m[2]!.matchAll(/data-(unseen|mixed)="([^"]*)">([^<]*)</g)) flags.push([f[1]!, f[2]!, f[3]!]);
+    for (const note of m[2]!.split('<span class="note flag" ').slice(1)) {
+      const f = /^data-(unseen|mixed)="([^"]*)">/.exec(note)!;
+      flags.push([f[1]!, f[2]!, decodeHtml(note.slice(f[0].length).replace(/<[^>]*>/g, ''))]);
+    }
   }
   return flags;
 }
@@ -55,7 +63,7 @@ test('page flags: blank and unassigned format characters are named; a word mixin
   const b = flagsAfter(html, values.b);
   assert.ok(b.length > 0, 'no flag after the mixed word');
   assert.deepEqual(b[0]!.slice(0, 2), ['mixed', 'U+0430']);
-  assert.match(b[0]![2]!, /mixes letters from two alphabets/);
+  assert.equal(b[0]![2]!, `${values.b} mixes Latin and Cyrillic letters: the \u0430 is Cyrillic (U+0430).`);
   assert.deepEqual(flagsAfter(html, values.c), []);
   assert.deepEqual(flagsAfter(html, values.d)[0]!.slice(0, 2), ['mixed', 'U+0391']);
 });

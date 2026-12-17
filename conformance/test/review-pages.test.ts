@@ -36,6 +36,44 @@ function textOf(html: string): string {
   return decodeHtml(html.replace(/<[^>]*>/g, ''));
 }
 
+/**
+ * The words a page itself writes (design section 24.13, M6): its body without the values it
+ * shows (code elements, the agent's reason and the person's message in `.v`, names), the
+ * database's own message (pre), the delete's undo sentence and the text of its fields.
+ */
+function ownWords(html: string): string {
+  let body = html.slice(html.indexOf('<body>'));
+  const values: [string, string][] = [['<code', 'code'], ['<span class="v"', 'span'], ['<span class="name"', 'span'], ['<pre', 'pre'], ['<span data-undo', 'span'], ['<textarea', 'textarea']];
+  for (const [open, tag] of values) {
+    for (let start = body.indexOf(open); start >= 0; start = body.indexOf(open)) {
+      // The end of the element, counting elements of the same tag inside it.
+      let depth = 0;
+      let at = start;
+      for (;;) {
+        const nextOpen = body.indexOf(`<${tag}`, at + 1);
+        const nextClose = body.indexOf(`</${tag}>`, at + 1);
+        assert.ok(nextClose >= 0, `an unclosed ${tag}`);
+        if (nextOpen >= 0 && nextOpen < nextClose) {
+          depth++;
+          at = nextOpen;
+          continue;
+        }
+        at = nextClose;
+        if (depth === 0) break;
+        depth--;
+      }
+      body = `${body.slice(0, start)} ${body.slice(at + tag.length + 3)}`;
+    }
+  }
+  return textOf(body);
+}
+
+/** A decided change is a record: nothing on it speaks of what approving will do (design section 24.13, M8). */
+function checkDecided(html: string, what: string): void {
+  const words = ownWords(html);
+  for (const pending of ['Approving', 'to delete', 'will be']) assert.ok(!words.includes(pending), `${what}: "${pending}" on a decided page`);
+}
+
 /** The accessibility rules of design section 24.8 that the markup shows. */
 function checkPage(html: string, what: string): void {
   assert.equal(count(html, /<h1\b/), 1, `${what}: one h1`);
@@ -80,9 +118,9 @@ function checkPage(html: string, what: string): void {
   // Ids are unique.
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
   assert.equal(new Set(ids).size, ids.length, `${what}: an id twice: ${ids.filter((x, i) => ids.indexOf(x) !== i).join(', ')}`);
-  // Badges: the word as text; the glyph hidden from screen readers.
+  // Badges: the word as text; the glyph, where the status has one, hidden from screen readers.
   const badges = count(html, /class="badge /);
-  const wellFormed = [...html.matchAll(/<span class="badge badge-[a-z-]+"><span class="g" aria-hidden="true">[^<]*<\/span>([^<]+)<\/span>/g)];
+  const wellFormed = [...html.matchAll(/<span class="badge badge-[a-z-]+">(?:<span class="g" aria-hidden="true">[^<]+<\/span>)?([^<]+)<\/span>/g)];
   assert.equal(wellFormed.length, badges, `${what}: a badge whose glyph is not hidden or whose word is not text`);
   for (const b of wellFormed) assert.ok(WORDS.includes(b[1]!), `${what}: a badge says ${b[1]}`);
   // Every status the page states holds its word as text.
@@ -102,6 +140,9 @@ function checkPage(html: string, what: string): void {
     const tag = new RegExp(`<[a-z0-9]+\\b[^>]*\\bid="${href.slice(1)}"[^>]*>`).exec(html)?.[0];
     assert.ok(tag && /tabindex="-1"/.test(tag), `${what}: the target ${href} does not take focus`);
   }
+  // No semicolon in a sentence the page writes (design section 24.13, M6).
+  const words = ownWords(html);
+  assert.ok(!words.includes(';'), `${what}: a semicolon in the page's own words: …${words.slice(Math.max(0, words.indexOf(';') - 100), words.indexOf(';') + 20)}`);
   // The decision's tabs: Approve, then Reject, always.
   const tabs = /<nav class="tabs" aria-label="Approve or reject">([\s\S]*?)<\/nav>/.exec(html)?.[1];
   if (tabs !== undefined) assert.deepEqual([...tabs.matchAll(/>([A-Za-z]+)<\/a>/g)].map((m) => m[1]), ['Approve', 'Reject'], `${what}: the tabs`);
@@ -178,7 +219,7 @@ test('unlock: the page and its wrong-passphrase state', async () => {
   const wrong = await fresh.post('/unlock', { csrf, next: '/', passphrase: 'not it' });
   assert.equal(wrong.status, 401);
   checkTitled(wrong.text, 'unlock, wrong');
-  assert.match(wrong.text, /<p class="err" id="unlock-err" role="alert">That passphrase is not right\. Nothing is shown until it is\.<\/p>/);
+  assert.match(wrong.text, /<p class="err" id="unlock-err" role="alert">That passphrase is not right\.<\/p>/);
   assert.match(wrong.text, /aria-invalid="true" aria-describedby="unlock-err" autofocus>/);
 });
 
@@ -189,7 +230,15 @@ test('every change page, in every status and mode, keeps the rules; titles are u
   const ops = [];
   for (let id = 10; id < 70; id++) ops.push({ key: { id: String(id) }, set: { plan: id % 7 === 0 ? 'team' : 'pro' } });
   const large = (await s.agent.call('propose', { table: 'public.customers', reason: 'Many rows.', operations: ops })).change_id;
-  for (const q of ['', '?page=2', '?view=cards', '?pattern=r0', '?decide=reject&page=2']) checkTitled((await s.browser.open(large, q)).html, `large ${q}`, large);
+  const largeTitles = new Set<string>();
+  for (const q of ['', '?page=2', '?view=cards', '?pattern=r0', '?decide=reject&page=2']) {
+    const html = (await s.browser.open(large, q)).html;
+    checkTitled(html, `large ${q}`, large);
+    largeTitles.add(/<title>([\s\S]*?)<\/title>/.exec(html)![1]!);
+  }
+  // The title says the view, the pattern and the rows (design section 24.13, BP): the
+  // reject mode of page 2 shows the rows of page 2.
+  assert.equal(largeTitles.size, 4, [...largeTitles].join('\n'));
   // A delete, before a tab is picked and after.
   const del = (await s.agent.call('propose', { table: 'public.customers', reason: 'Remove row 80.', operations: [{ delete: { id: '80' } }] })).change_id;
   for (const q of ['', '?decide=approve', '?decide=reject', '?view=cards']) checkTitled((await s.browser.open(del, q)).html, `delete ${q}`, del);
@@ -208,17 +257,55 @@ test('every change page, in every status and mode, keeps the rules; titles are u
   assert.match(applied, /<h2 id="receipt-h">Receipt<\/h2>/);
   assert.doesNotMatch(applied, /class="sn"/, 'a decided change has no numbers');
   assert.match(applied, /This change updated 1 row of/);
+  checkDecided(applied, 'applied');
+  // One clock on the receipt: the stamp's time is the commit's, local, whole seconds (design section 24.13, M5).
+  const committed = /<dt>Committed<\/dt><dd><code>(\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d) [+-]\d\d:\d\d)<\/code><\/dd>/.exec(applied);
+  assert.ok(committed, 'the receipt says when it committed, in local time');
+  assert.match(applied, new RegExp(`<span class="st2">${committed[2]} · tx \\d+</span>`));
+  assert.match(applied, /<dt>Committed, database clock \(UTC\)<\/dt><dd><code>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\+00<\/code><\/dd>/);
   const rejected = await propose('2');
   assert.equal((await s.browser.decide(rejected, 'reject', PASSPHRASE, { message: 'Not now.' })).status, 303);
-  checkTitled((await s.browser.open(rejected)).html, 'rejected', rejected);
-  // Stale: the row changed after the review.
+  const rejectedPage = (await s.browser.open(rejected)).html;
+  checkTitled(rejectedPage, 'rejected', rejected);
+  checkDecided(rejectedPage, 'rejected');
+  // Stale: the row changed after the review, in the column the change sets and in one it
+  // leaves as it is, the second to a text with a character that does not show.
   const stale = await propose('3');
-  await s.db.query("UPDATE customers SET note = 'changed meanwhile' WHERE id = 3");
+  await s.db.query("UPDATE customers SET plan = 'changed behind back', note = 'changed\u200bmeanwhile' WHERE id = 3");
   assert.equal((await s.browser.decide(stale, 'approve', PASSPHRASE)).status, 303);
+  // What the agent is told is what it was: the message names the first changed column.
+  const staleStatus = await s.agent.call('status', { change_id: stale });
+  assert.equal(staleStatus.status_reason, 'The row with primary key ["3"] changed since the review: column "plan" was "free" and is now "changed behind back". Nothing was written.');
+  assert.equal(staleStatus.next_step, 'Propose the change again from the current data: read the rows first. Nothing was written.');
+  assert.equal(staleStatus.person_message, null);
+  assert.deepEqual(Object.keys(staleStatus).sort(), ['action', 'change_id', 'history', 'kind', 'next_step', 'person_message', 'receipt', 'recovery', 'review_url', 'status', 'status_reason', 'table', 'undo_of']);
   const stalePage = (await s.browser.open(stale)).html;
   checkTitled(stalePage, 'stale', stale);
   assert.match(stalePage, /<p class="lead">Stale: not applied\.<\/p>/);
-  assert.match(decodeHtml(stalePage), /value="Change [0-9a-f]{8} went stale\. Propose it again from the current data\."/);
+  checkDecided(stalePage, 'stale');
+  // The sentence for the agent wraps: a field that can be read whole (design section 24.13, M4 and F1).
+  assert.match(stalePage, /<textarea class="field copy" id="tell" readonly rows="3">\nChange [0-9a-f]{8} went stale\. Propose it again from the current data\.<\/textarea>/);
+  // One sentence in the band, naming the row; Chopmark's own message is in Technical details (M3).
+  assert.match(stalePage, /<p class="lead">Stale: not applied\.<\/p><p>You approved it at \d\d:\d\d:\d\d, but <a href="#c-0-1">row <code>3<\/code><\/a> had changed, so nothing was written\.<\/p>/);
+  assert.match(stalePage, /<dt>What changed<\/dt><dd><span class="v">The row with primary key/);
+  // In the rows, each changed cell is flagged with what it held when proposed and when
+  // approved, the value from the database drawn like any other (M3): in the cards, and in
+  // the table with a sub-row under the row. The phone's blocks are the same markup.
+  const planSaid = '<span class="fw">Changed since</span><span class="note flag" data-changed="since"><span class="name">plan</span> was <code>free</code> when proposed and <code>changed behind back</code> when you approved.</span>';
+  const noteSaid = '<span class="fw">Changed since</span><span class="note flag" data-changed="since"><span class="name">note</span> was <code>note 3</code> when proposed and <code>changed<span class="tok" data-u="U+200B" title="a character that does not show"><span class="vh">\u200b</span></span>meanwhile</code> when you approved.</span>';
+  assert.ok(stalePage.includes(`<td class="after flag" data-label="After" id="c-0-1" tabindex="-1" role="cell"><span class="side">After</span><code data-text="">p3</code>${planSaid}</td>`), 'cards: the After cell of plan');
+  assert.ok(stalePage.includes(`<tr data-col="note" data-kind="unchanged" role="row">`), 'cards: note, which the change leaves as it is, is in the rows');
+  assert.ok(stalePage.includes(`id="c-0-2" tabindex="-1" role="cell"><span class="side">After</span><code data-text="">note 3</code>${noteSaid}</td>`), 'cards: the After cell of note');
+  assert.ok(!stalePage.includes('untouched cell'), 'cards: nothing flagged is folded away');
+  const staleTable = (await s.browser.open(stale, '?view=table')).html;
+  checkTitled(staleTable, 'stale, table', `${stale} table`);
+  checkDecided(staleTable, 'stale, table');
+  assert.match(staleTable, /<td class="cell flag" data-col="plan" data-kind="asked" id="c-0-1" tabindex="-1" role="cell">/);
+  assert.match(staleTable, /<td class="cell same flag" data-col="note" data-kind="unchanged" id="c-0-2" tabindex="-1" role="cell">/);
+  for (const said of [planSaid, noteSaid]) {
+    assert.ok(staleTable.includes(`<th scope="row" class="k" role="rowheader"><span class="vh">Row 3, changed since</span></th><td class="flag" colspan="2" role="cell">${said}</td></tr>`), `table: a sub-row ${said}`);
+  }
+  assert.equal(count(staleTable, /<tr class="flagrow/), 2);
   // Not applied and unknown, written into records as a crash or a refusal would leave them.
   const notApplied = await propose('4');
   const unknown = await propose('5');
@@ -245,6 +332,13 @@ test('every change page, in every status and mode, keeps the rules; titles are u
     r.updatedAt = now;
     r.history.push({ at: now, status: 'not applied', note: r.statusReason });
   });
+  // The stale record holds the row outside the digest; without it, as an earlier build
+  // wrote it, the record still shows (M3).
+  rewrite(stale, (r) => {
+    assert.deepEqual(r.staleRow, { row: 0, cells: [{ column: 1, now: 'changed behind back' }, { column: 2, now: 'changed​meanwhile' }], moreCells: 0, moreRows: 0 });
+    assert.equal(r.digest, r.authorisation.digest, 'the digest is the one approved');
+    delete r.staleRow;
+  });
   rewrite(unknown, (r) => {
     approved(r);
     r.status = 'unknown';
@@ -257,11 +351,19 @@ test('every change page, in every status and mode, keeps the rules; titles are u
   s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
   s.agent = await connectAgent(s.server.base, s.token);
   s.browser = await Browser.unlocked(s.port, PASSPHRASE);
+  const earlierStale = (await s.browser.open(stale)).html;
+  checkTitled(earlierStale, 'stale, earlier record', stale);
+  assert.match(earlierStale, /<p class="lead">Stale: not applied\.<\/p><p>You approved it at \d\d:\d\d:\d\d, but a row or the table had changed since the agent proposed it, so nothing was written\.<\/p>/);
+  assert.ok(!/Changed since|data-changed|class="after flag"|id="c-0-2"/.test(earlierStale), 'no flag without the row, and note is back with the untouched cells');
+  assert.match(earlierStale, /1 untouched cell of row/);
+  assert.deepEqual(await s.agent.call('status', { change_id: stale }), staleStatus, 'the agent is told the same with the row and without it');
   const naPage = (await s.browser.open(notApplied)).html;
   checkTitled(naPage, 'not applied', notApplied);
+  checkDecided(naPage, 'not applied');
   assert.match(naPage, /<pre class="mono-block">The database refused the change: duplicate key value/);
   const unknownPage = (await s.browser.open(unknown)).html;
   checkTitled(unknownPage, 'unknown', unknown);
+  checkDecided(unknownPage, 'unknown');
   assert.match(unknownPage, /Chopmark asks the database again every 2 seconds\./);
   assert.match(unknownPage, /<h2 id="timeline-h">Timeline<\/h2>/);
   assert.match(unknownPage, /What was to be written/);
@@ -273,7 +375,8 @@ test('every change page, in every status and mode, keeps the rules; titles are u
   const inbox = await page('/');
   checkTitled(inbox, 'inbox');
   // Waiting: the large update, the delete, the insert and the one that clears a note.
-  assert.match(inbox, /<h1 class="h1">4 waiting for review <span class="dot" aria-hidden="true">·<\/span> <a href="#needs">3 need attention<\/a><\/h1>/);
+  // The count of what needs attention is text, not a link to the section under it (design section 24.13, S5).
+  assert.match(inbox, /<h1 class="h1">4 waiting for review <span class="dot" aria-hidden="true">·<\/span> 3 need attention<\/h1>/);
   assert.match(inbox, /Inbox <span class="count">4<span class="vh"> waiting<\/span><\/span>/);
   assert.match(inbox, /<section class="dsec" aria-labelledby="needs-h" id="needs" tabindex="-1">/);
   assert.match(textOf(inbox), /Chopmark does not know if this change was saved\. Open it before you approve anything that touches public\.customers\./);
@@ -289,8 +392,8 @@ test('history: every change, status links, pages of 50, day groups, an undo unde
   for (let i = 30; i < 75; i++) await propose(String(i));
   const all = await page('/history');
   checkTitled(all, 'history');
-  assert.match(all, /<table class="tbl ht" aria-labelledby="history-h">/);
-  assert.match(all, /<tr class="day"><th scope="rowgroup" colspan="4">Today<\/th><\/tr>/);
+  assert.match(all, /<table class="tbl ht" aria-labelledby="history-h" role="table">/);
+  assert.match(all, /<tr class="day" role="row"><th scope="rowgroup" colspan="4" role="rowheader">Today<\/th><\/tr>/);
   assert.match(all, /1 to 50 of \d+/);
   assert.match(all, /<a class="btn sm" href="\.\/history\?page=2">Next<\/a>/);
   assert.match(all, /<p class="keep meta">Decided changes are kept for 30 days\.<\/p>/);
@@ -306,11 +409,41 @@ test('history: every change, status links, pages of 50, day groups, an undo unde
   const merged = all.includes(`href="./changes/${undo}"`) && all.includes(`href="./changes/${id}"`) ? all : '';
   if (merged) {
     assert.ok(row(undo, merged) > row(id, merged), 'the undo is listed after its change');
-    assert.match(merged, new RegExp(`<tr class="r has-undo">[\\s\\S]*?href="\\./changes/${id}"[\\s\\S]*?</tr><tr class="r undo">[\\s\\S]*?href="\\./changes/${undo}"`));
+    assert.match(merged, new RegExp(`<tr class="r has-undo" role="row">[\\s\\S]*?href="\\./changes/${id}"[\\s\\S]*?</tr><tr class="r undo" role="row">[\\s\\S]*?href="\\./changes/${undo}"`));
   }
   const none = await page('/history?status=unknown&page=9');
   assert.match(none, /Nothing matches\./);
   assert.match(none, /<a href="\.\/history">Clear the filters<\/a>/);
+});
+
+test('decided inserts and deletes are records: "Inserted rows" and "Deleted rows", and nothing says what approving will do', async () => {
+  // Design section 24.13, M8.
+  const ins = (await s.agent.call('propose', { table: 'public.customers', reason: 'Add row 82.', operations: [{ insert: { id: '82', plan: 'free', note: null } }] })).change_id;
+  const del = (await s.agent.call('propose', { table: 'public.customers', reason: 'Remove row 79.', operations: [{ delete: { id: '79' } }] })).change_id;
+  for (const [id, heading, word] of [
+    [ins, 'Inserted rows', 'Inserted row'],
+    [del, 'Deleted rows', 'Deleted row'],
+  ]) {
+    assert.equal((await s.browser.decide(id!, 'approve', PASSPHRASE)).status, 303);
+    for (const q of ['', '?view=cards']) {
+      const html = (await s.browser.open(id!, q)).html;
+      checkPage(html, `${heading} ${q}`);
+      checkDecided(html, `${heading} ${q}`);
+      assert.match(html, new RegExp(`>${heading}</h2>`), `${heading} ${q}`);
+      assert.match(html, new RegExp(`${word}: `), `${heading} ${q}`);
+    }
+  }
+});
+
+test('the stylesheet holds what the markup cannot show: forced colours, the History id on one line, no ellipsis', async () => {
+  // Design section 24.13, F2, AR1, M1 and AR4.
+  const style = /<style>([\s\S]*?)<\/style>/.exec(await page('/'))![1]!;
+  const forced = style.slice(style.indexOf('@media (forced-colors:active){'));
+  assert.ok(forced.includes('.tabs a,.nav a,.status-links a{border-bottom-color:Canvas}'), 'tabs not current: no mark');
+  assert.ok(forced.includes('.tabs a[aria-current],.nav a[aria-current],.status-links a[aria-current]{border-bottom-color:Highlight;border-bottom-width:4px}'), 'the current tab: width and Highlight');
+  assert.ok(forced.includes('.dbox::before,.dbox::after{background:CanvasText;forced-color-adjust:none}'), 'the disclosure signs survive');
+  assert.match(style, /\.ht \.id code\{[^}]*white-space:pre;overflow-wrap:normal\}/, 'a History id on one line');
+  assert.doesNotMatch(style, /text-overflow:ellipsis/, 'the database label is never cut');
 });
 
 test('lock: a POST behind the session and the anti-forgery token ends the session on the server', async () => {

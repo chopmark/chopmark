@@ -227,8 +227,8 @@ test('T7: names that differ only in the number of spaces keep their spaces on th
   const page = await s.browser.open(proposal.change_id);
   assert.match(page.html, /\.name,\[data-undo\]\{white-space:pre-wrap/);
   // Design section 24: the column heads its row; the title names the table, and the sentence is the h1.
-  assert.match(page.html, /<th scope="row" class="c1 col"><span class="name">&quot;a b&quot;<\/span>/);
-  assert.match(page.html, /<th scope="row" class="c1 col"><span class="name">&quot;a  b&quot;<\/span>/);
+  assert.match(page.html, /<th scope="row" class="c1 col" role="rowheader"><span class="name">&quot;a b&quot;<\/span>/);
+  assert.match(page.html, /<th scope="row" class="c1 col" role="rowheader"><span class="name">&quot;a  b&quot;<\/span>/);
   assert.match(page.html, /<h1 class="sentence action" data-action="update" id="sentence" tabindex="-1">This change updates 1 row of <span class="name">public\.&quot;two  spaces&quot;<\/span>\.<\/h1>/);
   assert.match(page.html, /<dt>Table<\/dt><dd><span class="name">public\.&quot;two  spaces&quot;<\/span><\/dd>/);
   assert.match(page.html, /This change updates 1 row of <span class="name">public\.&quot;two  spaces&quot;<\/span>\./);

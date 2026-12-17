@@ -41,9 +41,15 @@ test('history: an undo, an undo of that undo, and the change are each shown exac
   for (const id of [a, b, c]) {
     assert.equal((html.match(new RegExp(`href="\\./changes/${id}"`, 'g')) ?? []).length, 1, `change ${id.slice(0, 8)} is shown once`);
   }
+  // One page: the count only, no buttons that do nothing (design section 24.13, S9).
+  assert.match(html, /<p class="paging meta">3 changes<\/p>/);
+  assert.doesNotMatch(html, /aria-disabled="true">Previous/);
+  // Each id is one code element, in its own cell (M1: the stylesheet keeps it on one line).
+  assert.match(html, new RegExp(`<td class="id" role="cell"><code>${a.slice(0, 8)}</code><span class="go" aria-hidden="true">→</span></td>`));
   // B sits under A; C, an undo of an undo, is its own row and says what it undoes.
-  assert.match(html, new RegExp(`<tr class="r has-undo">[\\s\\S]*?href="\\./changes/${a}"[\\s\\S]*?</tr><tr class="r undo">[\\s\\S]*?href="\\./changes/${b}"`));
-  const row = new RegExp(`<tr class="r"><td class="t">[^<]*</td><td class="st">[\\s\\S]*?href="\\./changes/${c}"[\\s\\S]*?</tr>`).exec(html)?.[0] ?? '';
+  // The table says its roles: it becomes blocks on a phone (design section 24.13, AR7).
+  assert.match(html, new RegExp(`<tr class="r has-undo" role="row">[\\s\\S]*?href="\\./changes/${a}"[\\s\\S]*?</tr><tr class="r undo" role="row">[\\s\\S]*?href="\\./changes/${b}"`));
+  const row = new RegExp(`<tr class="r" role="row"><td class="t" role="cell">[^<]*</td><td class="st" role="cell">[\\s\\S]*?href="\\./changes/${c}"[\\s\\S]*?</tr>`).exec(html)?.[0] ?? '';
   assert.match(decodeHtml(row.replace(/<[^>]*>/g, ' ')), new RegExp(`undoes\\s+${b.slice(0, 8)}`));
 });
 
@@ -72,7 +78,7 @@ test('inbox: Needs attention shows at most 50, says how many more and links to t
   const needs = /<section class="dsec" aria-labelledby="needs-h"[\s\S]*?<\/section>/.exec(inbox.html)?.[0] ?? '';
   assert.equal((needs.match(/<a class="irow"/g) ?? []).length, 50, 'Needs attention shows 50');
   assert.match(needs, /<p class="line">5 more need attention\. <a href="\.\/history\?status=attention">See them in History<\/a><\/p>/);
-  assert.match(inbox.html, /<a href="#needs">55 need attention<\/a>/);
+  assert.match(inbox.html, /<span class="dot" aria-hidden="true">·<\/span> 55 need attention<\/h1>/);
   const history = await page('/history?status=attention');
   assert.equal(history.status, 200);
   assert.match(history.html, /1 to 50 of 55/);

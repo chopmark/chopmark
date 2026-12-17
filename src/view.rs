@@ -22,8 +22,9 @@ pub struct CellView {
     pub kind: &'static str,
     pub note: String,
     /// For a date or time without a zone that the clock filled: said to be UTC, and the
-    /// warning when the database's sessions start in another zone (design section 23.16,
-    /// S7). The page shows them; the note above holds them for the agent.
+    /// zone the database's sessions start in when it is another (design section 23.16,
+    /// S7). The page says them in its own words (design section 24.13); the note above
+    /// holds them for the agent.
     #[serde(skip)]
     pub utc: Option<Option<String>>,
     /// Absent for a row an insert adds: there was no row, which is not a null (design
@@ -150,6 +151,49 @@ pub struct ChangeView {
     /// there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person_message: Option<String>,
+    /// For a stale change, the row whose values had changed, for the page only (design
+    /// section 24.13, M3).
+    #[serde(skip)]
+    pub stale: Option<StaleView>,
+}
+
+/// The row of a stale change that had changed, with each kept cell's text when the change
+/// was proposed (its before-image) and when the person approved.
+#[derive(Clone, Debug)]
+pub struct StaleView {
+    pub row: usize,
+    pub cells: Vec<StaleCellView>,
+    pub more_cells: usize,
+    pub more_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct StaleCellView {
+    pub index: usize,
+    pub was: Cell,
+    pub now: Cell,
+    /// The whole text's length, when the record kept only the first part of it.
+    pub now_chars: Option<usize>,
+}
+
+/// The stale row's facts, when the record holds them and they fit its rows and columns.
+fn stale_view(change: &Change) -> Option<StaleView> {
+    let facts = change.stale_row.as_ref().filter(|_| change.status == Status::Stale && change.action() != Action::Insert)?;
+    let before = &change.rows.get(facts.row)?.before;
+    let fits = before.len() == change.columns.len()
+        && !facts.cells.is_empty()
+        && facts.cells.iter().all(|c| c.column < before.len())
+        && facts.cells.windows(2).all(|w| w[0].column < w[1].column);
+    fits.then(|| StaleView {
+        row: facts.row,
+        cells: facts
+            .cells
+            .iter()
+            .map(|c| StaleCellView { index: c.column, was: before[c.column].clone(), now: c.now.clone(), now_chars: c.now_chars })
+            .collect(),
+        more_cells: facts.more_cells,
+        more_rows: facts.more_rows,
+    })
 }
 
 /// A key with its columns as Chopmark shows them (design section 23.16, S5).
@@ -213,7 +257,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                 {
                     let warning = zone_warning(utc);
                     cell.note = format!("{}; the time is in UTC: the column has no time zone{}", cell.note, warning.as_ref().map(|w| format!(". {w}")).unwrap_or_default());
-                    cell.utc = Some(warning);
+                    cell.utc = Some(warning.map(|_| utc.zone.clone()));
                 }
                 if matches!(kind, CellKind::Asked | CellKind::AskedDiffers) {
                     cell.asked = Some(row.asked.get(&column.name).cloned().flatten());
@@ -281,6 +325,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         history: change.history.clone(),
         review_url,
         person_message: change.reject_message.clone(),
+        stale: stale_view(change),
     }
 }
 

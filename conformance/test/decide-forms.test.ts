@@ -63,13 +63,14 @@ test('decide: approve is the preselected mode; it holds one passphrase field and
   assert.match(form.open, /role="group" aria-labelledby="decide-h"/);
 });
 
-test('decide: reject mode has the message field (one line, at most 500 characters, autocomplete off), the passphrase, and one button "Reject"', async () => {
+test('decide: reject mode has the message field (a field that wraps, at most 500 characters, autocomplete off), the passphrase, and one button "Reject"', async () => {
   const id = await propose('2');
   const page = await s.browser.open(id, '?decide=reject');
   const form = decideForm(page.html);
   assert.ok(form, 'no decide form');
   assert.match(form.open, /method="post" action="\.\.\/changes\/[0-9a-f-]+\/reject"/);
-  assert.match(form.body, /<label class="lab" for="message">Message to the agent <span class="opt">\(optional\)<\/span><\/label><input class="field msg" type="text" id="message" name="message" maxlength="500" autocomplete="off" value="">/);
+  // A field the person can reread whole before signing it (design section 24.13, M4 and F1), with its limit said.
+  assert.match(form.body, /<label class="lab" for="message">Message to the agent <span class="opt">\(optional\)<\/span><\/label><p class="help hint" id="message-hint">Up to 500 characters\.<\/p><textarea class="field msg" id="message" name="message" rows="3" maxlength="500" autocomplete="off" aria-describedby="message-hint">\n<\/textarea>/);
   assert.equal(count(form.body, /<button\b/), 1);
   assert.match(form.body, /<button class="btn primary" type="submit"><span>Reject<\/span><\/button>/);
   assert.match(form.body, /name="digest"/);
@@ -84,7 +85,8 @@ test('decide: on a delete neither tab is selected and no form shows until one is
   assert.equal(count(page.html, /type="password"/), 0, 'no passphrase field before a choice');
   assert.equal(decideForm(page.html), undefined, 'no decide form before a choice');
   assert.match(page.html, /<h2 id="decide-h" tabindex="-1">(?:<span class="sn" aria-hidden="true">\d<\/span>)?Decide: this deletes 1 row<\/h2>/);
-  assert.match(page.html, /<nav class="tabs" aria-label="Approve or reject"><a href="\.\.\/changes\/[0-9a-f-]+\?decide=approve#decide-h">Approve<\/a><a href="\.\.\/changes\/[0-9a-f-]+\?decide=reject#decide-h">Reject<\/a><\/nav><\/section>/);
+  // Both tabs read as choices while neither is chosen (design section 24.13, S6).
+  assert.match(page.html, /<nav class="tabs choose" aria-label="Approve or reject"><a href="\.\.\/changes\/[0-9a-f-]+\?decide=approve#decide-h">Approve<\/a><a href="\.\.\/changes\/[0-9a-f-]+\?decide=reject#decide-h">Reject<\/a><\/nav><\/section>/);
   assert.doesNotMatch(page.html, /Choose one/);
   // Until the person's own undo exists, the agent is the one who can propose it (design section 24.12).
   assert.match(page.html, /<div class="dband"><p>This row will be gone\. The agent can propose an undo afterwards\.<\/p>/);
@@ -113,7 +115,7 @@ test('decide: a wrong passphrase in reject mode comes back to reject mode, with 
   const form = decideForm(wrong.text);
   assert.ok(form, 'no decide form');
   assert.match(form.open, /\/reject"/);
-  assert.match(form.body, /value="Keep &lt;b&gt;this&lt;\/b&gt; &amp; that"/);
+  assert.match(form.body, /aria-describedby="message-hint">\nKeep &lt;b&gt;this&lt;\/b&gt; &amp; that<\/textarea>/);
   const err = form.body.indexOf('<p class="pp-err" id="decide-err" role="alert"><span class="fw">Not rejected</span>That passphrase is not right. The change was not rejected.</p>');
   assert.ok(err >= 0, 'no error in the form');
   assert.ok(err > form.body.indexOf('type="password"'), 'the error is under the field (revision 2, R2)');
@@ -139,9 +141,11 @@ test('reject: the message is stored with the change, line breaks collapsed, show
   const record = changeFiles(s.dataDir).find((c) => c.id === id);
   assert.equal(record.rejectMessage, 'Not this one. The plan stays free until March.');
   const page = await s.browser.open(id);
-  assert.match(page.html, /You rejected this change\./);
-  // The message is in an element that keeps its white space (design section 24.12).
-  assert.match(page.html, /Your message to the agent: “<span class="v">Not this one\. The plan stays free until March\.<\/span>”/);
+  // The badge and the time say it was rejected; the band says what that did and quotes the
+  // message on a line of its own (design section 24.13, M6).
+  assert.doesNotMatch(page.html, /You rejected this change\./);
+  assert.match(page.html, /<div class="band"><p class="lead">Nothing was written\.<\/p><p>Your message to the agent:<\/p><p class="quote" data-message="true">“<span class="v">Not this one\. The plan stays free until March\.<\/span>”<\/p><\/div>/);
+  assert.match(page.html, /<span class="badge badge-rejected">Rejected<\/span><span>Rejected at \d\d:\d\d:\d\d\.<\/span>/);
   assert.equal(count(page.html, /type="password"/), 0, 'a decided change has no passphrase field');
   const history = await s.browser.get(s.browser.path('/history'));
   assert.equal(history.status, 200);
@@ -173,6 +177,24 @@ test('reject: a message is checked for characters that do not show, as a cell is
   assert.match(page.html, /<span class="tok" data-u="U\+200B"/);
 });
 
+test('reject: line breaks from the field, CR LF or LF, each run one space, before the 500-character rule: a two-line note that fits is kept', async () => {
+  // Design section 24.13, M4: the field sends CR LF; the message is still one line of at most 500 characters.
+  const id = await propose('9');
+  const note = `${'a'.repeat(250)}\r\n\r\n${'b'.repeat(249)}`;
+  assert.equal(note.length, 503, 'over 500 as typed');
+  assert.equal((await s.browser.decide(id, 'reject', PASSPHRASE, { message: note })).status, 303, 'kept: 500 characters once the breaks are one space');
+  assert.equal((await s.agent.call('status', { change_id: id })).person_message, `${'a'.repeat(250)} ${'b'.repeat(249)}`);
+  // Over 500 once made one line: refused, the message kept in the field, nothing rejected.
+  const other = await propose('9', 'plan again');
+  const long = `${'c'.repeat(300)}\n${'d'.repeat(201)}`;
+  const refused = await s.browser.decide(other, 'reject', PASSPHRASE, { message: long });
+  assert.equal(refused.status, 400);
+  assert.match(refused.text, /The message is longer than 500 characters\. Shorten it\. Nothing was rejected\./);
+  assert.ok(refused.text.includes(`aria-describedby="message-hint">\n${'c'.repeat(300)}\n${'d'.repeat(201)}</textarea>`), 'the message is kept as typed');
+  assert.equal((await s.agent.call('status', { change_id: other })).status, 'pending');
+  await s.browser.decide(other, 'reject', PASSPHRASE);
+});
+
 test('status: every status has a plain next step, and the tool descriptions and instructions say the same', async () => {
   const tools = await s.agent.client.listTools();
   const status = tools.tools.find((t) => t.name === 'status')!;
@@ -198,7 +220,7 @@ test('decide: too many wrong passphrases come back to the same mode with the mes
   assert.equal(last!.status, 429);
   const form = decideForm(last!.text)!;
   assert.match(form.open, /\/reject"/);
-  assert.match(form.body, /value="kept text"/);
+  assert.match(form.body, />\nkept text<\/textarea>/);
   assert.match(form.body, /<p class="pp-err" id="decide-err" role="alert"><span class="fw">Not rejected<\/span>Too many wrong passphrases\. Try again in \d+ seconds\.<\/p>/);
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'pending');
 });

@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { decodeHtml } from './helpers/chopmark.ts';
-import { startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text, price numeric(10,2), note text);
@@ -59,8 +59,9 @@ test('look first: a cell that becomes null and one that becomes empty text are f
   assert.doesNotMatch(page.html, /Nothing on this change is flagged/);
   const entries = look(page.html);
   assert.deepEqual(entries.map((e) => e.flag), ['null', 'empty']);
-  assert.match(entries[0]!.text, /note of row 1 becomes null\./);
-  assert.match(entries[1]!.text, /note of row 2 becomes empty text\./);
+  // The place is the first column; the words do not repeat it (design section 24.13, M6).
+  assert.match(entries[0]!.text, /^row 1 · noteBecomes null\.→$/);
+  assert.match(entries[1]!.text, /^row 2 · noteBecomes empty text\.→$/);
   for (const e of entries) assertTarget(page.html, e.href);
   assert.match(page.html, /<span class="meta">2 things to look at<\/span>/);
   // The null and the empty text are each the one token for what cannot be seen.
@@ -96,7 +97,9 @@ test('look first: a character that does not show, a mixed word, and a value stor
   // In place: the hidden character is inside a token that holds the character itself, so
   // the value's text stays exact.
   assert.match(page.html, /<code data-text="">pro<span class="tok" data-u="U\+200B"[^>]*><span class="vh">​<\/span><\/span><\/code>/);
-  assert.match(page.html, /<code data-text="">p<span class="tok" data-u="U\+0430"[^>]*><span class="vh">а<\/span><\/span>ypal<\/code>/);
+  // A letter from another alphabet keeps its glyph in the dashed mark; its code point is in the flag line (design section 24.13, S2).
+  assert.match(page.html, /<code data-text="">p<span class="tokg" title="a Cyrillic letter inside a Latin word">а<\/span>ypal<\/code>/);
+  assert.match(entries[1]!.text, /^row 6 · planpаypal mixes Latin and Cyrillic letters: the а is Cyrillic \(U\+0430\)\.→$/);
 });
 
 test('look first: a delete that cannot be undone is listed first', async () => {
@@ -138,7 +141,7 @@ test('patterns: rows are grouped by the same transitions across the changed colu
   assert.match(showing, /<code class="b">trial<\/code>/);
   assert.match(showing, /<code class="a">20\.00<\/code>/);
   assert.match(filtered.html, /Show all 25<\/a>/);
-  const keys = [...filtered.html.matchAll(/<tr data-row="\d+" id="row-\d+"[^>]*><th scope="row" class="k">([\s\S]*?)<\/th>/g)].map((m) => m[1]!.replace(/<[^>]*>/g, ''));
+  const keys = [...filtered.html.matchAll(/<tr data-row="\d+" id="row-\d+"[^>]*><th scope="row" class="k" role="rowheader">([\s\S]*?)<\/th>/g)].map((m) => m[1]!.replace(/<[^>]*>/g, ''));
   assert.deepEqual(keys, ['10', '20', '30']);
 });
 
@@ -157,18 +160,19 @@ test('rows: up to 3 rows show as cards, more as a table paged at 50; the view sw
   assert.match(smallPage.html, /<div class="card row" data-row="0" data-action="update" id="row-0">/);
   assert.match(smallPage.html, /<nav class="tabs" aria-label="Show the rows as"><a href="\.\.\/changes\/[0-9a-f-]+\?view=cards#rows-h" aria-current="true">Cards<\/a><a href="\.\.\/changes\/[0-9a-f-]+\?view=table#rows-h">Table<\/a><\/nav>/);
   const asTable = await s.browser.open(small.change_id, '?view=table');
-  assert.match(asTable.html, /<table class="dt upd" aria-labelledby="rows-h">/);
+  // Named apart from its section and its scroll region (design section 24.13, AR9), with its roles (AR7).
+  assert.match(asTable.html, /<div class="region" role="region" aria-label="Rows, scrolls sideways" tabindex="0"><table class="dt upd" aria-label="Rows 1 to 1 of 1" role="table">/);
 
   const operations = [];
   for (let id = 1; id <= 60; id++) operations.push({ key: { id: String(id) }, set: { price: '21.00' } });
   const big = await s.agent.call('propose', { table: 'public.customers', reason: 'Price to 21.00.', operations });
   const first = await s.browser.open(big.change_id);
-  assert.match(first.html, /<table class="dt upd" aria-labelledby="rows-h">/);
+  assert.match(first.html, /<table class="dt upd" aria-label="Rows 1 to 50 of 60" role="table">/);
   assert.match(first.html, /Rows 1 to 50 of 60/);
   assert.equal((first.html.match(/<tr data-row="\d+"/g) ?? []).length, 50);
   assert.match(first.html, /<span class="btn sm" aria-disabled="true">Previous<\/span><a class="btn sm" href="\.\.\/changes\/[0-9a-f-]+\?page=2#rows-h">Next<\/a>/);
   // Every changed cell keeps the words Before and After in its markup.
-  assert.match(first.html, /<td class="cell num" data-col="price" data-kind="asked" id="c-0-2" tabindex="-1"><span class="cn"><span class="name">price<\/span><\/span><span class="side">Before<\/span><code data-text="" class="b">19\.00<\/code><span class="ag"><span class="arr" aria-hidden="true">→<\/span><span class="side">After<\/span><code data-text="" class="a">21\.00<\/code><\/span><\/td>/);
+  assert.match(first.html, /<td class="cell num" data-col="price" data-kind="asked" id="c-0-2" tabindex="-1" role="cell"><span class="cn"><span class="name">price<\/span><\/span><span class="side">Before<\/span><code data-text="" class="b">19\.00<\/code><span class="ag"><span class="arr" aria-hidden="true">→<\/span><span class="side">After<\/span><code data-text="" class="a">21\.00<\/code><\/span><\/td>/);
   const second = await s.browser.open(big.change_id, '?page=2');
   assert.match(second.html, /Rows 51 to 60 of 60/);
   assert.equal((second.html.match(/<tr data-row="\d+"/g) ?? []).length, 10);
@@ -179,8 +183,33 @@ test('rows: up to 3 rows show as cards, more as a table paged at 50; the view sw
 
   const del = await s.agent.call('propose', { table: 'public.customers', reason: 'Remove two.', operations: [{ delete: { id: '119' } }, { delete: { id: '120' } }] });
   const delPage = await s.browser.open(del.change_id, '?decide=reject');
-  assert.match(delPage.html, /<table class="dt del" aria-labelledby="rows-h">/);
+  assert.match(delPage.html, /<table class="dt del" aria-label="Rows 1 to 2 of 2" role="table">/);
   // The key heads every body row, in delete tables too (revision 2, A6).
-  assert.match(delPage.html, /<th scope="row" class="k"><span class="pm" aria-hidden="true">−<\/span><span class="vh">Row to delete: <\/span><span id="c-0-0" tabindex="-1"><code>119<\/code><\/span><\/th>/);
+  assert.match(delPage.html, /<th scope="row" class="k" role="rowheader"><span class="pm" aria-hidden="true">−<\/span><span class="vh">Row to delete: <\/span><span id="c-0-0" tabindex="-1"><code>119<\/code><\/span><\/th>/);
   assert.match(delPage.html, /<td class="before" data-col="plan" data-kind="deleted" data-label="Before"[^>]*><span class="cn"><span class="name">plan<\/span><\/span><span class="side">Before<\/span><code data-text="">free<\/code><\/td>/);
+});
+
+test('long values: folded after 120 characters in the rows, cut in the patterns, never when something marked is in the fold; the whole value is still the cell', async () => {
+  // Design section 24.13, M2 and rule 4. Rows 80 to 84 get a 300-character note; row 85 the
+  // same with a character that does not show at 200, so it is flagged and shown whole.
+  const long = 'n'.repeat(300);
+  const marked = `${'m'.repeat(200)}\u200b${'m'.repeat(99)}`;
+  const operations = [];
+  for (let id = 80; id < 85; id++) operations.push({ key: { id: String(id) }, set: { note: long } });
+  operations.push({ key: { id: '85' }, set: { note: marked } });
+  const proposal = await s.agent.call('propose', { table: 'public.customers', reason: 'Long notes.', operations });
+  const page = await s.browser.open(proposal.change_id);
+  // The rows: the first 120, an ellipsis, then the whole value in a disclosure, as the cell's exact text.
+  assert.equal((page.html.match(/<code class="cut a">n{120}<span class="ell" aria-hidden="true">…<\/span><\/code><details class="more"><summary class="disc"><span class="dbox" aria-hidden="true"><\/span>Show all 300 characters<\/summary><div class="disc-body"><code data-text="" class="a">n{300}<\/code><\/div><\/details>/g) ?? []).length, 5);
+  assert.doesNotMatch(page.html, /<code class="cut a">m/, 'the flagged value is not folded');
+  assert.match(page.html, /<code data-text="" class="a">m{200}<span class="tok" data-u="U\+200B"[^>]*><span class="vh">\u200b<\/span><\/span>m{99}<\/code>/);
+  // The patterns: a cut side says its length; the flagged one is whole.
+  const list = /<ol class="pat">([\s\S]*?)<\/ol>/.exec(page.html)?.[1] ?? '';
+  assert.match(list, /<code class="a">n{120}<span class="ell" aria-hidden="true">…<\/span><\/code><span class="len">300 characters<\/span>/);
+  assert.match(list, /m{200}<span class="tok" data-u="U\+200B"/);
+  assert.doesNotMatch(list, /n{121}/, 'no more than 120 characters of a side in the patterns');
+  // The cards view folds the same.
+  const cards = await s.browser.open(proposal.change_id, '?view=cards');
+  assert.equal((cards.html.match(/Show all 300 characters<\/summary>/g) ?? []).length, 5);
+  await s.browser.decide(proposal.change_id, 'reject', PASSPHRASE);
 });

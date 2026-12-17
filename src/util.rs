@@ -194,6 +194,35 @@ pub fn local_time(ms: i64) -> LocalTime {
     local_time_with_offset(ms, local_offset_seconds(ms))
 }
 
+/// Reads a time as Postgres writes a `timestamptz` under the fixed session settings (ISO
+/// dates; `2026-12-17 05:58:05.910032+00`, the offset as `+HH`, `+HH:MM` or `+HH:MM:SS`)
+/// into milliseconds, the fraction cut to whole milliseconds. Anything else is None.
+pub fn ms_from_pg_time(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() < 22 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' || !text.is_char_boundary(19) {
+        return None;
+    }
+    let sign_at = text[19..].find(['+', '-']).map(|i| i + 19)?;
+    let (fraction, offset) = (&text[19..sign_at], &text[sign_at..]);
+    let utc = ms_from_iso(&format!("{}T{}{fraction}Z", &text[0..10], &text[11..19]))?;
+    let parts: Vec<&str> = offset[1..].split(':').collect();
+    if parts.len() > 3 || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let n = |i: usize| parts.get(i).map_or(0, |p| p.parse::<i64>().unwrap_or(0));
+    let seconds = n(0) * 3600 + n(1) * 60 + n(2);
+    Some(if offset.starts_with('-') { utc + seconds * 1000 } else { utc - seconds * 1000 })
+}
+
+/// `2026-12-17 11:28:05 +05:30`: a moment in this machine's local time, in whole seconds,
+/// with its offset from UTC.
+pub fn local_full(ms: i64) -> String {
+    let offset = local_offset_seconds(ms);
+    let t = local_time_with_offset(ms, offset);
+    let (sign, a) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second, a / 3600, (a % 3600) / 60)
+}
+
 // Howard Hinnant's algorithms for the proleptic Gregorian calendar.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
@@ -274,6 +303,24 @@ mod tests {
         assert!(same_secret(b"abc", b"abc"));
         assert!(!same_secret(b"abc", b"abd"));
         assert!(!same_secret(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn the_databases_commit_time_is_read_in_whole_milliseconds_and_shown_in_local_time() {
+        // Design section 24.13 (M5): the receipt's "Committed" in local time, whole seconds.
+        let utc = ms_from_iso("2026-12-17T05:58:05.910Z").unwrap();
+        assert_eq!(ms_from_pg_time("2026-12-17 05:58:05.910032+00"), Some(utc));
+        assert_eq!(ms_from_pg_time("2026-12-17 11:28:05.910032+05:30"), Some(utc));
+        assert_eq!(ms_from_pg_time("2026-12-17 00:58:05.91-05"), Some(utc));
+        assert_eq!(ms_from_pg_time("2026-12-17 05:58:05+00"), Some(utc - 910));
+        for bad in ["", "2026-12-17T05:58:05Z", "2026-12-17 05:58:05", "2026-12-17 05:58:05+0", "2026-12-17 05:58:05.9x+00", "12345-12-17 05:58:05+00"] {
+            assert_eq!(ms_from_pg_time(bad), None, "{bad}");
+        }
+        let shown = local_full(utc);
+        let offset = local_offset_seconds(utc);
+        let t = local_time_with_offset(utc, offset);
+        assert!(shown.starts_with(&format!("{:04}-{:02}-{:02} {:02}:{:02}:05 ", t.year, t.month, t.day, t.hour, t.minute)), "{shown}");
+        assert_eq!(shown.len(), "2026-12-17 11:28:05 +05:30".len(), "{shown}");
     }
 
     #[test]

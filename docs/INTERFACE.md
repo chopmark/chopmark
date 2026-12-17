@@ -507,6 +507,7 @@ A record is written to a temporary file, which is flushed, renamed over the reco
 | `recovery` | `null` or `{ attempts, lastAttemptAt, lastResult }`. |
 | `keyedLock` | `true` once approved by a version that derives the lock key with `lockSecret` (saved with the approval); absent on a change an earlier version approved, whose apply took the key derived from the change id alone, so recovery takes that one (section 10). |
 | `rejectMessage` | The person's message to the agent on a reject: one line, at most 500 characters (design section 24.5). Absent when there is none, and in every record an earlier build wrote. Not covered by the digest. |
+| `staleRow` | For a change that went stale because a row apply compared had other values: `{ row, cells: [{ column, now, nowChars? }], moreCells, moreRows }` (design section 24.13, M3). `row` and `column` are places in `rows` and `columns`; `now` is the cell's text when approved, at most 8 cells, in column order. A text longer than 120 characters with nothing in it the page draws marked keeps its first 120 (white space at the cut dropped), and `nowChars` gives the whole length. Absent when the change went stale for another reason, and in every record an earlier build wrote. Not covered by the digest. The page alone reads it. |
 
 Retention: a change whose status is applied, rejected, stale or not applied, and whose `updatedAt` is older than `retentionDays`, is deleted. Pending, approved and unknown changes are kept.
 

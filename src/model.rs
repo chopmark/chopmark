@@ -405,6 +405,83 @@ pub struct Change {
     /// records. Not covered by the digest: it is written after the review.
     #[serde(rename = "rejectMessage", default, skip_serializing_if = "Option::is_none")]
     pub reject_message: Option<String>,
+    /// For a change that went stale because a row it compared had other values: that row
+    /// and its changed cells (design section 24.13, M3). Absent when it went stale for
+    /// another reason and in earlier records. Not covered by the digest: it is written
+    /// after the review.
+    #[serde(rename = "staleRow", default, skip_serializing_if = "Option::is_none")]
+    pub stale_row: Option<StaleRow>,
+}
+
+/// How many changed cells of a stale row the record keeps (design section 24.13, M3).
+pub const STALE_CELLS: usize = 8;
+
+/// The first row apply found with other values than its before-image, as apply compared
+/// it (design section 24.13, M3). Each cell's text when the change was proposed is the
+/// row's before-image; only the text at approval is new.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleRow {
+    /// The row's place in `rows`.
+    pub row: usize,
+    /// Its first STALE_CELLS changed cells, in column order.
+    pub cells: Vec<StaleCell>,
+    /// How many more cells of the row had changed.
+    #[serde(default)]
+    pub more_cells: usize,
+    /// How many more of the change's rows had changed or were gone.
+    #[serde(default)]
+    pub more_rows: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleCell {
+    /// The column's place in `columns`.
+    pub column: usize,
+    /// The cell's text when the person approved. Longer than FOLD_AT characters with
+    /// nothing in it drawn marked, only its first FOLD_AT (white space at the cut dropped).
+    pub now: Cell,
+    /// The whole text's length in characters, when `now` holds only its first part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_chars: Option<usize>,
+}
+
+impl StaleCell {
+    /// The cell as the record keeps it: whole, unless it is long and nothing in it is
+    /// drawn marked (no token, no mixed word), so the cut can hide nothing flagged and the
+    /// part kept is drawn as it would be in the whole text.
+    pub fn kept(column: usize, now: &Cell) -> StaleCell {
+        let cut = crate::page::FOLD_AT;
+        match now {
+            Some(t) if t.chars().count() > cut && !crate::page::anything_marked(t) => {
+                let first: String = t.chars().take(cut).collect();
+                StaleCell { column, now: Some(first.trim_end().to_string()), now_chars: Some(t.chars().count()) }
+            }
+            _ => StaleCell { column, now: now.clone(), now_chars: None },
+        }
+    }
+}
+
+impl StaleRow {
+    /// The facts of row `row` of `change`, read as `now`: None when its cells do not line
+    /// up with the change's columns (the table's shape is then what changed) or none differ.
+    pub fn of(change: &Change, row: usize, now: &[Cell], more_rows: usize) -> Option<StaleRow> {
+        let before = &change.rows.get(row)?.before;
+        if before.len() != change.columns.len() || now.len() != before.len() {
+            return None;
+        }
+        let changed: Vec<usize> = (0..before.len()).filter(|i| before[*i] != now[*i]).collect();
+        if changed.is_empty() {
+            return None;
+        }
+        Some(StaleRow {
+            row,
+            cells: changed.iter().take(STALE_CELLS).map(|i| StaleCell::kept(*i, &now[*i])).collect(),
+            more_cells: changed.len().saturating_sub(STALE_CELLS),
+            more_rows,
+        })
+    }
 }
 
 impl Change {
@@ -636,6 +713,77 @@ mod tests {
         let empty: Change = serde_json::from_value(empty).unwrap();
         assert_eq!(empty.earlier_rules(), None);
         assert_eq!(change_digest(&empty), digest);
+    }
+
+    fn stale_sample() -> Change {
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000051", Status::Approved, "2026-12-17T00:00:00.000Z");
+        change.columns = ["id", "v", "w"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
+        change.primary_key = vec!["id".into()];
+        let s = |v: &str| Some(v.to_string());
+        let key: Key = OrderedMap(vec![("id".into(), "1".into())]);
+        change.rows = vec![RowImages {
+            key: key.clone(),
+            after_key: key,
+            asked: OrderedMap(vec![("v".into(), s("uno"))]),
+            before: vec![s("1"), s("one"), None],
+            after: vec![s("1"), s("uno"), None],
+            filled: OrderedMap::default(),
+        }];
+        change.digest = change_digest(&change);
+        change
+    }
+
+    #[test]
+    fn the_stale_row_is_not_in_the_digest_and_a_record_without_it_loads() {
+        // Design section 24.13, M3: written when the change goes stale, after the review.
+        let mut change = stale_sample();
+        let without = change_digest(&change);
+        let text_without = serde_json::to_string(&change).unwrap();
+        assert!(!text_without.contains("staleRow"), "an absent field is not written");
+        let now = vec![Some("1".to_string()), Some("changed behind back".into()), Some("x".into())];
+        change.stale_row = StaleRow::of(&change, 0, &now, 2);
+        assert_eq!(change_digest(&change), without, "the digest is the same with and without the field");
+        let text = serde_json::to_string(&change).unwrap();
+        assert!(text.contains("\"staleRow\":{\"row\":0,\"cells\":[{\"column\":1,\"now\":\"changed behind back\"},{\"column\":2,\"now\":\"x\"}],\"moreCells\":0,\"moreRows\":2}"), "{text}");
+        let again: Change = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.stale_row, change.stale_row);
+        assert_eq!(change_digest(&again), without);
+        // A record without it (from release 0.2.0, 0.3.0 or a build before this field) loads
+        // with none, and keeps its digest.
+        let earlier: Change = serde_json::from_str(&text_without).unwrap();
+        assert_eq!(earlier.stale_row, None);
+        assert_eq!(change_digest(&earlier), without);
+        // The digest list does not name it.
+        assert!(!DIGESTED.contains(&"staleRow"));
+    }
+
+    #[test]
+    fn the_stale_row_keeps_a_few_cells_and_cuts_only_a_long_unmarked_text() {
+        let mut change = stale_sample();
+        let n = STALE_CELLS + 3;
+        change.columns = (0..n).map(|i| ChangeColumn { name: format!("c{i}"), type_name: "text".into() }).collect();
+        change.rows[0].before = (0..n).map(|_| Some("a".to_string())).collect();
+        // Every cell but the first changed.
+        let now: Vec<Cell> = (0..n).map(|i| Some(if i == 0 { "a".to_string() } else { format!("b{i}") })).collect();
+        let facts = StaleRow::of(&change, 0, &now, 0).unwrap();
+        assert_eq!(facts.cells.len(), STALE_CELLS);
+        assert_eq!(facts.cells[0].column, 1);
+        assert_eq!(facts.more_cells, n - 1 - STALE_CELLS);
+        // Cells that do not line up with the columns, or a row that did not change: no facts.
+        assert_eq!(StaleRow::of(&change, 0, &now[..n - 1], 0), None);
+        assert_eq!(StaleRow::of(&change, 0, &change.rows[0].before.clone(), 0), None);
+        assert_eq!(StaleRow::of(&change, 5, &now, 0), None);
+        // A long text with nothing marked keeps its first part and says its length.
+        let long = format!("{} {}", "x".repeat(119), "y".repeat(2_000));
+        let kept = StaleCell::kept(1, &Some(long.clone()));
+        assert_eq!(kept.now, Some("x".repeat(119)), "the space at the cut is dropped");
+        assert_eq!(kept.now_chars, Some(long.chars().count()));
+        // Anything marked anywhere, a short text, null and empty text: kept whole.
+        for whole in [format!("{}\u{200b}", "x".repeat(3_000)), format!("{}\u{200b}{}", "x".repeat(10), "y".repeat(3_000)), format!("{} ", "x".repeat(300)), format!("p\u{0430}ypal {}", "x".repeat(300)), "short".to_string(), String::new()] {
+            let kept = StaleCell::kept(1, &Some(whole.clone()));
+            assert_eq!((kept.now, kept.now_chars), (Some(whole), None));
+        }
+        assert_eq!(StaleCell::kept(1, &None), StaleCell { column: 1, now: None, now_chars: None });
     }
 
     #[test]

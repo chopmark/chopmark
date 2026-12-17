@@ -56,7 +56,8 @@ test('twice: approving the same change a second time is refused, and it is appli
   assert.equal(first.status, 303);
   const second = await s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE });
   assert.equal(second.status, 409);
-  assert.match(second.text, /This change is applied; only a pending change can be approved/);
+  // The page's own words, without a semicolon (design section 24.13, M6).
+  assert.match(second.text, /This change is applied\. Only a pending change can be approved\./);
   assert.deepEqual(await written('1', id), ['uno', true]);
   assert.equal(await markers(id), 1);
 });

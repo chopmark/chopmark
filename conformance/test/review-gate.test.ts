@@ -76,7 +76,8 @@ test('unlocking needs the session\'s anti-forgery token, an allowed Origin and n
   assert.equal(noOrigin.status, 403);
   const wrong = await browser.post('/unlock', { ...form, passphrase: 'not the passphrase at all' });
   assert.equal(wrong.status, 401);
-  assert.match(wrong.text, /That passphrase is not right\. Nothing is shown until it is\./);
+  // Design section 24.13, S11: the page already shows nothing, so the words do not say it.
+  assert.match(wrong.text, /<p class="err" id="unlock-err" role="alert">That passphrase is not right\.<\/p>/);
   assertShowsNothing(wrong.text, 'the wrong-passphrase page');
   assertShowsNothing((await browser.get(`/changes/${proposal.change_id}`)).text, 'the change page after a wrong passphrase', true);
   assert.equal((await browser.get(`/changes/${proposal.change_id}.json`)).status, 403);
@@ -193,7 +194,9 @@ test('every kind of response carries Referrer-Policy: strict-origin, and every p
   kind('the private path without its slash', await s.browser.get(s.browser.prefix), 303, '');
   kind('an unknown change under the private path', await s.browser.get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000')), 404, 'text/html');
   kind('a plain-text refusal', await locked.get(`/changes/${proposal.change_id}.json`), 403, 'text/plain');
-  kind('a plain-text 404', await rawRequest(s.port, 'GET', '/nothing-here', host), 404, 'text/plain');
+  // Design section 24.13, S10: an address that is not there is a page for a browser's GET.
+  kind('the not-found page', await rawRequest(s.port, 'GET', '/nothing-here', host), 404, 'text/html');
+  kind('a plain-text 404', await rawRequest(s.port, 'POST', '/nothing-here', host), 404, 'text/plain');
   kind('a 405', await rawRequest(s.port, 'GET', '/unlock', host), 405, 'text/plain');
   kind('a wrong Host', await rawRequest(s.port, 'GET', '/', { Host: 'evil.example' }), 403, 'text/plain');
   kind('a wrong Origin', await rawRequest(s.port, 'GET', '/', { ...host, Origin: 'http://evil.example' }), 403, 'text/plain');

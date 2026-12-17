@@ -90,11 +90,11 @@ test('delete: the rows are shown whole with their before text and removed on app
   // Design section 24: the sentence is the page's h1; a delete of up to 12 columns is a table whose
   // rows are headed by their key; char(n)'s padding is white space at the end, shown as the token.
   assert.match(page.html, /<h1 class="sentence action" data-action="delete" id="sentence" tabindex="-1">This change deletes 2 rows from <span class="name">public\.plain<\/span>\.<\/h1>/);
-  assert.match(page.html, /<th scope="row" class="k"><span class="pm" aria-hidden="true">−<\/span><span class="vh">Row to delete: <\/span><span id="c-0-0" tabindex="-1"><code>1<\/code><\/span><\/th>/);
-  assert.match(page.html, /<td class="before" data-col="c" data-kind="deleted" data-label="Before" id="c-0-\d+" tabindex="-1"><span class="cn"><span class="name">c<\/span><\/span><span class="side">Before<\/span><code data-text="">x<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td>/);
+  assert.match(page.html, /<th scope="row" class="k" role="rowheader"><span class="pm" aria-hidden="true">−<\/span><span class="vh">Row to delete: <\/span><span id="c-0-0" tabindex="-1"><code>1<\/code><\/span><\/th>/);
+  assert.match(page.html, /<td class="before" data-col="c" data-kind="deleted" data-label="Before" id="c-0-\d+" tabindex="-1" role="cell"><span class="cn"><span class="name">c<\/span><\/span><span class="side">Before<\/span><code data-text="">x<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td>/);
   const cards = await s.browser.open(proposal.change_id, '?view=cards&decide=approve');
   assert.match(cards.html, /<h3 class="card-h" id="row-0-h">Row to delete: <span class="name">id<\/span> = <code data-text="">1<\/code><\/h3>/);
-  assert.match(cards.html, /<tr data-col="c" data-kind="deleted"><th scope="row" class="c1 col"><span class="name">c<\/span><span class="type">character\(4\)<\/span><\/th><td class="before" data-label="Before" id="c-0-\d+" tabindex="-1"><span class="side">Before<\/span><code data-text="">x<span class="tok"/);
+  assert.match(cards.html, /<tr data-col="c" data-kind="deleted" role="row"><th scope="row" class="c1 col" role="rowheader"><span class="name">c<\/span><span class="type">character\(4\)<\/span><\/th><td class="before" data-label="Before" id="c-0-\d+" tabindex="-1" role="cell"><span class="side">Before<\/span><code data-text="">x<span class="tok"/);
   assert.match(cards.html, /Approve: delete 2 rows from <span class="name">public\.plain<\/span>/);
   const status = await approve(proposal.change_id);
   assert.equal(status.status, 'applied', status.status_reason);

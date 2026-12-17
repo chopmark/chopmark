@@ -81,7 +81,7 @@ test('insert: the previewed row is the row stored, sequence number, defaults and
   const page = await s.browser.open(proposal.change_id, '?view=cards');
   assert.match(page.html, /<h1 class="sentence action" data-action="insert" id="sentence" tabindex="-1">This change inserts 1 row into <span class="name">public\.notes<\/span>\.<\/h1>/);
   assert.match(page.html, /<h3 class="card-h" id="row-0-h">New row: <span class="name">id<\/span> = <code data-text="">\d+<\/code><\/h3>/);
-  assert.match(page.html, /<tr data-col="created_at" data-kind="database">[\s\S]*?data-filled="time">Not asked: the database set it when the change was proposed\. Approving stores this same text, not the time of approval\./);
+  assert.match(page.html, /<tr data-col="created_at" data-kind="database" role="row">[\s\S]*?data-filled="time">Not asked: the database set it when the change was proposed\. Approving stores this same text, not the time of approval\./);
   assert.match(page.html, /data-filled="sequence"/);
   assert.match(page.html, /data-sequence="true"/);
   assert.match(page.html, /<button class="btn primary approve" type="submit"><span>Approve: insert 1 row<\/span><\/button>/);
