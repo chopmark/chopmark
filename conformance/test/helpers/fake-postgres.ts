@@ -40,6 +40,8 @@ export interface FakeOptions {
   parameters?: number;
   /** The SCRAM iteration count the server asks for (default 4096). */
   iterations?: number;
+  /** The message of the FATAL error that answers the first query (default "the fake server ends here"). */
+  fatalText?: string;
 }
 
 function message(type: string, body: Buffer): Buffer {
@@ -208,7 +210,7 @@ export class FakePostgres {
             state = 'done';
             this.sendHugeFrame(stream);
           } else {
-            write(fatal('08P01', 'the fake server ends here'));
+            write(fatal('08P01', this.options.fatalText ?? 'the fake server ends here'));
             stream.end();
           }
           continue;

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { freePort } from './helpers/cluster.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, rowsAsText, startScenario, reportOf, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -88,13 +88,14 @@ test('actions: a trigger on insert added after an insert\'s review makes it stal
 });
 
 test('actions: init reports each table per action and grants only what each supports', async () => {
-  assert.match(s.initOutput, /\n {2}public\.stamped: NOT SUPPORTED for insert \(Chopmark will refuse it\); supported for update, delete\n/);
-  assert.match(s.initOutput, /\n {2}public\.narrow: supported \(update, insert, delete\)\n/);
+  assert.equal(reportOf(s.initOutput, 'public.stamped').status, 'update, delete');
+  assert.match(reportOf(s.initOutput, 'public.stamped').text, /^No insert: /);
+  assert.deepEqual(reportOf(s.initOutput, 'public.narrow'), { status: 'update, insert, delete', text: '' });
   const made = table('public.narrow').columns.find((c: any) => c.name === 'made');
   assert.equal(made.insert, 'left out, the database sets the time when the change is proposed');
   assert.match(s.initOutput, /GRANT SELECT, UPDATE, DELETE ON TABLE "public"\."stamped" TO "chopmark_writer"/);
   assert.match(s.initOutput, /GRANT SELECT, UPDATE, INSERT ON TABLE "public"\."kept" TO "chopmark_writer"/);
-  assert.match(s.initOutput, /Some tables support only some changes: Chopmark will refuse the others/);
+  assert.match(unwrapped(s.initOutput), /Only changing the table itself lifts what it does not support; init cannot\./);
   const config = JSON.parse(readFileSync(join(s.dataDir, 'config.json'), 'utf8'));
   const recorded = Object.fromEntries(config.tables.map((t: any) => [t.name, t.actions]));
   assert.deepEqual(recorded, { stamped: ['update', 'delete'], kept: ['update', 'insert'], touched: ['insert', 'delete'], narrow: ['update', 'insert', 'delete'] });
@@ -123,9 +124,9 @@ test('actions: --actions narrows what init grants, and an action it left out is 
     { cwd: s.projectDir, env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE } },
   );
   assert.equal(init.code, 0, init.stdout + init.stderr);
-  assert.match(init.stdout, /\n {2}public\.narrow: supported \(update, insert, delete\)\n {4}not granted, because --actions leaves it out: insert, delete\n/);
+  assert.deepEqual(reportOf(init.stdout, 'public.narrow'), { status: 'update', text: 'Left out by --actions: insert, delete' });
   assert.match(init.stdout, /GRANT SELECT, UPDATE ON TABLE "public"\."narrow" TO "narrowed_writer"/);
-  const token = /Authorization: Bearer ([A-Za-z0-9_-]{43})/.exec(init.stdout)![1]!;
+  const token = /\n {2}Header\n {4}Authorization: Bearer ([A-Za-z0-9_-]{43})\n/.exec(init.stdout)![1]!;
   const server = await startServer({ cwd: s.projectDir, dir, port });
   const agent = await connectAgent(server.base, token);
   try {
@@ -136,7 +137,7 @@ test('actions: --actions narrows what init grants, and an action it left out is 
     assert.match(narrow.actions.insert.reasons[0], /^init did not grant Chopmark's writer role INSERT on public\.narrow \(the table did not support it when init ran, or --actions left it out\), so it may not insert into public\.narrow\. To grant it, run chopmark init --replace/);
     const said = await agent.refusal('propose', { table: 'public.narrow', reason: 'Remove.', operations: [{ delete: { id: '2' } }] });
     assert.match(said, /^init did not grant Chopmark's writer role DELETE on public\.narrow/);
-    assert.match(server.output(), /public\.narrow \(update; no insert: init did not grant/);
+    assert.match(server.output(), /\nTables for the agent\n {2}public\.narrow {3}update\n +No insert: init did not grant/);
   } finally {
     await agent.close();
     await server.stop();
@@ -150,7 +151,7 @@ test('actions: --actions takes only update, insert and delete', async () => {
   ] as const) {
     const result = await runCli(['init', '--actions', value], { cwd: s.projectDir });
     assert.equal(result.code, 2);
-    assert.match(result.stderr, said);
+    assert.match(unwrapped(result.stderr), said);
   }
 });
 
@@ -165,7 +166,7 @@ test('actions: a configuration release 0.2 wrote takes updates only; an insert o
   writeFileSync(path, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
   try {
     // The grants this release made are more than such a configuration records: refused.
-    await assert.rejects(startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port }), /chopmark_writer can DELETE, INSERT on public\.touched through a grant Chopmark did not make/);
+    await assert.rejects(startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port }), (e: Error) => /chopmark_writer can DELETE, INSERT on public\.touched through a grant Chopmark did not make/.test(unwrapped(e.message)));
     // As release 0.2 left the database: no INSERT or DELETE for the writer.
     await s.db.query('REVOKE INSERT, DELETE ON stamped, kept, touched, narrow FROM chopmark_writer');
     s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });

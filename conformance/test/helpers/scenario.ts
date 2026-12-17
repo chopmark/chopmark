@@ -115,6 +115,29 @@ export function tokenFrom(projectDir: string): string {
   return header.replace(/^Bearer /, '');
 }
 
+/**
+ * One table in init's report, "Tables for the agent" (interface section 1): the
+ * row's value (the actions the agent can propose, or "nothing ..."), and the lines
+ * under the row joined into one text, with the line breaks of wrapping undone.
+ */
+export function reportOf(output: string, table: string): { status: string; text: string } {
+  const lines = output.split('\n');
+  const start = lines.indexOf('Tables for the agent');
+  const at = lines.findIndex((line, i) => i > start && line.startsWith(`  ${table} `));
+  if (start < 0 || at < 0) return { status: '', text: '' };
+  const under: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (!line.startsWith('    ')) break;
+    under.push(line.trim());
+  }
+  return { status: lines[at]!.slice(`  ${table} `.length).trim(), text: under.join(' ') };
+}
+
+/** Output with the line breaks of wrapped prose undone: each break and the indent after it become one space. */
+export function unwrapped(output: string): string {
+  return output.replace(/\n +/g, ' ');
+}
+
 /** The change files Chopmark keeps in its data directory. */
 export function changeFiles(dataDir: string): any[] {
   const dir = join(dataDir, 'changes');

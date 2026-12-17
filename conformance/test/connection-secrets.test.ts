@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { startCluster, type Cluster } from './helpers/cluster.ts';
+import { unwrapped } from './helpers/scenario.ts';
 
 let cluster: Cluster;
 let project: string;
@@ -70,5 +71,5 @@ test('secrets: a failed connection still says where it tried, from the parsed fi
     env: { CHOPMARK_DATABASE_URL: `postgresql://127.0.0.1:1/app?user=owner&%70assword=${SECRET}`, CHOPMARK_PASSPHRASE: 'a passphrase long enough' },
   });
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /chopmark init: Could not connect to app on 127\.0\.0\.1:1 as owner: /);
+  assert.match(unwrapped(result.stderr), /chopmark: Could not connect to app on 127\.0\.0\.1:1 as owner\. /);
 });

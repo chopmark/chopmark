@@ -16,6 +16,7 @@ import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { TEMP_PREFIX } from './helpers/cluster.ts';
 import { FakePostgres } from './helpers/fake-postgres.ts';
+import { unwrapped } from './helpers/scenario.ts';
 
 const PASSWORD = 'owner-secret-never-in-clear';
 let work: string;
@@ -46,7 +47,7 @@ test('login: a server that says the SCRAM login succeeded without its final proo
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.includes('sasl response'), `the exchange reached the client's proof: ${fake.events.join(', ')}`);
     assert.ok(!fake.events.some((e) => e.startsWith('query ')), `the client sent a query to a server that never proved itself: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /did not prove|without proving/);
+    assert.match(unwrapped(result.stderr), /did not prove|without proving/);
   } finally {
     await fake.stop();
   }
@@ -60,7 +61,7 @@ test('login: a server that switches to a cleartext password in the middle of SCR
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.includes('sasl initial'));
     assert.ok(!fake.events.some((e) => e.includes(PASSWORD)), `the password reached the server in clear: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /changed the login method|switched/);
+    assert.match(unwrapped(result.stderr), /changed the login method|switched/);
   } finally {
     await fake.stop();
   }
@@ -77,8 +78,8 @@ test('login: a connection string that demands what Chopmark cannot do is refused
   ] as const) {
     const result = await initAgainst(`postgres://owner:${PASSWORD}@127.0.0.1:1/app?${query}`, `demand-${query.split('=')[0]}`);
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, reason, `${query}: ${result.stderr}`);
-    assert.doesNotMatch(result.stderr, /Could not connect/, `${query} was refused before connecting`);
+    assert.match(unwrapped(result.stderr), reason, `${query}: ${result.stderr}`);
+    assert.doesNotMatch(unwrapped(result.stderr), /Could not connect/, `${query} was refused before connecting`);
   }
 });
 
@@ -90,7 +91,7 @@ test('frames: a reply whose header claims 1 GiB is refused at once; Chopmark nei
     const result = await initAgainst(`postgres://owner:${PASSWORD}@127.0.0.1:${port}/app`, 'huge');
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(result.ms < 8000, `init took ${result.ms} ms: it waited for the data instead of refusing the header`);
-    assert.match(result.stderr, /1073741824 bytes/);
+    assert.match(unwrapped(result.stderr), /1073741824 bytes/);
     assert.ok(fake.events.includes('closed'), 'Chopmark closed the connection');
     assert.ok(fake.hugeBytesSent < 16 * 1024 * 1024, `Chopmark read ${fake.hugeBytesSent} bytes of the huge message before closing`);
   } finally {

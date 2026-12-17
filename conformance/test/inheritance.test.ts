@@ -21,6 +21,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { connectAgent, runCli, startServer, type RunningServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
+import { reportOf, unwrapped } from './helpers/scenario.ts';
 
 const PASSPHRASE = 'a passphrase long enough';
 const SCHEMA = `
@@ -95,8 +96,8 @@ test('inheritance: a chosen parent whose child was not chosen is refused at init
     assert.fail(`init accepted public.parent alone, and read of it returned ${JSON.stringify(read.rows)}`);
   }
   assert.equal(result.code, 1);
-  assert.match(result.stdout, /public\.parent has the inheritance child public\.child, which Chopmark was not given/);
-  assert.match(result.stdout, /Nothing was changed: the SQL was rolled back/);
+  assert.match(unwrapped(result.stderr), /public\.parent has the inheritance child public\.child, which Chopmark was not given/);
+  assert.match(unwrapped(result.stderr), /Nothing was changed: the SQL was rolled back/);
   assert.equal(await roleExists('parentonly_reader'), false);
 });
 
@@ -119,7 +120,10 @@ test('inheritance: with every relation of the tree chosen, the agent reads the t
       assert.equal(t.supported, false, `${name} is supported`);
       assert.deepEqual(t.reasons, [`it is part of an inheritance tree (${other}); changing a table with an inheritance parent or child is not supported in this release`]);
     }
-    assert.match(result.stdout, /public\.fam: it is part of an inheritance tree \(public\.fam_kid\); changing a table with an inheritance parent or child is not supported in this release\./);
+    assert.deepEqual(reportOf(result.stdout, 'public.fam'), {
+      status: 'nothing (it can read the table)',
+      text: 'Not supported: it is part of an inheritance tree (public.fam_kid); changing a table with an inheritance parent or child is not supported in this release',
+    });
     const read = await agent.call('read', { sql: 'SELECT id, label FROM public.fam ORDER BY id' });
     assert.deepEqual(read.rows, [['1', 'parent'], ['2', 'kid']]);
     for (const [name, id] of [['public.fam', '1'], ['public.fam_kid', '2']]) {
@@ -138,8 +142,8 @@ test('inheritance: a chosen child whose parent was not chosen is unsupported for
   const port = await freePort();
   const result = await init(dir, 'kidonly', 'public.fam_kid', port);
   assert.equal(result.code, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /public\.fam_kid: NOT SUPPORTED/);
-  assert.match(result.stdout, /it is part of an inheritance tree \(public\.fam\); changing a table with an inheritance parent or child is not supported in this release/);
+  assert.equal(reportOf(result.stdout, 'public.fam_kid').status, 'nothing (it can read the table)');
+  assert.match(reportOf(result.stdout, 'public.fam_kid').text, /it is part of an inheritance tree \(public\.fam\); changing a table with an inheritance parent or child is not supported in this release/);
   const server = await serve(dir, port);
   const agent = await connectAgent(server.base, token('kidonly'));
   try {

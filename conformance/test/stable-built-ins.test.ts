@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE VIEW peek AS SELECT 1 AS one;
@@ -43,8 +43,8 @@ after(async () => {
   await s?.stop();
 });
 
-function initSection(name: string): string {
-  return s.initOutput.split(`  ${name}: `)[1]?.split('\n  public.')[0] ?? '';
+function initSection(name: string): { status: string; text: string } {
+  return reportOf(s.initOutput, name);
 }
 
 function propose(table: string, id = '1'): Promise<{ isError: boolean; text: string }> {
@@ -64,8 +64,8 @@ for (const [table, said] of [
     const t = described.tables.find((x: { table: string }) => x.table === table);
     assert.equal(t.supported, false);
     assert.ok(t.reasons.some((r: string) => said.test(r)), JSON.stringify(t.reasons));
-    assert.match(initSection(table), /NOT SUPPORTED/);
-    assert.match(initSection(table), said);
+    assert.doesNotMatch(initSection(table).status, /update/, 'init does not list update among what the agent can propose');
+    assert.match(initSection(table).text, said);
   });
 }
 

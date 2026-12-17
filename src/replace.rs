@@ -56,19 +56,16 @@ pub struct Plan {
     folder: PathBuf,
     records: usize,
     from: String,
+    /// The name of the database the records were for.
+    from_database: String,
     why: String,
 }
 
 impl Plan {
-    /// What init says once the records were moved.
-    pub fn message(&self) -> String {
-        format!(
-            "This data directory held {} change record(s) for another database ({}: {}). They were moved to {}; serve will not show or apply them.",
-            self.records,
-            self.from,
-            self.why,
-            self.folder.display()
-        )
+    /// What init says once the records were moved: how many, of which database (its
+    /// label and its name) and how it differs from this one, and the folder they are in now.
+    pub fn moved(&self) -> (usize, &str, &str, &str, &Path) {
+        (self.records, &self.from, &self.from_database, &self.why, &self.folder)
     }
 }
 
@@ -102,17 +99,17 @@ pub fn plan(dir: &Path, now: &DatabaseIdentity) -> Result<Option<Plan>, String> 
         return Ok(None);
     }
     let old: Option<Config> = fs::read_to_string(&config_file).ok().and_then(|t| serde_json::from_str(&t).ok());
-    let (from, why) = match &old {
+    let (from, from_database, why) = match &old {
         Some(old) => match identity_difference(&old.database, now) {
-            Some(difference) => (old.database.label.clone(), difference),
+            Some(difference) => (old.database.label.clone(), old.database.database.clone(), difference),
             None => return Ok(None),
         },
-        None => ("unknown".to_string(), "the old configuration could not be read".to_string()),
+        None => ("unknown".to_string(), String::new(), "the old configuration could not be read".to_string()),
     };
     let stamp = now_iso();
     let stamp = format!("{}Z", stamp.get(..19).unwrap_or("").replace(':', "-"));
     let folder = free_name(dir, &format!("moved-aside-{stamp}"))?;
-    Ok(Some(Plan { folder, records, from, why }))
+    Ok(Some(Plan { folder, records, from, from_database, why }))
 }
 
 /// Before the COMMIT: the folder can be made here (it is made and removed again).
@@ -247,9 +244,9 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
 }
 
 /// When init --replace stopped half-way through moving another database's records
-/// aside, the sentence that explains it and the commands that finish or undo it.
-/// serve and init refuse to start while this is Some.
-pub fn pending(dir: &Path) -> Option<String> {
+/// aside, the sentence that explains it and the commands that finish or undo it, as
+/// lines. serve and init refuse to start while this is Some.
+pub fn pending(dir: &Path) -> Option<Vec<String>> {
     let marker_path = dir.join(MARKER);
     if !marker_path.exists() {
         return None;
@@ -258,12 +255,12 @@ pub fn pending(dir: &Path) -> Option<String> {
     let marker: Marker = match fs::read_to_string(&marker_path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
         Ok(m) => m,
         Err(e) => {
-            return Some(format!(
+            return Some(vec![format!(
                 "{} is there, which means init --replace stopped while it was moving another database's change records aside, but Chopmark cannot read it ({e}). Look at {}: the records belong in its changes folder, with the configuration of their database. Remove {} when that is so.",
                 marker_path.display(),
                 dir.display(),
                 marker_path.display()
-            ));
+            )]);
         }
     };
     let folder = PathBuf::from(&marker.folder);
@@ -335,7 +332,7 @@ pub fn pending(dir: &Path) -> Option<String> {
             marker_path.display()
         ));
     }
-    Some(out.join("\n"))
+    Some(out)
 }
 
 #[cfg(test)]
@@ -375,10 +372,21 @@ mod tests {
     }
 
     fn the_plan(dir: &Path) -> Plan {
-        Plan { folder: dir.join("moved-aside-2026-12-12T00-00-00Z"), records: 1, from: "app on 127.0.0.1:5000".into(), why: "database name is ok, expected app".into() }
+        Plan {
+            folder: dir.join("moved-aside-2026-12-12T00-00-00Z"),
+            records: 1,
+            from: "app on 127.0.0.1:5000".into(),
+            from_database: "app".into(),
+            why: "database name is ok, expected app".into(),
+        }
     }
 
     const NEW: &[u8] = b"{\"for\": \"B\"}\n";
+
+    /// What pending says, as the text the terminal shows.
+    fn pending_text(dir: &Path) -> Option<String> {
+        pending(dir).map(|lines| lines.join("\n"))
+    }
 
     /// The command on the line after the one that starts with `label`.
     fn command(said: &str, label: &str) -> Option<String> {
@@ -404,7 +412,7 @@ mod tests {
         assert_eq!(fs::read_to_string(plan.folder.join("config.json")).unwrap(), "{\"for\": \"A\"}\n");
         assert!(plan.folder.join("changes").join(RECORD).exists());
         assert!(!dir.join("changes").exists() && !dir.join(MARKER).exists() && !dir.join(STAGED).exists());
-        assert_eq!(pending(&dir), None);
+        assert_eq!(pending_text(&dir), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -420,11 +428,11 @@ mod tests {
                 // The configuration was replaced; only the marker is left, and serve says so (design section 18, finding 5).
                 assert!(error.contains("could not remove") || error.contains("could not flush"), "{error}");
                 assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW);
-                assert!(pending(&dir).unwrap().contains("only removing the marker was left"));
+                assert!(pending_text(&dir).unwrap().contains("only removing the marker was left"));
             } else {
                 assert!(error.contains("is as it was, still set up for app on 127.0.0.1:5000"), "{failing:?}: {error}");
                 assert_eq!(snapshot(&dir), before, "{failing:?} failed and the directory changed");
-                assert_eq!(pending(&dir), None);
+                assert_eq!(pending_text(&dir), None);
             }
             fs::remove_dir_all(&dir).unwrap();
         }
@@ -439,7 +447,7 @@ mod tests {
             let before = snapshot(&dir);
             let plan = the_plan(&dir);
             assert!(finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == killed_before { Hook::Die } else { Hook::Go }).is_err());
-            let said = pending(&dir);
+            let said = pending_text(&dir);
             if killed_before == Step::WriteMarker {
                 assert_eq!(said, None, "nothing was done");
                 assert_eq!(snapshot(&dir), before);
@@ -457,7 +465,7 @@ mod tests {
             if let Some(undo) = command(&said, "To go back to app on 127.0.0.1:5000") {
                 run(&undo);
                 assert_eq!(snapshot(&dir), before, "killed before {killed_before:?}; after {undo}");
-                assert_eq!(pending(&dir), None);
+                assert_eq!(pending_text(&dir), None);
             } else {
                 assert!(matches!(killed_before, Step::FlushConfig | Step::RemoveMarker), "no way back offered: {said}");
             }
@@ -467,12 +475,12 @@ mod tests {
             let dir = directory();
             let plan = the_plan(&dir);
             assert!(finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == killed_before { Hook::Die } else { Hook::Go }).is_err());
-            let said = pending(&dir).unwrap();
+            let said = pending_text(&dir).unwrap();
             if let Some(finish) = command(&said, "To finish setting up for ok on 127.0.0.1:6000") {
                 run(&finish);
                 assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW, "killed before {killed_before:?}; after {finish}");
                 assert!(plan.folder.join("changes").join(RECORD).exists());
-                assert_eq!(pending(&dir), None);
+                assert_eq!(pending_text(&dir), None);
             } else {
                 assert!(said.contains("run init --replace again"), "{said}");
             }
@@ -496,7 +504,7 @@ mod tests {
         assert!(dir.join(MARKER).exists(), "the marker stays, so serve checks the state before it starts");
         assert!(!error.contains("is as it was"), "{error}");
         assert!(error.contains("now set up for ok on 127.0.0.1:6000") && error.contains(&plan.folder.display().to_string()), "{error}");
-        let said = pending(&dir).unwrap();
+        let said = pending_text(&dir).unwrap();
         assert!(said.contains("only removing the marker was left"), "{said}");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -505,7 +513,7 @@ mod tests {
     fn a_marker_that_cannot_be_read_still_stops_serve() {
         let dir = directory();
         fs::write(dir.join(MARKER), "not json").unwrap();
-        assert!(pending(&dir).unwrap().contains("cannot read it"));
+        assert!(pending_text(&dir).unwrap().contains("cannot read it"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

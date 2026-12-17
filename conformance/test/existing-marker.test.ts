@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
 import { APP_OWNER, createAppDatabase, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const PLANTED = `
 CREATE ROLE planter NOLOGIN;
@@ -53,7 +53,7 @@ test('existing marker tables: init refuses a schema and table another role made,
     const witness = (await db.query('SELECT is_called::text AS called FROM public.witness')).rows[0].called;
     assert.equal(witness, 'false', 'the planted trigger ran as the role running init');
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    const said = result.stdout + result.stderr;
+    const said = unwrapped(result.stdout + result.stderr);
     assert.match(said, /the schema "chopmark" is owned by "planter", not by "app_owner"/);
     assert.match(said, /chopmark\.installation has triggers \(note\)/);
     assert.match(said, /Drop it, or choose another database/);

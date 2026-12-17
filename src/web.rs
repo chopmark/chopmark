@@ -444,7 +444,7 @@ impl Web {
         match self.service.store.inbox(now) {
             Ok((waiting, attention, needing)) => html(200, inbox_page(&self.shell("./", csrf, Place::Inbox), &waiting, &attention, needing, now)),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read its records.")
             }
         }
@@ -465,7 +465,7 @@ impl Web {
         match self.service.store.history(listing, page, crate::page::HISTORY_PAGE, now) {
             Ok((total, items)) => html(200, history_page(&self.shell("./", csrf, Place::History), listing, page, total, &items, self.service.config.retention_days, now)),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read its records.")
             }
         }
@@ -510,7 +510,7 @@ impl Web {
             }
             Ok(None) => text(404, "No such change."),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read this change's record.")
             }
         }
@@ -525,7 +525,7 @@ impl Web {
             }
             Ok(None) => html(404, message_page(&self.shell("../", csrf, Place::None), "Not found", "There is no change with this id.")),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read this change's record.")
             }
         }
@@ -721,7 +721,7 @@ impl Web {
                 ),
             ),
             Err(Decision::Failed(e)) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark failed while handling this request.")
             }
         }

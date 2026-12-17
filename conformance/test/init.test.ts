@@ -19,6 +19,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { chopmarkCommand, runCli, startServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
+import { reportOf, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text);
@@ -59,9 +60,10 @@ function init(args: string[], env: Record<string, string>, input?: string) {
 test('init refuses, before asking anything else, when the connecting user cannot create roles; nothing is changed', async () => {
   const result = await init(['--dir', join(project, 'd1'), '--role-prefix', 'refused', '--apply'], { CHOPMARK_DATABASE_URL: cluster.url('plain_user', 'plain-password', 'app') });
   assert.equal(result.code, 1);
-  assert.match(result.stdout, /NO: {2}plain_user cannot create roles/);
-  assert.match(result.stdout, /Nothing was changed/);
-  assert.doesNotMatch(result.stdout, /Tables|Compatibility report|CREATE ROLE/);
+  assert.match(result.stderr, /^chopmark: plain_user cannot set Chopmark up in app\.\n/m);
+  assert.match(result.stderr, /\n {2}plain_user cannot create roles\.\n/);
+  assert.match(result.stderr, /\n {2}Nothing was changed\.\n\nTo fix\n {2}A superuser can allow it:\n {4}ALTER ROLE "plain_user" CREATEROLE;\n/);
+  assert.doesNotMatch(result.stdout, /Tables|CREATE ROLE/);
   assert.equal(await roleExists('refused_reader'), false);
   assert.equal(existsSync(join(project, 'd1')), false);
 });
@@ -74,7 +76,8 @@ test('init prints the role and schema SQL and runs nothing unless "apply" is typ
   assert.match(result.stdout, /GRANT SELECT, UPDATE, INSERT, DELETE ON TABLE "public"."customers" TO "declined_writer"/);
   assert.match(result.stdout, /GRANT INSERT, SELECT ON TABLE chopmark\.applied TO "declined_writer"/);
   assert.doesNotMatch(result.stdout, /SCRAM-SHA-256\$/, 'the printed SQL does not include the verifier');
-  assert.match(result.stdout, /Type apply to run it.*Nothing was changed\./s);
+  assert.match(result.stdout, /\nNothing has changed yet\.\nType apply to run these \d+ statements, anything else to stop: no\n/);
+  assert.match(result.stderr, /^chopmark: Nothing was changed\.\n {2}The SQL runs only when you type apply\. Run init again when you are ready\.\n/m);
   assert.equal(await roleExists('declined_reader'), false);
   assert.equal(existsSync(join(project, 'd2', 'config.json')), false);
 });
@@ -94,7 +97,11 @@ test('init runs the SQL after "apply" is typed, stores the passphrase only as a 
   assert.equal(statSync(join(dir, 'config.json')).mode & 0o777, 0o600);
   assert.equal(statSync(dir).mode & 0o777, 0o700);
   assert.equal(readFileSync(join(dir, '.gitignore'), 'utf8').trim().split('\n').pop(), '*');
-  assert.match(result.stdout, /MCP client settings \(shown once\):\n {2}URL: {4}http:\/\/localhost:7999\/mcp\n {2}Header: Authorization: Bearer [A-Za-z0-9_-]{43}/);
+  // The address and the header each stand alone on a line, ready to paste.
+  assert.match(
+    result.stdout,
+    /\nAgent\n {2}Shown once\. Chopmark keeps only a hash of the agent token\. Copy both now\.\n {2}Address\n {4}http:\/\/localhost:7999\/mcp\n {2}Header\n {4}Authorization: Bearer [A-Za-z0-9_-]{43}\n {2}Lost the agent token: run init again with --replace\.\n/,
+  );
 });
 
 test('init --client claude writes the Claude Code configuration only into the file it was told, keeping other servers', async () => {
@@ -111,7 +118,8 @@ test('init --client claude writes the Claude Code configuration only into the fi
   assert.equal(written.mcpServers.chopmark.type, 'http');
   assert.equal(written.mcpServers.chopmark.url, 'http://localhost:7998/mcp');
   assert.match(written.mcpServers.chopmark.headers.Authorization, /^Bearer [A-Za-z0-9_-]{43}$/);
-  assert.doesNotMatch(result.stdout, /Bearer /, 'the token is written to the file, not printed');
+  assert.doesNotMatch(result.stdout, /Bearer |\nAgent\n/, 'the token is written to the file, not printed');
+  assert.ok(!result.stdout.includes(written.mcpServers.chopmark.headers.Authorization.slice('Bearer '.length)), 'the token is not printed');
   // Without --client-config the file goes into the directory init runs in.
   const result2 = await init(['--dir', join(project, 'd5'), '--role-prefix', 'clienttwo', '--tables', 'public.customers', '--client', 'claude', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(result2.code, 0, result2.stdout + result2.stderr);
@@ -124,7 +132,7 @@ test('init refuses to overwrite an existing configuration unless --replace; with
   assert.equal(first.code, 0, first.stdout + first.stderr);
   const refused = await init(['--dir', dir, '--role-prefix', 'again', '--tables', 'public.customers', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(refused.code, 1);
-  assert.match(refused.stderr, /already exists\. Pass --replace/);
+  assert.match(unwrapped(refused.stderr), /already exists\. Pass --replace/);
   const second = await init(['--dir', dir, '--role-prefix', 'again', '--tables', 'public.customers', '--apply', '--replace'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(second.code, 0, second.stdout + second.stderr);
   assert.match(second.stdout, /ALTER ROLE "again_writer"/);
@@ -148,22 +156,30 @@ test('init prints the reason for each table it cannot support, and no command or
   const dir = join(project, 'd7');
   const first = await init(['--dir', dir, '--role-prefix', 'nextcmd', '--tables', 'public.audited,public.loose', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(first.code, 0, first.stdout + first.stderr);
-  assert.match(first.stdout, /public\.audited: NOT SUPPORTED/);
-  assert.match(
-    first.stdout,
-    /\n {2}public\.audited: trigger "touch_audited" runs on update \(a row trigger\); changing a table with a trigger that runs on update is not supported in this release\.\n/,
-  );
-  assert.match(first.stdout, /\n {2}public\.loose: it has no primary key\.\n/);
-  assert.match(first.stdout, /No option of init changes that; only a change to the table itself can\./);
+  assert.deepEqual(reportOf(first.stdout, 'public.audited'), {
+    status: 'insert, delete',
+    text: 'No update: trigger "touch_audited" runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release',
+  });
+  assert.deepEqual(reportOf(first.stdout, 'public.loose'), { status: 'nothing (it can read the table)', text: 'Not supported: it has no primary key' });
+  assert.match(unwrapped(first.stdout), /Only changing the table itself lifts what it does not support; init cannot\./);
+  // No table takes an update: step 3 names the first that takes any change.
+  assert.match(unwrapped(first.stdout), / 3\. Ask it to read a row of public\.audited, then to propose one small change to it\./);
+  // A table that takes an update is named before one listed earlier that takes only inserts and deletes.
+  const both = await init(['--dir', join(project, 'd7b'), '--role-prefix', 'stepthree', '--tables', 'public.audited,public.customers', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
+  assert.equal(both.code, 0, both.stdout + both.stderr);
+  assert.match(unwrapped(both.stdout), / 3\. Ask it to read a row of public\.customers, then to propose one small change to it\./);
   for (const gone of ['To set Chopmark up again', 'init --replace', '--acknowledge-trigger', '--automatic', '--accept-unseen-effects', 'read from its source']) {
     assert.ok(!first.stdout.includes(gone), `init printed ${gone}:\n${first.stdout}`);
   }
-  // Design section 15.3: the command printed names the program by its absolute path.
-  const next = first.stdout.split('\n').find((line) => line.startsWith('Next: '))!;
-  const words = next.slice('Next: '.length).split(' ');
+  // Design section 15.3: run directly, the command printed names the program by its absolute path.
+  const lines = first.stdout.split('\n');
+  const next = lines[lines.indexOf('  1. Start Chopmark and leave it running:') + 1]!;
+  assert.match(next, /^ {7}\S/, `the command stands alone on its line: ${JSON.stringify(next)}`);
+  const words = next.trim().split(' ');
   assert.ok(isAbsolute(words[0]!), `the command does not name the program by its absolute path: ${words[0]}`);
   assert.equal(words[0], chopmarkCommand().at(-1), 'the command names the program that ran');
-  assert.deepEqual(words.slice(1), ['serve', '--dir', dir]);
+  // The data directory, under the folder init ran in, is named from it.
+  assert.deepEqual(words.slice(1), ['serve', '--dir', 'd7']);
 });
 
 test('the options removed in this release are refused by name, before anything is asked or connected to; nothing is changed', async () => {
@@ -175,18 +191,18 @@ test('the options removed in this release are refused by name, before anything i
     const dir = join(project, `removed${option}`);
     const result = await init(['--dir', dir, '--role-prefix', 'removed', '--tables', 'public.customers', option, 'public.customers.x', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
     assert.equal(result.code, 2, result.stdout + result.stderr);
-    assert.equal(result.stderr, `chopmark: The option ${option} was removed: ${reason}.\nRun "chopmark help" for usage.\n`);
+    assert.equal(unwrapped(result.stderr), `chopmark: The option ${option} was removed: ${reason}. Run "${chopmarkCommand().at(-1)} help" for usage.\n`);
     assert.equal(result.stdout, '');
     assert.equal(existsSync(dir), false);
   }
   const result = await init(['--dir', join(project, 'removed-tls'), '--tables', 'public.customers', '--allow-unencrypted-remote-database', '--apply'], { CHOPMARK_DATABASE_URL: appUrl });
   assert.equal(result.code, 2, result.stdout + result.stderr);
-  assert.match(result.stderr, /^chopmark: The option --allow-unencrypted-remote-database was removed: a database on another machine is reached only with sslmode=verify-full, and an unencrypted connection to one is not supported in this release\.\n/);
+  assert.match(unwrapped(result.stderr), /^chopmark: The option --allow-unencrypted-remote-database was removed: a database on another machine is reached only with sslmode=verify-full, and an unencrypted connection to one is not supported in this release\. Run "[^"]+ help" for usage\.\n$/);
   assert.equal(await roleExists('removed_reader'), false);
   // serve refuses them too, and the help text no longer offers them.
   const serve = await runCli(['serve', '--dir', join(project, 'd3'), '--automatic', 'public.customers.x'], { cwd: project });
   assert.equal(serve.code, 2);
-  assert.match(serve.stderr, /The option --automatic was removed/);
+  assert.match(unwrapped(serve.stderr), /The option --automatic was removed/);
   const help = await runCli(['help'], { cwd: project });
   for (const option of ['--acknowledge-trigger', '--automatic', '--accept-unseen-effects', '--allow-unencrypted-remote-database']) {
     assert.ok(!help.stdout.includes(option), `help offers ${option}`);
@@ -210,9 +226,9 @@ test('serve refuses a configuration written by an earlier version that holds a r
     writeFileSync(configPath, JSON.stringify(config));
     const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, /^chopmark: \S+config\.json was written by an earlier version of Chopmark and holds settings that are not supported in this release: /);
-    assert.ok(result.stderr.includes(said), `${said}: ${result.stderr}`);
-    assert.match(result.stderr, /chopmark init --replace/);
+    assert.match(unwrapped(result.stderr), /^chopmark: \S+config\.json was written by an earlier version of Chopmark and holds settings that are not supported in this release: /);
+    assert.ok(unwrapped(result.stderr).includes(said), `${said}: ${result.stderr}`);
+    assert.match(unwrapped(result.stderr), /chopmark init --replace/);
     assert.doesNotMatch(result.stdout, /Review page:/);
   }
   const again = await init(['--dir', dir, '--role-prefix', 'earlier', '--tables', 'public.customers', '--apply', '--replace'], { CHOPMARK_DATABASE_URL: appUrl });
@@ -236,10 +252,10 @@ test('serve refuses role connection strings that reach another machine with any 
   const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
   assert.equal(result.code, 1, result.stdout + result.stderr);
   assert.ok(Date.now() - started < 5000, 'serve tried to connect');
-  assert.match(result.stderr, /The connection string asks for sslmode=require, but 192\.0\.2\.1 is not this machine/);
-  assert.match(result.stderr, /not supported in this release/);
-  assert.match(result.stderr, /chopmark init --replace/);
-  assert.ok(!result.stderr.includes(config.readerUrl.split('@')[0]), 'a connection string was printed');
+  assert.match(unwrapped(result.stderr), /The connection string asks for sslmode=require, but 192\.0\.2\.1 is not this machine/);
+  assert.match(unwrapped(result.stderr), /not supported in this release/);
+  assert.match(unwrapped(result.stderr), /chopmark init --replace/);
+  assert.ok(!unwrapped(result.stderr).includes(config.readerUrl.split('@')[0]), 'a connection string was printed');
 });
 
 test('init --client claude adds the client file to the .gitignore beside it, creating that file when absent, and says so', async () => {
@@ -279,9 +295,9 @@ test('serve says in a plain sentence when its port is taken, and exits 1', async
   try {
     const result = await runCli(['serve', '--dir', join(project, 'd4'), '--port', String(port)], { cwd: project });
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, new RegExp(`^chopmark: Port ${port} on 127\\.0\\.0\\.1 is already in use`));
-    assert.match(result.stderr, /choose another port with --port/);
-    assert.doesNotMatch(result.stderr, /EADDRINUSE|os error|errno|Address already in use/i);
+    assert.match(unwrapped(result.stderr), new RegExp(`^chopmark: Port ${port} on 127\\.0\\.0\\.1 is already in use`));
+    assert.match(unwrapped(result.stderr), /Stop it, or use --port <n> and give your agent http:\/\/localhost:<n>\/mcp\./);
+    assert.doesNotMatch(unwrapped(result.stderr), /EADDRINUSE|os error|errno|Address already in use/i);
     assert.doesNotMatch(result.stdout, /Review page:/);
   } finally {
     await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
@@ -293,7 +309,7 @@ test('serve prints the database and tables and the review address, and refuses a
   const port = await freePort();
   const server = await startServer({ cwd: project, dir, port });
   try {
-    assert.match(server.output(), new RegExp(`Connected: app on 127\\.0\\.0\\.1:${cluster.port} / public\\.customers`));
+    assert.match(server.output(), new RegExp(`\\nDatabase\\n {2}app on 127\\.0\\.0\\.1:${cluster.port}, Postgres [^\\n]+\\n\\nTables for the agent\\n {2}public\\.customers {3}update, insert, delete\\n`));
     assert.match(server.output(), new RegExp(`Review page: http://localhost:${port}`));
   } finally {
     await server.stop();
@@ -313,7 +329,7 @@ test('serve prints the database and tables and the review address, and refuses a
   writeFileSync(configPath, JSON.stringify(config));
   const result = await runCli(['serve', '--dir', dir, '--port', String(await freePort())], { cwd: project });
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /This is not the database Chopmark was set up for: database name is other, expected app/);
+  assert.match(unwrapped(result.stderr), /This is not the database Chopmark was set up for: database name is other, expected app/);
 });
 
 function filesUnder(dir: string): string[] {

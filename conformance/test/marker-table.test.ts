@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli, startServer } from './helpers/chopmark.ts';
 import { freePort } from './helpers/cluster.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE notes (id integer PRIMARY KEY, label text NOT NULL);
@@ -93,10 +93,10 @@ for (const a of ALTERATIONS) {
     try {
       const replaced = await initSecond(true);
       assert.equal(replaced.code, 1, `init --replace accepted it:\n${replaced.stdout}`);
-      assert.match(replaced.stdout + replaced.stderr, a.said);
+      assert.match(unwrapped(replaced.stdout + replaced.stderr), a.said);
       // Design section 22.11: init checks what exists before it runs any SQL on it.
-      assert.match(replaced.stdout + replaced.stderr, /init will not run anything on it/);
-      assert.match(replaced.stdout + replaced.stderr, /Nothing was changed\. Drop it, or choose another database/);
+      assert.match(unwrapped(replaced.stdout + replaced.stderr), /init will not run anything on it/);
+      assert.match(unwrapped(replaced.stdout + replaced.stderr), /Nothing was changed\.\n\nTo fix Drop it, or choose another database\./);
 
       const started = await startServer({ cwd: s.projectDir, dir: second, port: secondPort }).then(
         (server) => server,
@@ -106,7 +106,7 @@ for (const a of ALTERATIONS) {
         await started.stop();
         assert.fail('serve started on it');
       }
-      assert.match(started.message, a.said);
+      assert.match(unwrapped(started.message), a.said);
 
       assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
       const status = await s.agent.call('status', { change_id: proposal.change_id });

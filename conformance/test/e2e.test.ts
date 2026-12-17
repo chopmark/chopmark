@@ -115,7 +115,7 @@ test('retention: at start, decided changes older than the retention period (30 d
   }
   await s.server.stop();
   s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
-  assert.match(s.server.output(), /Removed 1 decided change\(s\) older than 30 days\./);
+  assert.match(s.server.output(), /\nChanges\n {2}Removed 1 decided change older than 30 days\.\n/);
   const ids = changeFiles(s.dataDir).map((c) => c.id);
   assert.ok(!ids.includes(applied[0].id), 'the old applied change was removed');
   assert.ok(ids.includes(pending.change_id), 'the old pending change was kept');

@@ -20,7 +20,7 @@ import { runCli } from './helpers/chopmark.ts';
 import { issueServerCertificate, makeCertificates, type Certificates } from './helpers/certs.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
 import { FakePostgres, type FakeBehaviour, type FakeOptions } from './helpers/fake-postgres.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const PASSWORD = 'owner-secret-never-sent';
 let cluster: Cluster;
@@ -71,7 +71,7 @@ test('login, owner: a server that lets Chopmark in without asking, although the 
     const result = await initAgainst(`postgres://owner:${PASSWORD}@127.0.0.1:${port}/app`);
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.deepEqual(fake.afterStartup(), [], `Chopmark went on with a server that never asked for the password: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /without asking for a password/);
+    assert.match(unwrapped(result.stderr), /without asking for a password/);
   });
 });
 
@@ -81,8 +81,8 @@ for (const [behaviour, what] of [['cleartext', /cleartext password/], ['md5', /M
       const result = await initAgainst(`postgres://owner:${PASSWORD}@127.0.0.1:${port}/app`);
       assert.equal(result.code, 1, result.stdout + result.stderr);
       assert.deepEqual(fake.afterStartup(), [], `Chopmark sent something after the startup message: ${fake.events.join(' | ')}`);
-      assert.match(result.stderr, what);
-      assert.match(result.stderr, /verify-ca or verify-full/);
+      assert.match(unwrapped(result.stderr), what);
+      assert.match(unwrapped(result.stderr), /verify-ca or verify-full/);
     });
   });
 }
@@ -93,7 +93,7 @@ test('login, owner: a cleartext password is not sent over encryption whose certi
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.some((e) => e.startsWith('tls servername')), `the connection was not encrypted: ${fake.events.join(' | ')}`);
     assert.deepEqual(fake.afterStartup(), [], `Chopmark sent something after the startup message: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /cleartext password/);
+    assert.match(unwrapped(result.stderr), /cleartext password/);
   });
 });
 
@@ -136,7 +136,7 @@ test('login, owner: a server on another machine that asks nothing is refused, ev
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.ok(fake.events.some((e) => e.startsWith('tls servername')), `the connection was not encrypted: ${fake.events.join(' | ')}`);
     assert.deepEqual(fake.afterStartup(), [], `Chopmark went on with a remote server that asked nothing: ${fake.events.join(' | ')}`);
-    assert.match(result.stderr, /only from a server on this machine/);
+    assert.match(unwrapped(result.stderr), /only from a server on this machine/);
   });
 });
 
@@ -162,12 +162,12 @@ test('encryption, design section 21.3: for a server on another machine every mod
       assert.equal(result.code, 1, result.stdout + result.stderr);
       assert.deepEqual(fake.events, [], `sslmode=${mode}${extra}: Chopmark connected: ${fake.events.join(' | ')}`);
       if (mode === 'allow') {
-        assert.match(result.stderr, /sslmode=allow/);
+        assert.match(unwrapped(result.stderr), /sslmode=allow/);
       } else {
-        assert.match(result.stderr, new RegExp(`The connection string asks for sslmode=${mode}, but ${address.replaceAll('.', '\\.')} is not this machine, `));
-        assert.match(result.stderr, new RegExp(`Chopmark made no connection\\. For a database on another machine only sslmode=verify-full is accepted; sslmode=${mode} is not supported in this release\\.`));
+        assert.match(unwrapped(result.stderr), new RegExp(`The connection string asks for sslmode=${mode}, but ${address.replaceAll('.', '\\.')} is not this machine, `));
+        assert.match(unwrapped(result.stderr), new RegExp(`Chopmark made no connection\\. For a database on another machine only sslmode=verify-full is accepted; sslmode=${mode} is not supported in this release\\.`));
       }
-      assert.ok(!result.stderr.includes(PASSWORD), 'the password was printed');
+      assert.ok(!unwrapped(result.stderr).includes(PASSWORD), 'the password was printed');
     });
   }
 });
@@ -178,7 +178,7 @@ test('login, owner: with no password in the connection string, a server that ask
       const result = await initAgainst(`postgres://owner@127.0.0.1:${port}/app`);
       assert.equal(result.code, 1, result.stdout + result.stderr);
       assert.deepEqual(fake.afterStartup(), [], `${behaviour}: ${fake.events.join(' | ')}`);
-      assert.match(result.stderr, /the connection string has none/);
+      assert.match(unwrapped(result.stderr), /the connection string has none/);
     });
   }
 });
@@ -212,7 +212,7 @@ for (const role of ['reader', 'writer'] as const) {
         assert.ok(fake.events.includes('startup'), `serve did not reach the fake server as the ${role}: ${fake.events.join(' | ')}`);
         assert.deepEqual(fake.afterStartup(), [], `Chopmark sent something after the startup message as the ${role}: ${fake.events.join(' | ')}`);
         assert.ok(!sentPassword(fake));
-        assert.match(result.stderr, /SCRAM-SHA-256/);
+        assert.match(unwrapped(result.stderr), /SCRAM-SHA-256/);
         assert.doesNotMatch(result.stdout, /Review page:/);
       });
     });

@@ -733,7 +733,7 @@ impl ChangeService {
             Ok(()) => return Ok(change),
             Err(e) => e,
         };
-        eprintln!("chopmark: change {} is {}, but saving that failed ({last_error}); Chopmark keeps it and tries again.", change.id, status.as_str());
+        crate::term::Printer::err().error(&format!("Change {} is {}, but saving that failed ({last_error}); Chopmark keeps it and tries again.", change.id, status.as_str()));
         self.unsaved.lock().expect("unsaved").insert(change.id.clone(), change);
         Err(Decision::Unrecorded { status, error: last_error })
     }
@@ -800,7 +800,7 @@ impl ChangeService {
                 continue;
             }
             if let Err(e) = self.resolve(change).await {
-                eprintln!("chopmark: recovery of change {} failed: {e}", candidate.id);
+                crate::term::Printer::err().error(&format!("Recovery of change {} failed: {e}", candidate.id));
             }
         }
         for candidate in self.store.with_status(Status::Unknown)? {
@@ -811,7 +811,7 @@ impl ChangeService {
                 continue;
             }
             if let Err(e) = self.resolve(change).await {
-                eprintln!("chopmark: recovery of change {} failed: {e}", candidate.id);
+                crate::term::Printer::err().error(&format!("Recovery of change {} failed: {e}", candidate.id));
             }
         }
         Ok(())

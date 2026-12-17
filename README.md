@@ -28,7 +28,7 @@
 
 Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row changes (updates, inserts and deletes), but not write them. A person sees every cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
 
-> **Status: version 0.2.0 is released: updates to existing rows only, on plain tables.** This source is 0.3.0, which is not released: it adds inserts and deletes, one kind of change at a time. You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person. The inserts and deletes of 0.3.0 came after that audit and have not been audited.
+> **Status: version 0.3.0 is released: updates, inserts and deletes, one kind of change at a time, on plain tables.** You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person. The inserts and deletes of 0.3.0 came after that audit and have not been audited.
 
 <div align="center">
 <img src="docs/assets/review-sheet.webp" width="100%" alt="An agent proposes changing one customer's plan from free to pro. The review sheet shows the database, the table, the primary key, the agent's reason, and the cell before and after. Nothing has been written.">
@@ -55,7 +55,7 @@ Chopmark is a small local server that lets a coding agent read a Postgres databa
 
 ## Install
 
-Version 0.2.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 13 or later database.
+Version 0.3.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 13 or later database.
 
 ```sh
 npx chopmark init
@@ -64,7 +64,7 @@ npx chopmark serve
 
 Before `init`, Postgres must let Chopmark's two roles (`chopmark_reader` and `chopmark_writer` by default) log in with `scram-sha-256`: in `pg_hba.conf`, a line such as `host app chopmark_reader,chopmark_writer 127.0.0.1/32 scram-sha-256` above any line that would match them first, then `SELECT pg_reload_conf();`. init checks that both roles can log in before it says it is done, and says what to change if one cannot.
 
-It runs on macOS 11 or later (Apple silicon and Intel) and on Linux with glibc 2.28 or later (x86_64 and arm64). It does not run on Windows. No install scripts run. Downloads and `SHA256SUMS` are on the [GitHub release](https://github.com/chopmark/chopmark/releases/tag/v0.2.0); to check a download, see [docs/RELEASING.md](docs/RELEASING.md#how-a-user-checks-a-download).
+It runs on macOS 11 or later (Apple silicon and Intel) and on Linux with glibc 2.28 or later (x86_64 and arm64). It does not run on Windows. No install scripts run. Downloads and `SHA256SUMS` are on the [GitHub release](https://github.com/chopmark/chopmark/releases/tag/v0.3.0); to check a download, see [docs/RELEASING.md](docs/RELEASING.md#how-a-user-checks-a-download).
 
 ## Build and run from source
 
@@ -73,8 +73,8 @@ Needs Rust (1.89 or later), a C compiler (for the cryptography, aws-lc; no CMake
 ```sh
 tools/build-release.sh                           # cargo build --release, without this machine's paths in the binary (it checks)
 tools/audit.sh                                   # checks every crate in Cargo.lock against the RustSec advisories
-./target/release/chopmark init --client claude   # asks for the connection string (hidden), the tables, "apply", the passphrase
-./target/release/chopmark serve                  # prints "Connected: ..." and the review page address
+./target/release/chopmark init --client claude   # asks for the connection string (hidden), the tables, the passphrase, then "apply"
+./target/release/chopmark serve                  # prints the database, its tables and the review page address
 ```
 
 `tools/build-release.sh` is `cargo build --release` with the source paths Rust records for error messages rewritten, so the binary does not carry your home folder or user name; it fails if any is left. `tools/audit.sh` installs a pinned `cargo-audit` into `.tools/` the first time (nothing outside this folder), fetches the advisory database there, prints the dependencies, and fails on any known vulnerability.
@@ -111,7 +111,7 @@ Known limits of this release (design section 22.10). The code has had a structur
 - Browsers share cookies between all ports on `localhost`. Another local site open in the same browser can log you out of the review page or disturb your session. It cannot approve.
 - A database user who can grant privileges to Chopmark's roles can stop Chopmark: it refuses to run while its roles can reach more than they should.
 - Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
-- Names that come from the database are printed in the terminal as they are, except in the messages about role members and marker table owners. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
+- In the terminal, text that comes from the database (a name, a server's message) shows each control character, and each character that reorders text, as a token such as `<U+001B>`, so it cannot move the cursor, clear the screen or start a line of its own. A name that holds the text `<U+001B>` itself looks the same as one that holds the character. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
 - Before Postgres 16, a role with CREATEROLE can change any role that is not a superuser, Chopmark's included. That is Postgres's rule.
 - A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it, or row-level security someone switches on for it, while a change is previewed or applied is not kept out.
 - Previewing an insert takes numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back: ids can have gaps. At most `maxSequenceValuesPerHour` (5000) are taken an hour.
@@ -146,7 +146,11 @@ Unit tests run with `cargo test`. The conformance suite in `conformance/` drives
 
 ## Reporting a problem
 
-For a security problem, write to hello@chopmark.dev and do not open a public issue. For anything else, open an issue.
+For a security problem, report it privately as [SECURITY.md](SECURITY.md) says, and do not open a public issue. For a question, use Discussions. For anything else, open an issue.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to help, [SECURITY.md](SECURITY.md) to report a vulnerability, and [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## Licence
 

@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE notes (id integer PRIMARY KEY, body text NOT NULL);
@@ -110,19 +110,19 @@ test('TLS 1: a certificate that names the host and chains to the given root conn
 test('TLS 2: a certificate that does not name the host is refused with a plain sentence', async () => {
   const result = await init('wrong-name', url(tlsCluster, '127.0.0.1', `sslmode=verify-full&sslrootcert=${join(certs, 'ca.crt')}`));
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /The certificate of the server at 127\.0\.0\.1:\d+ is not valid for the host name 127\.0\.0\.1\. Chopmark did not log in\./);
+  assert.match(unwrapped(result.stderr), /The certificate of the server at 127\.0\.0\.1:\d+ is not valid for the host name 127\.0\.0\.1\. Chopmark did not log in\./);
 });
 
 test('TLS 3: a certificate from an issuer Chopmark does not trust is refused with a plain sentence', async () => {
   const result = await init('unknown-issuer', url(tlsCluster, 'localhost', `sslmode=verify-full&sslrootcert=${join(certs, 'other-ca.crt')}`));
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /The certificate of the server at localhost:\d+ was not issued by a certificate authority Chopmark trusts/);
+  assert.match(unwrapped(result.stderr), /The certificate of the server at localhost:\d+ was not issued by a certificate authority Chopmark trusts/);
 });
 
 test('TLS 4: a server that declines encryption is refused with a plain sentence', async () => {
   const result = await init('declined', url(plainCluster, 'localhost', 'sslmode=require'));
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /The server at localhost:\d+ does not accept encrypted connections, and sslmode=require needs one\. Chopmark did not log in\./);
+  assert.match(unwrapped(result.stderr), /The server at localhost:\d+ does not accept encrypted connections, and sslmode=require needs one\. Chopmark did not log in\./);
 });
 
 test('TLS modes: verify-ca checks the issuer but not the name; require with a root named checks the issuer', async () => {
@@ -130,5 +130,5 @@ test('TLS modes: verify-ca checks the issuer but not the name; require with a ro
   assert.equal(chainOnly.code, 0, chainOnly.stdout + chainOnly.stderr);
   const requireWithRoot = await init('require-root', url(tlsCluster, 'localhost', `sslmode=require&sslrootcert=${join(certs, 'other-ca.crt')}`));
   assert.equal(requireWithRoot.code, 1, requireWithRoot.stdout + requireWithRoot.stderr);
-  assert.match(requireWithRoot.stderr, /not issued by a certificate authority Chopmark trusts/);
+  assert.match(unwrapped(requireWithRoot.stderr), /not issued by a certificate authority Chopmark trusts/);
 });

@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { connectAgent, sleep, startServer, waitFor } from './helpers/chopmark.ts';
-import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 // A row's xmin names the transaction that last wrote it. "version" below is 0 while
 // that is still the transaction that inserted the rows, and 1 when it is the one
@@ -179,7 +179,7 @@ test('crash while applying: Chopmark is killed inside the apply transaction; aft
     await s.agent.close().catch(() => {});
     s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port, env: SERVE_ENV });
     s.agent = await connectAgent(s.server.base, s.token);
-    assert.match(s.server.output(), /1 change\(s\) were being applied when Chopmark last stopped/);
+    assert.match(unwrapped(s.server.output()), /\nChanges 1 change was being applied when Chopmark last stopped; its outcome is unknown until recovery finishes\.\n/);
     const waiting = await waitFor('two recovery attempts', async () => {
       const st = await s.agent.call('status', { change_id: id });
       return st.recovery && st.recovery.attempts >= 2 ? st : undefined;

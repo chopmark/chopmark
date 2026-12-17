@@ -1,6 +1,8 @@
 # Releasing Chopmark
 
-How a release is built, checked and published. Nothing here has been released yet.
+How a release is built, checked and published. Releases 0.2.0 and 0.3.0 were made this way.
+
+Seen at the 0.3.0 release: for some minutes after a staged package is approved, npm can list the new version while its file still answers "Not found" (about five minutes for one of the five packages). An install made in that time leaves out the platform package without an error, and `npx` keeps that incomplete install in its cache. So wait a few minutes after the last approval before the check from a clean machine; if the launcher says the platform package is not installed, remove the `chopmark` folder under `~/.npm/_npx/` and run it again.
 
 ## What a release is
 

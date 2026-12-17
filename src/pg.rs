@@ -122,7 +122,7 @@ pub fn login_allowed(login: Login, method: Method, has_password: bool, local: bo
     match (login, method) {
         (_, Method::Scram) => Ok(()),
         (Login::Role, Method::Nothing) => Err(format!(
-            "The server let {user} in without asking for its password. Chopmark's roles log in only with SCRAM-SHA-256, where the server proves that it knows the password; a server that asks for nothing may not be the real one. Chopmark closed the connection without sending anything more. Set the method for {user} to scram-sha-256 in pg_hba.conf."
+            "The server let {user} in without asking for its password. Chopmark's roles log in only with SCRAM-SHA-256, where the server proves that it knows the password; a server that asks for no password cannot prove who it is. Chopmark closed the connection without sending anything more. Set the method for {user} to scram-sha-256 in pg_hba.conf."
         )),
         (Login::Role, m) => Err(format!(
             "The server asks for {} for {user}. Chopmark's roles log in only with SCRAM-SHA-256, where the server proves that it knows the password. Chopmark closed the connection without sending the password. Set the method for {user} to scram-sha-256 in pg_hba.conf.",

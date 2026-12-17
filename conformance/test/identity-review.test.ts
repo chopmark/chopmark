@@ -13,7 +13,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { runCli, startServer } from './helpers/chopmark.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, changeFiles, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text NOT NULL);
@@ -60,8 +60,8 @@ test('identity: when the system identifier is not readable by everyone, init as 
     assert.fail(`init went on; the configuration records systemIdentifier = ${JSON.stringify(config.database.systemIdentifier)}`);
   }
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stdout + result.stderr, /system identifier/);
-  assert.match(result.stdout + result.stderr, /Nothing was changed/);
+  assert.match(unwrapped(result.stdout + result.stderr), /system identifier/);
+  assert.match(unwrapped(result.stdout + result.stderr), /Nothing was changed/);
   const admin: pg.Client = await revoked.connect('app');
   try {
     assert.equal((await admin.query("SELECT count(*)::text AS n FROM pg_roles WHERE rolname LIKE 'cannot\\_%'")).rows[0].n, '0');

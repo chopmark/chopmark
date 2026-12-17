@@ -14,7 +14,7 @@
 // (recovery stays "unknown").
 
 use crate::pg::{Cell, Conn, PgError};
-use crate::sql::quote_shown;
+use crate::term::{Line, quoted};
 
 /// The catalog's description of both tables, one row each.
 const QUERY: &str = r"
@@ -221,7 +221,8 @@ ORDER BY 1, 2";
 /// `chopmark` schema that exists must be the operator's, and each marker table that exists
 /// must be the operator's and as init makes it. Only the catalogs are read, so nothing of
 /// what another role may have left there runs. What does not exist yet is no difference.
-/// No SQL is offered: what is there was made by someone else.
+/// No SQL is offered: what is there was made by someone else. Names are shown with their
+/// control characters as tokens (`term::quoted`), for the terminal and the agent alike.
 pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Difference>, PgError> {
     let owners = conn.catalog_query(OWNERS, &[]).await?.rows;
     if owners.is_empty() {
@@ -232,11 +233,11 @@ pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Di
         let (kind, name, owner) = (cell(r, 0), cell(r, 1), cell(r, 2));
         if owner != operator {
             let what = if kind == "schema" {
-                format!("the schema {}", quote_shown(&name))
+                format!("the schema {}", quoted(&name))
             } else {
-                format!("the table {}.{}", quote_shown("chopmark"), quote_shown(&name))
+                format!("the table {}.{}", quoted("chopmark"), quoted(&name))
             };
-            out.push(Difference { text: format!("{what} is owned by {}, not by {}, the role running init", quote_shown(&owner), quote_shown(operator)), fix: None });
+            out.push(Difference { text: format!("{what} is owned by {}, not by {}, the role running init", quoted(&owner), quoted(operator)), fix: None });
         }
     }
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
@@ -244,12 +245,17 @@ pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Di
     Ok(out)
 }
 
-/// What init says, before it runs anything, when what exists is not its own.
-pub fn before_init_refusal(differences: &[Difference]) -> String {
-    let mut out = vec!["A \"chopmark\" schema exists in this database already, and init will not run anything on it, because it is not as init would make it:".to_string()];
-    out.extend(lines(differences));
-    out.push("Code left in it (a trigger, a rule, a default, a view) would run as the role running init. Nothing was changed. Drop it, or choose another database.".into());
-    out.join("\n")
+/// What init says, running nothing, when a chopmark schema made before it is not as
+/// init would make it (design section 22.11). No SQL is offered.
+pub fn before_init_refusal(differences: &[Difference]) -> Vec<Line> {
+    let (texts, _) = parts(differences);
+    crate::term::listed_error(
+        "A \"chopmark\" schema exists in this database already, and init will not run anything on it.",
+        &texts,
+        "It is not as init would make it, and code left in it (a trigger, a rule, a default, a view) would run as the role running init. Nothing was changed.",
+        "Drop it, or choose another database.",
+        &[],
+    )
 }
 
 /// The differences in one sentence, for a refusal, a status or an error.
@@ -267,30 +273,32 @@ pub fn sentence(differences: &[Difference]) -> String {
 }
 
 /// What init says, after rolling its SQL back, when the marker tables differ.
-pub fn init_refusal(differences: &[Difference]) -> String {
-    let mut out = vec!["chopmark.applied and chopmark.installation are not as init makes them:".to_string()];
-    out.extend(lines(differences));
-    out.push("Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back.".into());
-    out.join("\n")
+pub fn init_refusal(differences: &[Difference]) -> Vec<Line> {
+    let (texts, fixes) = parts(differences);
+    crate::term::listed_error(
+        "chopmark.applied and chopmark.installation are not as init makes them.",
+        &texts,
+        "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back.",
+        if fixes.is_empty() { "" } else { "An administrator can put them right:" },
+        &fixes,
+    )
 }
 
 /// What serve says, and does not start, when the marker tables differ.
-pub fn serve_refusal(differences: &[Difference]) -> String {
-    let mut out = vec!["chopmark.applied and chopmark.installation are not as init made them, so Chopmark will not start:".to_string()];
-    out.extend(lines(differences));
-    out.push("Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security.".into());
-    out.join("\n")
+pub fn serve_refusal(differences: &[Difference]) -> Vec<Line> {
+    let (texts, fixes) = parts(differences);
+    crate::term::listed_error(
+        "chopmark.applied and chopmark.installation are not as init made them, so Chopmark will not start.",
+        &texts,
+        "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security.",
+        if fixes.is_empty() { "" } else { "An administrator can put them right:" },
+        &fixes,
+    )
 }
 
-/// The differences as lines for a person, then the SQL that puts them right.
-pub fn lines(differences: &[Difference]) -> Vec<String> {
-    let mut out: Vec<String> = differences.iter().map(|d| format!("  NO:  {}.", d.text)).collect();
-    let fixes: Vec<&String> = differences.iter().filter_map(|d| d.fix.as_ref()).collect();
-    if !fixes.is_empty() {
-        out.push("To put them right, an administrator can run:".into());
-        out.extend(fixes.iter().map(|f| format!("  {f}")));
-    }
-    out
+/// The differences as sentences for a person, and the SQL that puts them right.
+pub fn parts(differences: &[Difference]) -> (Vec<String>, Vec<String>) {
+    (differences.iter().map(|d| format!("{}.", d.text)).collect(), differences.iter().filter_map(|d| d.fix.clone()).collect())
 }
 
 #[cfg(test)]
