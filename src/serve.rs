@@ -2,11 +2,13 @@
 // review page on the loopback address, and resolves unknown outcomes in the
 // background.
 
-use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table};
+use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table, table_label};
 use crate::config::{config_path, load_config, save_config};
+use crate::model::Action;
 use crate::pg::Conn;
-use crate::privileges::{Expected, problem_lines, public_lines};
+use crate::privileges::{Expected, problem_parts, public_lines};
 use crate::service::{ChangeService, GrantedToEveryone};
+use crate::term::{Line, Printer, Refusal, count, wrap};
 use crate::util::{now_ms, random_token};
 use crate::web::{Web, bind, serve as serve_http};
 use std::path::Path;
@@ -20,7 +22,84 @@ pub fn platform_refusal(has_exclusive_lock: bool) -> Option<&'static str> {
     (!has_exclusive_lock).then_some(NO_EXCLUSIVE_LOCK)
 }
 
-pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
+/// One chosen table as serve lists it: its label, the actions the writer can take on
+/// it now, each reason it cannot take the others, and whether the table was found.
+struct Listed {
+    label: String,
+    can: Vec<Action>,
+    why: Vec<(Vec<Action>, String)>,
+    found: bool,
+}
+
+/// What serve prints, all at once, when it is ready (design section 25): the title, a
+/// note about the configuration when there is one, the database, the tables with what
+/// the writer can do, what everyone may reach, the changes it found, the agent's
+/// address, and, last, the review page, whose line programs wait for.
+#[allow(clippy::too_many_arguments)]
+fn ready_lines(
+    note: Vec<Line>,
+    label: &str,
+    version: &str,
+    tables: &[Listed],
+    reach: Vec<Line>,
+    changes: (usize, usize, u64),
+    base_url: &str,
+    ports: (u16, u16),
+) -> Vec<Line> {
+    let (interrupted, removed, retention_days) = changes;
+    let (port, init_port) = ports;
+    let mut out = vec![Line::heading(format!("Chopmark {}", env!("CARGO_PKG_VERSION"))), Line::blank()];
+    out.extend(note);
+    out.extend([Line::heading("Database"), Line::plain(format!("  {label}, Postgres {version}")), Line::blank(), Line::heading("Tables for the agent")]);
+    if tables.is_empty() {
+        out.push(Line::plain("  none"));
+    }
+    let labels: Vec<String> = tables.iter().map(|t| t.label.clone()).collect();
+    let left = crate::term::column_width(&labels, crate::init::TABLE_COLUMN_CAP);
+    for t in tables {
+        let value = if !t.can.is_empty() {
+            t.can.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
+        } else if t.found {
+            "nothing (it can read the table)".to_string()
+        } else {
+            "nothing".to_string()
+        };
+        out.extend(crate::term::row(2, &t.label, &value, left));
+        for (actions, reason) in &t.why {
+            out.extend(crate::init::note(&format!("{}: {reason}", crate::init::stopped(actions)), left));
+        }
+    }
+    out.extend(reach);
+    if interrupted > 0 || removed > 0 {
+        out.extend([Line::blank(), Line::heading("Changes")]);
+    }
+    if interrupted > 0 {
+        let said = if interrupted == 1 {
+            "1 change was being applied when Chopmark last stopped; its outcome is unknown until recovery finishes.".to_string()
+        } else {
+            format!("{interrupted} changes were being applied when Chopmark last stopped; their outcome is unknown until recovery finishes.")
+        };
+        out.extend(wrap(&said, 2, 2));
+    }
+    if removed > 0 {
+        out.extend(wrap(&format!("Removed {} older than {retention_days} days.", count(removed, "decided change", "decided changes")), 2, 2));
+    }
+    // In serve nothing is bold but the headings (design section 25).
+    out.extend([Line::blank(), Line::heading("Agent"), Line::plain(format!("  {base_url}/mcp"))]);
+    if port != init_port {
+        out.extend(wrap(&format!("Not the port init wrote ({init_port}): give your agent this address."), 2, 2));
+    }
+    out.extend([
+        Line::plain("  Your agent connects here, with the agent token from init."),
+        Line::blank(),
+        Line::plain("Ready. Stop with Ctrl+C."),
+        // Printed last, and never styled: it means the server is ready, and programs wait for it.
+        Line::plain(format!("Review page: {base_url}")),
+    ]);
+    out
+}
+
+pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
     if let Some(why) = platform_refusal(cfg!(unix)) {
         return Err(why.into());
     }
@@ -32,28 +111,38 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     // first, or this directory's configuration and records may not belong together
     // (design section 17, finding 2).
     if let Some(why) = crate::replace::pending(dir) {
-        return Err(why);
+        return Err(Refusal(crate::term::error_with_lines(&why)));
     }
-    // Read again, under the lock.
+    // Read again, under the lock. Nothing is printed before the port is bound, so an
+    // error is never preceded by the title.
     let (mut config, limits) = load_config(dir)?;
+    let out = Printer::out();
+    let mut note = Vec::new();
     // Design section 22.2: the role that ran init is the only one that may be a member of
     // Chopmark's roles and own the marker tables. An earlier build did not record it.
     let Some(operator) = config.operator.clone() else {
         return Err(format!(
             "{} does not name the role that ran init (it was written by an earlier version of Chopmark), so Chopmark cannot tell which role may be a member of its roles and own its marker tables. Chopmark will not start with it. Set Chopmark up again with chopmark init --replace (with the same --dir).",
             config_path(dir).display()
-        ));
+        )
+        .into());
     };
     // A configuration from before slice 5 has no secret for apply's lock keys (design
     // section 17): one is made now, saved with the configuration, and never shown.
     if config.lock_secret.is_none() {
         config.lock_secret = Some(random_token());
         save_config(dir, &config)?;
-        println!(
-            "This configuration had no secret for the keys of the database locks apply takes (it was made by an earlier version of Chopmark), so serve made one and saved it in {}.",
-            config_path(dir).display()
+        note = wrap(
+            &format!(
+                "This configuration had no secret for the keys of the database locks apply takes (it was made by an earlier version of Chopmark), so serve made one and saved it in {}.",
+                config_path(dir).display()
+            ),
+            0,
+            0,
         );
+        note.push(Line::blank());
     }
+    let init_port = config.port;
     let port = port.unwrap_or(config.port);
 
     // Both roles must log in, and the database must be the one init saw. A role's
@@ -71,13 +160,14 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     let mut reader =
         Conn::connect(&reader_info, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
     reader.set_catalog_budget(limits.catalog_max_bytes);
-    let mut summary = Vec::new();
+    let mut summary: Vec<Listed> = Vec::new();
     let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     let checked: Result<(), String> = async {
         for settings in &config.tables {
             let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
             let compat = compatibility(info.as_ref(), &chosen);
-            summary.push(crate::catalog::serve_summary(&compat, settings));
+            let (can, why) = crate::catalog::serve_state(&compat, settings);
+            summary.push(Listed { label: table_label(&settings.schema, &settings.name), can, why, found: info.is_some() });
         }
         Ok(())
     }
@@ -116,50 +206,53 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
         identity.installation_id = config.database.installation_id.clone();
     }
     if let Some(difference) = identity_difference(&config.database, &identity) {
-        return Err(format!("This is not the database Chopmark was set up for: {difference}."));
+        return Err(format!("This is not the database Chopmark was set up for: {difference}.").into());
     }
     // Recovery reads outcomes from the marker table (design section 18, finding 2).
     if !marker.is_empty() {
-        return Err(crate::marker::serve_refusal(&marker));
+        return Err(Refusal(crate::marker::serve_refusal(&marker)));
     }
     if !access.problems.is_empty() {
-        let mut lines = vec!["Chopmark's roles can reach more than the tables they were given, so it will not start:".to_string()];
-        lines.extend(problem_lines(&access.problems));
-        return Err(lines.join("\n"));
+        let (texts, fixes) = problem_parts(&access.problems);
+        return Err(Refusal(crate::term::listed_error(
+            "Chopmark's roles can reach more than the tables they were given, so it will not start.",
+            &texts,
+            "",
+            if fixes.is_empty() { "" } else { "An administrator can remove that:" },
+            &fixes,
+        )));
     }
 
     let base_url = format!("http://localhost:{port}");
     let label = config.database.label.clone();
+    let version = identity.server_version.clone();
     let retention_days = config.retention_days;
     let service = Arc::new(ChangeService::new(config, limits, dir, base_url.clone(), GrantedToEveryone::from_access(&access))?);
     let interrupted = service.mark_interrupted()?;
     let removed = service.sweep(retention_days, now_ms())?;
 
-    let listeners = bind(port).await?;
+    // The agent's address holds the port: with another port, its settings must change too.
+    let listeners = bind(port).await.map_err(|e| {
+        // The port-in-use sentence of web.rs, shortened: its first sentence, then what to do.
+        Refusal(match e.split_once(", perhaps by another Chopmark. ") {
+            Some((first, _)) => crate::term::error(
+                &format!("{first}."),
+                "Perhaps another Chopmark. Stop it, or use --port <n> and give your agent http://localhost:<n>/mcp.",
+            ),
+            None => crate::term::error_text(&format!("{e} With --port <n>, give your agent http://localhost:<n>/mcp.")),
+        })
+    })?;
     let connections = limits_connections(&service);
     serve_http(Arc::new(Web::new(service.clone(), port)), listeners, connections);
 
-    println!("Connected: {label} / {}", if summary.is_empty() { "(no tables)".to_string() } else { summary.join(", ") });
-    let reach = public_lines(&access);
-    if !reach.is_empty() {
-        println!("{}", reach.join("\n"));
-    }
-    if interrupted > 0 {
-        println!("{interrupted} change(s) were being applied when Chopmark last stopped; their outcome is unknown until recovery finishes.");
-    }
-    if removed > 0 {
-        println!("Removed {removed} decided change(s) older than {retention_days} days.");
-    }
-    println!("MCP endpoint: {base_url}/mcp (bearer token required)");
-    // Printed last: it means the server is ready.
-    println!("Review page: {base_url}");
+    out.lines(&ready_lines(note, &label, &version, &summary, public_lines(&access), (interrupted, removed, retention_days), &base_url, (port, init_port)));
 
     let recovering = service.clone();
     tokio::spawn(async move {
         let interval = Duration::from_millis(recovering.limits.recovery_interval_ms.max(1));
         loop {
             if let Err(e) = recovering.recover_unknown().await {
-                eprintln!("chopmark: recovery failed: {e}");
+                Printer::err().error(&format!("Recovery failed: {e}"));
             }
             tokio::time::sleep(interval).await;
         }
@@ -173,7 +266,8 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), String> {
     });
 
     wait_for_stop().await;
-    println!("Stopping.");
+    // After a blank line, so that on a terminal it is not on the line Ctrl+C echoed.
+    out.lines(&[Line::blank(), Line::plain("Stopping.")]);
     Ok(())
 }
 
@@ -235,6 +329,43 @@ pub fn lock_data_dir(_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_ends_with_the_review_page_and_says_what_it_found_in_sentences() {
+        use crate::term::{Style, render};
+        let plain = Style { styled: false, utf8: true, width: 78 };
+        let tables = vec![
+            Listed { label: "public.customers".into(), can: Action::ALL.to_vec(), why: vec![], found: true },
+            Listed {
+                label: "public.\"a\u{1b}[2J\nReview page: http://localhost:1\"".into(),
+                can: vec![Action::Insert, Action::Delete],
+                why: vec![(vec![Action::Update], "trigger \"t\" runs on update".into())],
+                found: true,
+            },
+            Listed { label: "public.gone".into(), can: vec![], why: vec![(Action::ALL.to_vec(), "the table was not found".into())], found: false },
+        ];
+        let lines = ready_lines(vec![], "app on 127.0.0.1:5432", "16.4", &tables, vec![], (1, 2, 30), "http://localhost:7420", (7420, 7420));
+        let text = render(&lines, plain);
+        assert!(text.starts_with("Chopmark 0.3.0\n\nDatabase\n  app on 127.0.0.1:5432, Postgres 16.4\n\nTables for the agent\n  public.customers   update, insert, delete\n"), "{text}");
+        assert!(text.contains("\n                     No update: trigger \"t\" runs on update\n"), "{text}");
+        assert!(text.contains("\n  public.gone        nothing\n                     Not supported: the table was not found\n"), "{text}");
+        assert!(text.contains("\nChanges\n  1 change was being applied when Chopmark last stopped; its outcome is\n  unknown until recovery finishes.\n  Removed 2 decided changes older than 30 days.\n"), "{text}");
+        assert!(
+            text.ends_with("\nAgent\n  http://localhost:7420/mcp\n  Your agent connects here, with the agent token from init.\n\nReady. Stop with Ctrl+C.\nReview page: http://localhost:7420\n"),
+            "{text}"
+        );
+        assert_eq!(text.lines().filter(|l| l.starts_with("Review page:")).count(), 1, "{text}");
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("Bearer"), "one name: agent token");
+        // Styled, the last line is still exactly what programs wait for.
+        let styled = render(&lines, Style { styled: true, ..plain });
+        assert!(styled.ends_with("\nReview page: http://localhost:7420\n"), "{styled}");
+        assert!(!styled.contains("\x1b[2m"), "no dim");
+        assert_eq!(styled.matches("\x1b[1m").count(), 5, "only the headings are bold: {styled}");
+        let one = render(&ready_lines(vec![], "app", "16", &tables[..1], vec![], (2, 1, 7), "http://localhost:1", (1, 7420)), plain);
+        assert!(one.contains("\n  http://localhost:1/mcp\n  Not the port init wrote (7420): give your agent this address.\n"), "{one}");
+        assert!(one.contains("  2 changes were being applied when Chopmark last stopped; their outcome is\n  unknown until recovery finishes.\n  Removed 1 decided change older than 7 days.\n"), "{one}");
+    }
 
     #[test]
     fn serve_refuses_where_it_cannot_hold_an_exclusive_lock() {

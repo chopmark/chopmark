@@ -24,7 +24,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer, type Agent, type RunningServer } from './helpers/chopmark.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE chosen (id integer PRIMARY KEY, v text);
@@ -90,7 +90,7 @@ async function serveRefuses(said: RegExp, reach?: string): Promise<void> {
     assert.fail(`serve started and kept running. ${reach ? `Through read the agent's role reaches: ${shown}` : ''}`);
   }
   assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-  assert.match(refused.stderr, said);
+  assert.match(unwrapped(refused.stderr), said);
   assert.doesNotMatch(refused.stdout, /Review page:/);
 }
 

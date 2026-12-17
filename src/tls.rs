@@ -72,11 +72,12 @@ fn report_root_errors(errors: &[rustls_native_certs::Error], loaded: usize) {
         return;
     }
     let listed: Vec<String> = errors.iter().take(5).map(|e| e.to_string()).collect();
-    eprintln!(
-        "chopmark: warning: while loading the operating system's trusted certificate authorities: {}{}. The {loaded} that loaded are used; a certificate that chains only to one that did not load will be refused. Name the server's root with sslrootcert=<file> to depend on one file only.",
+    // The errors can name files: they are made visible like any text (design section 25).
+    crate::term::Printer::err().error(&format!(
+        "Warning: while loading the operating system's trusted certificate authorities: {}{}. The {loaded} that loaded are used; a certificate that chains only to one that did not load will be refused. Name the server's root with sslrootcert=<file> to depend on one file only.",
         listed.join("; "),
         if errors.len() > 5 { format!(" (and {} more)", errors.len() - 5) } else { String::new() }
-    );
+    ));
 }
 
 /// The operating system's trusted certificate authorities. Used only by

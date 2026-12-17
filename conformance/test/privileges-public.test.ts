@@ -52,14 +52,15 @@ after(() => {
   cluster?.stop();
 });
 
-/** The lines listing what everyone may reach, one per relation or column list. */
+/** The lines listing the tables everyone may reach, one per relation or column list (section "Grants to everyone", group "Tables"). */
 function reachLines(output: string): string[] {
   const lines = output.split('\n');
-  const start = lines.findIndex((l) => l.startsWith("Chopmark's roles can also reach these"));
-  if (start < 0) return [];
+  const section = lines.indexOf('Grants to everyone');
+  const start = lines.indexOf('  Tables', section);
+  if (section < 0 || start < 0) return [];
   const out: string[] = [];
   for (const line of lines.slice(start + 1)) {
-    if (!line.startsWith('  ')) break;
+    if (!line.startsWith('    ')) break;
     out.push(line.trim());
   }
   return out;

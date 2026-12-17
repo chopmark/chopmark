@@ -23,31 +23,70 @@ mod serve;
 mod service;
 mod sql;
 mod store;
+mod term;
 mod tls;
 mod unicode_tables;
 mod util;
 mod view;
 mod web;
 
-use cli::{USAGE, UsageError, parse, port, positive};
+use cli::{UsageError, parse, port, positive};
 use std::path::PathBuf;
+use term::{Printer, Program, Refusal};
 
 fn os_user() -> String {
     std::env::var("USER").or_else(|_| std::env::var("USERNAME")).or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "unknown".into())
 }
 
-/// The program's absolute path, for commands printed to be run as they are
-/// (design section 15.3). When it cannot be found, the name as it was started.
-fn program_name(argv0: Option<&String>) -> String {
-    match std::env::current_exe() {
-        Ok(path) => path.to_string_lossy().into_owned(),
-        Err(_) => argv0.cloned().unwrap_or_else(|| "chopmark".into()),
+/// How the person started Chopmark, for the commands it prints (design sections 15.3
+/// and 25): the npm launcher's words when it gives them in CHOPMARK_INVOKED_AS (one of
+/// a fixed set); else `chopmark` when the first `chopmark` on PATH is this program;
+/// else its path from the current folder when it is under it; else its absolute path.
+fn program_name(argv0: Option<&String>) -> Program {
+    let invoked_as = std::env::var("CHOPMARK_INVOKED_AS").ok();
+    let exe = std::env::current_exe().ok();
+    let path = match &exe {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => argv0.cloned().unwrap_or_else(|| "chopmark".into()),
+    };
+    let on_path = exe.as_deref().is_some_and(first_on_path_is);
+    let cwd = std::env::current_dir().ok();
+    Program::from(invoked_as.as_deref(), Some(&path), on_path, cwd.as_deref())
+}
+
+/// Whether the `chopmark` a shell would run from PATH is this program.
+fn first_on_path_is(exe: &std::path::Path) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else { return false };
+    let Ok(me) = std::fs::canonicalize(exe) else { return false };
+    for dir in std::env::split_paths(&paths).filter(|d| !d.as_os_str().is_empty()) {
+        let candidate = dir.join("chopmark");
+        if std::fs::metadata(&candidate).is_ok_and(|m| runnable(&m)) {
+            return std::fs::canonicalize(&candidate).is_ok_and(|found| found == me);
+        }
     }
+    false
+}
+
+#[cfg(unix)]
+fn runnable(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.is_file() && m.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn runnable(m: &std::fs::Metadata) -> bool {
+    m.is_file()
 }
 
 enum Failure {
     Usage(UsageError),
-    Error(String),
+    Error(Refusal),
+}
+
+impl From<Refusal> for Failure {
+    fn from(r: Refusal) -> Failure {
+        Failure::Error(r)
+    }
 }
 
 impl From<UsageError> for Failure {
@@ -60,8 +99,7 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-async fn run(argv: Vec<String>) -> Result<i32, Failure> {
-    let program = program_name(argv.first());
+async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
     let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
@@ -69,7 +107,7 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
     };
     match parsed.command.as_str() {
         "help" | "--help" | "-h" => {
-            print!("{}", USAGE.replace("{VERSION}", env!("CARGO_PKG_VERSION")));
+            Printer::out().lines(&cli::help(env!("CARGO_PKG_VERSION"), &program.name));
             Ok(0)
         }
         "version" | "--version" => {
@@ -86,7 +124,7 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
             let actions = if parsed.has("actions") { Some(cli::actions(&parsed.list("actions"))?) } else { None };
             let options = init::InitOptions {
                 dir,
-                cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}")))?,
+                cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}").into()))?,
                 database_url: env_nonempty("CHOPMARK_DATABASE_URL"),
                 passphrase: env_nonempty("CHOPMARK_PASSPHRASE"),
                 tables: if parsed.has("tables") { Some(parsed.list("tables")) } else { None },
@@ -99,13 +137,13 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
                 apply: parsed.flag("apply"),
                 replace: parsed.flag("replace"),
                 actions: actions.unwrap_or_else(|| model::Action::ALL.to_vec()),
-                program,
+                program: program.clone(),
             };
             Ok(init::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
-            serve::serve(&dir, chosen).await.map_err(Failure::Error)?;
+            serve::serve(&dir, chosen).await?;
             Ok(0)
         }
         other => Err(UsageError(format!("Unknown command {}.", preview::json_string(other))).into()),
@@ -114,15 +152,17 @@ async fn run(argv: Vec<String>) -> Result<i32, Failure> {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    let program = program_name(argv.first());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a tokio runtime");
-    let code = match runtime.block_on(run(argv)) {
+    let code = match runtime.block_on(run(argv, &program)) {
         Ok(code) => code,
         Err(Failure::Usage(e)) => {
-            eprintln!("chopmark: {}\nRun \"chopmark help\" for usage.", e.0);
+            // Exit code 2 and the "chopmark:" prefix are the contract (interface section 1).
+            Printer::err().lines(&term::error(&e.0, &format!("Run \"{} help\" for usage.", program.command)));
             2
         }
-        Err(Failure::Error(message)) => {
-            eprintln!("chopmark: {message}");
+        Err(Failure::Error(Refusal(lines))) => {
+            Printer::err().lines(&lines);
             1
         }
     };

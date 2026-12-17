@@ -73,8 +73,8 @@ Needs Rust (1.89 or later), a C compiler (for the cryptography, aws-lc; no CMake
 ```sh
 tools/build-release.sh                           # cargo build --release, without this machine's paths in the binary (it checks)
 tools/audit.sh                                   # checks every crate in Cargo.lock against the RustSec advisories
-./target/release/chopmark init --client claude   # asks for the connection string (hidden), the tables, "apply", the passphrase
-./target/release/chopmark serve                  # prints "Connected: ..." and the review page address
+./target/release/chopmark init --client claude   # asks for the connection string (hidden), the tables, the passphrase, then "apply"
+./target/release/chopmark serve                  # prints the database, its tables and the review page address
 ```
 
 `tools/build-release.sh` is `cargo build --release` with the source paths Rust records for error messages rewritten, so the binary does not carry your home folder or user name; it fails if any is left. `tools/audit.sh` installs a pinned `cargo-audit` into `.tools/` the first time (nothing outside this folder), fetches the advisory database there, prints the dependencies, and fails on any known vulnerability.
@@ -111,7 +111,7 @@ Known limits of this release (design section 22.10). The code has had a structur
 - Browsers share cookies between all ports on `localhost`. Another local site open in the same browser can log you out of the review page or disturb your session. It cannot approve.
 - A database user who can grant privileges to Chopmark's roles can stop Chopmark: it refuses to run while its roles can reach more than they should.
 - Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
-- Names that come from the database are printed in the terminal as they are, except in the messages about role members and marker table owners. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
+- In the terminal, text that comes from the database (a name, a server's message) shows each control character, and each character that reorders text, as a token such as `<U+001B>`, so it cannot move the cursor, clear the screen or start a line of its own. A name that holds the text `<U+001B>` itself looks the same as one that holds the character. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
 - Before Postgres 16, a role with CREATEROLE can change any role that is not a superuser, Chopmark's included. That is Postgres's rule.
 - A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it, or row-level security someone switches on for it, while a change is previewed or applied is not kept out.
 - Previewing an insert takes numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back: ids can have gaps. At most `maxSequenceValuesPerHour` (5000) are taken an hour.

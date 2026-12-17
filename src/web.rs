@@ -368,7 +368,7 @@ impl Web {
                 Some(_) => match self.service.store.list_for_index() {
                     Ok(changes) => html(200, index_page(self.database_label(), &changes)),
                     Err(e) => {
-                        eprintln!("chopmark: {e}");
+                        crate::term::Printer::err().error(&format!("{e}"));
                         text(500, "Chopmark could not read its records.")
                     }
                 },
@@ -412,7 +412,7 @@ impl Web {
             }
             Ok(None) => text(404, "No such change."),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read this change's record.")
             }
         }
@@ -424,7 +424,7 @@ impl Web {
             Ok(Some(change)) => html(200, change_page(&self.service.view(&change), csrf, None, "../")),
             Ok(None) => html(404, message_page(self.database_label(), "Not found", "There is no change with this id.", "../")),
             Err(e) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark could not read this change's record.")
             }
         }
@@ -588,7 +588,7 @@ impl Web {
                 ),
             ),
             Err(Decision::Failed(e)) => {
-                eprintln!("chopmark: {e}");
+                crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark failed while handling this request.")
             }
         }

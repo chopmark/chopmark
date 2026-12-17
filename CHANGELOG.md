@@ -2,6 +2,20 @@
 
 Each release is one version, the one in `Cargo.toml`. Security fixes are named as such, under their own heading.
 
+## Unreleased
+
+### Security fixes
+
+- **A name from the database could write to your terminal.** Up to 0.3.0, `init` and `serve` printed names and server messages from the database as they were. A table named with control characters could move the cursor, clear the screen, or print a line that looked like one of Chopmark's own, such as `Review page: ...`. The README of 0.3.0 listed this as a known limit. Now each control character, and each character that reorders text, is shown as a token such as `<U+001B>`, in everything `init` and `serve` print. In the SQL init shows and runs, such a name is written as `U&"..."`, which Postgres reads as the same name.
+
+### Changed
+
+- What `init` and `serve` print has one layout: headings and white space, prose wrapped at the terminal's width (at most 78 columns), and the same text in a terminal and through a pipe. Bold and the one green are used only in a terminal, without `NO_COLOR` and with a `TERM` that is not `dumb`.
+- Every error starts `chopmark:`, says what went wrong in one sentence, then why, then how to fix it. A script that matches the old error text needs to change.
+- `init` asks for the passphrase before it shows the SQL and asks "apply". A script that feeds init's answers in order needs to change.
+- A file name with control characters is shown the same way as a name from the database, with tokens.
+- Run through the npm package, `init` writes the next commands as `npx chopmark serve`.
+
 ## 0.3.0 (16 December 2026)
 
 ### Security fixes

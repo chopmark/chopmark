@@ -16,7 +16,7 @@ import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { Browser, connectAgent, runCli, startServer, waitFor } from './helpers/chopmark.ts';
 import { PG_BIN, freePort } from './helpers/cluster.ts';
-import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE t (id integer PRIMARY KEY, v text);
@@ -129,8 +129,8 @@ test('standby: serve refuses to start on a standby and says so', async () => {
     );
     if (refused.code === -1) assert.fail(`serve started on a standby: ${refused.stderr.slice(0, 300)}`);
     assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-    assert.match(refused.stderr, /is a standby server/);
-    assert.match(refused.stderr, /Connect it to the primary/);
+    assert.match(unwrapped(refused.stderr), /is a standby server/);
+    assert.match(unwrapped(refused.stderr), /Connect it to the primary/);
   } finally {
     s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port, env: SERVE_ENV });
     s.agent = await connectAgent(s.server.base, s.token);
@@ -149,6 +149,6 @@ test('standby: init refuses a standby', async () => {
     env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE },
   });
   assert.equal(result.code, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /is a standby server/);
-  assert.match(result.stderr, /Run init against the primary/);
+  assert.match(unwrapped(result.stderr), /is a standby server/);
+  assert.match(unwrapped(result.stderr), /Run init against the primary/);
 });

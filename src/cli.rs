@@ -1,47 +1,65 @@
 // The command line (interface section 1). The grammar is small and its error
 // texts are part of the contract, so it is parsed here directly.
 
+use crate::term::{Line, columns, row, wrap};
 use std::collections::BTreeSet;
 
-pub const USAGE: &str = "chopmark {VERSION}: review and approve an agent's exact Postgres row changes.
-
-Usage:
-  chopmark init  [options]   set up roles, the chopmark schema, the passphrase and the configuration
-  chopmark serve [options]   serve the MCP endpoint and the review page on localhost
-  chopmark help | version
-
-Common options:
-  --dir <path>                       data directory (default ./.chopmark, or CHOPMARK_DIR)
-
-init options:
-  --tables <schema.table,...>        tables to give Chopmark (otherwise asked)
-  --role-prefix <name>               names the roles <name>_reader and <name>_writer (default chopmark)
-  --port <n>                         port for serve (default 7420)
-  --approver <label>                 name recorded on receipts (default: your user name)
-  --retention-days <n>               keep decided changes this long (default 30)
-  --client claude                    write the MCP client configuration for Claude Code
-  --client-config <path>             where to write it (default ./.mcp.json)
-  --actions <update,insert,delete>   the changes the writer may make (default: each one the table supports)
-  --apply                            run the SQL without asking you to type \"apply\"
-  --replace                          set up again over an existing configuration
-
-serve options:
-  --port <n>                         port (default: the one chosen at init, or CHOPMARK_PORT)
-
-Environment:
-  CHOPMARK_DATABASE_URL   connection string for init (otherwise a hidden prompt)
-  CHOPMARK_PASSPHRASE     approval passphrase for init (otherwise a hidden prompt)
-  CHOPMARK_DIR            data directory
-  CHOPMARK_PORT           port for serve
-  CHOPMARK_LIMIT_*        override a limit, for example CHOPMARK_LIMIT_MAX_ROWS=100
-
-In this release Chopmark updates, inserts and deletes rows of plain tables, one kind of
-change at a time. A table with a trigger that runs on an action cannot take that action;
-an unlogged table, a table in an inheritance tree, or a table where code Chopmark cannot
-show runs when a row is written can be read but not changed. A delete is refused when
-another table's key would cascade, or would tell about rows the agent cannot read. A
-database on another machine is reached only with sslmode=verify-full.
-";
+/// The help text (`chopmark help`), as lines for the terminal (design section 25):
+/// headings, then rows of two columns, each line at most 80 columns. `name` is how
+/// the person runs Chopmark ("chopmark", or the npm launcher's words).
+pub fn help(version: &str, name: &str) -> Vec<Line> {
+    // One left column for every section of options and variables, as wide as the widest.
+    let rows = |list: &[(&str, &str)]| list.iter().flat_map(|(a, b)| row(2, a, b, 22)).collect::<Vec<_>>();
+    let mut out = vec![
+        Line::heading(format!("Chopmark {version}")),
+        Line::plain("Review and approve an agent's exact Postgres row changes."),
+        Line::blank(),
+        Line::heading("Usage"),
+    ];
+    out.extend(columns(
+        2,
+        &[
+            (format!("{name} init [options]"), "set Chopmark up: roles, schema, passphrase".to_string()),
+            (format!("{name} serve [options]"), "serve the MCP endpoint and the review page".to_string()),
+            (format!("{name} help"), "this help (also --help, -h)".to_string()),
+            (format!("{name} version"), "the version (also --version)".to_string()),
+        ],
+        40,
+    ));
+    out.extend([Line::blank(), Line::heading("Options for init and serve")]);
+    out.extend(rows(&[("--dir <path>", "data directory (default ./.chopmark)")]));
+    out.extend([Line::blank(), Line::heading("Options for init")]);
+    out.extend(rows(&[
+        ("--tables <list>", "tables to give Chopmark, as schema.table (or asked)"),
+        ("--actions <list>", "update,insert,delete or fewer (default: all three)"),
+        ("--role-prefix <name>", "roles <name>_reader and _writer (default chopmark)"),
+        ("--port <n>", "port for serve (default 7420)"),
+        ("--approver <label>", "name recorded on receipts (default: your user name)"),
+        ("--retention-days <n>", "keep decided changes this many days (default 30)"),
+        ("--client claude", "write the MCP client configuration for Claude Code"),
+        ("--client-config <path>", "where to write it (default ./.mcp.json)"),
+        ("--apply", "run the SQL without asking you to type \"apply\""),
+        ("--replace", "set up again over an existing configuration"),
+    ]));
+    out.extend([Line::blank(), Line::heading("Options for serve")]);
+    out.extend(rows(&[("--port <n>", "port (default: CHOPMARK_PORT, else init's port)")]));
+    out.extend([Line::blank(), Line::heading("Environment")]);
+    out.extend(rows(&[
+        ("CHOPMARK_DATABASE_URL", "connection string for init (else asked, hidden)"),
+        ("CHOPMARK_PASSPHRASE", "approval passphrase for init (else asked, hidden)"),
+        ("CHOPMARK_DIR", "data directory"),
+        ("CHOPMARK_PORT", "port for serve"),
+        ("CHOPMARK_LIMIT_*", "override a limit: CHOPMARK_LIMIT_MAX_ROWS=100"),
+        ("NO_COLOR", "no bold or green in the terminal"),
+    ]));
+    out.extend([Line::blank(), Line::heading("In this release")]);
+    out.extend(wrap(
+        "Chopmark updates, inserts and deletes rows of plain tables, one kind of change at a time. A table with a trigger that runs on an action cannot take that action; an unlogged table, a table in an inheritance tree, or a table where code Chopmark cannot show runs when a row is written can be read but not changed. A delete is refused when another table's key would cascade, or would tell about rows the agent cannot read. A database on another machine is reached only with sslmode=verify-full.",
+        2,
+        2,
+    ));
+    out
+}
 
 #[derive(Debug, PartialEq)]
 pub struct UsageError(pub String);
@@ -221,8 +239,27 @@ mod tests {
             }
         }
         // The help text no longer offers them.
+        let text = crate::term::render(&help("0.3.0", "chopmark"), crate::term::Style::PLAIN);
         for option in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "--allow-unencrypted-remote-database"] {
-            assert!(!USAGE.contains(option), "{option}");
+            assert!(!text.contains(option), "{option}");
+        }
+    }
+
+    #[test]
+    fn help_fits_80_columns_and_names_the_program_as_it_was_started() {
+        for name in ["chopmark", "npx chopmark"] {
+            let text = crate::term::render(&help("0.3.0", name), crate::term::Style::PLAIN);
+            assert!(text.starts_with("Chopmark 0.3.0\n"), "{text}");
+            assert!(text.contains(&format!("\n  {name} init [options]")), "{text}");
+            // Every option and variable fits on one line at 78 columns: no word is left alone.
+            for line in text.lines() {
+                assert!(line.chars().count() <= 78, "{} columns: {line}", line.chars().count());
+            }
+            let before_release = text.split("In this release").next().unwrap();
+            assert!(!before_release.lines().any(|l| l.starts_with("      ")), "a help row wrapped: {before_release}");
+            for option in VALUE_OPTIONS.iter().chain(FLAG_OPTIONS.iter()) {
+                assert!(text.contains(&format!("--{option}")), "help does not list --{option}");
+            }
         }
     }
 

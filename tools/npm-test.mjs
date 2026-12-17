@@ -68,6 +68,14 @@ try {
     assert.equal(through.stderr, direct.stderr, `standard error of chopmark ${args.join(' ')}`);
     ok(`chopmark ${args.join(' ')}: exit code ${direct.status} and output are the program's own`);
   }
+  // Started as npx starts it, the program writes the commands it prints as "npx chopmark"
+  // (CHOPMARK_INVOKED_AS, design section 25); run directly, as above.
+  const npx = run(launcher, ['no-such-command'], {
+    env: { ...env, npm_command: 'exec', npm_config_user_agent: 'npm/10.9.0 node/v22.18.0 linux x64 workspaces/false' },
+  });
+  assert.equal(npx.status, 2);
+  assert.equal(npx.stderr, 'chopmark: Unknown command "no-such-command".\n  Run "npx chopmark help" for usage.\n');
+  ok('started as npx starts it: the program says "npx chopmark help"');
   assert.equal(run(launcher, ['version']).status, 0);
   assert.match(run(launcher, ['version']).stdout, /^\d+\.\d+\.\d+/);
   assert.notEqual(run(launcher, ['no-such-command']).status, 0);

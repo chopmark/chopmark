@@ -82,6 +82,37 @@ pub fn qualified(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(name))
 }
 
+/// Quotes a catalog name for SQL that is printed for a person and runs exactly as
+/// printed (design section 25): as `quote_ident`, unless the name holds a character
+/// the terminal shows as a token (a control character, or one that reorders text).
+/// Such a name is written as a Unicode-escaped identifier, `U&"..."`, in which each
+/// of those characters is `\XXXX` (or `\+XXXXXX`), a backslash is doubled and a double
+/// quote doubled. Postgres reads it as the same name, and its text holds no character
+/// that could move the cursor, so what is shown is what runs.
+pub fn quote_visible(name: &Ident) -> String {
+    if !name.0.chars().any(crate::term::needs_token) {
+        return quote_ident(name);
+    }
+    assert!(!name.0.contains('\0'), "a catalog name held NUL");
+    let mut out = String::from("U&\"");
+    for c in name.0.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\"\""),
+            c if crate::term::needs_token(c) && (c as u32) <= 0xFFFF => out.push_str(&format!("\\{:04X}", c as u32)),
+            c if crate::term::needs_token(c) => out.push_str(&format!("\\+{:06X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `schema.name`, each part by `quote_visible`.
+pub fn qualified_visible(schema: &Ident, name: &Ident) -> String {
+    format!("{}.{}", quote_visible(schema), quote_visible(name))
+}
+
 /// Quotes a name Chopmark chose itself (role names), after checking it is plain.
 pub fn quote_own_name(name: &str) -> Result<String, String> {
     let b = name.as_bytes();
@@ -131,6 +162,19 @@ mod tests {
         assert_eq!(quote_ident(&Ident::from_catalog("<b>bold</b>".into())), "\"<b>bold</b>\"");
         assert_eq!(quote_ident(&Ident::from_catalog("a\"; DROP TABLE x; --".into())), "\"a\"\"; DROP TABLE x; --\"");
         assert_eq!(qualified(&Ident::from_catalog("public".into()), &Ident::from_catalog("Mixed Case".into())), "\"public\".\"Mixed Case\"");
+    }
+
+    #[test]
+    fn a_name_the_terminal_would_show_as_a_token_is_written_with_unicode_escapes() {
+        let ident = |s: &str| Ident::from_catalog(s.into());
+        assert_eq!(quote_visible(&ident("items")), "\"items\"");
+        assert_eq!(quote_visible(&ident("Mixed \"Case\"")), "\"Mixed \"\"Case\"\"\"");
+        assert_eq!(quote_visible(&ident("evil\u{1b}[2J")), "U&\"evil\\001B[2J\"");
+        assert_eq!(quote_visible(&ident("a\nb\\0041\"c")), "U&\"a\\000Ab\\\\0041\"\"c\"");
+        assert_eq!(quote_visible(&ident("rtl\u{202e}x")), "U&\"rtl\\202Ex\"");
+        assert_eq!(qualified_visible(&ident("public"), &ident("t\u{7}")), "\"public\".U&\"t\\0007\"");
+        // Its text holds nothing the terminal would show as a token.
+        assert!(!quote_visible(&ident("x\u{1b}\u{9b}\u{2066}\r\t")).chars().any(crate::term::needs_token));
     }
 
     #[test]

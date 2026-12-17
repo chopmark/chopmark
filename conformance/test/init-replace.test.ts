@@ -12,7 +12,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { PASSPHRASE, tokenFrom } from './helpers/scenario.ts';
+import { PASSPHRASE, tokenFrom, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text NOT NULL);
@@ -77,7 +77,7 @@ test('init --replace refuses while serve runs on the directory, and serve goes o
   try {
     const replaced = await init(appUrl, ['--replace']);
     assert.equal(replaced.code, 1, `init --replace ran beside a running serve:\n${replaced.stdout}\n${replaced.stderr}`);
-    assert.match(replaced.stderr, /Another chopmark serve is already using/);
+    assert.match(unwrapped(replaced.stderr), /Another chopmark serve is already using/);
     // serve's roles still log in: a change goes through.
     const agent = await connectAgent(server.base, tokenFrom(project));
     try {
@@ -108,7 +108,7 @@ test('init --replace onto another database moves records aside into a folder of 
   const added = readdirSync(dir).filter((name) => name.startsWith('moved-aside-') && !before.includes(name));
   assert.equal(added.length, 1, `new folders: ${added.join(', ')}`);
   assert.ok(existsSync(join(dir, added[0]!, 'changes', `${waiting}.json`)), 'the record is in the new folder');
-  assert.ok(replaced.stdout.includes(join(dir, added[0]!)));
+  assert.ok(replaced.stdout.includes(`\n    ${join('.chopmark', added[0]!)}\n`), replaced.stdout);
   for (const name of before) assert.deepEqual(readdirSync(join(dir, name, 'changes')), ['placeholder'], `${name} was changed`);
 });
 

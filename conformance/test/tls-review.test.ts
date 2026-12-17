@@ -22,7 +22,7 @@ import { runCli } from './helpers/chopmark.ts';
 import { makeCertificates, type Certificates } from './helpers/certs.ts';
 import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, startCluster, type Cluster } from './helpers/cluster.ts';
 import { FakePostgres } from './helpers/fake-postgres.ts';
-import { PASSPHRASE } from './helpers/scenario.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE notes (id integer PRIMARY KEY, body text NOT NULL);
@@ -85,14 +85,14 @@ test('verify-ca: an expired certificate whose name is also wrong is refused', as
   const { result, fake } = await handshake(certs.expired, `sslmode=verify-ca&${ca()}`);
   assert.equal(result.code, 1, result.stdout + result.stderr);
   assert.ok(!fake.events.includes('startup'), `Chopmark went on over an expired certificate: ${fake.events.join(' | ')}`);
-  assert.match(result.stderr, /has expired/);
+  assert.match(unwrapped(result.stderr), /has expired/);
 });
 
 test('verify-ca: a certificate from an issuer Chopmark does not trust, whose name is also wrong, is refused', async () => {
   const { result, fake } = await handshake(certs.untrusted, `sslmode=verify-ca&${ca()}`);
   assert.equal(result.code, 1, result.stdout + result.stderr);
   assert.ok(!fake.events.includes('startup'), fake.events.join(' | '));
-  assert.match(result.stderr, /not issued by a certificate authority Chopmark trusts/);
+  assert.match(unwrapped(result.stderr), /not issued by a certificate authority Chopmark trusts/);
 });
 
 test('verify-ca: a trusted, valid certificate with a wrong name is accepted under verify-ca and refused under verify-full', async () => {
@@ -101,7 +101,7 @@ test('verify-ca: a trusted, valid certificate with a wrong name is accepted unde
   const full = await handshake(certs.server, `sslmode=verify-full&${ca()}`);
   assert.equal(full.result.code, 1);
   assert.ok(!full.fake.events.includes('startup'), full.fake.events.join(' | '));
-  assert.match(full.result.stderr, /is not valid for the host name 127\.0\.0\.1/);
+  assert.match(unwrapped(full.result.stderr), /is not valid for the host name 127\.0\.0\.1/);
 });
 
 test('sslsni: the server name is sent by default and not with sslsni=0', async () => {
@@ -134,22 +134,22 @@ test('root.crt: without sslrootcert, ~/.postgresql/root.crt is the trusted root,
   copyFileSync(certs.otherCa, join(other, '.postgresql', 'root.crt'));
   const refused = await init(realUrl('localhost', 'sslmode=require'));
   assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-  assert.match(refused.stderr, /not issued by a certificate authority Chopmark trusts/);
+  assert.match(unwrapped(refused.stderr), /not issued by a certificate authority Chopmark trusts/);
 });
 
 test('system roots: an error while loading them is reported, not ignored', async () => {
   const result = await init(realUrl('localhost', 'sslmode=verify-full'), { SSL_CERT_FILE: certs.ca, SSL_CERT_DIR: join(work, 'no-such-folder') });
   assert.equal(result.code, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /trusted certificate authorities/);
-  assert.match(result.stderr, /no-such-folder/);
+  assert.match(unwrapped(result.stderr), /trusted certificate authorities/);
+  assert.match(unwrapped(result.stderr), /no-such-folder/);
 });
 
 test('sslrootcert=system: the default mode is verify-full, and a weaker mode is refused (as in PostgreSQL 16)', async () => {
   const refused = await init(realUrl('localhost', 'sslrootcert=system&sslmode=require'), { SSL_CERT_FILE: certs.ca });
   assert.equal(refused.code, 1, refused.stdout + refused.stderr);
-  assert.match(refused.stderr, /sslrootcert=system/);
-  assert.match(refused.stderr, /verify-full/);
-  assert.doesNotMatch(refused.stderr, /Could not connect/);
+  assert.match(unwrapped(refused.stderr), /sslrootcert=system/);
+  assert.match(unwrapped(refused.stderr), /verify-full/);
+  assert.doesNotMatch(unwrapped(refused.stderr), /Could not connect/);
   const ok = await init(realUrl('localhost', 'sslrootcert=system'), { SSL_CERT_FILE: certs.ca });
   assert.equal(ok.code, 0, ok.stdout + ok.stderr);
   assert.match(configOf(counter).writerUrl, /sslmode=verify-full/);
@@ -159,8 +159,8 @@ test('connection parameters Chopmark does not honour exactly are refused; the on
   for (const query of ['application_name=x', 'keepalives_idle=5', 'keepalives_interval=5', 'keepalives_count=3', 'tcp_user_timeout=1000', 'sslcompression=1', 'load_balance_hosts=random', 'client_encoding=LATIN1']) {
     const result = await init(`postgres://owner:${PASSWORD}@127.0.0.1:1/app?${query}`);
     assert.equal(result.code, 1, result.stdout + result.stderr);
-    assert.match(result.stderr, new RegExp(query.split('=')[0]!), `${query}: ${result.stderr}`);
-    assert.doesNotMatch(result.stderr, /Could not connect/, `${query} was accepted and Chopmark tried to connect`);
+    assert.match(unwrapped(result.stderr), new RegExp(query.split('=')[0]!), `${query}: ${result.stderr}`);
+    assert.doesNotMatch(unwrapped(result.stderr), /Could not connect/, `${query} was accepted and Chopmark tried to connect`);
   }
   const accepted = await init(realUrl('localhost', `sslmode=verify-full&${ca()}&keepalives=0&connect_timeout=7&client_encoding=UTF8&sslcompression=0&load_balance_hosts=disable`));
   assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
@@ -173,5 +173,5 @@ test('owner login: a cleartext password goes to a real server over a verified ce
   assert.equal(verified.code, 0, verified.stdout + verified.stderr);
   const unverified = await init(realUrl('localhost', 'sslmode=require'));
   assert.equal(unverified.code, 1, unverified.stdout + unverified.stderr);
-  assert.match(unverified.stderr, /cleartext password/);
+  assert.match(unwrapped(unverified.stderr), /cleartext password/);
 });

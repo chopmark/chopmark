@@ -32,7 +32,9 @@
 
 use crate::catalog::TableSettings;
 use crate::pg::{Cell, Conn, PgError};
-use crate::sql::{Ident, has_control, qualified, quote_ident, quote_shown};
+use crate::sql::{Ident, has_control, qualified_visible, quote_visible};
+use crate::term::quoted;
+use crate::term::Line;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -396,7 +398,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     for r in rows {
         let cell = |i: usize| s(&r[i]);
         let (kind, role) = (cell(0), cell(1));
-        let role_name = || quote_ident(&ident(role.clone()));
+        let role_name = || quote_visible(&ident(role.clone()));
         match kind.as_str() {
             "attributes" => match cell(2).as_str() {
                 "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None }),
@@ -412,7 +414,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     text: format!(
                         "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
                     ),
-                    fix: Some(format!("REVOKE {} FROM {};", quote_ident(&ident(granted)), role_name())),
+                    fix: Some(format!("REVOKE {} FROM {};", quote_visible(&ident(granted)), role_name())),
                 });
             }
             // Design section 22.2: a role that is a member of the reader or the writer can act
@@ -423,13 +425,13 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 if member == operator {
                     continue;
                 }
-                let (shown_member, shown_role) = (quote_shown(&member), quote_shown(&role));
+                let (shown_member, shown_role) = (quoted(&member), quoted(&role));
                 access.problems.push(Problem {
                     text: format!(
                         "{shown_member} is a member of {shown_role}, so it can act as {shown_role} (SET ROLE) and reach or write what only Chopmark should. Only the role that ran init ({}) may be a member. Revoke the membership, or drop {shown_role} and run init again, or run init with another --role-prefix",
-                        quote_shown(operator)
+                        quoted(operator)
                     ),
-                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_ident(&ident(role.clone())), quote_ident(&ident(member.clone())))),
+                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_visible(&ident(role.clone())), quote_visible(&ident(member.clone())))),
                 });
             }
             "marker owner" => {
@@ -438,15 +440,15 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     continue;
                 }
                 let object = match &table {
-                    Some(table) => format!("the table {}.{}", quote_shown(&schema), quote_shown(table)),
-                    None => format!("the {what} {}", quote_shown(&schema)),
+                    Some(table) => format!("the table {}.{}", quoted(&schema), quoted(table)),
+                    None => format!("the {what} {}", quoted(&schema)),
                 };
                 access.problems.push(Problem {
                     text: format!(
                         "{object} is owned by {}, not by {}, the role that ran init. Its owner can change the records that say whether a change was applied. Drop it and run init again, or give it back to {} after checking that nobody else changed it",
-                        quote_shown(&owner),
-                        quote_shown(operator),
-                        quote_shown(operator)
+                        quoted(&owner),
+                        quoted(operator),
+                        quoted(operator)
                     ),
                     fix: None,
                 });
@@ -459,7 +461,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let (extra, options) = beyond(&held, &allowed);
                 let label = format!("{schema}.{table}");
                 let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
-                let target = qualified(&ident(schema.clone()), &ident(table.clone()));
+                let target = qualified_visible(&ident(schema.clone()), &ident(table.clone()));
                 match column {
                     Some(column) => {
                         if !extra.is_empty() || !options.is_empty() {
@@ -498,7 +500,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let owner_rights = if flags.ends_with("definer") { ", which runs with its owner's rights," } else { "" };
                 access.problems.push(Problem {
                     text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
-                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified(&ident(schema.clone()), &ident(name.clone())), role_name())),
+                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_visible(&ident(schema.clone()), &ident(name.clone())), role_name())),
                 });
             }
             "schema" | "database" => {
@@ -516,9 +518,9 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     access.problems.push(Problem {
                         text: format!("{role} holds {} on {kind} {name} through a grant Chopmark did not make", all.join(", ")),
                         fix: Some(if extra.is_empty() {
-                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_ident(&ident(name.clone())), role_name())
+                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_visible(&ident(name.clone())), role_name())
                         } else {
-                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_ident(&ident(name.clone())), role_name())
+                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_visible(&ident(name.clone())), role_name())
                         }),
                     });
                 }
@@ -578,15 +580,15 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
         let label = format!("{schema}.{table}");
         let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
         let held: Vec<String> = held.into_iter().collect();
-        let quoted: Vec<String> = names.iter().map(|c| quote_ident(&ident(c.clone()))).collect();
+        let quoted: Vec<String> = names.iter().map(|c| quote_visible(&ident(c.clone()))).collect();
         let revoke = if table_allowed { held.join(", ") } else { "ALL".into() };
         access.problems.push(Problem {
             text: format!("{role} holds a column grant on {label} ({}: {}), which Chopmark did not make", names.join(", "), held.join(", ")),
             fix: Some(format!(
                 "REVOKE {revoke} ({}) ON {what} {} FROM {};",
                 quoted.join(", "),
-                qualified(&ident(schema.clone()), &ident(table.clone())),
-                quote_ident(&ident(role.clone()))
+                qualified_visible(&ident(schema.clone()), &ident(table.clone())),
+                quote_visible(&ident(role.clone()))
             )),
         });
     }
@@ -621,15 +623,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     access
 }
 
-/// The problems as lines for a person, then the SQL that removes those it can.
-pub fn problem_lines(problems: &[Problem]) -> Vec<String> {
-    let mut out: Vec<String> = problems.iter().map(|p| format!("  NO:  {}.", p.text)).collect();
-    let fixes: Vec<&String> = problems.iter().filter_map(|p| p.fix.as_ref()).collect();
-    if !fixes.is_empty() {
-        out.push("To remove them, an administrator can run:".into());
-        out.extend(fixes.iter().map(|f| format!("  {f}")));
-    }
-    out
+/// The problems as sentences for a person, and the SQL that removes those it can
+/// (design section 25).
+pub fn problem_parts(problems: &[Problem]) -> (Vec<String>, Vec<String>) {
+    (problems.iter().map(|p| format!("{}.", p.text)).collect(), problems.iter().filter_map(|p| p.fix.clone()).collect())
 }
 
 /// The problems in one paragraph, for a refusal sent to the agent or kept with a change.
@@ -643,50 +640,65 @@ pub fn problems_sentence(problems: &[Problem]) -> String {
     out
 }
 
-/// The lines that say what everyone may reach, or nothing when there is nothing.
-pub fn public_lines(access: &Access) -> Vec<String> {
-    let mut out = Vec::new();
+/// The section that says what everyone may reach, or nothing when there is nothing
+/// (design section 25): a heading, one sentence, then a group per kind, each with its
+/// own line and its items under it, one per line.
+pub fn public_lines(access: &Access) -> Vec<Line> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     if !access.public_tables.is_empty() {
-        out.push("Chopmark's roles can also reach these, because they are granted to everyone (Chopmark cannot revoke it):".into());
-        for t in &access.public_tables {
-            let children = if t.inheritance_children.is_empty() {
-                String::new()
-            } else {
-                format!(" (and through it the rows of its inheritance children: {})", t.inheritance_children.join(", "))
-            };
-            match &t.columns {
-                Some(c) => out.push(format!("  {} ({}): {}{children}", t.table, c.join(", "), t.privileges.join(", "))),
-                None => out.push(format!("  {}: {}{children}", t.table, t.privileges.join(", "))),
-            }
-        }
+        let items = access
+            .public_tables
+            .iter()
+            .map(|t| {
+                let children = if t.inheritance_children.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (and through it the rows of its inheritance children: {})", t.inheritance_children.join(", "))
+                };
+                match &t.columns {
+                    Some(c) => format!("{} ({}): {}{children}", t.table, c.join(", "), t.privileges.join(", ")),
+                    None => format!("{}: {}{children}", t.table, t.privileges.join(", ")),
+                }
+            })
+            .collect();
+        groups.push(("Tables".into(), items));
     }
     if !access.definer_functions.is_empty() {
-        out.push("Functions anyone can run that run with their owner's rights (read can call them, and they are granted to everyone):".into());
-        out.extend(access.definer_functions.iter().map(|f| format!("  {f}")));
+        groups.push(("Functions that run with their owner's rights".into(), access.definer_functions.clone()));
     }
     if !access.unsandboxed_functions.is_empty() {
-        out.push("Functions anyone can run that are written in a language that is not sandboxed (read can call them; they can do what the server can):".into());
-        out.extend(access.unsandboxed_functions.iter().map(|f| format!("  {f}")));
+        groups.push(("Functions in languages that are not sandboxed: they can do what the server can".into(), access.unsandboxed_functions.clone()));
     }
     if !access.extension_functions.is_empty() {
-        out.push("Extensions whose functions anyone can run (read can call them):".into());
-        out.extend(access.extension_functions.iter().map(|e| format!("  {}: {} function(s)", e.extension, e.functions)));
+        groups.push((
+            "Extensions whose functions anyone can run".into(),
+            access.extension_functions.iter().map(|e| format!("{}: {}", e.extension, crate::term::count(e.functions, "function", "functions"))).collect(),
+        ));
     }
     if !access.catalog_functions.is_empty() {
-        out.push("Functions of the system catalogs that anyone can run, beyond what Postgres grants by default:".into());
-        out.extend(access.catalog_functions.iter().map(|f| format!("  {f}")));
+        groups.push(("Functions of the system catalogs anyone can run, beyond Postgres's defaults".into(), access.catalog_functions.clone()));
     }
     if let Some(lo) = &access.large_objects {
-        out.push(format!(
-            "Large objects anyone can read or write (read can reach them with lo_get): {} ({}{})",
-            lo.count,
-            lo.first.join(", "),
-            if lo.count as usize > lo.first.len() { ", ..." } else { "" }
+        groups.push((
+            "Large objects anyone can read or write (read can reach them with lo_get)".into(),
+            vec![format!("{} ({}{})", lo.count, lo.first.join(", "), if lo.count as usize > lo.first.len() { ", ..." } else { "" })],
         ));
     }
     if !access.settings.is_empty() {
-        out.push("Settings anyone may change:".into());
-        out.extend(access.settings.iter().map(|p| format!("  {p}")));
+        groups.push(("Settings anyone may change".into(), access.settings.clone()));
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Line::blank(), Line::heading("Grants to everyone")];
+    out.extend(crate::term::wrap(
+        "Chopmark's roles can also reach these, because they are granted to everyone (PUBLIC), and Chopmark cannot revoke that. The agent's read can call these functions.",
+        2,
+        2,
+    ));
+    for (title, items) in groups {
+        out.push(Line::plain(format!("  {title}")));
+        out.extend(items.into_iter().map(|i| Line::plain(format!("    {i}"))));
     }
     out
 }
@@ -694,6 +706,15 @@ pub fn public_lines(access: &Access) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The items of the section about what everyone may reach, as the terminal shows them.
+    fn reach_items(access: &Access) -> Vec<String> {
+        crate::term::render(&public_lines(access), crate::term::Style::PLAIN)
+            .lines()
+            .filter_map(|l| l.strip_prefix("    "))
+            .map(str::to_string)
+            .collect()
+    }
 
     /// Chosen tables as a configuration written by release 0.2 records them: no actions.
     fn tables(pairs: &[(&str, &str)]) -> Vec<TableSettings> {
@@ -833,8 +854,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            public_lines(&access)[1..],
-            ["  public.tokens: SELECT".to_string(), "  public.tokens (id, token): SELECT, UPDATE".to_string()]
+            reach_items(&access),
+            ["public.tokens: SELECT".to_string(), "public.tokens (id, token): SELECT, UPDATE".to_string()]
         );
         // The query has a part for each access list, and neither joins the other's.
         let query = query_for(16);
@@ -862,7 +883,7 @@ mod tests {
             texts[0]
         );
         assert_eq!(access.public_tables[0].inheritance_children, vec!["public.open_kid"]);
-        assert_eq!(public_lines(&access)[1], "  public.open: SELECT (and through it the rows of its inheritance children: public.open_kid)");
+        assert_eq!(reach_items(&access)[0], "public.open: SELECT (and through it the rows of its inheritance children: public.open_kid)");
         assert!(query_for(16).contains("'descendant'") && query_for(16).contains("WITH RECURSIVE"));
     }
 
@@ -913,7 +934,7 @@ mod tests {
         assert!(texts[0].starts_with("\"spy\" is a member of \"w\", so it can act as \"w\""), "{}", texts[0]);
         assert!(texts[0].contains("Only the role that ran init (\"op\")") && texts[0].contains("--role-prefix"), "{}", texts[0]);
         assert_eq!(access.problems[0].fix.as_deref(), Some("REVOKE \"w\" FROM \"spy\";"));
-        assert!(texts[1].starts_with("\"odd\u{FFFD}name\u{FFFD}[2J\" is a member of \"r\""), "{}", texts[1]);
+        assert!(texts[1].starts_with("\"odd<U+000A>name<U+001B>[2J\" is a member of \"r\""), "{}", texts[1]);
         assert!(!texts[1].chars().any(char::is_control));
         assert_eq!(access.problems[1].fix, None, "no SQL is shown for a name with control characters");
     }
@@ -945,13 +966,11 @@ mod tests {
 
     #[test]
     fn problems_are_followed_by_the_sql_that_removes_them() {
-        let lines = problem_lines(&[
+        let (texts, fixes) = problem_parts(&[
             Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()) },
             Problem { text: "r owns public.t".into(), fix: None },
         ]);
-        assert_eq!(
-            lines,
-            vec!["  NO:  r is a member of club.", "  NO:  r owns public.t.", "To remove them, an administrator can run:", "  REVOKE \"club\" FROM \"r\";"]
-        );
+        assert_eq!(texts, vec!["r is a member of club.", "r owns public.t."]);
+        assert_eq!(fixes, vec!["REVOKE \"club\" FROM \"r\";"]);
     }
 }

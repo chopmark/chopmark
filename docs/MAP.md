@@ -6,8 +6,9 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 
 | File | What it owns |
 |---|---|
-| `src/main.rs` | The program's entry: parses the command line and runs init or serve. |
+| `src/main.rs` | The program's entry: parses the command line, works out how the person started the program (`CHOPMARK_INVOKED_AS`, `PATH`, the current folder), and runs init or serve. |
 | `src/cli.rs` | The command line: options, the help text, usage errors, and the options removed in release 0.1, refused by name. |
+| `src/term.rs` | The terminal (design section 25): whether each stream is styled and how wide it is, the one function every printed text passes through (control characters become `<U+XXXX>`), headings, rows of two columns, wrapping, the done mark, the form of an error and of `To fix`, and the program's name in printed commands. |
 | `src/init.rs` | `chopmark init`: checks what the user can do, reports which actions each table supports, prints and runs the SQL (with each action and sequence granted only where supported and named by `--actions`), sets the passphrase, writes the configuration with what was granted. |
 | `src/replace.rs` | `init --replace` onto another database: moves the old records aside, step by step, so a crash can be undone or finished. |
 | `src/prompt.rs` | Questions in the terminal for init, including hidden input. |
@@ -32,7 +33,7 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 | `src/passphrase.rs` | The approval passphrase: a slow salted hash, and the limit on wrong attempts. |
 | `src/pg.rs` | Chopmark's own Postgres client: connection strings, which address a host means, the encryption rules, the login rules, the wire protocol, the fixed session settings, and the cancel request. |
 | `src/tls.rs` | Encrypted connections: which roots are trusted for which mode, and how certificate errors are said. |
-| `src/sql.rs` | Quoting of names and of the one literal Chopmark writes; how a name is shown to a person or the agent (`shown_name`). |
+| `src/sql.rs` | Quoting of names and of the one literal Chopmark writes; how a name is shown to a person or the agent (`shown_name`); names in SQL a person is shown, written `U&"..."` when they hold a control character (`quote_visible`). |
 | `src/canonical.rs` | Canonical JSON, the text every digest is taken over. |
 | `src/util.rs` | Small helpers: random bytes, ids, hashes, times, shell quoting. |
 
