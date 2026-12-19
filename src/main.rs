@@ -1,34 +1,55 @@
 // chopmark: review and approve an agent's exact Postgres row changes.
 
-mod apply;
+mod agent;
+mod app;
+mod bridge;
 mod canonical;
-mod catalog;
 mod cli;
 mod config;
-mod defaults;
-mod init;
-mod marker;
+mod detail;
+mod engine;
+mod flags;
+mod init_common;
 mod mcp;
 mod model;
 mod page;
 mod passphrase;
-mod pg;
-mod preview;
-mod privileges;
 mod prompt;
-mod read;
+mod refusal;
 mod replace;
-mod rows;
 mod serve;
 mod service;
-mod sql;
+mod setup;
 mod store;
+mod style;
 mod term;
 mod tls;
 mod unicode_tables;
 mod util;
 mod view;
 mod web;
+#[cfg(test)]
+mod separate_user_tests;
+#[cfg(test)]
+mod panic_hook_tests;
+#[cfg(test)]
+mod p2_docs_tests;
+#[cfg(test)]
+mod p2_e8_tests;
+#[cfg(test)]
+mod log_line_tests;
+#[cfg(test)]
+mod p2_addendum_tests;
+#[cfg(test)]
+mod s1_docs_tests;
+#[cfg(test)]
+mod bridge_tests;
+
+// The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
+// move into src/engine/postgres/ (plan step R2).
+pub(crate) use engine::postgres::sql;
+#[cfg(feature = "postgres")]
+pub(crate) use engine::postgres::{apply, catalog, defaults, marker, pg, preview, privileges, read, rows};
 
 use cli::{UsageError, parse, port, positive};
 use std::path::PathBuf;
@@ -100,6 +121,14 @@ fn env_nonempty(name: &str) -> Option<String> {
 }
 
 async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
+    // The stdio bridge takes its own arguments, before the general parser, so that none of them is
+    // ever repeated in a message: one could be the agent token (ruling S1-2).
+    if argv.get(1).is_some_and(|c| c == "mcp") {
+        return bridge::command(argv.get(2..).unwrap_or(&[]), &program.command).await.map_err(|stop| match stop {
+            bridge::Stop::Usage(message) => Failure::Usage(UsageError(message)),
+            bridge::Stop::Refused(sentence) => Failure::Error(sentence.into()),
+        });
+    }
     let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
@@ -122,7 +151,7 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
             let port_value = port(parsed.single("port")?, "--port")?;
             let retention = positive(parsed.single("retention-days")?, "--retention-days")?;
             let actions = if parsed.has("actions") { Some(cli::actions(&parsed.list("actions"))?) } else { None };
-            let options = init::InitOptions {
+            let options = init_common::InitOptions {
                 dir,
                 cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}").into()))?,
                 database_url: env_nonempty("CHOPMARK_DATABASE_URL"),
@@ -139,14 +168,14 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
                 actions: actions.unwrap_or_else(|| model::Action::ALL.to_vec()),
                 program: program.clone(),
             };
-            Ok(init::run_init(options, &prompt::Io::console()).await)
+            Ok(init_common::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
-            serve::serve(&dir, chosen).await?;
+            serve::serve(&dir, chosen, program).await?;
             Ok(0)
         }
-        other => Err(UsageError(format!("Unknown command {}.", preview::json_string(other))).into()),
+        other => Err(UsageError(format!("Unknown command {}.", refusal::json_string(other))).into()),
     }
 }
 

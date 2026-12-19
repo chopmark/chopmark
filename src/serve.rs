@@ -2,12 +2,9 @@
 // review page on the loopback address, and resolves unknown outcomes in the
 // background.
 
-use crate::catalog::{compatibility, identity_difference, read_identity, read_installation_id, read_table, table_label};
 use crate::config::{config_path, load_config, save_config};
-use crate::model::Action;
-use crate::pg::Conn;
-use crate::privileges::{Expected, problem_parts, public_lines};
-use crate::service::{ChangeService, GrantedToEveryone};
+use crate::engine::{AnyEngine, ListedObject};
+use crate::service::ChangeService;
 use crate::term::{Line, Printer, Refusal, count, wrap};
 use crate::util::{now_ms, random_token};
 use crate::web::{Web, bind, serve as serve_http};
@@ -22,15 +19,6 @@ pub fn platform_refusal(has_exclusive_lock: bool) -> Option<&'static str> {
     (!has_exclusive_lock).then_some(NO_EXCLUSIVE_LOCK)
 }
 
-/// One chosen table as serve lists it: its label, the actions the writer can take on
-/// it now, each reason it cannot take the others, and whether the table was found.
-struct Listed {
-    label: String,
-    can: Vec<Action>,
-    why: Vec<(Vec<Action>, String)>,
-    found: bool,
-}
-
 /// What serve prints, all at once, when it is ready (design section 25): the title, a
 /// note about the configuration when there is one, the database, the tables with what
 /// the writer can do, what everyone may reach, the changes it found, the agent's
@@ -39,8 +27,8 @@ struct Listed {
 fn ready_lines(
     note: Vec<Line>,
     label: &str,
-    version: &str,
-    tables: &[Listed],
+    server: &str,
+    tables: &[ListedObject],
     reach: Vec<Line>,
     changes: (usize, usize, u64),
     base_url: &str,
@@ -50,12 +38,12 @@ fn ready_lines(
     let (port, init_port) = ports;
     let mut out = vec![Line::heading(format!("Chopmark {}", env!("CARGO_PKG_VERSION"))), Line::blank()];
     out.extend(note);
-    out.extend([Line::heading("Database"), Line::plain(format!("  {label}, Postgres {version}")), Line::blank(), Line::heading("Tables for the agent")]);
+    out.extend([Line::heading("Database"), Line::plain(format!("  {label}, {server}")), Line::blank(), Line::heading("Tables for the agent")]);
     if tables.is_empty() {
         out.push(Line::plain("  none"));
     }
     let labels: Vec<String> = tables.iter().map(|t| t.label.clone()).collect();
-    let left = crate::term::column_width(&labels, crate::init::TABLE_COLUMN_CAP);
+    let left = crate::term::column_width(&labels, crate::init_common::TABLE_COLUMN_CAP);
     for t in tables {
         let value = if !t.can.is_empty() {
             t.can.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
@@ -66,7 +54,7 @@ fn ready_lines(
         };
         out.extend(crate::term::row(2, &t.label, &value, left));
         for (actions, reason) in &t.why {
-            out.extend(crate::init::note(&format!("{}: {reason}", crate::init::stopped(actions)), left));
+            out.extend(crate::init_common::note(&format!("{}: {reason}", crate::init_common::stopped(actions)), left));
         }
     }
     out.extend(reach);
@@ -99,11 +87,43 @@ fn ready_lines(
     out
 }
 
-pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
+/// Why serve refuses a configuration's engine: one this build was made without, or an id it
+/// does not know. Ids are matched exactly ("PostgreSQL" is not "postgresql").
+fn engine_not_built_in(config: &crate::config::Config) -> Option<String> {
+    config.engine.as_deref().filter(|e| !crate::engine::built_in_ids().contains(e)).map(crate::engine::without)
+}
+
+/// Serve's panic hook (rulings B7 and C3): each panic's message, and where it happened, filtered
+/// as call_tool's line is (`util::for_the_log`: no control character, no character that does not
+/// show or that turns the text around it, at most 500 characters), handed to `write` as one line.
+/// The line names the thread that panicked, filtered the same way (ruling P1A-22), which tells
+/// serve's runtime threads from the threads of heavy work. It does not call the hook it
+/// replaces, which would write the message as it is.
+pub fn panic_hook(write: fn(&str)) -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static> {
+    Box::new(move |info| {
+        let payload = info.payload();
+        let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_string());
+        let place = info.location().map(|l| format!(" (at {}:{})", crate::util::for_the_log(l.file()), l.line())).unwrap_or_default();
+        let thread = std::thread::current();
+        let name = crate::util::for_the_log(thread.name().unwrap_or("<unnamed>"));
+        write(&format!("chopmark: a panic in thread '{name}': {}{place}", crate::util::for_the_log(&said)));
+    })
+}
+
+/// `program`: how the person started Chopmark, for the commands the review app's Setup
+/// pages give (design section 26.13).
+pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program) -> Result<(), Refusal> {
     if let Some(why) = platform_refusal(cfg!(unix)) {
         return Err(why.into());
     }
-    load_config(dir)?;
+    // From here on, a panic's message reaches serve's log only filtered (ruling B7).
+    // A log line that cannot be written is dropped: it never ends serve (ruling P1A-17).
+    std::panic::set_hook(panic_hook(crate::util::log_line));
+    // An install of an engine this build was made without is refused before any file is
+    // touched, serve.lock included (audit R1-1); engine ids are matched exactly (R1-7).
+    if let Some(why) = engine_not_built_in(&load_config(dir)?.0) {
+        return Err(why.into());
+    }
     // One serve per data directory: a second one would mark the first one's
     // in-flight change as interrupted and could report a wrong outcome.
     let _lock = lock_data_dir(dir)?;
@@ -116,17 +136,21 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
     // Read again, under the lock. Nothing is printed before the port is bound, so an
     // error is never preceded by the title.
     let (mut config, limits) = load_config(dir)?;
+    // Read again under the lock: still an engine this build was made with.
+    if let Some(why) = engine_not_built_in(&config) {
+        return Err(why.into());
+    }
     let out = Printer::out();
     let mut note = Vec::new();
     // Design section 22.2: the role that ran init is the only one that may be a member of
     // Chopmark's roles and own the marker tables. An earlier build did not record it.
-    let Some(operator) = config.operator.clone() else {
+    if config.operator.is_none() {
         return Err(format!(
             "{} does not name the role that ran init (it was written by an earlier version of Chopmark), so Chopmark cannot tell which role may be a member of its roles and own its marker tables. Chopmark will not start with it. Set Chopmark up again with chopmark init --replace (with the same --dir).",
             config_path(dir).display()
         )
         .into());
-    };
+    }
     // A configuration from before slice 5 has no secret for apply's lock keys (design
     // section 17): one is made now, saved with the configuration, and never shown.
     if config.lock_secret.is_none() {
@@ -144,6 +168,10 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
     }
     let init_port = config.port;
     let port = port.unwrap_or(config.port);
+    // The init commands the Database and Agent pages give: with the program's name as the
+    // person typed it, this data directory, and the port this serve listens on.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf());
+    let commands = crate::init_common::setup_commands(program, dir, &cwd, &config, port);
 
     // Both roles must log in, and the database must be the one init saw. A role's
     // connection string an earlier build wrote can ask for what this release refuses
@@ -155,79 +183,24 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
             config_path(dir).display()
         )
     };
-    let reader_info = config.reader().map_err(refused)?;
-    let writer_info = config.writer().map_err(refused)?;
-    let mut reader =
-        Conn::connect(&reader_info, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
-    reader.set_catalog_budget(limits.catalog_max_bytes);
-    let mut summary: Vec<Listed> = Vec::new();
-    let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
-    let checked: Result<(), String> = async {
-        for settings in &config.tables {
-            let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
-            let compat = compatibility(info.as_ref(), &chosen);
-            let (can, why) = crate::catalog::serve_state(&compat, settings);
-            summary.push(Listed { label: table_label(&settings.schema, &settings.name), can, why, found: info.is_some() });
-        }
-        Ok(())
-    }
-    .await;
-    reader.close().await;
-    checked?;
-    let mut writer =
-        Conn::connect(&writer_info, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.writer))?;
-    writer.set_catalog_budget(limits.catalog_max_bytes);
-    // The identity as the writer reads it (the writer applies changes, and only it may read
-    // the installation id); then what both roles can reach (finding 4, section 16.1).
-    let expected = Expected::new(config.roles.reader.clone(), config.roles.writer.clone(), operator, &config.tables);
-    let checked = async {
-        let (mut identity, _, standby) = read_identity(&mut writer, &writer_info).await?;
-        if standby {
-            return Ok(Err(crate::catalog::standby_sentence(&identity.label)));
-        }
-        // The owners and the shape of the marker tables are read from the catalogs first;
-        // chopmark.installation itself is read only when both are as init made them, so
-        // that nothing someone else left there runs (design section 22.11).
-        let access = expected.check(&mut writer).await?;
-        let marker = crate::marker::check(&mut writer).await?;
-        let fit = marker.is_empty() && access.problems.is_empty();
-        if fit {
-            identity.installation_id = read_installation_id(&mut writer).await?;
-        }
-        Ok::<_, crate::pg::PgError>(Ok((identity, access, marker, fit)))
-    }
-    .await;
-    writer.close().await;
-    // A standby is never the judge (design section 22.6).
-    let (mut identity, access, marker, fit) =
-        checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
-    // Not read: the marker or reach refusal below says why; the other values still count here.
-    if !fit {
-        identity.installation_id = config.database.installation_id.clone();
-    }
-    if let Some(difference) = identity_difference(&config.database, &identity) {
-        return Err(format!("This is not the database Chopmark was set up for: {difference}.").into());
-    }
-    // Recovery reads outcomes from the marker table (design section 18, finding 2).
-    if !marker.is_empty() {
-        return Err(Refusal(crate::marker::serve_refusal(&marker)));
-    }
-    if !access.problems.is_empty() {
-        let (texts, fixes) = problem_parts(&access.problems);
-        return Err(Refusal(crate::term::listed_error(
-            "Chopmark's roles can reach more than the tables they were given, so it will not start.",
-            &texts,
-            "",
-            if fixes.is_empty() { "" } else { "An administrator can remove that:" },
-            &fixes,
-        )));
+    // The engine parses the roles' connection strings first, connecting to nothing, then
+    // checks the database: both roles log in, the database is the one init saw and not a
+    // standby, the marker tables are as init made them, and the roles reach nothing more
+    // than they were given. Its refusal is printed as it is.
+    let engine = AnyEngine::open(&config, &limits).map_err(refused)?;
+    let report = engine.check_at_start(&config).await?;
+    // What the marker table lacks, said once, before the ready line (ruling P2-2): a table
+    // release 0.3.0 made, or a sealed installation's table that lost its seal column.
+    if let Some(said) = report.marker_note {
+        note.extend(wrap(said, 0, 0));
+        note.push(Line::blank());
     }
 
     let base_url = format!("http://localhost:{port}");
     let label = config.database.label.clone();
-    let version = identity.server_version.clone();
+    let server = report.server.clone();
     let retention_days = config.retention_days;
-    let service = Arc::new(ChangeService::new(config, limits, dir, base_url.clone(), GrantedToEveryone::from_access(&access))?);
+    let service = Arc::new(ChangeService::new(config, limits, dir, base_url.clone(), engine)?);
     let interrupted = service.mark_interrupted()?;
     let removed = service.sweep(retention_days, now_ms())?;
 
@@ -243,9 +216,13 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
         })
     })?;
     let connections = limits_connections(&service);
-    serve_http(Arc::new(Web::new(service.clone(), port)), listeners, connections);
+    serve_http(Arc::new(Web::new(service.clone(), port, commands)), listeners, connections);
+    // The handlers for Ctrl+C and SIGTERM are in place before the ready lines are printed, so
+    // a stop sent as soon as "Review page:" is read is always answered with "Stopping." and
+    // never ends the process by the signal's default action.
+    let stop = stop_signals();
 
-    out.lines(&ready_lines(note, &label, &version, &summary, public_lines(&access), (interrupted, removed, retention_days), &base_url, (port, init_port)));
+    out.lines(&ready_lines(note, &label, &server, &report.objects, report.reach_lines, (interrupted, removed, retention_days), &base_url, (port, init_port)));
 
     let recovering = service.clone();
     tokio::spawn(async move {
@@ -265,7 +242,7 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
         }
     });
 
-    wait_for_stop().await;
+    stop.await;
     // After a blank line, so that on a terminal it is not on the line Ctrl+C echoed.
     out.lines(&[Line::blank(), Line::plain("Stopping.")]);
     Ok(())
@@ -276,19 +253,29 @@ fn limits_connections(service: &ChangeService) -> usize {
     service.limits.max_http_connections.clamp(1, 65_536) as usize
 }
 
+/// Installs the handlers for Ctrl+C and SIGTERM now, and returns what waits for either. The
+/// handlers are registered when this is called, not when the result is first awaited.
 #[cfg(unix)]
-async fn wait_for_stop() {
+fn stop_signals() -> impl std::future::Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("a SIGINT handler");
     let mut term = signal(SignalKind::terminate()).expect("a SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
+        }
     }
 }
 
+/// Elsewhere only Ctrl+C, and its handler is registered when the result is first awaited, not
+/// when this is called (serve refuses to start there, so this never runs today; audit D11).
 #[cfg(not(unix))]
-async fn wait_for_stop() {
-    let _ = tokio::signal::ctrl_c().await;
+fn stop_signals() -> impl std::future::Future<Output = ()> {
+    let ctrl_c = tokio::signal::ctrl_c();
+    async move {
+        let _ = ctrl_c.await;
+    }
 }
 
 /// Holds an exclusive lock on `<dir>/serve.lock` for as long as the returned file is open.
@@ -329,22 +316,23 @@ pub fn lock_data_dir(_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Action;
 
     #[test]
     fn serve_ends_with_the_review_page_and_says_what_it_found_in_sentences() {
         use crate::term::{Style, render};
         let plain = Style { styled: false, utf8: true, width: 78 };
         let tables = vec![
-            Listed { label: "public.customers".into(), can: Action::ALL.to_vec(), why: vec![], found: true },
-            Listed {
+            ListedObject { label: "public.customers".into(), can: Action::ALL.to_vec(), why: vec![], found: true },
+            ListedObject {
                 label: "public.\"a\u{1b}[2J\nReview page: http://localhost:1\"".into(),
                 can: vec![Action::Insert, Action::Delete],
                 why: vec![(vec![Action::Update], "trigger \"t\" runs on update".into())],
                 found: true,
             },
-            Listed { label: "public.gone".into(), can: vec![], why: vec![(Action::ALL.to_vec(), "the table was not found".into())], found: false },
+            ListedObject { label: "public.gone".into(), can: vec![], why: vec![(Action::ALL.to_vec(), "the table was not found".into())], found: false },
         ];
-        let lines = ready_lines(vec![], "app on 127.0.0.1:5432", "16.4", &tables, vec![], (1, 2, 30), "http://localhost:7420", (7420, 7420));
+        let lines = ready_lines(vec![], "app on 127.0.0.1:5432", "Postgres 16.4", &tables, vec![], (1, 2, 30), "http://localhost:7420", (7420, 7420));
         let text = render(&lines, plain);
         assert!(text.starts_with("Chopmark 0.3.0\n\nDatabase\n  app on 127.0.0.1:5432, Postgres 16.4\n\nTables for the agent\n  public.customers   update, insert, delete\n"), "{text}");
         assert!(text.contains("\n                     No update: trigger \"t\" runs on update\n"), "{text}");
@@ -362,7 +350,7 @@ mod tests {
         assert!(styled.ends_with("\nReview page: http://localhost:7420\n"), "{styled}");
         assert!(!styled.contains("\x1b[2m"), "no dim");
         assert_eq!(styled.matches("\x1b[1m").count(), 5, "only the headings are bold: {styled}");
-        let one = render(&ready_lines(vec![], "app", "16", &tables[..1], vec![], (2, 1, 7), "http://localhost:1", (1, 7420)), plain);
+        let one = render(&ready_lines(vec![], "app", "Postgres 16", &tables[..1], vec![], (2, 1, 7), "http://localhost:1", (1, 7420)), plain);
         assert!(one.contains("\n  http://localhost:1/mcp\n  Not the port init wrote (7420): give your agent this address.\n"), "{one}");
         assert!(one.contains("  2 changes were being applied when Chopmark last stopped; their outcome is\n  unknown until recovery finishes.\n  Removed 1 decided change older than 7 days.\n"), "{one}");
     }
@@ -373,5 +361,40 @@ mod tests {
         assert_eq!(platform_refusal(true), None);
         // On this machine (Unix), serve has its lock and starts.
         assert_eq!(platform_refusal(cfg!(unix)), None);
+    }
+
+    /// serve's refusal of a configuration naming `engine`, and whether serve.lock was made.
+    async fn serve_with_engine(engine: &str) -> (String, bool) {
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        let mut config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        config.version = 2;
+        config.engine = Some(engine.into());
+        save_config(&dir, &config).unwrap();
+        let program = crate::term::Program::from(None, Some("/x/chopmark"), false, None);
+        let said = match serve(&dir, Some(1), &program).await {
+            Err(Refusal(lines)) => crate::term::render(&lines, crate::term::Style::PLAIN),
+            Ok(()) => "served".into(),
+        };
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let locked = dir.join("serve.lock").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (said, locked)
+    }
+
+    #[tokio::test]
+    async fn r1_1_another_engines_configuration_is_refused_before_serve_lock_is_written() {
+        // Audit R1-1: refused before any file is touched, the lock file included.
+        let (said, locked) = serve_with_engine("mongodb").await;
+        assert!(said.contains("made without MongoDB support"), "{said}");
+        assert!(!locked, "serve.lock was written");
+    }
+
+    #[tokio::test]
+    async fn r1_7_an_engine_id_in_a_configuration_is_matched_exactly() {
+        // Audit R1-7: "PostgreSQL" is not the id "postgresql": the build does not know it.
+        let (said, locked) = serve_with_engine("PostgreSQL").await;
+        assert!(said.contains("does not know the database engine \"PostgreSQL\""), "{said}");
+        assert!(!said.contains("connection strings"), "{said}");
+        assert!(!locked, "serve.lock was written");
     }
 }

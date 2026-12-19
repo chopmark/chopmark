@@ -83,13 +83,23 @@ Run both from your project directory: `init` writes Chopmark's configuration and
 
 The [quick start](https://chopmark.dev/docs/quick-start/) walks through the same steps with what each one prints. [docs/NOTES.md](docs/NOTES.md) lists what to know when you run it: which tables are supported and why, connections and encryption, roles and grants, limits, and what "applied" can and cannot mean.
 
+## Connect an agent over stdio
+
+Some MCP clients start a local server as a command, over standard input and output. For them, `chopmark mcp` carries the agent's messages to `chopmark serve`, which must be running; the bridge never starts it. It holds only the agent token and serve's address. It never reads `.chopmark/`.
+
+```json
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+```
+
+Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
+
 ## What it does
 
 - `chopmark init` checks that your database user can create what is needed, shows which of your tables Chopmark can handle exactly (and why not), prints the SQL for two roles (a reader and a writer) and the `chopmark` schema, and runs it only after you type `apply`. It sets an approval passphrase (stored only as a slow salted hash) and can write the MCP client configuration for Claude Code. When a table is not supported, it says why; no option changes that.
 - `chopmark serve` listens on the loopback address. The agent connects over MCP with a bearer token and has five tools: `describe`, `read`, `propose`, `status`, `propose_undo`. There is no tool that writes. In `describe`, a table's `supported` says only whether it can be updated, as release 0.2 said it; `actions` is the full answer: for each of update, insert and delete, whether the agent can propose it, and why not. You review and approve at `http://localhost:<port>`; the page shows nothing until you give the passphrase, and then shows the changes only under a private address that belongs to that browser session. A link the agent gives you asks for the passphrase each time; a tab you already unlocked lists the same changes.
 - On approval, Chopmark applies the change in one transaction: it takes a lock for the change, locks the table against schema changes, checks the table's columns and types, records a marker row in `chopmark.applied`, locks the target rows, compares every column with the text you saw, writes only the asked cells, reads the rows back and commits only if they equal what you approved. An insert runs no default again: it writes every column with the text you saw, and reads the rows back to compare. A delete compares the rows, removes them in one statement that must return exactly the rows you saw, and checks they are gone. If the reply to COMMIT is lost, or is anything but the plain success or a plain refusal by the server, the status is "unknown" until Chopmark can be certain, and it is decided from the marker row.
 
-How you approve a change: the agent proposes it and gives you its review address. Open the review page (`serve` prints its address, `http://localhost:<port>`) and unlock it with the passphrase. Read the change: what it does in one sentence ("This change inserts 2 rows into public.orders."), the agent's reason, and every cell, before and after, as Postgres's own text, with notes where the database filled a cell or stored something other than what was asked. Then approve, giving the passphrase again, or reject. An approved change is applied at once, and the page shows what happened.
+How you approve a change: the agent proposes it and gives you its review address. Open the review page (`serve` prints its address, `http://localhost:<port>`) and unlock it with the passphrase. The Inbox lists what waits for review and what needs attention; History lists every change. Read the change: what it does in one sentence ("This change inserts 2 rows into public.orders."), the agent's reason, what to look at first (characters that do not show, values stored differently than asked, cells that become null, a delete Chopmark could not undo), and every cell, before and after, as Postgres's own text, with what cannot be seen marked in place. Then approve, giving the passphrase again, or reject, giving it too, with a message to the agent if you like; the agent reads that message with `status`. An approved change is applied at once, and the page shows what happened.
 
 Every value travels as one text: the type's own output text, as Postgres sends it and as `COPY` writes it. A boolean is `t` or `f`; `char(n)` keeps its padding. Chopmark never turns a value into a number, date or boolean, and never compares with `::text`.
 
@@ -100,7 +110,7 @@ Updates, inserts and deletes are supported, one kind per change, each where the 
 - **Stops:** a write the developer did not see cell by cell; a write to rows that changed since the review; the same change applied twice; a script approving silently; an insert or delete whose success or failure would tell the agent about rows it cannot read.
 - **Code that is not built in:** Chopmark commits a change only when no code outside built-in Postgres ran because of it, and refuses a table where such code exists; if the database's owner changes the schema at the same moment with a statement Postgres does not hold back for a running write, the new code can run once before Chopmark notices, and that transaction is rolled back.
 - **Does not stop, in the quick local setup:** a process running as you can read Chopmark's configuration and memory, replace its page, or find the database password elsewhere. The quick setup protects against mistakes, not against a hostile agent.
-- **The separate setup** (Chopmark under another operating-system user or on another machine, holding the only copy of the connection string) is what gives a real boundary. A container the agent can control is not separation.
+- **The separate setup** (Chopmark under another operating-system user or on another machine, holding the only copy of the connection string) is what gives a real boundary. A container the agent can control is not separation. [Running Chopmark as a separate user](docs/SEPARATE-USER.md) shows how, on macOS and Linux.
 - **Does not stop:** a compromised Chopmark. Database grants limit it to the given tables; inside those, nothing outside Chopmark checks the approval. Verifying the approval inside Postgres is a later step and is not claimed.
 
 Known limits of this release (design section 22.10). The code has had a structured automated security audit, which could not run the code; it has not had a security review by a person. These are not fixed:
@@ -154,7 +164,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) to help, [SECURITY.md](SECURITY.md) to re
 
 ## Licence
 
-Apache-2.0. No telemetry.
+Apache-2.0. No telemetry. The review page's typefaces, Hanken Grotesk and Commit Mono, are embedded in the binary under the SIL Open Font License 1.1; their licence texts are in `assets/fonts/`.
 
 <br>
 

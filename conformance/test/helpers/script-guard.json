@@ -1,0 +1,13 @@
+{
+  "about": "Text the review app's one script must never hold, outside comment lines (design section 26.14, B4 and audit E25). Read by src/style.rs (unit test) and by conformance/test/app-script.test.ts, so the two scans are one list.",
+  "banned": [
+    ".value", "['value']", "[\"value\"]", "[`value`]", "Reflect.", "FormData", "password\"", "'password'", "#passphrase", "getElementById('passphrase')", "selectionStart", "selectionEnd", ".submit(", "formaction",
+    "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "setHTMLUnsafe", "parseHTMLUnsafe", "srcdoc", "eval(", "Function(",
+    "setTimeout('", "setTimeout(\"", "setInterval", "createElement(", "import(", "importScripts",
+    "method", "'POST'", "\"POST\"", "new Request", "XMLHttpRequest", "sendBeacon", "WebSocket", "EventSource", "Worker(", "postMessage", "window.open", "location.assign",
+    "location.replace", "http://", "https://", "'//", "\"//", "`//", ".src =", ".src=", "new Image", "Image(",
+    "sessionStorage", "indexedDB", "document.cookie", "cookieStore", "caches.", "\"chopmark.",
+    "window[", "navigator[", "document[", "doc[", "globalThis", "self[", "top.", "parent.", ".action =", ".name =", ".type =", "setAttribute('href'",
+    "setAttribute('action'", "setAttribute('src'", "setAttribute('name'", "setAttribute('type'", "setAttribute('value'"
+  ]
+}

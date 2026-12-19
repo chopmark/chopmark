@@ -1,12 +1,13 @@
-// The review page: plain HTML and CSS, no script, no external assets.
-// Every value placed in the markup goes through `esc`, which escapes
-// & < > " and '. Database values are never trusted.
+// What every page of the review app writes values with (design sections 24.3 and 26): the
+// escaping, the token for what cannot be seen, the notes on a value, names, statuses and
+// times. The pages themselves are in app.rs (the shell, Unlock, the lists) and detail.rs (a
+// change and its decision bar). Every value placed in the markup goes through `esc`, which
+// escapes & < > " and ', or through `text_markup`. Database values are never trusted.
 
-use crate::model::{Action, Key, Status};
-use crate::store::ChangeSummary;
-use crate::pg::Cell;
-use crate::view::{CellView, ChangeView, RowView};
-use std::sync::OnceLock;
+use crate::flags::Side;
+use crate::model::{Action, Status};
+use crate::model::Cell;
+use crate::util::{LocalTime, local_time, ms_from_iso};
 
 pub fn esc(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -17,235 +18,501 @@ pub fn esc(value: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            // A literal carriage return would reach the page as a line feed: the HTML parser
+            // turns CR and CR LF into LF (design section 24.12).
+            '\r' => out.push_str("&#13;"),
             c => out.push(c),
         }
     }
     out
 }
 
-pub const CSS: &str = r#"
-:root{
- color-scheme:light dark;
- --ink:#201922;--paper:#F6F1E8;--accent:#C44129;--secondary:#756873;--applied:#296448;
- --tint:#EAE5DD;--rule:#D8D1C7;--rule-strong:#201922;
- --ground:var(--paper);--text:var(--ink);--muted:var(--secondary);--focus:var(--ink);--edge:var(--rule);
- --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
- --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
- --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--s8:64px;
-}
-@media (prefers-color-scheme:dark){:root{--ground:var(--ink);--text:var(--paper);--muted:#B6B0AD;--focus:var(--paper);--edge:#4A3F49}}
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--ground);color:var(--text);font:400 16px/24px var(--sans);font-variant-numeric:tabular-nums}
-main{max-width:1120px;margin:0 auto;padding:var(--s4) var(--s4) var(--s8)}
-h1,h2,h3{font-weight:600;letter-spacing:-0.025em;margin:0}
-h1{font-size:24px;line-height:32px}
-h2{font-size:18px;line-height:28px}
-h3{font-size:16px;line-height:24px}
-a{color:inherit;text-decoration-thickness:1px;text-underline-offset:3px}
-:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
-.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s2) var(--s4);font-size:14px;line-height:20px;color:var(--muted);padding:var(--s2) 0 var(--s4)}
-.top a{display:inline-flex;align-items:center;min-height:44px;color:var(--text);font-weight:600;letter-spacing:-0.025em}
-/* The sheet: paper, in light and dark alike. */
-.sheet{--focus:var(--ink);--muted:var(--secondary);background:var(--paper);color:var(--ink);border:1px solid var(--edge);border-radius:8px;padding:var(--s5) var(--s4)}
-.sheet>*+*{margin-top:var(--s4)}
-.sheet>section{margin-top:var(--s6);padding-top:var(--s5);border-top:1px solid var(--rule)}
-.reason{font-size:18px;line-height:28px;padding-left:var(--s3);border-left:2px solid var(--ink)}
-.action{font-size:18px;line-height:28px;font-weight:600;margin:0 0 var(--s3)}
-.meta{color:var(--muted);font-size:14px;line-height:20px}
-/* Status: a word in a shape of its own, never colour alone. */
-.status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);font-size:14px;line-height:20px}
-.badge{display:inline-flex;align-items:center;min-height:28px;padding:0 var(--s3);border:2px solid var(--ink);border-radius:4px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;color:var(--ink)}
-.badge-pending{background:transparent}
-.badge-approved{border-style:dotted}
-.badge-applied{background:var(--applied);border-color:var(--applied);color:var(--paper)}
-.badge-applied::before{content:"\2713\00a0"}
-.badge-unknown{background:var(--ink);color:var(--paper)}
-.badge-unknown::before{content:"?\00a0"}
-.badge-not-applied{border-style:double;border-width:4px}
-.badge-not-applied::before{content:"\00d7\00a0"}
-.badge-stale{border-style:dashed}
-.badge-rejected{background:var(--secondary);border-color:var(--secondary);color:var(--paper)}
-dl.facts{display:grid;grid-template-columns:1fr;gap:0;margin:0;font-size:14px;line-height:20px}
-dl.facts dt{color:var(--muted);margin-top:var(--s3)}
-dl.facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
-.warning,.error{border:2px solid var(--ink);border-radius:8px;padding:var(--s3) var(--s4);background:var(--tint);color:var(--ink)}
-.error{font-weight:600}
-.row h2{margin-bottom:var(--s3);overflow-wrap:anywhere}
-h2 code{font-size:0.875em;line-height:inherit}
-table{width:100%;border-collapse:collapse;table-layout:fixed;border-radius:0}
-th,td{text-align:left;vertical-align:top;padding:var(--s3) var(--s4);border-bottom:1px solid var(--rule);min-width:0;overflow-wrap:anywhere}
-/* Every cell carries its own label, so the header row is for screen readers only. */
-table.cells thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-table.cells{border-top:2px solid var(--ink)}
-th.col,td.col{width:22%;padding-left:0}
-td.col{font-weight:600;font-size:14px;line-height:20px}
-tr[data-kind] td.col{border-left:0}
-/* Every changed cell says which side it is. */
-td.before::before,td.after::before{display:block;font:600 12px/16px var(--sans);letter-spacing:0;color:var(--muted);margin-bottom:var(--s1)}
-td.before::before{content:"Before"}
-td.after::before{content:"After"}
-.name,[data-undo]{white-space:pre-wrap;overflow-wrap:anywhere}
-code{font:400 14px/20px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--tint);border-radius:0;padding:0 var(--s1);color:var(--ink)}
-td.after code{box-shadow:inset 0 -2px 0 var(--ink)}
-code.null,code.empty,table code.null,table code.empty{background:none;box-shadow:none;padding:0}
-code.null::before{content:"null";font-style:italic;color:var(--muted)}
-code.empty::before{content:"(empty text)";font-family:var(--sans);font-style:italic;color:var(--muted)}
-.type{display:block;font:400 12px/16px var(--mono);color:var(--muted);margin-top:var(--s1)}
-.note{display:block;font-size:12px;line-height:16px;color:var(--muted);margin-top:var(--s2)}
-.flag{color:var(--ink);font-weight:600;border-left:2px solid var(--ink);padding-left:var(--s2)}
-details{margin-top:var(--s3)}
-summary{display:flex;align-items:center;gap:var(--s2);min-height:44px;cursor:pointer;font-size:14px;line-height:20px;font-weight:600;list-style:none}
-summary::-webkit-details-marker{display:none}
-summary::before{content:"+";display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border:2px solid var(--ink);border-radius:4px;font:600 14px/1 var(--mono)}
-details[open]>summary::before{content:"\2212"}
-form.decide{margin-top:var(--s7);padding-top:var(--s5);border-top:2px solid var(--ink)}
-form.decide>*+*{margin-top:var(--s3)}
-label{display:block;font-weight:600}
-input[type=password]{display:block;width:100%;max-width:420px;min-height:44px;font:inherit;padding:var(--s2) var(--s3);border:2px solid var(--ink);border-radius:4px;background:var(--paper);color:var(--ink)}
-.actions{display:flex;flex-wrap:wrap;gap:var(--s3);margin-top:var(--s4)}
-button{min-height:44px;padding:0 var(--s5);font:600 16px/24px var(--sans);border-radius:4px;border:2px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer}
-button.approve{background:var(--accent);border-color:var(--accent);color:var(--paper)}
-ul.plain{list-style:none;padding:0;margin:0}
-ul.plain li{border-bottom:1px solid var(--rule);padding:var(--s3) 0}
-ul.plain li>a{display:inline-flex;align-items:center;min-height:44px;font-weight:600}
-ul.plain .meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin-top:var(--s1)}
-ul.plain .badge{min-height:24px;font-size:12px;line-height:16px;padding:0 var(--s2)}
-.receipt dl.facts{margin-top:var(--s2)}
-.receipt h3{margin-top:var(--s5)}
-@media (max-width:599px){
- table.cells,table.cells tbody,table.cells tr,table.cells td{display:block;width:auto}
- table.cells{border-top-width:1px}
- table.cells tr{border-bottom:1px solid var(--rule);padding:var(--s3) 0}
- table.cells td{border:none;padding:var(--s1) 0}
- table.cells td.col{padding-bottom:var(--s2)}
-}
-@media (min-width:600px){
- main{padding:var(--s5) var(--s5) var(--s8)}
- .sheet{padding:var(--s6)}
- dl.facts{grid-template-columns:max-content 1fr;gap:var(--s2) var(--s5)}
- dl.facts dt{margin-top:0}
-}
-@media (min-width:900px){
- h1{font-size:32px;line-height:40px}
- h2{font-size:24px;line-height:32px}
- .sheet{padding:var(--s7)}
- .sheet>section{margin-top:var(--s7)}
-}
-"#;
+// ---- what cannot be seen ---------------------------------------------------------
 
-/// The base64 SHA-256 of the stylesheet, for the Content-Security-Policy header.
-pub fn css_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| crate::util::base64_std(&crate::util::sha256(CSS.as_bytes())))
+/// "U+200B" for a code point.
+pub fn code_point(c: char) -> String {
+    format!("U+{:04X}", c as u32)
 }
 
-/// The page: the top line on the ground, then everything else on one paper sheet.
-fn page(title: &str, top: &str, body: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"strict-origin\"><title>{}</title><style>{CSS}</style></head><body><main>{top}<div class=\"sheet\">{body}</div></main></body></html>",
-        esc(title)
-    )
+
+/// The code points of `chars` as chips, joined as a sentence lists them ("U+200B and U+202E"),
+/// with no bracket or comma around a chip (design section 26.14, craft S6). `end` (a full stop)
+/// stays on one line with the last chip, so it never starts a line of its own.
+pub fn listed_tokens(chars: &[char], end: &str) -> String {
+    let n = chars.len();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let chip = format!("<span class=\"tok\">{}</span>", code_point(*c));
+            let joint = if i + 2 == n { " and " } else if i + 1 < n { ", " } else { "" };
+            if i + 1 == n && !end.is_empty() { format!("<span class=\"nw\">{chip}{end}</span>") } else { format!("{chip}{joint}") }
+        })
+        .collect()
 }
 
-/// `root` is the way from the page's own address to the index of changes, as a
-/// relative link, so that a page never spells out its private path.
-fn top(database: &str, root: &str) -> String {
-    format!("<div class=\"top\"><a href=\"{}\">Chopmark: changes</a><span>{}</span></div>", esc(root), esc(database))
+/// The label of a run of `n` white space characters `c`, as its token shows it.
+fn white_label(c: char, n: usize) -> String {
+    let (one, many) = match c {
+        ' ' => ("space", "spaces"),
+        '\t' => ("tab", "tabs"),
+        '\n' => ("line break", "line breaks"),
+        _ => return if n == 1 { code_point(c) } else { format!("{} ×{n}", code_point(c)) },
+    };
+    if n == 1 { one.to_string() } else { format!("{n} {many}") }
 }
 
-/// A cell's text. Null and empty text are shown differently; the text itself is exact.
-pub fn cell_markup(value: &Cell) -> String {
+/// The one token for what cannot be seen (design section 24.4): a dashed box, in place,
+/// that shows `label` and holds the characters themselves, visually hidden, so that the
+/// text of the element around it stays exactly the value.
+fn token(label: &str, title: &str, chars: &str) -> String {
+    format!("<span class=\"tok\" data-u=\"{}\" title=\"{}\"><span class=\"vh\">{}</span></span>", esc(label), esc(title), esc(chars))
+}
+
+/// The positions of the Cyrillic and Greek letters of words that also hold Latin
+/// letters (design section 22.7).
+fn mixed_positions(chars: &[char]) -> Vec<bool> {
+    use crate::unicode_tables::{CYRILLIC, GREEK, LATIN, WORD};
+    let mut out = vec![false; chars.len()];
+    let mut start = 0;
+    let finish = |from: usize, to: usize, out: &mut Vec<bool>| {
+        if chars[from..to].iter().any(|c| in_table(LATIN, *c)) {
+            for i in from..to {
+                if in_table(CYRILLIC, chars[i]) || in_table(GREEK, chars[i]) {
+                    out[i] = true;
+                }
+            }
+        }
+    };
+    for (i, c) in chars.iter().enumerate() {
+        if !in_table(WORD, *c) {
+            finish(start, i, &mut out);
+            start = i + 1;
+        }
+    }
+    finish(start, chars.len(), &mut out);
+    out
+}
+
+/// The name of the alphabet of a Cyrillic or Greek letter.
+pub fn script(c: char) -> &'static str {
+    if in_table(crate::unicode_tables::CYRILLIC, c) { "Cyrillic" } else { "Greek" }
+}
+
+/// A Cyrillic or Greek letter inside a Latin word: the letter itself, in the same dashed
+/// mark as the token, so the person sees the word as a customer would (design section
+/// 24.13, S2). Its code point is named in the flag line.
+fn glyph_token(c: char) -> String {
+    format!("<span class=\"tokg\" title=\"a {} letter inside a Latin word\">{}</span>", script(c), esc(&c.to_string()))
+}
+
+/// Which characters of a text are drawn marked: white space at either end, a tab, a
+/// character that does not show, a Cyrillic or Greek letter inside a Latin word.
+struct Marks {
+    chars: Vec<char>,
+    lead: usize,
+    trail: usize,
+    mixed: Vec<bool>,
+}
+
+impl Marks {
+    fn of(text: &str) -> Marks {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+        let trail = if lead == n { 0 } else { chars.iter().rev().take_while(|c| c.is_whitespace()).count() };
+        let mixed = mixed_positions(&chars);
+        Marks { chars, lead, trail, mixed }
+    }
+
+    fn at_edge(&self, i: usize) -> bool {
+        i < self.lead || i >= self.chars.len() - self.trail
+    }
+
+    fn marked(&self, i: usize) -> bool {
+        let c = self.chars[i];
+        self.at_edge(i) || c == '\t' || (c != '\n' && in_table(crate::unicode_tables::UNSEEN, c)) || self.mixed[i]
+    }
+}
+
+/// Values longer than this many characters show this many, then fold the rest (design
+/// section 24.13, M2).
+pub const FOLD_AT: usize = 120;
+
+/// Where a long value is folded: after FOLD_AT characters, when nothing from there on is
+/// drawn marked. A value with a token or a marked letter in the part that would be folded
+/// is shown whole, so nothing flagged is folded away.
+pub fn fold_point(text: &str) -> Option<usize> {
+    if text.chars().count() <= FOLD_AT {
+        return None;
+    }
+    let marks = Marks::of(text);
+    (FOLD_AT..marks.chars.len()).all(|i| !marks.marked(i)).then_some(FOLD_AT)
+}
+
+/// Whether anything in a text is drawn marked: a token, or a letter of a mixed word.
+pub fn anything_marked(text: &str) -> bool {
+    let marks = Marks::of(text);
+    (0..marks.chars.len()).any(|i| marks.marked(i))
+}
+
+/// "3,000": a count with thousands separated by commas.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// A text, escaped, with each thing that cannot be seen shown as the token, in place: a
+/// character that does not show, a tab, and white space at either end; a Cyrillic or Greek
+/// letter inside a Latin word is drawn as itself in the same dashed mark. The element's
+/// text is still exactly `text`.
+pub fn text_markup(text: &str) -> String {
+    text_markup_to(text, usize::MAX)
+}
+
+/// The first `limit` characters of a text that is meant to be one line (the agent's name,
+/// design section 26.13), marked as `text_markup` marks them, with a line break shown as its
+/// token too.
+pub fn line_markup_to(text: &str, limit: usize) -> String {
+    markup_to(text, limit, false)
+}
+
+/// The first `limit` characters of `text`, marked as `text_markup` marks them in the whole
+/// text (white space at the cut is not the end of the value).
+fn text_markup_to(text: &str, limit: usize) -> String {
+    markup_to(text, limit, true)
+}
+
+/// `lines`: a line break stays a line break; otherwise it is a token like any control character.
+fn markup_to(text: &str, limit: usize, lines: bool) -> String {
+    let marks = Marks::of(text);
+    let chars = &marks.chars;
+    let n = chars.len().min(limit);
+    let at_edge = |i: usize| marks.at_edge(i);
+    let mixed = &marks.mixed;
+    let (lead, total) = (marks.lead, chars.len());
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        if at_edge(i) || c == '\t' {
+            let mut j = i + 1;
+            while j < n && chars[j] == c && at_edge(j) == at_edge(i) {
+                j += 1;
+            }
+            let run: String = chars[i..j].iter().collect();
+            let title = if !at_edge(i) {
+                "a tab"
+            } else if i < lead && lead < total {
+                "white space at the start"
+            } else {
+                "white space at the end"
+            };
+            out.push_str(&token(&white_label(c, j - i), title, &run));
+            i = j;
+            continue;
+        }
+        if (c != '\n' || !lines) && in_table(crate::unicode_tables::UNSEEN, c) {
+            out.push_str(&token(&code_point(c), "a character that does not show", &c.to_string()));
+        } else if mixed[i] {
+            out.push_str(&glyph_token(c));
+        } else {
+            out.push_str(&esc(&c.to_string()));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// "This text holds a character that does not show: U+200B." for the text, the text
+/// before, or both (design sections 22.7 and 24.12).
+pub fn unseen_words(chars: &[char], side: Side) -> String {
+    let what = if chars.len() == 1 { "a character that does not show" } else { "characters that do not show" };
+    let who = match side {
+        Side::This => "This text holds",
+        Side::Before => "The text before holds",
+        Side::Both => "Before and after hold",
+    };
+    format!("{who} {what}: {}", listed_tokens(chars, "."))
+}
+
+/// Joins words as a sentence lists them: "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The words of `texts` (runs of letters and marks) that mix Latin with one of `chars`,
+/// each once, in order.
+fn mixed_words_of(texts: &[&str], chars: &[char]) -> Vec<String> {
+    use crate::unicode_tables::WORD;
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        let all: Vec<char> = text.chars().collect();
+        let mixed = mixed_positions(&all);
+        let mut start = 0;
+        for end in 0..=all.len() {
+            if end < all.len() && in_table(WORD, all[end]) {
+                continue;
+            }
+            if (start..end).any(|i| mixed[i] && chars.contains(&all[i])) {
+                let word: String = all[start..end].iter().collect();
+                if !out.contains(&word) {
+                    out.push(word);
+                }
+            }
+            start = end + 1;
+        }
+    }
+    out
+}
+
+/// "`pаypal` mixes Latin and Cyrillic letters: the `а` is the Cyrillic letter U+0430." for the
+/// words of `texts` that hold the letters `chars` (design section 24.13, S2): the words as
+/// the page draws them, each letter in its dashed mark, its alphabet and its code point.
+pub fn mixed_words(texts: &[&str], chars: &[char], side: Side) -> String {
+    const SHOWN: usize = 3;
+    let words = mixed_words_of(texts, chars);
+    let mut shown: Vec<String> = words.iter().take(SHOWN).map(|w| format!("<code>{}</code>", text_markup(w))).collect();
+    if words.len() > SHOWN {
+        let more = words.len() - SHOWN;
+        shown.push(format!("{more} more {}", if more == 1 { "word" } else { "words" }));
+    }
+    let mut scripts: Vec<&str> = chars.iter().map(|c| script(*c)).collect();
+    scripts.dedup();
+    if scripts.len() > 1 {
+        scripts = vec!["Cyrillic", "Greek"];
+    }
+    // "the а is the Cyrillic letter U+0430": no bracket or comma around a chip (craft S6).
+    let n = chars.len();
+    let letters: Vec<String> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("the {} is the {} letter {}", glyph_token(*c), script(*c), listed_tokens(&[*c], if i + 1 == n { "." } else { "" })))
+        .collect();
+    let verb = if words.len() == 1 { "mixes" } else { "mix" };
+    let what = format!("{verb} Latin and {} letters: {}", scripts.join(" and "), listed(&letters));
+    let words = if shown.is_empty() { "A word".to_string() } else { listed(&shown) };
+    match side {
+        Side::This => format!("{words} {what}"),
+        Side::Before => format!("The value before holds {words}, which {what}"),
+        Side::Both => format!("Before and after hold {words}, which {what}"),
+    }
+}
+
+fn codes(chars: &[char]) -> String {
+    chars.iter().map(|c| code_point(*c)).collect::<Vec<_>>().join(" ")
+}
+
+/// The note on a value that holds characters that do not show.
+pub fn unseen_note(chars: &[char], side: Side) -> String {
+    format!("<span class=\"note flag\" data-unseen=\"{}\">{}</span>", codes(chars), unseen_words(chars, side))
+}
+
+/// The note on a value with a word that mixes alphabets; `texts` are the values it is about.
+pub fn mixed_note(texts: &[&str], chars: &[char], side: Side) -> String {
+    format!("<span class=\"note flag\" data-mixed=\"{}\">{}</span>", codes(chars), mixed_words(texts, chars, side))
+}
+
+/// The notes that follow a text holding characters that do not show, or a word that mixes
+/// alphabets (design section 22.7).
+pub fn value_notes(text: &str) -> String {
+    let mut out = String::new();
+    let hidden = unseen_characters(text);
+    if !hidden.is_empty() {
+        out.push_str(&unseen_note(&hidden, Side::This));
+    }
+    let mixed = mixed_alphabet_letters(text);
+    if !mixed.is_empty() {
+        out.push_str(&mixed_note(&[text], &mixed, Side::This));
+    }
+    out
+}
+
+/// A text the agent or the person wrote (the agent's reason, the person's message), with
+/// the token in place, in an element that keeps its white space (design section 24.12).
+pub fn prose_markup(text: &str) -> String {
+    format!("<span class=\"v\">{}</span>", text_markup(text))
+}
+
+/// A cell's value as a code element, without notes. Null and empty text are the token
+/// (drawn by the stylesheet, so the element's text stays exactly the cell); `class` is
+/// added to the element.
+pub fn code_markup(value: &Cell, class: &str) -> String {
+    let class_attr = |base: &str| {
+        let both = format!("{base} {class}");
+        let both = both.trim();
+        if both.is_empty() { String::new() } else { format!(" class=\"{both}\"") }
+    };
     match value {
-        None => "<code class=\"null\" data-null=\"true\"></code>".into(),
-        Some(t) if t.is_empty() => "<code class=\"empty\" data-text=\"\"></code>".into(),
+        None => format!("<code{} data-null=\"true\"></code>", class_attr("null")),
+        Some(t) if t.is_empty() => format!("<code{} data-text=\"\"></code>", class_attr("empty")),
         Some(t) => {
-            let mut out = format!("<code data-text=\"\">{}</code>", esc(t));
-            let hidden = unseen_characters(t);
-            if !hidden.is_empty() {
-                let names: Vec<String> = hidden.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
-                out.push_str(&format!(
-                    "<span class=\"note flag\" data-unseen=\"{}\">This text holds characters that do not show, or look like others: {}.</span>",
-                    names.join(" "),
-                    names.join(", ")
-                ));
-            }
-            let mixed = mixed_alphabet_letters(t);
-            if !mixed.is_empty() {
-                let names: Vec<String> = mixed.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
-                out.push_str(&format!(
-                    "<span class=\"note flag\" data-mixed=\"{}\">This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): {}.</span>",
-                    names.join(" "),
-                    names.join(", ")
-                ));
-            }
-            out
+            let extra = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") };
+            format!("<code data-text=\"\"{extra}>{}</code>", text_markup(t))
         }
     }
 }
 
-/// When two texts differ only in white space at their start or end, a note that says so
-/// (design section 23.16, S6): the page shows them alike. Texts that differ in look-alike
-/// or differently composed characters are not compared here.
-pub fn edge_space_note(before: &Cell, after: &Cell) -> String {
-    let (Some(b), Some(a)) = (before, after) else { return String::new() };
-    if a == b || a.trim() != b.trim() {
-        return String::new();
+/// A cell's value as `code_markup` writes it, folded when it is long (design section 24.13,
+/// M2): the first FOLD_AT characters and an ellipsis, then a disclosure, "Show all 3,000
+/// characters", that holds the whole value as its exact code element. `whole` keeps a
+/// flagged cell's value whole, and a value with anything marked in the part that would be
+/// folded is never folded (`fold_point`). While the disclosure is open, the stylesheet hides
+/// the first part and the summary says "Show less" (design section 24.15, M3).
+pub fn value_markup(value: &Cell, class: &str, whole: bool) -> String {
+    if let (Some(t), false) = (value, whole)
+        && let Some(at) = fold_point(t)
+    {
+        return format!(
+            "<code class=\"{}\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span><span class=\"o\">Show all {} characters</span><span class=\"c\">Show less</span></summary><div class=\"disc-body\">{}</div></details>",
+            format!("cut {class}").trim(),
+            text_markup_to(t, at),
+            thousands(t.chars().count()),
+            code_markup(value, class)
+        );
     }
-    let edge = |t: &str| (t.len() - t.trim_start().len(), t.len() - t.trim_end().len());
-    let ((bs, be), (as_, ae)) = (edge(b), edge(a));
-    let mut parts = Vec::new();
-    if bs != as_ {
-        parts.push("at the start");
-    }
-    if be != ae {
-        parts.push("at the end");
-    }
-    format!(
-        "<span class=\"note flag\" data-space=\"edge\">Before and after differ only in white space {}: the change adds or removes spaces, tabs or line breaks there.</span>",
-        parts.join(" and ")
-    )
+    code_markup(value, class)
 }
 
-/// A name, already as Chopmark shows it, in one element that keeps its spaces as they
-/// are, as a value's does: two names that differ only in the number of spaces never look
-/// the same (design section 23.17, T7).
-pub fn shown_markup(shown: &str) -> String {
-    format!("<span class=\"name\">{}</span>", esc(shown))
-}
-
-/// A schema, table or column name as the page shows it (design section 23.16, S5): quoted
-/// unless it is a plain lower-case identifier, and flagged, as a value is, when it holds
-/// characters that do not show or a word that mixes alphabets.
-pub fn name_markup(name: &str) -> String {
-    let mut out = shown_markup(&crate::sql::shown_name(name));
-    let hidden = name_unseen(name);
-    if !hidden.is_empty() {
-        let names: Vec<String> = hidden.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
-        out.push_str(&format!(
-            "<span class=\"note flag\" data-unseen=\"{}\">This name holds characters that do not show: {}.</span>",
-            names.join(" "),
-            names.join(", ")
-        ));
-    }
-    let mixed = mixed_alphabet_letters(name);
-    if !mixed.is_empty() {
-        let names: Vec<String> = mixed.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
-        out.push_str(&format!(
-            "<span class=\"note flag\" data-mixed=\"{}\">This name has a word that mixes letters from two alphabets: {}.</span>",
-            names.join(" "),
-            names.join(", ")
-        ));
+/// A cell's value with the notes that name what does not show; folded when long.
+#[cfg(test)]
+pub fn cell_markup(value: &Cell) -> String {
+    let mut out = value_markup(value, "", false);
+    if let Some(t) = value {
+        out.push_str(&value_notes(t));
     }
     out
 }
+
+/// A value in a pattern or a heading line: the token in place, no notes, no data-text
+/// (the cells below are the values the tests and the person read).
+pub fn plain_value(value: &Cell, class: &str) -> String {
+    let c = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") };
+    match value {
+        None => format!("<code{c}>{}</code>", token("null", "null: no value", "")),
+        Some(t) if t.is_empty() => format!("<code{c}>{}</code>", token("empty text", "empty text", "")),
+        Some(t) => format!("<code{c}>{}</code>", text_markup(t)),
+    }
+}
+
+/// A value in a pattern, cut when long (design section 24.13, M2): its first FOLD_AT
+/// characters, an ellipsis and its length, "3,000 characters". The cut is display only:
+/// patterns are grouped by the whole value. `whole` keeps a flagged value whole, as does
+/// anything marked in the part that would be cut.
+pub fn cut_value(value: &Cell, class: &str, whole: bool) -> String {
+    if let (Some(t), false) = (value, whole)
+        && let Some(at) = fold_point(t)
+    {
+        let c = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") };
+        return format!(
+            "<code{c}>{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><span class=\"len\">{} characters</span>",
+            text_markup_to(t, at),
+            thousands(t.chars().count())
+        );
+    }
+    plain_value(value, class)
+}
+
+/// When two texts differ only in white space at their start or end, where (design
+/// section 23.16, S6). Texts that differ in look-alike or differently composed
+/// characters are not compared here.
+pub fn edge_space(before: &Cell, after: &Cell) -> Option<&'static str> {
+    let (Some(b), Some(a)) = (before, after) else { return None };
+    if a == b || a.trim() != b.trim() {
+        return None;
+    }
+    let edge = |t: &str| (t.len() - t.trim_start().len(), t.len() - t.trim_end().len());
+    let ((bs, be), (as_, ae)) = (edge(b), edge(a));
+    Some(match (bs != as_, be != ae) {
+        (true, true) => "at the start and at the end",
+        (true, false) => "at the start",
+        _ => "at the end",
+    })
+}
+
+/// The note on a cell whose before and after differ only in white space at an end.
+pub fn edge_space_note(where_: &str) -> String {
+    format!("<span class=\"note flag\" data-space=\"edge\">Before and after differ only in white space {where_}: the change adds or removes spaces, tabs or line breaks there.</span>")
+}
+
+/// The same markup with a place to break the line after each "." and "_" of its text, so a
+/// long name wraps at its parts rather than mid-word (craft S9 and S13). `<wbr>` adds no
+/// character: the element's text is still exactly the name. Tags are left as they are; a token
+/// holds no "." or "_" in its attributes.
+pub fn with_breaks(markup: &str) -> String {
+    let mut out = String::with_capacity(markup.len() + 16);
+    let mut in_tag = false;
+    for c in markup.chars() {
+        out.push(c);
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            '.' | '_' if !in_tag => out.push_str("<wbr>"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A name, already as Chopmark shows it, in one element that keeps its spaces as they
+/// are, as a value's does (design section 23.17, T7), with the token in place for what
+/// does not show.
+pub fn shown_markup(shown: &str) -> String {
+    format!("<span class=\"name\">{}</span>", text_markup(shown))
+}
+
+/// Text that goes where no token can be drawn (design section 26.14): a page's title, an
+/// `aria-label` or `title`, the live region, a text the Copy buttons put on the clipboard, a
+/// command to paste into a terminal. Each control character (a line break and a tab
+/// included), each character that does not show, each character that changes the direction
+/// of text and each look-alike letter inside a Latin word is written as a text token,
+/// `<U+202E>`, as the terminal output writes it (`term::visible`). Everything else is kept.
+/// The result is plain text: it is escaped where it is placed. Applying it twice is the same
+/// as once.
+pub fn plain_tokens(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mixed = mixed_positions(&chars);
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        if crate::term::needs_token(*c) {
+            out.push_str(&crate::term::visible(&c.to_string()));
+        } else if in_table(crate::unicode_tables::UNSEEN, *c) || mixed[i] {
+            out.push_str(&format!("<U+{:04X}>", *c as u32));
+        } else {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// Whether `plain_tokens` would change a text.
+pub fn needs_plain_tokens(text: &str) -> bool {
+    plain_tokens(text) != text
+}
+
+
+
 
 /// The characters of a name that do not show (design section 23.16, S5): those a value is
 /// flagged for, and a space or other white space at either end of the name.
 pub fn name_unseen(name: &str) -> Vec<char> {
     let mut out = unseen_characters(name);
+    // A set beside the list, so that the work is not quadratic in the number of names (the
+    // order, and so the page, is the list's).
+    let mut listed: std::collections::HashSet<char> = out.iter().copied().collect();
     for c in name.chars().take_while(|c| c.is_whitespace()).chain(name.chars().rev().take_while(|c| c.is_whitespace())) {
-        if !out.contains(&c) {
+        if listed.insert(c) {
             out.push(c);
         }
     }
@@ -254,7 +521,7 @@ pub fn name_unseen(name: &str) -> Vec<char> {
 
 /// The code points of `name_unseen`, as U+XXXX, for the agent.
 pub fn name_unseen_codes(name: &str) -> Vec<String> {
-    name_unseen(name).iter().map(|c| format!("U+{:04X}", *c as u32)).collect()
+    name_unseen(name).iter().map(|c| code_point(*c)).collect()
 }
 
 /// Whether a code point is in one of the generated tables (sorted, inclusive ranges).
@@ -277,12 +544,13 @@ fn in_table(table: &[(u32, u32)], c: char) -> bool {
 /// Unicode's own data (design section 22.7, `unicode_tables.rs`): every
 /// Default_Ignorable code point; every control and format character; line and
 /// paragraph separators and every space but the plain one; private use; and the
-/// blank symbols U+2800 and U+3164. Tab and line feed show as themselves on the page
-/// and are not listed.
+/// blank symbols U+2800 and U+3164. Tab and line feed are not listed: the page shows a
+/// line feed as itself, and a tab as the token.
 pub fn unseen_characters(text: &str) -> Vec<char> {
     let mut out: Vec<char> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for c in text.chars() {
-        if c != '\t' && c != '\n' && in_table(crate::unicode_tables::UNSEEN, c) && !out.contains(&c) {
+        if c != '\t' && c != '\n' && in_table(crate::unicode_tables::UNSEEN, c) && seen.insert(c) {
             out.push(c);
         }
     }
@@ -293,389 +561,120 @@ pub fn unseen_characters(text: &str) -> Vec<char> {
 /// holds a Latin letter (design section 22.7). A word wholly in one alphabet is not
 /// listed, even when it looks like a Latin word.
 pub fn mixed_alphabet_letters(text: &str) -> Vec<char> {
-    use crate::unicode_tables::{CYRILLIC, GREEK, LATIN, WORD};
+    let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<char> = Vec::new();
-    let mut word: Vec<char> = Vec::new();
-    let finish = |word: &mut Vec<char>, out: &mut Vec<char>| {
-        if word.iter().any(|c| in_table(LATIN, *c)) {
-            for c in word.iter().filter(|c| in_table(CYRILLIC, **c) || in_table(GREEK, **c)) {
-                if !out.contains(c) {
-                    out.push(*c);
-                }
-            }
-        }
-        word.clear();
-    };
-    for c in text.chars() {
-        if in_table(WORD, c) {
-            word.push(c);
-        } else {
-            finish(&mut word, &mut out);
+    let mut seen = std::collections::HashSet::new();
+    for (i, mixed) in mixed_positions(&chars).into_iter().enumerate() {
+        if mixed && seen.insert(chars[i]) {
+            out.push(chars[i]);
         }
     }
-    finish(&mut word, &mut out);
     out
 }
 
-/// The status as a word, shown in a shape of its own, and a sentence.
-fn status_words(status: Status) -> (&'static str, &'static str) {
+// ---- status -------------------------------------------------------------------
+
+/// The status as the person and the agent both say it.
+pub fn status_word(status: Status) -> &'static str {
     match status {
-        Status::Pending => ("Pending", "Waiting for a person to review it."),
-        Status::Approved => ("Approved", "Applying now."),
-        Status::Applied => ("Applied", "Written to the database."),
-        Status::Rejected => ("Rejected", "A person rejected it."),
-        Status::Stale => ("Stale", "The rows or the table changed since the review."),
-        Status::NotApplied => ("Not applied", "Nothing was written."),
-        Status::Unknown => ("Unknown", "The reply to COMMIT was lost. Chopmark is finding out whether it committed."),
+        Status::Pending => "Pending",
+        Status::Approved => "Approved",
+        Status::Applied => "Applied",
+        Status::Rejected => "Rejected",
+        Status::Stale => "Stale",
+        Status::NotApplied => "Not applied",
+        Status::Unknown => "Unknown",
     }
 }
 
-fn badge(status: Status) -> String {
-    format!("<span class=\"badge badge-{}\">{}</span>", status.as_str().replacen(' ', "-", 1), status_words(status).0)
-}
 
-fn status_line(view: &ChangeView) -> String {
-    let s = view.status.as_str();
-    let (_, sentence) = status_words(view.status);
-    let mut out = format!(
-        "<p class=\"status status-{}\" data-status=\"{}\">{}<span>{}</span></p>\n",
-        esc(&s.replacen(' ', "-", 1)),
-        esc(s),
-        badge(view.status),
-        esc(sentence)
-    );
-    let (word, _) = status_words(view.status);
-    if let Some(reason) = &view.status_reason
-        && view.status != Status::Pending
-        && reason != sentence
-        && reason.trim_end_matches('.') != word
-        && !reason.is_empty()
-    {
-        out.push_str(&format!("<p class=\"meta\">{}</p>", esc(reason)));
-    }
-    out
-}
 
-fn key_markup(key: &Key) -> String {
-    key.0
-        .iter()
-        .enumerate()
-        .map(|(i, (column, value))| format!("{}{} = {}", if i > 0 { ", " } else { "" }, shown_markup(column), cell_markup(&Some(value.clone()))))
-        .collect()
-}
 
-/// The note on a cell of a new row: asked, stored differently, or filled by the database,
-/// and how (design section 23, D8 and A9).
-fn inserted_row(cell: &CellView) -> String {
-    let note = match (cell.kind, cell.filled) {
-        ("asked-differs", _) => format!(
-            "<span class=\"note flag\" data-asked=\"true\">Asked for {}; the database stored the text above.</span>",
-            cell_markup(&cell.asked.clone().flatten())
-        ),
-        ("database", Some(how)) => {
-            let said = match how {
-                "default" => "Not asked: the column's default.",
-                "time" => "Not asked: the database set it when the change was proposed. Approving stores this same text, not the time of approval.",
-                "uuid" => "Not asked: a random uuid the database made when the change was proposed. Approving stores this same value.",
-                "sequence" => "Not asked: the next number of the column's own sequence, taken when the change was proposed. Approving stores this same number.",
-                "generated" => "Not asked: computed by the database (a generated column).",
-                _ => "Not asked: the column has no default, so it is null.",
-            };
-            let mut out = format!("<span class=\"note flag\" data-filled=\"{}\">{}</span>", esc(how), esc(said));
-            // A date or time without a zone, filled in UTC (design section 23.16, S7).
-            if let Some(warning) = &cell.utc {
-                out.push_str("<span class=\"note\" data-utc=\"true\">The time is in UTC: the column has no time zone.</span>");
-                if let Some(w) = warning {
-                    out.push_str(&format!("<span class=\"note flag\" data-zone=\"warning\">{}.</span>", esc(w)));
-                }
-            }
-            out
-        }
-        _ => "<span class=\"note\">Stored as asked.</span>".into(),
+/// "Update 40 rows", "Insert 1 row"; an undo says so first.
+pub fn action_words(action: Action, kind: &str, rows: usize) -> String {
+    let verb = match action {
+        Action::Update => "Update",
+        Action::Insert => "Insert",
+        Action::Delete => "Delete",
     };
-    format!(
-        "<tr data-col=\"{raw}\" data-kind=\"{kind}\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"after\" data-label=\"After\">{after}{note}</td>\n</tr>",
-        raw = esc(&cell.name),
-        col = name_markup(&cell.name),
-        kind = esc(cell.kind),
-        ty = esc(&cell.type_name),
-        after = cell_markup(&cell.after.clone().flatten()),
-    )
+    let rows = format!("{rows} {}", if rows == 1 { "row" } else { "rows" });
+    if kind == "undo" { format!("Undo: {} {rows}", verb.to_lowercase()) } else { format!("{verb} {rows}") }
 }
 
-/// A cell of a row to delete: its text before, which the delete removes.
-fn deleted_row(cell: &CellView) -> String {
-    format!(
-        "<tr data-col=\"{raw}\" data-kind=\"deleted\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"before\" data-label=\"Before\">{before}</td>\n</tr>",
-        raw = esc(&cell.name),
-        col = name_markup(&cell.name),
-        ty = esc(&cell.type_name),
-        before = cell_markup(&cell.before.clone().flatten()),
-    )
+// ---- time ---------------------------------------------------------------------
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+fn local(iso: &str) -> Option<LocalTime> {
+    ms_from_iso(iso).map(local_time)
 }
 
-fn changed_row(cell: &CellView) -> String {
-    let note = match cell.kind {
-        "asked-differs" => format!(
-            "<span class=\"note flag\" data-asked=\"true\">Asked for {}; the database stored the text above.</span>",
-            cell_markup(&cell.asked.clone().flatten())
-        ),
-        "database" => "<span class=\"note flag\">Not asked: changed by the database.</span>".into(),
-        _ => "<span class=\"note\">Stored as asked.</span>".into(),
-    };
-    let note = format!("{note}{}", edge_space_note(&cell.before.clone().flatten(), &cell.after.clone().flatten()));
-    format!(
-        "<tr data-col=\"{raw}\" data-kind=\"{kind}\">\n<td class=\"col\">{col}<span class=\"type\">{ty}</span></td>\n<td class=\"before\" data-label=\"Before\">{before}</td>\n<td class=\"after\" data-label=\"After\">{after}{note}</td>\n</tr>",
-        raw = esc(&cell.name),
-        col = name_markup(&cell.name),
-        kind = esc(cell.kind),
-        ty = esc(&cell.type_name),
-        before = cell_markup(&cell.before.clone().flatten()),
-        after = cell_markup(&cell.after.clone().flatten()),
-    )
-}
 
-fn untouched_row(cell: &CellView) -> String {
-    format!(
-        "<tr data-col=\"{raw}\" data-kind=\"unchanged\"><td class=\"col\">{col}<span class=\"type\">{ty}</span></td><td class=\"value\" data-label=\"Value\">{value}</td></tr>",
-        raw = esc(&cell.name),
-        col = name_markup(&cell.name),
-        ty = esc(&cell.type_name),
-        value = cell_markup(&cell.before.clone().flatten())
-    )
-}
 
-fn row_section(row: &RowView, index: usize, action: Action) -> String {
-    match action {
-        Action::Insert => {
-            return format!(
-                "<section class=\"row\" data-row=\"{index}\" data-action=\"insert\">\n<h2>New row: {}</h2>\n<table class=\"cells inserted\"><thead><tr><th class=\"col\">Column</th><th>After</th></tr></thead><tbody>\n{}\n</tbody></table>\n</section>",
-                key_markup(&row.key),
-                row.changed.iter().map(inserted_row).collect::<String>()
-            );
-        }
-        Action::Delete => {
-            return format!(
-                "<section class=\"row\" data-row=\"{index}\" data-action=\"delete\">\n<h2>Row to delete: {}</h2>\n<table class=\"cells deleted\"><thead><tr><th class=\"col\">Column</th><th>Before</th></tr></thead><tbody>\n{}\n</tbody></table>\n</section>",
-                key_markup(&row.key),
-                row.changed.iter().map(deleted_row).collect::<String>()
-            );
-        }
-        Action::Update => {}
+/// "14:02" in local time.
+pub fn hour_minute(iso: &str) -> String {
+    match local(iso) {
+        Some(t) => format!("{:02}:{:02}", t.hour, t.minute),
+        None => esc(iso),
     }
-    let changed: String = row.changed.iter().map(changed_row).collect();
-    let untouched = if row.untouched.is_empty() {
-        String::new()
+}
+
+/// "just now", "4 min ago", "2 h ago", "3 d ago": the list's own short form, with "ago"
+/// (design section 26.14, craft S15).
+pub fn ago(iso: &str, now_ms: i64) -> String {
+    let Some(then) = ms_from_iso(iso) else { return String::new() };
+    let s = (now_ms - then).max(0) / 1000;
+    if s < 60 {
+        "just now".into()
+    } else if s < 3600 {
+        format!("{} min ago", s / 60)
+    } else if s < 86_400 {
+        format!("{} h ago", s / 3600)
     } else {
-        let n = row.untouched.len();
-        format!(
-            "<details><summary>{n} untouched {}</summary>\n<table class=\"cells untouched\"><thead><tr><th class=\"col\">Column</th><th>Value</th></tr></thead><tbody>{}</tbody></table></details>",
-            if n == 1 { "cell" } else { "cells" },
-            row.untouched.iter().map(untouched_row).collect::<String>()
-        )
-    };
-    format!(
-        "<section class=\"row\" data-row=\"{index}\">\n<h2>Row {}</h2>\n<table class=\"cells changed\"><thead><tr><th class=\"col\">Column</th><th>Before</th><th>After</th></tr></thead><tbody>\n{changed}\n</tbody></table>\n{untouched}\n</section>",
-        key_markup(&row.key)
-    )
-}
-
-fn receipt_markup(view: &ChangeView) -> String {
-    let Some(receipt) = &view.receipt else { return String::new() };
-    let authorisation = match &receipt.authorisation {
-        Some(a) => format!(
-            "<h3>Authorisation</h3><dl class=\"facts\">\n<dt>Approver</dt><dd>{}</dd>\n<dt>Method</dt><dd>{}</dd>\n<dt>Digest</dt><dd><code>{}</code></dd>\n<dt>Approved at</dt><dd>{}</dd>\n<dt>Note</dt><dd>{}</dd></dl>",
-            esc(&a.approver),
-            esc(&a.method),
-            esc(&a.digest),
-            esc(&a.approved_at),
-            esc(&a.note)
-        ),
-        None => String::new(),
-    };
-    let execution = match &receipt.execution {
-        Some(e) => format!(
-            "<h3>Execution</h3><dl class=\"facts\">\n<dt>Outcome</dt><dd>{}</dd>\n<dt>Transaction id</dt><dd><code>{}</code></dd>\n<dt>Transaction time</dt><dd>{}</dd>\n<dt>Learned from</dt><dd>{}</dd>\n<dt>Rows read back</dt><dd>{}</dd></dl>",
-            esc(&e.outcome),
-            esc(&e.transaction_id),
-            esc(&e.transaction_time),
-            esc(&e.learned_from),
-            e.row_digests.iter().map(|r| format!("<div>{}: <code>{}</code></div>", key_markup(&r.key), esc(&r.digest))).collect::<String>()
-        ),
-        None => "<h3>Execution</h3><p class=\"meta\">No execution record: the change did not commit, or its outcome is not yet known.</p>".into(),
-    };
-    format!("<section class=\"receipt\"><h2>Receipt</h2>\n{authorisation}\n{execution}\n</section>")
-}
-
-/// "This change deletes 3 rows from public.customers." (design section 23, D8), and the
-/// approve button's words, "Approve and apply: delete 3 rows".
-fn action_words(view: &ChangeView) -> (String, String) {
-    let n = view.counts.rows;
-    let rows = if n == 1 { "row" } else { "rows" };
-    let this = if view.kind == "undo" { "This undo" } else { "This change" };
-    let table = &view.table;
-    let (sentence, verb) = match view.action {
-        Action::Update => (format!("{this} updates {n} {rows} of {table}."), "update"),
-        Action::Insert => (format!("{this} inserts {n} {rows} into {table}."), "insert"),
-        Action::Delete => (format!("{this} deletes {n} {rows} from {table}."), "delete"),
-    };
-    (sentence, format!("Approve and apply: {verb} {n} {rows}"))
-}
-
-/// The heading of a change page. An undo says what it undoes and on which table (design
-/// section 23.16, S8).
-fn heading(view: &ChangeView) -> String {
-    let table = shown_markup(&view.table);
-    match (&view.undo_of, view.kind == "undo") {
-        (Some(of), true) => {
-            let short: String = of.chars().take(8).collect();
-            let of = esc(&short);
-            match view.action {
-                Action::Update => format!("Undo of change {of}: puts back the values it changed in {table}"),
-                Action::Delete => format!("Undo of change {of}: deletes the rows it inserted into {table}"),
-                Action::Insert => format!("Undo of change {of}: puts back the rows it deleted from {table}"),
-            }
-        }
-        _ => format!("Change to {table}"),
+        format!("{} d ago", s / 86_400)
     }
 }
 
-/// The flags of a table's schema and name when they hold characters that do not show
-/// (design section 23.16, S5).
-fn table_flags(view: &ChangeView) -> String {
-    let (schema, name) = &view.table_parts;
-    let mut hidden = name_unseen(schema);
-    hidden.extend(name_unseen(name).into_iter().filter(|c| !name_unseen(schema).contains(c)).collect::<Vec<_>>());
-    if hidden.is_empty() {
-        return String::new();
+/// The heading of a day in History: "Today", "Yesterday", "Monday 14 December".
+pub fn day_label(t: &LocalTime, today: &LocalTime) -> String {
+    match today.days - t.days {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ if t.year == today.year => format!("{} {} {}", DAYS[t.weekday as usize], t.day, MONTHS[(t.month - 1) as usize]),
+        _ => format!("{} {} {} {}", DAYS[t.weekday as usize], t.day, MONTHS[(t.month - 1) as usize], t.year),
     }
-    let names: Vec<String> = hidden.iter().map(|c| format!("U+{:04X}", *c as u32)).collect();
-    format!("<span class=\"note flag\" data-unseen=\"{}\">This name holds characters that do not show: {}.</span>", names.join(" "), names.join(", "))
-}
-
-pub fn change_page(view: &ChangeView, csrf: &str, error: Option<&str>, root: &str) -> String {
-    let (sentence, button) = action_words(view);
-    // The table's name in it keeps its spaces (design section 23.17, T7).
-    let sentence_markup = match sentence.rfind(view.table.as_str()) {
-        Some(at) => format!("{}{}{}", esc(&sentence[..at]), shown_markup(&view.table), esc(&sentence[at + view.table.len()..])),
-        None => esc(&sentence),
-    };
-    // The action, in words, before anything else (design section 23, D8).
-    let mut body = format!(
-        "<p class=\"action\" data-action=\"{}\">{}</p>\n<h1>{}</h1>{}\n{}\n<p class=\"reason\">{}</p>\n",
-        view.action.as_str(),
-        sentence_markup,
-        heading(view),
-        table_flags(view),
-        status_line(view),
-        esc(&view.reason)
-    );
-    if let Some(e) = error {
-        body.push_str(&format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)));
-    }
-    // A delete Chopmark could not undo says so before approval (design section 23.15, R10),
-    // in one short sentence; the agent and the change's JSON view keep the full one (design
-    // section 23.16, S8).
-    if let Some(note) = view.undo_summary.as_ref().or(view.undo_note.as_ref()) {
-        body.push_str(&format!("<p class=\"note flag\" data-undo=\"none\">{} {}.</p>", esc(crate::view::UNDO_NOTE), esc(note)));
-    }
-    body.push('\n');
-    if let Some(undo_of) = &view.undo_of {
-        body.push_str(&format!("<p class=\"meta\">This undoes change <a href=\"{root}changes/{id}\">{id}</a>.</p>", root = esc(root), id = esc(undo_of)));
-    }
-    body.push_str(&format!(
-        "\n<dl class=\"facts\">\n<dt>Database</dt><dd>{}<span class=\"note\">system identifier {} · database oid {} · Postgres {}</span></dd>\n<dt>Table</dt><dd>{}</dd>\n<dt>Rows</dt><dd>{}</dd>\n<dt>Cells asked</dt><dd>{}</dd>\n<dt>Stored differently than asked</dt><dd>{}</dd>\n<dt>{}</dt><dd>{}</dd>\n<dt>Change id</dt><dd><code>{}</code></dd>\n<dt>Digest</dt><dd><code>{}</code></dd>\n</dl>\n",
-        esc(&view.database),
-        esc(view.database_identity.system_identifier.as_deref().unwrap_or("not readable")),
-        esc(&view.database_identity.database_oid),
-        esc(&view.database_identity.server_version),
-        shown_markup(&view.table),
-        view.counts.rows,
-        view.counts.asked_cells,
-        view.counts.stored_differently,
-        if view.action == Action::Insert { "Filled by the database with a value" } else { "Changed by the database" },
-        view.counts.changed_by_database,
-        esc(&view.change_id),
-        esc(&view.digest)
-    ));
-    if view.rows.iter().any(|r| r.changed.iter().any(|c| c.filled == Some("sequence"))) {
-        body.push_str("<p class=\"note\" data-sequence=\"true\">Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does; Postgres does not give them back. Nothing was written to the table before approval.</p>\n");
-    }
-    body.push_str(&view.rows.iter().enumerate().map(|(i, r)| row_section(r, i, view.action)).collect::<String>());
-    body.push('\n');
-    if view.status == Status::Pending {
-        body.push_str(&format!(
-            "<form class=\"decide\" method=\"post\" action=\"{root}changes/{id}/approve\">\n<h2>Decide</h2>\n<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n<input type=\"hidden\" name=\"digest\" value=\"{digest}\">\n<label for=\"passphrase\">Passphrase</label>\n<input type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required>\n<p class=\"note\">Approval by passphrase is the weaker mode: anyone who knows the passphrase can approve, including a script. Approving applies the change now, and only if every row still holds the text shown above.</p>\n<div class=\"actions\"><button class=\"approve\" type=\"submit\">{button}</button><button type=\"submit\" formaction=\"{root}changes/{id}/reject\">Reject</button></div>\n</form>",
-            button = esc(&button),
-            root = esc(root),
-            id = esc(&view.change_id),
-            csrf = esc(csrf),
-            digest = esc(&view.digest)
-        ));
-    }
-    body.push('\n');
-    body.push_str(&receipt_markup(view));
-    page(&format!("Chopmark: {} to {}", if view.kind == "undo" { "undo" } else { "change" }, view.table), &top(&view.database, root), &body)
-}
-
-pub fn index_page(database: &str, changes: &[ChangeSummary]) -> String {
-    let item = |c: &ChangeSummary| {
-        format!(
-            "<li><a href=\"changes/{id}\">{what} to {table}</a><div>{reason}</div>\n<div class=\"meta\">{status}<span>{n} {rows} · {action} · proposed {at}</span></div></li>",
-            id = esc(&c.id),
-            what = if c.kind == "undo" { "Undo" } else { "Change" },
-            action = c.action.unwrap_or_default().as_str(),
-            table = shown_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name)),
-            reason = esc(&c.reason),
-            status = badge(c.status),
-            n = c.row_count,
-            rows = if c.row_count == 1 { "row" } else { "rows" },
-            at = esc(&c.created_at)
-        )
-    };
-    let pending: Vec<&ChangeSummary> = changes.iter().filter(|c| c.status == Status::Pending).collect();
-    let others: Vec<&ChangeSummary> = changes.iter().filter(|c| c.status != Status::Pending).take(50).collect();
-    let mut body = String::from("<h1>Changes waiting for review</h1>\n");
-    if pending.is_empty() {
-        body.push_str("<p class=\"meta\">Nothing is waiting. The agent proposes changes with its propose tool.</p>");
-    } else {
-        body.push_str(&format!("<ul class=\"plain\" data-list=\"pending\">{}</ul>", pending.iter().map(|c| item(c)).collect::<String>()));
-    }
-    body.push('\n');
-    if !others.is_empty() {
-        body.push_str(&format!(
-            "<section><h2>Decided</h2><ul class=\"plain\" data-list=\"decided\">{}</ul></section>",
-            others.iter().map(|c| item(c)).collect::<String>()
-        ));
-    }
-    page("Chopmark: changes", &top(database, "./"), &body)
-}
-
-pub fn message_page(database: &str, title: &str, message: &str, root: &str) -> String {
-    page(
-        &format!("Chopmark: {title}"),
-        &top(database, root),
-        &format!("<h1>{}</h1><p>{}</p><p><a href=\"{}\">Back to the changes</a></p>", esc(title), esc(message), esc(root)),
-    )
-}
-
-/// The page shown before the passphrase is given: it shows no change data at all.
-pub fn unlock_page(database: &str, csrf: &str, next: &str, error: Option<&str>) -> String {
-    let mut body = String::from("<h1>Enter the passphrase to see the changes</h1>\n");
-    if let Some(e) = error {
-        body.push_str(&format!("<p class=\"error\" role=\"alert\">{}</p>\n", esc(e)));
-    }
-    body.push_str(&format!(
-        "<p>Chopmark shows proposed changes only after the approval passphrase is given in this browser. The session lasts 12 hours. Approving or rejecting a change asks for the passphrase again.</p>\n<form class=\"decide unlock\" method=\"post\" action=\"/unlock\">\n<input type=\"hidden\" name=\"csrf\" value=\"{}\">\n<input type=\"hidden\" name=\"next\" value=\"{}\">\n<label for=\"passphrase\">Passphrase</label>\n<input type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required>\n<div class=\"actions\"><button class=\"approve\" type=\"submit\">Show the changes</button></div>\n</form>",
-        esc(csrf),
-        esc(next)
-    ));
-    page("Chopmark: enter the passphrase", &top(database, "/"), &body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_7_a_names_unseen_characters_keep_their_order_and_come_once() {
+        assert_eq!(name_unseen(" a\u{200B}b \u{200B}"), vec!['\u{200B}', ' ']);
+        assert_eq!(name_unseen("\u{2003}x\u{00A0}"), vec!['\u{2003}', '\u{00A0}']);
+        assert_eq!(name_unseen("plain"), Vec::<char>::new());
+        let long: String = std::iter::repeat_n("\u{200B} ", 5000).collect();
+        assert_eq!(name_unseen(&long), vec!['\u{200B}', ' ']);
+    }
+
+    #[test]
+    fn text_where_no_token_can_be_drawn_writes_text_tokens_as_the_terminal_does() {
+        // Design section 26.14: control, hidden, direction-changing and look-alike characters.
+        assert_eq!(plain_tokens("a\u{202E}b"), "a<U+202E>b");
+        assert_eq!(plain_tokens("acme\u{E0049}\u{1b}[201~\necho"), "acme<U+E0049><U+001B>[201~<U+000A>echo");
+        assert_eq!(plain_tokens("z\u{200B}w\tq\r"), "z<U+200B>w<U+0009>q<U+000D>");
+        assert_eq!(plain_tokens("p\u{0430}ypal"), "p<U+0430>ypal", "a Cyrillic letter in a Latin word");
+        assert_eq!(plain_tokens("Москва"), "Москва", "a word wholly in one alphabet is kept");
+        assert_eq!(plain_tokens("public.customers 東京 😀"), "public.customers 東京 😀");
+        for t in ["a\u{202E}b", "x\u{2066}y\u{2069}", "n\u{00A0}b"] {
+            assert_eq!(plain_tokens(&plain_tokens(t)), plain_tokens(t), "twice is once");
+            assert!(needs_plain_tokens(t));
+        }
+        // The same token as the terminal writes for what both cover.
+        assert_eq!(plain_tokens("\u{1b}\u{202E}\u{2028}"), crate::term::visible("\u{1b}\u{202E}\u{2028}"));
+    }
 
     #[test]
     fn escapes_every_special_character() {
@@ -684,28 +683,72 @@ mod tests {
         assert_eq!(esc("Zürich 東京 😀"), "Zürich 東京 😀");
     }
 
+    /// The text of markup, as a browser reads it: tags removed, entities decoded.
+    fn text_of(html: &str) -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for c in html.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                c if !in_tag => out.push(c),
+                _ => {}
+            }
+        }
+        // As the parser reads it: a literal CR (alone or before LF) becomes LF, then the
+        // character references are decoded.
+        out.replace("\r\n", "\n").replace('\r', "\n").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#13;", "\r").replace("&amp;", "&")
+    }
+
     #[test]
     fn cells_show_null_empty_and_text_differently_and_exactly() {
         assert_eq!(cell_markup(&None), "<code class=\"null\" data-null=\"true\"></code>");
         assert_eq!(cell_markup(&Some(String::new())), "<code class=\"empty\" data-text=\"\"></code>");
-        assert_eq!(cell_markup(&Some("x  ".into())), "<code data-text=\"\">x  </code>");
         assert_eq!(cell_markup(&Some("\"><img src=x>".into())), "<code data-text=\"\">&quot;&gt;&lt;img src=x&gt;</code>");
+        // White space at the end is the token, holding the spaces themselves.
+        assert_eq!(
+            cell_markup(&Some("x  ".into())),
+            "<code data-text=\"\">x<span class=\"tok\" data-u=\"2 spaces\" title=\"white space at the end\"><span class=\"vh\">  </span></span></code>"
+        );
+    }
+
+    #[test]
+    fn the_one_token_sits_in_place_and_the_text_stays_exact() {
+        // Design section 24.4: a character that does not show, a letter from another
+        // alphabet in a Latin word, a tab, white space at an end.
+        for text in ["pro\u{200b}", "p\u{430}ypal", "a\tb", "  lead", "trail \n", "   ", "plain text", "line one\nline two", "\u{202e}gnp.exe\u{a0}", "a\rb", "x\r\ny"] {
+            let markup = text_markup(text);
+            assert_eq!(text_of(&markup), text, "{markup}");
+        }
+        assert!(text_markup("pro\u{200b}").contains("data-u=\"U+200B\""));
+        // A letter from another alphabet keeps its glyph in the dashed mark (design section
+        // 24.13, S2); a character that does not show keeps its code point.
+        assert_eq!(text_markup("p\u{430}ypal"), "p<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>ypal");
+        assert!(text_markup("\u{391}dmin").starts_with("<span class=\"tokg\" title=\"a Greek letter inside a Latin word\">\u{391}</span>"));
+        assert!(text_markup("a\tb").contains("data-u=\"tab\""));
+        assert!(text_markup("  lead").contains("data-u=\"2 spaces\" title=\"white space at the start\""));
+        assert!(!text_markup("line one\nline two").contains("tok"), "a line feed inside a text shows as itself");
+        assert!(!text_markup("привет мир").contains("tok"), "a word wholly in another alphabet is not marked");
+        assert!(text_markup("<b>").contains("&lt;b&gt;"));
     }
 
     #[test]
     fn white_space_at_the_ends_and_in_names_is_told() {
         // Design section 23.16, S6 and S5.
         let s = |t: &str| Some(t.to_string());
-        assert!(edge_space_note(&s("viewer"), &s("viewer ")).contains("at the end"));
-        assert!(edge_space_note(&s(" viewer"), &s("viewer\t")).contains("at the start and at the end"));
-        assert_eq!(edge_space_note(&s("viewer"), &s("admin")), "");
-        assert_eq!(edge_space_note(&s("viewer"), &s("viewer")), "");
-        assert_eq!(edge_space_note(&s("a b"), &s("a  b")), "", "inner white space is not this note's");
-        assert_eq!(edge_space_note(&None, &s(" ")), "");
+        assert_eq!(edge_space(&s("viewer"), &s("viewer ")), Some("at the end"));
+        assert_eq!(edge_space(&s(" viewer"), &s("viewer\t")), Some("at the start and at the end"));
+        assert!(edge_space_note("at the end").contains("differ only in white space at the end"));
+        assert_eq!(edge_space(&s("viewer"), &s("admin")), None);
+        assert_eq!(edge_space(&s("viewer"), &s("viewer")), None);
+        assert_eq!(edge_space(&s("a b"), &s("a  b")), None, "inner white space is not this note's: the page keeps it as it is");
+        assert_eq!(edge_space(&None, &s(" ")), None);
         assert_eq!(name_unseen("accounts "), vec![' ']);
         assert_eq!(name_unseen("role\u{200b}"), vec!['\u{200b}']);
         assert!(name_unseen("accounts").is_empty());
-        assert!(name_markup("accounts ").starts_with("<span class=\"name\">&quot;accounts &quot;</span><span class=\"note flag\" data-unseen=\"U+0020\">"));
+        // The name as shown keeps its quotes and its space; its flag is in the flagged values
+        // (detail.rs, design section 26.6).
+        assert_eq!(shown_markup(&crate::sql::shown_name("accounts ")), "<span class=\"name\">&quot;accounts &quot;</span>");
     }
 
     #[test]
@@ -716,8 +759,16 @@ mod tests {
         assert_eq!(unseen_characters("\u{202e}gnp.exe\u{a0}\u{202e}\r"), vec!['\u{202e}', '\u{a0}', '\r']);
         assert_eq!(
             cell_markup(&Some("pro\u{200b}".into())),
-            "<code data-text=\"\">pro\u{200b}</code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds characters that do not show, or look like others: U+200B.</span>"
+            "<code data-text=\"\">pro<span class=\"tok\" data-u=\"U+200B\" title=\"a character that does not show\"><span class=\"vh\">\u{200b}</span></span></code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds a character that does not show: <span class=\"nw\"><span class=\"tok\">U+200B</span>.</span></span>"
         );
+        // The chips are listed as a sentence lists words, with no bracket or comma around a
+        // chip, and the full stop never comes loose from the last one (design section 26.14,
+        // craft S6); a line may still break between chips, so a long list fits a phone.
+        assert_eq!(
+            unseen_words(&['\u{200b}', '\u{202e}', '\u{2060}'], Side::This),
+            "This text holds characters that do not show: <span class=\"tok\">U+200B</span>, <span class=\"tok\">U+202E</span> and <span class=\"nw\"><span class=\"tok\">U+2060</span>.</span>"
+        );
+        assert!(!unseen_words(&['\u{200b}', '\u{202e}'], Side::Both).contains('('), "no bracket around a chip");
     }
 
     #[test]
@@ -756,97 +807,73 @@ mod tests {
         assert_eq!(mixed_alphabet_letters("admin привет"), Vec::<char>::new());
         // A combining mark does not end the word.
         assert_eq!(mixed_alphabet_letters("e\u{301}\u{435}"), vec!['\u{435}']);
-        assert_eq!(
-            cell_markup(&Some("p\u{430}ypal".into())),
-            "<code data-text=\"\">p\u{430}ypal</code><span class=\"note flag\" data-mixed=\"U+0430\">This text has a word that mixes letters from two alphabets (Latin with Cyrillic or Greek): U+0430.</span>"
-        );
+        // The flag line names the word as the page draws it, the letter, its alphabet and its
+        // code point (design section 24.13, S2).
+        let glyph = "<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>";
+        assert!(cell_markup(&Some("p\u{430}ypal".into())).ends_with(&format!(
+            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is the Cyrillic letter <span class=\"nw\"><span class=\"tok\">U+0430</span>.</span></span>"
+        )));
+        let both = mixed_words(&["p\u{430}ypal and \u{391}dmin"], &['\u{430}', '\u{391}'], Side::Before);
+        assert!(both.starts_with("The value before holds <code>p"), "{both}");
+        assert!(both.contains("dmin</code>, which mix Latin and Cyrillic and Greek letters: the "), "{both}");
+        assert!(both.contains("is the Cyrillic letter <span class=\"tok\">U+0430</span> and the "), "{both}");
+        assert!(both.ends_with("is the Greek letter <span class=\"nw\"><span class=\"tok\">U+0391</span>.</span>"), "{both}");
+        let many = mixed_words(&["p\u{430}y b\u{430}y c\u{430}y d\u{430}y e\u{430}y"], &['\u{430}'], Side::This);
+        assert!(many.contains("</code> and 2 more words mix Latin and Cyrillic letters"), "{many}");
+        assert!(mixed_words(&["p\u{430}y"], &['\u{430}'], Side::This).starts_with("<code>p<span class=\"tokg\""));
     }
 
     #[test]
-    fn the_unlock_page_shows_no_change_data_and_has_no_script() {
-        let html = unlock_page("app on 127.0.0.1:5432", "tok\"en", "/changes/x", Some("Wrong passphrase."));
-        assert!(html.contains("action=\"/unlock\""));
-        assert!(html.contains("value=\"tok&quot;en\""));
-        assert!(!html.to_ascii_lowercase().contains("<script"));
-        assert!(!html.contains("name=\"digest\""));
-    }
-
-    #[test]
-    fn a_cell_the_database_changed_is_shown_and_no_notice_of_a_removed_option_remains() {
-        // Design section 21: a generated column is what the database can still change in a
-        // supported table. There are no acknowledged triggers, automatic columns or unseen
-        // effects to announce.
-        use crate::model::{ChangeColumn, OrderedMap, RowImages};
-        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000012", Status::Pending, "2026-12-12T00:00:00.000Z");
-        change.columns = ["id", "v", "v_length"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
-        let s = |v: &str| Some(v.to_string());
-        change.rows = vec![RowImages {
-            key: OrderedMap(vec![("id".into(), "1".into())]),
-            after_key: OrderedMap(vec![("id".into(), "1".into())]),
-            asked: OrderedMap(vec![("v".into(), s("yy"))]),
-            before: vec![s("1"), s("x"), s("1")],
-            after: vec![s("1"), s("yy"), s("2")],
-            filled: OrderedMap::default(),
-        }];
-        let view = crate::view::change_view(&change, "http://localhost:7420/changes/x".into());
-        assert_eq!((view.counts.asked_cells, view.counts.changed_by_database), (1, 1));
-        let html = change_page(&view, "token", None, "../");
-        assert!(html.contains("<tr data-col=\"v_length\" data-kind=\"database\">"));
-        assert!(html.contains("Not asked: changed by the database."));
-        for gone in ["Accept unseen effects", "acknowledged", "data-covers", "data-unlogged", "automatic", "data-written", "write time"] {
-            assert!(!html.contains(gone), "{gone}");
+    fn a_long_value_folds_after_120_characters_unless_something_marked_is_in_the_fold() {
+        // Design section 24.13, M2 and rule 4.
+        let long = "a".repeat(3000);
+        assert_eq!(fold_point(&long), Some(FOLD_AT));
+        assert_eq!(fold_point(&"a".repeat(120)), None, "120 characters are shown whole");
+        assert_eq!(fold_point(&"a".repeat(121)), Some(120));
+        let html = value_markup(&Some(long.clone()), "b", false);
+        assert!(html.starts_with(&format!("<code class=\"cut b\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><details class=\"more\"><summary class=\"disc\"><span class=\"dbox\" aria-hidden=\"true\"></span><span class=\"o\">Show all 3,000 characters</span><span class=\"c\">Show less</span></summary>", "a".repeat(120))), "{}", &html[..300]);
+        assert!(html.contains(&format!("<code data-text=\"\" class=\"b\">{long}</code></div></details>")), "the whole value, exact, in the fold");
+        assert_eq!(html.matches("data-text").count(), 1, "only the whole value is the cell's exact text");
+        // Flagged, or marked past the cut: whole.
+        assert_eq!(value_markup(&Some(long.clone()), "b", true), code_markup(&Some(long.clone()), "b"));
+        for marked in [format!("{}\u{200b}{}", "a".repeat(200), "a".repeat(100)), format!("{}\ta", "a".repeat(200)), format!("{} ", "a".repeat(200)), format!("{} p\u{430}ypal", "a".repeat(200))] {
+            assert_eq!(fold_point(&marked), None, "{marked:?}");
+            assert!(!value_markup(&Some(marked.clone()), "", false).contains("<details"));
         }
-        let json = serde_json::to_string(&view).unwrap();
-        for gone in ["accept_unseen_effects", "unseen_code", "unlogged", "automatic_columns", "acknowledged_triggers", "set_at_write_time", "written"] {
-            assert!(!json.contains(gone), "{gone} in {json}");
-        }
+        // Marked before the cut: folded, and the token is in the part shown.
+        let early = format!("a\u{200b}{}", "a".repeat(300));
+        assert_eq!(fold_point(&early), Some(120));
+        assert!(value_markup(&Some(early), "", false).starts_with("<code class=\"cut\">a<span class=\"tok\" data-u=\"U+200B\""));
+        // White space at the cut is not the end of the value.
+        let spaced = format!("{} {}", "a".repeat(119), "b".repeat(200));
+        assert!(!text_markup_to(&spaced, 120).contains("tok"), "{}", text_markup_to(&spaced, 120));
+        // In a pattern, the cut side says its length.
+        assert_eq!(cut_value(&Some(long.clone()), "a", false), format!("<code class=\"a\">{}<span class=\"ell\" aria-hidden=\"true\">…</span></code><span class=\"len\">3,000 characters</span>", "a".repeat(120)));
+        assert_eq!(cut_value(&Some(long.clone()), "a", true), plain_value(&Some(long), "a"));
+        assert_eq!((thousands(7), thousands(1000), thousands(1_234_567)), ("7".into(), "1,000".into(), "1,234,567".into()));
     }
 
     #[test]
-    fn a_new_row_and_a_row_to_delete_are_shown_with_the_action_first() {
-        // Design section 23, D8 and A9.
-        use crate::model::{Action, ChangeColumn, OrderedMap, RowImages};
-        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000013", Status::Pending, "2026-12-12T00:00:00.000Z");
-        change.columns = ["id", "v", "made"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
-        change.action = Some(Action::Insert);
-        let s = |v: &str| Some(v.to_string());
-        let key = OrderedMap(vec![("id".into(), "7".into())]);
-        change.rows = vec![RowImages {
-            key: key.clone(),
-            after_key: key.clone(),
-            asked: OrderedMap(vec![("v".into(), s("<b>"))]),
-            before: vec![],
-            after: vec![s("7"), s("<b>"), s("2026-12-15 10:00:00+00")],
-            filled: OrderedMap(vec![("id".into(), "sequence".into()), ("made".into(), "time".into())]),
-        }];
-        let html = change_page(&crate::view::change_view(&change, "u".into()), "token", None, "../");
-        assert!(html.contains("<div class=\"sheet\"><p class=\"action\" data-action=\"insert\">This change inserts 1 row into <span class=\"name\">public.t</span>.</p>"), "{html}");
-        assert!(html.contains("<h2>New row: <span class=\"name\">id</span> = <code data-text=\"\">7</code></h2>"));
-        assert!(html.contains("<code data-text=\"\">&lt;b&gt;</code><span class=\"note\">Stored as asked.</span>"));
-        assert!(html.contains("data-filled=\"time\">Not asked: the database set it when the change was proposed. Approving stores this same text, not the time of approval.</span>"));
-        assert!(html.contains("data-sequence=\"true\""));
-        assert!(html.contains(">Approve and apply: insert 1 row</button>"));
-        assert!(!html.contains("class=\"before\""));
-        change.action = Some(Action::Delete);
-        change.rows[0].before = change.rows[0].after.clone();
-        change.rows[0].after = vec![];
-        change.rows[0].asked = OrderedMap::default();
-        change.rows[0].filled = OrderedMap::default();
-        change.rows.push(change.rows[0].clone());
-        let html = change_page(&crate::view::change_view(&change, "u".into()), "token", None, "../");
-        assert!(html.contains("This change deletes 2 rows from <span class=\"name\">public.t</span>."));
-        assert!(html.contains("<h2>Row to delete: <span class=\"name\">id</span> = <code data-text=\"\">7</code></h2>"));
-        assert!(html.contains("<tr data-col=\"v\" data-kind=\"deleted\">"));
-        assert!(html.contains(">Approve and apply: delete 2 rows</button>"));
-        assert!(!html.contains("class=\"after\""));
-        let json = serde_json::to_value(crate::view::change_view(&change, "u".into())).unwrap();
-        assert_eq!(json["action"], "delete");
-        assert!(json["rows"][0]["changed"][0].get("after").is_none() && json["rows"][0]["changed"][0]["before"] == "7");
+    fn a_carriage_return_is_written_as_a_character_reference() {
+        // Design section 24.12: a literal CR would be read as a line feed by the parser.
+        assert_eq!(esc("a\rb"), "a&#13;b");
+        assert!(text_markup("a\rb").contains("<span class=\"vh\">&#13;</span>"));
+        assert!(!cell_markup(&Some("x\r\ny".into())).contains('\r'));
+        assert!(!shown_markup("odd\rname").contains('\r'));
     }
 
     #[test]
-    fn the_style_hash_is_stable() {
-        assert_eq!(css_hash().len(), 44);
-        assert!(css_hash().ends_with('='));
+    fn local_times_and_ages_read_plainly() {
+        use crate::util::local_time_with_offset;
+        let t = local_time_with_offset(ms_from_iso("2026-12-14T08:30:00.000Z").unwrap(), 19_800);
+        assert_eq!((t.year, t.month, t.day, t.hour, t.minute, t.weekday), (2026, 12, 14, 14, 0, 1));
+        let today = local_time_with_offset(ms_from_iso("2026-12-16T08:30:00.000Z").unwrap(), 19_800);
+        assert_eq!(day_label(&t, &today), "Monday 14 December");
+        assert_eq!(day_label(&today, &today), "Today");
+        let now = ms_from_iso("2026-12-16T14:06:00.000Z").unwrap();
+        assert_eq!(ago("2026-12-16T14:02:00.000Z", now), "4 min ago");
+        assert_eq!(ago("2026-12-16T12:31:00.000Z", now), "1 h ago");
+        assert_eq!(ago("2026-12-16T14:05:30.000Z", now), "just now");
+        assert_eq!(ago("2026-12-13T14:06:00.000Z", now), "3 d ago");
     }
 }

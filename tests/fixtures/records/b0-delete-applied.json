@@ -1,0 +1,184 @@
+{
+  "format": 1,
+  "id": "750425dc-ca99-4ef7-8e8f-367249715565",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:10.245Z",
+  "updatedAt": "2026-12-17T23:14:10.617Z",
+  "database": {
+    "label": "app on 127.0.0.1:57210",
+    "host": "127.0.0.1",
+    "port": "57210",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415227101251691",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "3fe288b5-2703-4e73-a60b-14baf075f991"
+  },
+  "table": {
+    "schema": "public",
+    "name": "customers"
+  },
+  "reason": "Delete, applied by B0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "name",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "plan",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "updated_at",
+        "typeOid": "1184",
+        "type": "timestamp with time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": [
+      {
+        "schema": "public",
+        "name": "customers_name_plan",
+        "keys": "2 3",
+        "kinds": "{d,f,m}",
+        "expressions": ""
+      }
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "name",
+      "type": "text"
+    },
+    {
+      "name": "plan",
+      "type": "text"
+    },
+    {
+      "name": "updated_at",
+      "type": "timestamp with time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "delete",
+  "operations": [
+    {
+      "delete": {
+        "id": "4"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "4"
+      },
+      "afterKey": {
+        "id": "4"
+      },
+      "asked": {},
+      "before": [
+        "4",
+        "Barbara",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ]
+    }
+  ],
+  "digest": "bd6d70a7da3b2b2434a28e4215b738765d4594b9f41d6ce06d35b9ababa6bdba",
+  "status": "applied",
+  "statusReason": "Applied.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:10.245Z",
+      "status": "pending",
+      "note": "proposed"
+    },
+    {
+      "at": "2026-12-17T23:14:10.510Z",
+      "status": "approved",
+      "note": "Approved; applying now."
+    },
+    {
+      "at": "2026-12-17T23:14:10.617Z",
+      "status": "applied",
+      "note": "Applied."
+    }
+  ],
+  "authorisation": {
+    "changeId": "750425dc-ca99-4ef7-8e8f-367249715565",
+    "digest": "bd6d70a7da3b2b2434a28e4215b738765d4594b9f41d6ce06d35b9ababa6bdba",
+    "database": "app on 127.0.0.1:57210",
+    "approver": "test reviewer",
+    "method": "passphrase",
+    "approvedAt": "2026-12-17T23:14:10.510Z",
+    "note": "Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed."
+  },
+  "attempt": {
+    "startedAt": "2026-12-17T23:14:10.536Z",
+    "transactionId": "743",
+    "transactionTime": "2026-12-17 23:14:10.539762+00",
+    "readBack": [
+      [
+        "4",
+        "Barbara",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ]
+    ]
+  },
+  "execution": {
+    "outcome": "applied",
+    "transactionId": "743",
+    "transactionTime": "2026-12-17 23:14:10.539762+00",
+    "rowDigests": [
+      {
+        "key": {
+          "id": "4"
+        },
+        "digest": "317ff1fb77a02368ab3807e3727aa004e05a3fad4e9e3ca98cf66d226ac7d48f"
+      }
+    ],
+    "learnedFrom": "commit reply"
+  },
+  "appliedRows": [
+    [
+      "4",
+      "Barbara",
+      "free",
+      "2025-01-01 00:00:00+00"
+    ]
+  ],
+  "recovery": null,
+  "keyedLock": true,
+  "tableRowsEstimate": 4,
+  "agentName": "chopmark-tests"
+}

@@ -38,7 +38,9 @@ test('undo of an insert: a delete of the inserted rows, as they were written', a
   assert.equal(undo.action, 'delete');
   assert.equal(undo.rows.length, 2);
   const page = await s.browser.open(undo.change_id);
-  assert.match(page.html, /This undo deletes 2 rows from <span class="name">public\.notes<\/span>\./);
+  // The title says what the undo does, and the summary what it undoes (design section 26.6).
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="delete">Delete 2 rows from <span class="mono"><span class="name">public\.<wbr>notes<\/span><\/span><\/h2>/);
+  assert.ok(page.html.includes(`<p class="d-sub undo-of">Undo of <a class="link" href="${s.browser.prefix}/changes/${insert.change_id}?in=history">${insert.change_id.slice(0, 8)}</a>: deletes the rows it inserted. Nothing else changes.</p>`), 'the undo names the change it undoes');
   assert.equal((await approve(undo.change_id)).status, 'applied');
   assert.equal((await rowsAsText(s.db, 'notes')).length, 0);
 });

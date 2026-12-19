@@ -196,8 +196,10 @@ test('web: with the general connection slots taken, a person with no session can
     // Read: the index and the change's page.
     const index = answered(await exchange('GET', `${prefix}/`, { Cookie: cookie }), 'the index');
     assert.equal(index.status, 200);
-    assert.match(index.body, /Changes waiting for review/);
-    const review = answered(await exchange('GET', `${prefix}/changes/${changeId}`, { Cookie: cookie }), "the change's page");
+    // The Inbox (design section 26.4): only an unlocked session is shown it.
+    assert.match(index.body, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">\d+ waiting<\/span>/);
+    // The change's page in the decision bar's approve mode, which holds the form and its digest (design section 26.7).
+    const review = answered(await exchange('GET', `${prefix}/changes/${changeId}?decide=approve`, { Cookie: cookie }), "the change's page");
     assert.equal(review.status, 200);
     assert.ok(review.closedByServer, 'a connection on a kept slot was kept open after its request');
 
@@ -261,7 +263,7 @@ test('web: idle keep-alive connections of an unlocked browser cannot fill the ke
     // Its next connection is still answered, at once.
     const next = answered(await exchange('GET', `${prefix}/`, { Cookie: cookie }), "the browser's fifth connection");
     assert.equal(next.status, 200);
-    assert.match(next.body, /Changes waiting for review/);
+    assert.match(next.body, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">\d+ waiting<\/span>/);
     assert.ok(next.ms < 1500, `the browser waited ${next.ms} ms`);
     assert.ok(
       general.fillers.every((f) => !f.closed()),

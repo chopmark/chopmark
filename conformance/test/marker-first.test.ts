@@ -2,6 +2,11 @@
 // after the identity check, before the checks that can end a change as stale or
 // not applied. A marker that is there means applied. An error while reading it
 // means unknown, not "not applied".
+//
+// Ruling P2-2 (P2-rulings-postgres-0.4.0.md; engines/T12/RULINGS-T12.md, section 2) changes the
+// first case: a marker row is proof only with Chopmark's seal and an attempt on the change's
+// record. A copy of the records made before the attempt shows none, so beside the sealed row its
+// apply ends unknown, still before the checks that would end it stale (the table changed since).
 
 import assert from 'node:assert/strict';
 import { cpSync } from 'node:fs';
@@ -38,7 +43,11 @@ async function stop(): Promise<void> {
   await s.server.stop();
 }
 
-test('marker first: a change an earlier attempt applied is applied, although the table changed since', async () => {
+/** Ruling P2-2: a sealed row, and a record that shows no attempt (RULINGS-T12.md, SEALED_NO_ATTEMPT). */
+const SEALED_NO_ATTEMPT =
+  "chopmark.applied holds a row for this change that carries Chopmark's seal, but this record shows no attempt to apply it (another copy of Chopmark, or this one before its records were restored from a copy, may have written it). Chopmark left that row as it is. A person must look: rows that hold the after values do not prove that this change wrote them, and rows that hold other values do not prove that it did not.";
+
+test('marker first: a sealed marker row beside a record with no attempt (a copy) ends unknown, not stale, although the table changed since', async () => {
   const proposal = await s.agent.call('propose', { table: 'public.t', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'uno' } }] });
   // A copy of the data directory while the change waits, as a restored backup would be.
   await stop();
@@ -57,8 +66,9 @@ test('marker first: a change an earlier attempt applied is applied, although the
     const browser = await Browser.unlocked(port, PASSPHRASE);
     assert.equal((await browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
     const status = await agent.call('status', { change_id: proposal.change_id });
-    assert.equal(status.status, 'applied', JSON.stringify(status));
-    assert.equal(status.receipt.execution.learned_from, 'marker from an earlier attempt');
+    // Ruling P2-2: no longer "applied" ("marker from an earlier attempt"): the record shows no attempt.
+    assert.equal(status.status, 'unknown', JSON.stringify(status));
+    assert.ok(status.status_reason.replace(/\s+/g, ' ').includes(SEALED_NO_ATTEMPT), status.status_reason);
   } finally {
     await agent.close().catch(() => {});
     await other.stop();

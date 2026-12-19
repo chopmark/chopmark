@@ -4,7 +4,7 @@
 //   <dir>/config.json    connection strings for the two roles, hashes, settings (mode 0600)
 //   <dir>/changes/       one JSON file per change (mode 0600)
 
-use crate::catalog::{DatabaseIdentity, TableSettings};
+use crate::model::DatabaseIdentity;
 use crate::passphrase::PassphraseHash;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -13,6 +13,45 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 7420;
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+
+/// The default for catalogMaxBytes.
+pub const DEFAULT_CATALOG_BUDGET: u64 = 16 * 1024 * 1024;
+
+/// A table given to Chopmark at init. Nothing else is decided per table: no option
+/// makes an unsupported table supported (design section 21.1). The settings an
+/// earlier build kept here are not read; a configuration that holds them is refused
+/// when serve starts (config.rs).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TableSettings {
+    pub schema: String,
+    pub name: String,
+    /// What init granted the writer on the table (design section 23, D2): the actions,
+    /// each only when the table supported it at init and --actions named it. Absent in a
+    /// configuration release 0.2 wrote: that release granted UPDATE only, so such a table
+    /// takes updates and nothing else until init is run again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<crate::model::Action>>,
+    /// The sequences init granted the writer for inserts: USAGE on a column's own
+    /// sequence that a preview may take numbers from, SELECT on one whose position is
+    /// only read (design section 23, A3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<SequenceGrant>,
+}
+
+impl TableSettings {
+    /// The actions the writer was granted on the table.
+    pub fn granted(&self) -> Vec<crate::model::Action> {
+        self.actions.clone().unwrap_or_else(|| vec![crate::model::Action::Update])
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SequenceGrant {
+    pub schema: String,
+    pub name: String,
+    /// "USAGE" or "SELECT".
+    pub privilege: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,10 +83,20 @@ pub struct Limits {
     /// the database (design section 23, A3): each takes a number Postgres does not give back.
     #[serde(default = "default_sequence_values")]
     pub max_sequence_values_per_hour: u64,
+    /// MySQL only: the time the whole of one preview, or one apply, of a change may take, from
+    /// before it connects (rulings H3, H4). Past it Chopmark sends no further statement of the
+    /// change and ends its session. Never written to config.json by init, so the file a Postgres
+    /// install writes is as before.
+    #[serde(default = "default_write_timeout", skip_serializing)]
+    pub write_timeout_ms: u64,
 }
 
 fn default_sequence_values() -> u64 {
     5000
+}
+
+fn default_write_timeout() -> u64 {
+    60_000
 }
 
 impl Default for Limits {
@@ -67,16 +116,17 @@ impl Default for Limits {
             max_pending_changes: 100,
             max_pending_bytes: 64 * 1024 * 1024,
             max_concurrent_database_work: 4,
-            catalog_max_bytes: crate::pg::DEFAULT_CATALOG_BUDGET,
+            catalog_max_bytes: DEFAULT_CATALOG_BUDGET,
             privilege_check_interval_ms: 60_000,
             max_http_connections: 64,
             max_sequence_values_per_hour: default_sequence_values(),
+            write_timeout_ms: default_write_timeout(),
         }
     }
 }
 
 /// Every limit with its environment variable, `CHOPMARK_LIMIT_<NAME>`.
-const LIMIT_NAMES: [&str; 18] = [
+const LIMIT_NAMES: [&str; 19] = [
     "maxRows",
     "maxImageBytes",
     "readMaxRows",
@@ -95,6 +145,7 @@ const LIMIT_NAMES: [&str; 18] = [
     "privilegeCheckIntervalMs",
     "maxHttpConnections",
     "maxSequenceValuesPerHour",
+    "writeTimeoutMs",
 ];
 
 /// maxImageBytes -> CHOPMARK_LIMIT_MAX_IMAGE_BYTES
@@ -129,6 +180,7 @@ impl Limits {
             "privilegeCheckIntervalMs" => &mut self.privilege_check_interval_ms,
             "maxHttpConnections" => &mut self.max_http_connections,
             "maxSequenceValuesPerHour" => &mut self.max_sequence_values_per_hour,
+            "writeTimeoutMs" => &mut self.write_timeout_ms,
             _ => &mut self.passphrase_window_seconds,
         }
     }
@@ -158,12 +210,22 @@ pub fn process_env(name: &str) -> Option<String> {
 pub struct Roles {
     pub reader: String,
     pub writer: String,
+    /// MySQL: the host part of both accounts (the host init was seen as), since a MySQL
+    /// account is a user at a host. Absent for Postgres, so its configuration is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    /// 1 for Postgres; 2 for an install of another engine, which names it in `engine`.
     pub version: u32,
+    /// The database engine. Absent for Postgres, so a Postgres configuration is byte for
+    /// byte what release 0.3.0 writes and 0.3.0 can still load it (plan 3.3). Another engine's
+    /// configuration is version 2, which 0.3.0 refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub created_at: String,
     pub database: DatabaseIdentity,
     pub reader_url: String,
@@ -188,16 +250,17 @@ pub struct Config {
     /// configuration an earlier build wrote has none, and serve refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
-}
-
-impl Config {
-    pub fn reader(&self) -> Result<crate::pg::ConnInfo, String> {
-        crate::pg::ConnInfo::parse(&self.reader_url)
-    }
-
-    pub fn writer(&self) -> Result<crate::pg::ConnInfo, String> {
-        crate::pg::ConnInfo::parse(&self.writer_url)
-    }
+    /// This installation's chopmark.applied has the seal column (Postgres, ruling A3): set by
+    /// every init that adds or finds it. From then on a marker table without the column is
+    /// not taken for one release 0.3.0 made: the column is gone. Written last, only when
+    /// true, so a configuration never sealed is written as 0.3.0 wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker_sealed: bool,
+    /// When init last found this sealed installation's marker table without the seal column
+    /// and put the column back (ruling B1): a missing marker row for an attempt made before
+    /// then proves nothing. ISO time in UTC; written after `markerSealed`, only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_lost_at: Option<String>,
 }
 
 /// What a configuration written by an earlier build holds that this release does not
@@ -388,12 +451,13 @@ pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
         return Err(format!(
             "{} was written by an earlier version of Chopmark and holds settings that are {}: {}. Chopmark will not start with it, and a change reviewed under those settings is never applied. Set Chopmark up again with chopmark init --replace (with the same --dir).",
             path.display(),
-            crate::catalog::NOT_IN_THIS_RELEASE,
+            crate::model::NOT_IN_THIS_RELEASE,
             held.join("; ")
         ));
     }
     let config: Config = serde_json::from_value(raw).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
-    if config.version != 1 {
+    // Version 1 names no engine (Postgres); version 2 names one (plan 3.3).
+    if !matches!((config.version, &config.engine), (1, None) | (2, Some(_))) {
         return Err(format!("Unknown configuration version in {}.", path.display()));
     }
     let limits = limits_of(&config)?.with_environment(&process_env)?;
@@ -417,6 +481,51 @@ fn limits_of(config: &Config) -> Result<Limits, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r1_7_a_version_2_configuration_naming_postgresql_is_served_as_postgres_on_purpose() {
+        // Audit R1-7: intended. No build writes it (a Postgres install is version 1 without
+        // engine, which release 0.3.0 also reads); one that is written by hand is read as
+        // Postgres, and release 0.3.0 refuses it.
+        let dir = std::env::temp_dir().join(format!("chopmark-v2pg-{}", crate::util::random_token()));
+        let mut config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        config.version = 2;
+        config.engine = Some("postgresql".into());
+        save_config(&dir, &config).unwrap();
+        let (loaded, limits) = load_config(&dir).unwrap();
+        assert!(crate::engine::AnyEngine::open(&loaded, &limits).is_ok_and(|e| e.id() == crate::engine::POSTGRESQL));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_1_names_no_engine_and_version_2_names_one() {
+        // Plan 3.3: a Postgres configuration is version 1 without `engine`, as release 0.3.0
+        // writes it; another engine's is version 2 with `engine`, which 0.3.0 refuses.
+        let dir = std::env::temp_dir().join(format!("chopmark-versions-{}", crate::util::random_token()));
+        let config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        save_config(&dir, &config).unwrap();
+        let text = std::fs::read_to_string(config_path(&dir)).unwrap();
+        assert!(!text.contains("\"engine\""), "{text}");
+        assert!(load_config(&dir).is_ok());
+        let write = |version: u32, engine: Option<&str>| {
+            let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["version"] = serde_json::json!(version);
+            if let Some(e) = engine {
+                v["engine"] = serde_json::json!(e);
+            }
+            std::fs::write(config_path(&dir), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        };
+        let unknown = format!("Unknown configuration version in {}.", config_path(&dir).display());
+        write(2, Some("mysql"));
+        assert_eq!(load_config(&dir).map(|(c, _)| c.engine), Ok(Some("mysql".to_string())));
+        write(1, Some("mysql"));
+        assert_eq!(load_config(&dir).err(), Some(unknown.clone()));
+        write(2, None);
+        assert_eq!(load_config(&dir).err(), Some(unknown.clone()));
+        write(3, None);
+        assert_eq!(load_config(&dir).err(), Some(unknown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Records each step and does it on the real disk.
     struct Recorder(Vec<String>);
@@ -541,5 +650,20 @@ mod tests {
             let env = move |name: &str| (name == "CHOPMARK_LIMIT_MAX_ROWS").then(|| bad.to_string());
             assert!(Limits::default().with_environment(&env).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn h4_the_write_time_limit_is_set_as_the_other_limits_are_and_never_written_by_init() {
+        // Rulings H3, H4: 60 s by default, CHOPMARK_LIMIT_WRITE_TIMEOUT_MS or config.json's
+        // writeTimeoutMs over it; the limits init writes to config.json are as before.
+        assert_eq!(Limits::default().write_timeout_ms, 60_000);
+        let env = |name: &str| (name == "CHOPMARK_LIMIT_WRITE_TIMEOUT_MS").then(|| "2500".to_string());
+        assert_eq!(Limits::default().with_environment(&env).unwrap().write_timeout_ms, 2500);
+        let written = serde_json::to_value(Limits::default()).unwrap();
+        assert!(written.get("writeTimeoutMs").is_none(), "{written}");
+        assert_eq!(written.as_object().unwrap().len(), 18);
+        let mut config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        config.limits = Some(serde_json::json!({ "writeTimeoutMs": 1500 }));
+        assert_eq!(limits_of(&config).unwrap().write_timeout_ms, 1500);
     }
 }

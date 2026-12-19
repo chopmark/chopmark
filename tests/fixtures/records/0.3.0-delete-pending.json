@@ -1,0 +1,131 @@
+{
+  "format": 1,
+  "id": "f45aa9da-6589-414a-ade4-cf087a48f31a",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:06.184Z",
+  "updatedAt": "2026-12-17T23:14:06.184Z",
+  "database": {
+    "label": "app on 127.0.0.1:57192",
+    "host": "127.0.0.1",
+    "port": "57192",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415213896157220",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "50e39463-5b07-44fc-a608-af9cf375a755"
+  },
+  "table": {
+    "schema": "public",
+    "name": "customers"
+  },
+  "reason": "Delete, made by release 0.3.0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "name",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "plan",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "updated_at",
+        "typeOid": "1184",
+        "type": "timestamp with time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": [
+      {
+        "schema": "public",
+        "name": "customers_name_plan",
+        "keys": "2 3",
+        "kinds": "{d,f,m}",
+        "expressions": ""
+      }
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "name",
+      "type": "text"
+    },
+    {
+      "name": "plan",
+      "type": "text"
+    },
+    {
+      "name": "updated_at",
+      "type": "timestamp with time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "delete",
+  "operations": [
+    {
+      "delete": {
+        "id": "4"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "4"
+      },
+      "afterKey": {
+        "id": "4"
+      },
+      "asked": {},
+      "before": [
+        "4",
+        "Barbara",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ]
+    }
+  ],
+  "digest": "f1193f8f112aa7a72e1928a5a6769caab78dfd04df0d90ddfa7923a5077a028b",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:06.184Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null
+}

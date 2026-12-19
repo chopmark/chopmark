@@ -98,7 +98,9 @@ export async function startServer(options: { cwd: string; dir: string; port: num
     });
   });
   child.removeAllListeners('exit');
-  const exited = new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+  // 'close', not 'exit': 'exit' can come before the last of the output has been read from the
+  // pipes, and a test that reads output() after stop() must see all of it ("Stopping." too).
+  const exited = new Promise<void>((resolveExit) => child.once('close', () => resolveExit()));
   return {
     port: options.port,
     base: `http://localhost:${options.port}`,
@@ -109,12 +111,16 @@ export async function startServer(options: { cwd: string; dir: string; port: num
         const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
         await exited;
         clearTimeout(timer);
+      } else {
+        await exited;
       }
       servers.delete(child);
     },
     kill: async () => {
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
+        await exited;
+      } else {
         await exited;
       }
       servers.delete(child);
@@ -184,10 +190,15 @@ export function rawRequest(port: number, method: string, path: string, headers: 
   });
 }
 
-const ENTITIES: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+const ENTITIES: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#13;': '\r' };
 
+/**
+ * The text a browser reads from markup, as its parser would: a literal carriage return, alone
+ * or before a line feed, becomes a line feed before anything else, and then the entities the
+ * pages write are decoded (`&#13;` is how a page writes a carriage return that stays one).
+ */
 export function decodeHtml(text: string): string {
-  return text.replace(/&(amp|lt|gt|quot|#39);/g, (e) => ENTITIES[e]!);
+  return text.replace(/\r\n?/g, '\n').replace(/&(amp|lt|gt|quot|#39|#13);/g, (e) => ENTITIES[e]!);
 }
 
 export class Browser {
@@ -282,18 +293,27 @@ export class Browser {
     return browser;
   }
 
-  /** Opens a change's page and returns its HTML and the form fields. */
-  async open(id: string): Promise<{ html: string; csrf: string; digest: string; status: number }> {
-    const response = await this.get(this.path(`/changes/${id}`));
+  /**
+   * Opens a change's page and returns its HTML and the form fields. `query` is added to
+   * the address as it is, for example "?decide=reject" or "?page=2&cols=changed". The
+   * decision bar holds a form, and so a digest, only in a mode: "?decide=approve" or
+   * "?decide=reject" (design section 26.7); with no mode, `digest` is empty.
+   */
+  async open(id: string, query = ''): Promise<{ html: string; csrf: string; digest: string; status: number }> {
+    const response = await this.get(this.path(`/changes/${id}${query}`));
     const csrf = /name="csrf" value="([^"]*)"/.exec(response.text)?.[1] ?? '';
     const digest = /name="digest" value="([^"]*)"/.exec(response.text)?.[1] ?? '';
     return { html: response.text, csrf: decodeHtml(csrf), digest: decodeHtml(digest), status: response.status };
   }
 
-  /** Approves or rejects as a person would: open the page, type the passphrase, press the button. */
-  async decide(id: string, action: 'approve' | 'reject', passphrase: string): Promise<HttpResponse> {
-    const page = await this.open(id);
-    return this.post(this.path(`/changes/${id}/${action}`), { csrf: page.csrf, digest: page.digest, passphrase });
+  /**
+   * Approves or rejects as a person would: open the page in that mode of the decision bar
+   * (design section 26.7: one form at a time), type the passphrase, press the button.
+   * `extra` adds form fields, such as the message to the agent on a reject.
+   */
+  async decide(id: string, action: 'approve' | 'reject', passphrase: string, extra: Record<string, string> = {}): Promise<HttpResponse> {
+    const page = await this.open(id, `?decide=${action}`);
+    return this.post(this.path(`/changes/${id}/${action}`), { csrf: page.csrf, digest: page.digest, passphrase, ...extra });
   }
 
   async changeJson(id: string): Promise<any> {

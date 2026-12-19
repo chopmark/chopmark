@@ -2,12 +2,64 @@
 // status transitions (interface sections 4, 8 and 10).
 
 use crate::canonical::digest_of;
-use crate::catalog::{DatabaseIdentity, TableShape};
-use crate::pg::Cell;
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+
+/// A cell: the database's text for a value, or null. Nothing else, anywhere.
+pub type Cell = Option<String>;
+
+/// How every reason for something outside the scope of this release ends (design section 21).
+pub const NOT_IN_THIS_RELEASE: &str = "not supported in this release";
+
+/// The database a change was reviewed on, as init and the preview read it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseIdentity {
+    pub label: String,
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub database_oid: String,
+    pub system_identifier: Option<String>,
+    pub server_version: String,
+    /// The random id init stores in chopmark.installation (design section 15.1, finding 1).
+    #[serde(default)]
+    pub installation_id: Option<String>,
+}
+
+/// The table's (or collection's) shape as the engine that previewed the change recorded it:
+/// JSON the core never looks inside. Each engine reads its own (Postgres: `catalog::TableShape`).
+/// Kept as the record's own bytes, so saving a record again never re-serialises it here.
+#[derive(Clone, Debug)]
+pub struct Shape(Box<serde_json::value::RawValue>);
+
+impl Shape {
+    /// The shape's JSON text.
+    pub fn text(&self) -> &str {
+        self.0.get()
+    }
+
+    /// A typed shape as a record holds it: pretty JSON, indented as a field of the record,
+    /// so the record's file has exactly the bytes a typed field would give it.
+    pub fn of<T: Serialize>(value: &T) -> Result<Shape, String> {
+        let pretty = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        serde_json::value::RawValue::from_string(pretty.replace('\n', "\n  ")).map(Shape).map_err(|e| e.to_string())
+    }
+}
+
+impl Serialize for Shape {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Box::<serde_json::value::RawValue>::deserialize(deserializer).map(Shape)
+    }
+}
 
 /// A JSON object that keeps its keys in order (primary key order, for example).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -20,6 +72,15 @@ impl<V> OrderedMap<V> {
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.0.iter().any(|(k, _)| k == key)
+    }
+
+    /// Each key's first value, by key: what `get` gives, made once for many lookups.
+    pub fn first_by_name(&self) -> std::collections::HashMap<&str, &V> {
+        let mut out = std::collections::HashMap::with_capacity(self.0.len());
+        for (k, v) in &self.0 {
+            out.entry(k.as_str()).or_insert(v);
+        }
+        out
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
@@ -110,7 +171,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Status {
     #[serde(rename = "pending")]
     Pending,
@@ -319,6 +380,13 @@ pub struct Execution {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attempt {
+    /// The marker row this attempt wrote carries Chopmark's seal (Postgres, ruling P2-2):
+    /// recovery judges the change by the rule the attempt was made under, not by the
+    /// program's version. Written first, and only when true, so an attempt made without the
+    /// seal keeps release 0.3.0's bytes. MySQL's marker rows are always sealed and it does
+    /// not use this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker_sealed: bool,
     pub started_at: String,
     pub transaction_id: Option<String>,
     pub transaction_time: Option<String>,
@@ -343,7 +411,12 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
+    /// 1 for a record of rows (every engine of the rows family); 2 for a record of documents.
     pub format: u32,
+    /// The engine the change was reviewed on. Absent for Postgres, so a Postgres record is
+    /// byte for byte what release 0.3.0 writes, and its digest is unchanged (plan 3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub id: String,
     /// "change" or "undo".
     pub kind: String,
@@ -353,7 +426,7 @@ pub struct Change {
     pub database: DatabaseIdentity,
     pub table: TableName,
     pub reason: String,
-    pub shape: TableShape,
+    pub shape: Shape,
     pub columns: Vec<ChangeColumn>,
     pub primary_key: Vec<String>,
     /// What the change does (design section 23, D1). Absent from a record release 0.2
@@ -385,6 +458,10 @@ pub struct Change {
     pub operations: Vec<Operation>,
     /// One entry per row, in primary-key order.
     pub rows: Vec<RowImages>,
+    /// The documents of a format 2 record (the documents family). Absent from every rows
+    /// record. The core never looks inside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<serde_json::Value>,
     pub digest: String,
     pub status: Status,
     pub status_reason: Option<String>,
@@ -400,11 +477,174 @@ pub struct Change {
     /// version approved: recovery then takes the key that version took.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyed_lock: bool,
+    /// The person's message to the agent when they rejected the change (design section
+    /// 24): one line, at most 500 characters. Absent when there is none and in earlier
+    /// records. Not covered by the digest: it is written after the review.
+    #[serde(rename = "rejectMessage", default, skip_serializing_if = "Option::is_none")]
+    pub reject_message: Option<String>,
+    /// Written only by the build of design section 24.13 (M3): for a change that went stale
+    /// because a row it compared had other values, the first such row. This build reads it
+    /// and shows that one row, and never writes it: it writes `staleRows`. Not covered by
+    /// the digest.
+    #[serde(rename = "staleRow", default, skip_serializing_if = "Option::is_none")]
+    pub stale_row: Option<StaleRow>,
+    /// For a change that went stale because rows it compared had other values or were gone:
+    /// those rows, within bounds (design section 24.15, M2). Absent when it went stale for
+    /// another reason and in earlier records. Not covered by the digest: it is written after
+    /// the review.
+    #[serde(rename = "staleRows", default, skip_serializing_if = "Option::is_none")]
+    pub stale_rows: Option<StaleRows>,
+    /// When the person dismissed this change from the Inbox: a change that was not applied
+    /// (design section 26.12). It stays in History. Absent in earlier records. Not covered by
+    /// the digest: it is written after the decision, and only on the page.
+    #[serde(rename = "dismissedAt", default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<String>,
+    /// About how many rows the table held when the change was proposed: Postgres's own
+    /// estimate (`pg_class.reltuples`), read by the reader role after the preview (design
+    /// section 26.12). Absent when it could not be read, when Postgres has none, and in
+    /// earlier records. Not covered by the digest: it is not part of what is reviewed.
+    #[serde(rename = "tableRowsEstimate", default, skip_serializing_if = "Option::is_none")]
+    pub table_rows_estimate: Option<i64>,
+    /// The name the agent's MCP client gave itself when it connected (design section 26.13).
+    /// Text chosen by the agent: shown escaped, with tokens, cut to 40 characters, and never
+    /// used for a decision. Absent when none was given and in earlier records. Not covered
+    /// by the digest.
+    #[serde(rename = "agentName", default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+}
+
+/// How many changed cells of each stale row the record keeps (design section 24.13, M3).
+pub const STALE_CELLS: usize = 8;
+/// How many rows of a stale change the record names (design section 24.15, M2).
+pub const STALE_ROWS: usize = 20;
+
+/// The rows apply found with other values than their before-images, or gone, from the rows
+/// it read for that comparison (design section 24.15, M2): at most STALE_ROWS, in the
+/// change's order, and how many more. Each cell's text when the change was proposed is the
+/// row's before-image; only the text at approval is new.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleRows {
+    pub rows: Vec<StaleEntry>,
+    /// How many more of the change's rows had changed or were gone.
+    #[serde(default)]
+    pub more_rows: usize,
+}
+
+/// One row of `StaleRows`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleEntry {
+    /// The row's place in `rows`.
+    pub row: usize,
+    /// No row had the reviewed key: it no longer exists, or its key changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+    /// Its first STALE_CELLS changed cells, in column order; none for a row that is gone.
+    #[serde(default)]
+    pub cells: Vec<StaleCell>,
+    /// How many more cells of the row had changed.
+    #[serde(default)]
+    pub more_cells: usize,
+}
+
+impl StaleRows {
+    /// The facts of every reviewed row that differs from its before-image or is gone, as
+    /// `current` holds them (the rows apply read, by `key_text` of their key). None when no
+    /// row differs, or when a row's cells do not line up with the change's columns (the
+    /// table's shape is then what changed).
+    pub fn of(change: &Change, current: &std::collections::HashMap<String, Vec<Cell>>) -> Option<StaleRows> {
+        let mut rows = Vec::new();
+        let mut more_rows = 0;
+        for (r, row) in change.rows.iter().enumerate() {
+            let entry = match current.get(&key_text(&change.primary_key, &row.key)) {
+                None => StaleEntry { row: r, gone: true, cells: Vec::new(), more_cells: 0 },
+                Some(now) if *now == row.before => continue,
+                Some(now) => {
+                    if row.before.len() != change.columns.len() || now.len() != row.before.len() {
+                        return None;
+                    }
+                    let changed: Vec<usize> = (0..now.len()).filter(|i| row.before[*i] != now[*i]).collect();
+                    StaleEntry {
+                        row: r,
+                        gone: false,
+                        cells: changed.iter().take(STALE_CELLS).map(|i| StaleCell::kept(*i, &now[*i])).collect(),
+                        more_cells: changed.len().saturating_sub(STALE_CELLS),
+                    }
+                }
+            };
+            if rows.len() < STALE_ROWS {
+                rows.push(entry);
+            } else {
+                more_rows += 1;
+            }
+        }
+        (!rows.is_empty()).then_some(StaleRows { rows, more_rows })
+    }
+
+    /// The one row a record of the build before this one holds, in this form.
+    pub fn from_earlier(earlier: &StaleRow) -> StaleRows {
+        StaleRows {
+            rows: vec![StaleEntry { row: earlier.row, gone: false, cells: earlier.cells.clone(), more_cells: earlier.more_cells }],
+            more_rows: earlier.more_rows,
+        }
+    }
+}
+
+/// The first row apply found with other values than its before-image, as the build of
+/// design section 24.13 (M3) recorded it. Read, never written (`StaleRows` replaces it).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleRow {
+    /// The row's place in `rows`.
+    pub row: usize,
+    /// Its first STALE_CELLS changed cells, in column order.
+    pub cells: Vec<StaleCell>,
+    /// How many more cells of the row had changed.
+    #[serde(default)]
+    pub more_cells: usize,
+    /// How many more of the change's rows had changed or were gone.
+    #[serde(default)]
+    pub more_rows: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleCell {
+    /// The column's place in `columns`.
+    pub column: usize,
+    /// The cell's text when the person approved. Longer than FOLD_AT characters with
+    /// nothing in it drawn marked, only its first FOLD_AT (white space at the cut dropped).
+    pub now: Cell,
+    /// The whole text's length in characters, when `now` holds only its first part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_chars: Option<usize>,
+}
+
+impl StaleCell {
+    /// The cell as the record keeps it: whole, unless it is long and nothing in it is
+    /// drawn marked (no token, no mixed word), so the cut can hide nothing flagged and the
+    /// part kept is drawn as it would be in the whole text.
+    pub fn kept(column: usize, now: &Cell) -> StaleCell {
+        let cut = crate::page::FOLD_AT;
+        match now {
+            Some(t) if t.chars().count() > cut && !crate::page::anything_marked(t) => {
+                let first: String = t.chars().take(cut).collect();
+                StaleCell { column, now: Some(first.trim_end().to_string()), now_chars: Some(t.chars().count()) }
+            }
+            _ => StaleCell { column, now: now.clone(), now_chars: None },
+        }
+    }
 }
 
 impl Change {
     pub fn action(&self) -> Action {
         self.action.unwrap_or_default()
+    }
+
+    /// The engine the change was reviewed on: "postgresql" when the record names none.
+    pub fn engine_id(&self) -> &str {
+        self.engine.as_deref().unwrap_or(crate::engine::POSTGRESQL)
     }
 
     /// What a build before release 0.1 recorded for this change that this release does
@@ -423,7 +663,7 @@ impl Change {
         (!held.is_empty()).then(|| {
             format!(
                 "this change was previewed by an earlier version of Chopmark under rules that are {}: {}. Chopmark never applies such a change; ask the agent to propose it again",
-                crate::catalog::NOT_IN_THIS_RELEASE,
+                NOT_IN_THIS_RELEASE,
                 held.join("; ")
             )
         })
@@ -434,9 +674,11 @@ impl Change {
 /// release 0.1 also covered automaticColumns, acknowledgedTriggers and
 /// acceptUnseenEffects; their digests were computed then and are kept as they are.
 /// `action` is covered from release 0.3 on; a record release 0.2 wrote has none, so its
-/// digest is what it was (design section 23, D9).
-const DIGESTED: [&str; 17] = [
+/// digest is what it was (design section 23, D9). `engine` and `documents` the same way: a
+/// Postgres record has neither, so its digest is what it was (plan 3.1).
+const DIGESTED: [&str; 19] = [
     "format",
+    "engine",
     "id",
     "kind",
     "undoOf",
@@ -453,6 +695,7 @@ const DIGESTED: [&str; 17] = [
     "utcTimes",
     "operations",
     "rows",
+    "documents",
 ];
 
 /// Columns of a new row filled with the time in UTC, and the database's ordinary time zone.
@@ -483,17 +726,33 @@ pub fn row_digest(cells: &[Cell]) -> String {
     digest_of(&serde_json::to_value(cells).expect("cells always serialise"))
 }
 
+/// The digest of each row as read back, keyed by its key after the change (moved from apply.rs).
+pub fn row_digests_of(change: &Change, read_back: Option<&Vec<Vec<Cell>>>) -> Vec<RowDigest> {
+    let Some(read_back) = read_back else { return Vec::new() };
+    change
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| RowDigest { key: row.after_key.clone(), digest: read_back.get(i).map(|r| row_digest(r)).unwrap_or_default() })
+        .collect()
+}
+
 /// Classifies every cell of a row from its images.
 pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> {
     if row.after.is_empty() {
         return columns.iter().map(|_| CellKind::Deleted).collect();
     }
+    // The asked and filled cells by name, made once per row, each keeping the first entry of a
+    // name as `OrderedMap::get` finds it: the work grows with the cells, not with columns times
+    // cells (audit M7-54, ruling G2).
+    let asked = row.asked.first_by_name();
+    let filled = row.filled.first_by_name();
     columns
         .iter()
         .enumerate()
         .map(|(i, column)| {
-            if row.before.is_empty() && !row.asked.contains_key(&column.name) {
-                let how = match row.filled.get(&column.name).map(String::as_str) {
+            if row.before.is_empty() && !asked.contains_key(column.name.as_str()) {
+                let how = match filled.get(column.name.as_str()).map(|v| v.as_str()) {
                     Some("default") => "default",
                     Some("time") => "time",
                     Some("uuid") => "uuid",
@@ -505,8 +764,8 @@ pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> 
             }
             let before = row.before.get(i).cloned().flatten();
             let after = row.after.get(i).cloned().flatten();
-            if let Some(asked) = row.asked.get(&column.name) {
-                if *asked == after { CellKind::Asked } else { CellKind::AskedDiffers }
+            if let Some(asked) = asked.get(column.name.as_str()) {
+                if **asked == after { CellKind::Asked } else { CellKind::AskedDiffers }
             } else if before == after {
                 CellKind::Unchanged
             } else {
@@ -631,6 +890,152 @@ mod tests {
         let empty: Change = serde_json::from_value(empty).unwrap();
         assert_eq!(empty.earlier_rules(), None);
         assert_eq!(change_digest(&empty), digest);
+    }
+
+    fn stale_sample() -> Change {
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000051", Status::Approved, "2026-12-17T00:00:00.000Z");
+        change.columns = ["id", "v", "w"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
+        change.primary_key = vec!["id".into()];
+        let s = |v: &str| Some(v.to_string());
+        let key: Key = OrderedMap(vec![("id".into(), "1".into())]);
+        change.rows = vec![RowImages {
+            key: key.clone(),
+            after_key: key,
+            asked: OrderedMap(vec![("v".into(), s("uno"))]),
+            before: vec![s("1"), s("one"), None],
+            after: vec![s("1"), s("uno"), None],
+            filled: OrderedMap::default(),
+        }];
+        change.digest = change_digest(&change);
+        change
+    }
+
+    /// The rows apply read, by `key_text` of their key, as `compare_before` holds them.
+    fn read_as(change: &Change, rows: &[(usize, Vec<Cell>)]) -> std::collections::HashMap<String, Vec<Cell>> {
+        rows.iter().map(|(r, cells)| (key_text(&change.primary_key, &change.rows[*r].key), cells.clone())).collect()
+    }
+
+    /// An update of `rows` rows over `columns` text columns, id first; every before-image "a".
+    fn stale_wide(rows: usize, columns: usize) -> Change {
+        let mut change = stale_sample();
+        change.columns = (0..columns).map(|i| ChangeColumn { name: if i == 0 { "id".into() } else { format!("c{i}") }, type_name: "text".into() }).collect();
+        change.rows = (0..rows)
+            .map(|r| {
+                let key: Key = OrderedMap(vec![("id".into(), r.to_string())]);
+                RowImages {
+                    key: key.clone(),
+                    after_key: key,
+                    asked: OrderedMap(vec![("c1".into(), Some("b".into()))]),
+                    before: (0..columns).map(|i| Some(if i == 0 { r.to_string() } else { "a".to_string() })).collect(),
+                    after: (0..columns).map(|i| Some(if i == 0 { r.to_string() } else if i == 1 { "b".to_string() } else { "a".to_string() })).collect(),
+                    filled: OrderedMap::default(),
+                }
+            })
+            .collect();
+        change.digest = change_digest(&change);
+        change
+    }
+
+    #[test]
+    fn the_stale_rows_are_not_in_the_digest_and_records_with_one_row_or_none_load() {
+        // Design section 24.15, M2: written when the change goes stale, after the review.
+        let mut change = stale_wide(3, 3);
+        let without = change_digest(&change);
+        let text_without = serde_json::to_string(&change).unwrap();
+        assert!(!text_without.contains("staleRow"), "an absent field is not written");
+        // Row 0 as reviewed, row 1 changed in c1 and c2, row 2 gone.
+        let s = |v: &str| Some(v.to_string());
+        let current = read_as(&change, &[(0, change.rows[0].before.clone()), (1, vec![s("1"), s("changed behind back"), s("x")])]);
+        change.stale_rows = StaleRows::of(&change, &current);
+        assert_eq!(change_digest(&change), without, "the digest is the same with and without the field");
+        let text = serde_json::to_string(&change).unwrap();
+        assert!(
+            text.contains("\"staleRows\":{\"rows\":[{\"row\":1,\"cells\":[{\"column\":1,\"now\":\"changed behind back\"},{\"column\":2,\"now\":\"x\"}],\"moreCells\":0},{\"row\":2,\"gone\":true,\"cells\":[],\"moreCells\":0}],\"moreRows\":0}"),
+            "{text}"
+        );
+        assert!(!text.contains("\"staleRow\""), "the one-row field of the build before is never written");
+        let again: Change = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.stale_rows, change.stale_rows);
+        assert_eq!(change_digest(&again), without);
+        // A record without either (from release 0.2.0, 0.3.0 or a build before them) loads
+        // with none, and keeps its digest.
+        let earlier: Change = serde_json::from_str(&text_without).unwrap();
+        assert_eq!((earlier.stale_row.clone(), earlier.stale_rows.clone()), (None, None));
+        assert_eq!(change_digest(&earlier), without);
+        // A record the build before this one wrote, with its one row, loads with that row and
+        // the same digest; read in this form, it is one row and a count of more.
+        let mut one: serde_json::Value = serde_json::from_str(&text_without).unwrap();
+        one["staleRow"] = serde_json::json!({"row": 1, "cells": [{"column": 1, "now": "changed behind back"}], "moreCells": 1, "moreRows": 1});
+        let one: Change = serde_json::from_value(one).unwrap();
+        let old = one.stale_row.clone().expect("the one-row field is read");
+        assert_eq!((old.row, old.cells.len(), old.more_cells, old.more_rows), (1, 1, 1, 1));
+        assert_eq!(one.stale_rows, None);
+        assert_eq!(change_digest(&one), without);
+        let read = StaleRows::from_earlier(&old);
+        assert_eq!(read.rows, vec![StaleEntry { row: 1, gone: false, cells: old.cells.clone(), more_cells: 1 }]);
+        assert_eq!(read.more_rows, 1);
+        // Saved again, it keeps the field as it was.
+        assert!(serde_json::to_string(&one).unwrap().contains("\"staleRow\":{\"row\":1,"));
+        // The digest list names neither.
+        assert!(!DIGESTED.contains(&"staleRow") && !DIGESTED.contains(&"staleRows"));
+        for later in ["dismissedAt", "tableRowsEstimate", "agentName"] {
+            assert!(!DIGESTED.contains(&later), "{later} is not reviewed, so not digested");
+        }
+    }
+
+    #[test]
+    fn the_stale_rows_keep_20_rows_of_8_cells_and_count_the_rest() {
+        // Design section 24.15, M2: at most STALE_ROWS rows, STALE_CELLS cells a row, then counts.
+        let n = STALE_CELLS + 3;
+        let rows = STALE_ROWS + 5;
+        let change = stale_wide(rows, n);
+        // Every row: every cell but the key changed; row 3 and the last row gone.
+        let current = read_as(
+            &change,
+            &(0..rows).filter(|r| *r != 3 && *r != rows - 1).map(|r| (r, (0..n).map(|i| Some(if i == 0 { r.to_string() } else { format!("b{i}") })).collect())).collect::<Vec<_>>(),
+        );
+        let facts = StaleRows::of(&change, &current).unwrap();
+        assert_eq!(facts.rows.len(), STALE_ROWS);
+        assert_eq!(facts.more_rows, rows - STALE_ROWS, "the rows past the first 20 are counted, a gone one included");
+        assert_eq!(facts.rows.iter().map(|e| e.row).collect::<Vec<_>>(), (0..STALE_ROWS).collect::<Vec<_>>(), "in the change's order");
+        for e in &facts.rows {
+            if e.row == 3 {
+                assert!(e.gone && e.cells.is_empty() && e.more_cells == 0, "{e:?}");
+            } else {
+                assert!(!e.gone);
+                assert_eq!(e.cells.len(), STALE_CELLS);
+                assert_eq!(e.cells[0].column, 1);
+                assert_eq!(e.more_cells, n - 1 - STALE_CELLS);
+            }
+        }
+        // Exactly 20 rows that differ: no count beyond.
+        let current = read_as(&change, &(0..rows).map(|r| (r, if r < STALE_ROWS { vec![Some(r.to_string()); n] } else { change.rows[r].before.clone() })).collect::<Vec<_>>());
+        let facts = StaleRows::of(&change, &current).unwrap();
+        assert_eq!((facts.rows.len(), facts.more_rows), (STALE_ROWS, 0));
+        // Every row as reviewed: no facts. Cells that do not line up with the columns: none.
+        let same = read_as(&change, &(0..rows).map(|r| (r, change.rows[r].before.clone())).collect::<Vec<_>>());
+        assert_eq!(StaleRows::of(&change, &same), None);
+        let mut short = same.clone();
+        short.insert(key_text(&change.primary_key, &change.rows[2].key), vec![Some("2".into())]);
+        assert_eq!(StaleRows::of(&change, &short), None);
+        // Every row gone: each named, with no cells.
+        let gone = StaleRows::of(&change, &std::collections::HashMap::new()).unwrap();
+        assert!(gone.rows.iter().all(|e| e.gone) && gone.more_rows == rows - STALE_ROWS);
+    }
+
+    #[test]
+    fn a_stale_cell_keeps_its_text_whole_unless_it_is_long_and_unmarked() {
+        // A long text with nothing marked keeps its first part and says its length.
+        let long = format!("{} {}", "x".repeat(119), "y".repeat(2_000));
+        let kept = StaleCell::kept(1, &Some(long.clone()));
+        assert_eq!(kept.now, Some("x".repeat(119)), "the space at the cut is dropped");
+        assert_eq!(kept.now_chars, Some(long.chars().count()));
+        // Anything marked anywhere, a short text, null and empty text: kept whole.
+        for whole in [format!("{}\u{200b}", "x".repeat(3_000)), format!("{}\u{200b}{}", "x".repeat(10), "y".repeat(3_000)), format!("{} ", "x".repeat(300)), format!("p\u{0430}ypal {}", "x".repeat(300)), "short".to_string(), String::new()] {
+            let kept = StaleCell::kept(1, &Some(whole.clone()));
+            assert_eq!((kept.now, kept.now_chars), (Some(whole), None));
+        }
+        assert_eq!(StaleCell::kept(1, &None), StaleCell { column: 1, now: None, now_chars: None });
     }
 
     #[test]

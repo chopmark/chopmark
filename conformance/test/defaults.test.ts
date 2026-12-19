@@ -114,8 +114,11 @@ test('defaults: the listed time and uuid functions and keywords, and immutable c
   });
   const filled = Object.fromEntries(proposal.rows[0].cells.map((c: any) => [c.column, c.filled ?? c.kind]));
   assert.deepEqual(filled, { id: 'asked', d: 'time', t0: 'time', lt: 'time', c: 'time', u: 'uuid', n: 'default', tags: 'default', local_now: 'time', later: 'asked' });
+  // Design section 26: the new row's cell the database filled with the time is flagged, and the
+  // flagged values say so, with a link to the cell.
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<tr data-col="t0" data-kind="database">[\s\S]*?data-filled="time"/);
+  assert.match(page.html, /<td class="flag" data-col="t0" data-kind="database" id="c-0-2" tabindex="-1">/);
+  assert.match(page.html, /<div class="flag-row" data-flag="time"><span class="f-where"><span class="name">id<\/span> <code>1<\/code> · <b><span class="name">t0<\/span><\/b><\/span><span class="f-what"><b>Set by the database\.<\/b> <span class="note flag" data-filled="time">[^<]+<\/span><\/span><a class="f-go link hit" href="#c-0-2" data-act="show">Show in table<\/a><\/div>/);
   await new Promise((r) => setTimeout(r, 1100));
   assert.equal((await approve(proposal.change_id)).status, 'applied');
   const stored = (await rowsAsText(s.db, 'times'))[0]!;

@@ -1,0 +1,193 @@
+{
+  "format": 1,
+  "id": "b3068dd9-ab8b-4099-ac2d-0c50d5a02272",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:05.358Z",
+  "updatedAt": "2026-12-17T23:14:05.691Z",
+  "database": {
+    "label": "app on 127.0.0.1:57192",
+    "host": "127.0.0.1",
+    "port": "57192",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415213896157220",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "50e39463-5b07-44fc-a608-af9cf375a755"
+  },
+  "table": {
+    "schema": "public",
+    "name": "customers"
+  },
+  "reason": "Applied by release 0.3.0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "name",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "plan",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "updated_at",
+        "typeOid": "1184",
+        "type": "timestamp with time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": [
+      {
+        "schema": "public",
+        "name": "customers_name_plan",
+        "keys": "2 3",
+        "kinds": "{d,f,m}",
+        "expressions": ""
+      }
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "name",
+      "type": "text"
+    },
+    {
+      "name": "plan",
+      "type": "text"
+    },
+    {
+      "name": "updated_at",
+      "type": "timestamp with time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "update",
+  "operations": [
+    {
+      "key": {
+        "id": "2"
+      },
+      "set": {
+        "plan": "team"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "2"
+      },
+      "afterKey": {
+        "id": "2"
+      },
+      "asked": {
+        "plan": "team"
+      },
+      "before": [
+        "2",
+        "Grace",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ],
+      "after": [
+        "2",
+        "Grace",
+        "team",
+        "2025-01-01 00:00:00+00"
+      ]
+    }
+  ],
+  "digest": "cf935733c4b6126163a08cadc3249da39f39f7a8e7403d389b3063017d3b7f3a",
+  "status": "applied",
+  "statusReason": "Applied.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:05.358Z",
+      "status": "pending",
+      "note": "proposed"
+    },
+    {
+      "at": "2026-12-17T23:14:05.610Z",
+      "status": "approved",
+      "note": "Approved; applying now."
+    },
+    {
+      "at": "2026-12-17T23:14:05.691Z",
+      "status": "applied",
+      "note": "Applied."
+    }
+  ],
+  "authorisation": {
+    "changeId": "b3068dd9-ab8b-4099-ac2d-0c50d5a02272",
+    "digest": "cf935733c4b6126163a08cadc3249da39f39f7a8e7403d389b3063017d3b7f3a",
+    "database": "app on 127.0.0.1:57192",
+    "approver": "test reviewer",
+    "method": "passphrase",
+    "approvedAt": "2026-12-17T23:14:05.610Z",
+    "note": "Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed."
+  },
+  "attempt": {
+    "startedAt": "2026-12-17T23:14:05.617Z",
+    "transactionId": "737",
+    "transactionTime": "2026-12-17 23:14:05.621303+00",
+    "readBack": [
+      [
+        "2",
+        "Grace",
+        "team",
+        "2025-01-01 00:00:00+00"
+      ]
+    ]
+  },
+  "execution": {
+    "outcome": "applied",
+    "transactionId": "737",
+    "transactionTime": "2026-12-17 23:14:05.621303+00",
+    "rowDigests": [
+      {
+        "key": {
+          "id": "2"
+        },
+        "digest": "d02151a3f6bce5a42c95d52b6a509f903b0513a4123061965f0b751d9d511d45"
+      }
+    ],
+    "learnedFrom": "commit reply"
+  },
+  "appliedRows": [
+    [
+      "2",
+      "Grace",
+      "team",
+      "2025-01-01 00:00:00+00"
+    ]
+  ],
+  "recovery": null,
+  "keyedLock": true
+}

@@ -21,6 +21,8 @@ export interface ScenarioOptions {
   serveEnv?: Record<string, string>;
   viaProxy?: boolean;
   logStatements?: boolean;
+  /** Connect no agent: serve has not heard from one (design section 26.13, the first run). */
+  noAgent?: boolean;
 }
 
 export interface Scenario {
@@ -31,6 +33,7 @@ export interface Scenario {
   port: number;
   token: string;
   server: RunningServer;
+  /** The agent, unless the scenario was started with `noAgent`. */
   agent: Agent;
   browser: Browser;
   /** The test's own session on the application database, as the cluster owner ("another session"). */
@@ -78,7 +81,7 @@ export async function startScenario(options: ScenarioOptions): Promise<Scenario>
     assert.equal(init.code, 0, `init failed:\n${init.stdout}\n${init.stderr}`);
     const token = tokenFrom(projectDir);
     const server = await startServer({ cwd: projectDir, dir: dataDir, port, env: options.serveEnv });
-    const agent = await connectAgent(server.base, token);
+    const agent = options.noAgent ? (undefined as unknown as Agent) : await connectAgent(server.base, token);
     const db = await cluster.connect('app');
     const scenario: Scenario = {
       cluster,
@@ -95,7 +98,7 @@ export async function startScenario(options: ScenarioOptions): Promise<Scenario>
       initOutput: init.stdout,
       // Tests may replace the server and agent (restarts); stop whatever is current.
       stop: async () => {
-        await scenario.agent.close().catch(() => {});
+        await scenario.agent?.close().catch(() => {});
         await scenario.server.stop();
         await db.end().catch(() => {});
         await proxy?.stop();
