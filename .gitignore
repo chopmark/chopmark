@@ -16,3 +16,5 @@ node_modules/
 .mcp.json
 *.log
 .DS_Store
+# The Claude plugin ships its stdio settings; it holds no token, only a placeholder
+!/plugins/claude/.mcp.json
