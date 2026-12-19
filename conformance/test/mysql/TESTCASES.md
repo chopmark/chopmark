@@ -2267,6 +2267,33 @@ witness_tests and seal_tests fail to compile only on the missing `xmin`, `own_ro
 `tx_status_after_error`, `TxStatus::Future`, `TxStatus::CouldNotAsk` and `Judged::CouldNotAsk`. Proof tool
 tests: 54, 53 pass (PROOF-E1-02: the tool fails REF-1 without naming P2-E1).
 
+### Addendum 9 of the P2 rulings (the memory bound of the page test; written by T14 on fix13)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| PG-PA4-01, PG-PA4-02 (changed) | conformance/test/value-limit.test.ts | eight loads grow serve by at most two heavy renders and a quarter: 709 MiB, from one render measured at 315 MiB (A-R14-27); the message says how far the bound was passed; PG-PA4-02 also under 1.5 GiB; the turns check as before | Addendum 9 |
+
+Runs on `chopmark-fix13-default`, PostgreSQL 16.15, under the lock: value-limit alone ten times, 9 pass;
+the most growth seen was 320 MiB. The third run was red on PG-PA4-02's turns check, not on memory: the Inbox's eight answers came in four clean pairs, but the first pair only at 950 ms (last at
+1,713 ms), so the first was not before half the last. The cause of that late first pair is not found: 12
+rounds of a probe of the same start had the first pair at 248 to 376 ms; the machine's swap was 7.1 of 8 GB
+in use. The full Postgres suite with this change: 595 tests, 593 pass, 1 skipped, 1 red (AUDIT-H3-01, a
+head over hyper's buffer answered 200 or cut with EPIPE; not this change); value-limit green inside it.
+
+The suite on PostgreSQL 17.12 and 18.7 (first runs there): 595 tests each; 592 pass on 17 (1 skipped),
+593 on 18 (the A8 virtual-column case runs and passes). Red on both, every time, alone too: PG-P23-02 and
+PG-E1-01, which expect the server log's `DETAIL:  parameters:`; 17 and later write `Parameters:`.
+
+### Addendum 10 of the P2 rulings (J1 to J4, test hygiene after the first runs on 17 and 18; written by T14)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| `p2_docs_tests::a4_notes_states_the_numbers_of_the_pages_permit` (changed) | src/p2_docs_tests.rs | NOTES states one render's cost (315 MiB), eight loads in turns (625 MiB), that the turn bounds how many renders run at once and not what eight loads cost, the guards (turns, 709 MiB, 1.5 GiB), and no longer 384 MiB | J1 |
+| PG-P23-02, PG-E1-01 (changed) | replace-sessions.test.ts, two-witnesses.test.ts | the log's detail line in either wording (`parameters:` on 16, `Parameters:` on 17 and later); every later assertion runs on every version | J2 |
+| review-pages, "Rows inserted" and "Rows deleted" (changed) | review-pages.test.ts | autovacuum off for the table, and the table without an estimate checked before the case, so the facts never depend on when autovacuum analyses it (about 80 s after the start) | J3 |
+| AUDIT-H3-01 (changed) | stdio-bridge-audit.test.ts | the bridge's own refusals as before; over HTTP, a head of 4 MiB is refused with 431 or a cut connection, never taken (a head of 420 to 500 KiB was taken about half the time) | J4 |
+| AUDIT-H3-03 (new) | stdio-bridge-audit.test.ts | a scripted peer gives 408, 400 or 431 as soon as the head arrives and drops the connection (closed, or reset) while the bridge is still sending almost 4 MiB: the bridge gives the same true sentence with the status | J4 |
+
 ## Fifteenth round (0.4.0, the stdio bridge `chopmark mcp`: `S1-rulings-stdio-bridge.md`, S1-1 to S1-11; written by T13 before the build)
 
 Input: rulings S1-1 to S1-11. The bridge is engine-blind, so its cases are Postgres files with one MySQL

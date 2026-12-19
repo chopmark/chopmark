@@ -179,7 +179,22 @@ fn a4_notes_states_the_numbers_of_the_pages_permit() {
         sentences(&notes).iter().any(|s| s.contains("256 KiB") && s.to_lowercase().contains("page") && (s.contains("two") || s.contains(" 2 "))),
         "docs/NOTES.md: no sentence states that a page whose record is 256 KiB or more is a heavy render and that at most two run at once"
     );
-    assert!(sentences(&notes).iter().any(|s| s.contains("384 MiB")), "docs/NOTES.md does not state the memory bound measured for eight loads of the worst page (384 MiB)");
+    // Addendum 10, J1: the measured cost of one render and of eight loads in turns, what the turn
+    // does and does not bound, and the test's guards; the old bound (384 MiB) had no margin.
+    let said = sentences(&notes);
+    assert!(
+        said.iter().any(|s| s.contains("315 MiB") && s.contains("render") && s.contains("625 MiB")),
+        "docs/NOTES.md does not state the measured cost of one heavy render (315 MiB) and of eight loads taken two at a time (625 MiB)"
+    );
+    assert!(
+        said.iter().any(|s| s.contains("turn") && s.contains("at once") && s.contains("not what eight loads cost")),
+        "docs/NOTES.md does not say that the turn bounds how many renders run at once, not what eight loads cost in memory"
+    );
+    assert!(
+        said.iter().any(|s| s.contains("709 MiB") && s.contains("1.5 GiB") && s.contains("turns")),
+        "docs/NOTES.md does not state the test's guards: answers in turns, growth of at most 709 MiB, under 1.5 GiB"
+    );
+    assert!(!notes.contains("384 MiB"), "docs/NOTES.md still states the old bound of 384 MiB, which had no margin");
 }
 
 #[test]

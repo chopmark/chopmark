@@ -418,10 +418,41 @@ test('PG-P21-10 (P2-1): four rounds of four loads of the page of a 20,000-value 
 // 510 MiB over where it was, and a health check waited up to 4.95 s. A one-row change of a small table
 // has a record of 2 KB; one row of the wide table, 314 KB. Ruled numbers (RULINGS-T12.md, Addendum 1,
 // A4): a render is heavy when the change's record is at least 256 KiB; at most two heavy renders run at
-// once; eight loads of the worst page grow serve by at most 384 MiB and keep it under 1.5 GiB.
+// once; eight loads of the worst page keep serve under 1.5 GiB. The growth bound for the eight loads
+// was 384 MiB, the cost of two renders as then measured, with no margin; Addendum 9 replaced it.
+//
+// Addendum 9 of the P2 rulings: the growth bound is two heavy renders and a quarter. One heavy render
+// of the worst page, measured on chopmark-fix13-default, PostgreSQL 16 (engines/T14/logs/
+// measure-fresh.jsonl): each load alone on a fresh serve, five times for each way to the page (the
+// change's page, the Inbox, History), took serve's resident memory to a peak of 469 MiB every time.
+// From a serve that holds nothing of the change (the change decided, serve at 154 MiB) that is 314 to
+// 315 MiB of growth; with the change pending, a fresh serve is already at 379 MiB and grows 90 to 91
+// MiB. The largest, 315 MiB, is one render; 2.25 x 315 = 709 MiB. For comparison, on the same fresh
+// serves: two loads at once grew serve 580 to 599 MiB from 154, and eight loads in turns 623 to 625 MiB
+// from 154 and 355 to 396 MiB from 379. So the old bound, 384 MiB, was under what eight loads in
+// turns cost from a serve that holds nothing; inside a test serve already holds some of it (the
+// eight loads grew it 41 to 389 MiB in the builders' runs, engines/B10 and B11), and how much it
+// holds varies.
+// What the bound still catches: renders not taking turns hold more working sets at once (fix9, the
+// Inbox outside the turn: serve went from 512 to 1,670 MiB, 1,158 MiB, which is 449 MiB over this
+// bound, and over the 1.5 GiB ceiling). It does not catch every such case alone: fix8's PG-PA4-01 red
+// run grew serve 620 MiB, under 709. What proves the turns is the check that the eight answers do not
+// all come together (the first before half the time of the last); the memory bound and the ceiling
+// stand beside it, and the failure message says by how much the bound was passed.
+const ONE_HEAVY_RENDER_MIB = 315;
+const EIGHT_LOADS_GROWTH_MIB = Math.round(2.25 * ONE_HEAVY_RENDER_MIB);
 
-// Fails when: several loads of the worst page render at once (0.4.0 before this round: all eight together), take serve more than 384 MiB up, or keep a light page waiting more than 2 s.
-test('PG-PA4-01 (A4): eight loads of the worst page at once are all answered, in turns of at most two, serve grows by at most 384 MiB, and a light page asked for meanwhile is answered within 2 s', async (t) => {
+/** The growth bound for eight loads, checked with words that say by how much it was passed. */
+function assertGrowth(what: string, start: number, peak: number): void {
+  const grew = Math.round((peak - start) / MiB);
+  assert.ok(
+    peak - start <= EIGHT_LOADS_GROWTH_MIB * MiB,
+    `${what}serve grew from ${Math.round(start / MiB)} to ${Math.round(peak / MiB)} MiB, ${grew} MiB: ${grew - EIGHT_LOADS_GROWTH_MIB} MiB over the bound of ${EIGHT_LOADS_GROWTH_MIB} MiB (two heavy renders of ${ONE_HEAVY_RENDER_MIB} MiB and a quarter)`,
+  );
+}
+
+// Fails when: several loads of the worst page render at once (0.4.0 before this round: all eight together), take serve more than two heavy renders and a quarter up (709 MiB) or over 1.5 GiB, or keep a light page waiting more than 2 s.
+test('PG-PA4-01 (A4): eight loads of the worst page at once are all answered, in turns of at most two, serve grows by at most two heavy renders and a quarter (709 MiB) and stays under 1.5 GiB, and a light page asked for meanwhile is answered within 2 s', async (t) => {
   const worst = answer(await post(proposeBody('public.w', Array.from({ length: 320 }, (_, j) => ({ key: { id: String(j + 1) }, set: { [COLUMNS[0]!]: 'g' } })))));
   assert.ok(!worst.isError, worst.text.slice(0, 200));
   const light = answer(await post(proposeBody('public.u', [{ key: { k: '2' }, set: { n: 'light' } }])));
@@ -462,7 +493,7 @@ test('PG-PA4-01 (A4): eight loads of the worst page at once are all answered, in
     assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200, 200, 200], 'every load is answered, with no error to the person');
     assert.ok(Math.max(...lightWaits) <= 2000, `a light page waited ${Math.max(...lightWaits)} ms`);
     assert.ok(ends[0]! <= 0.5 * ends[7]!, `the renders did not take turns: the first answer came at ${ends[0]} ms and the last at ${ends[7]} ms`);
-    assert.ok(peak - start <= 384 * MiB, `serve grew from ${Math.round(start / MiB)} to ${Math.round(peak / MiB)} MiB`);
+    assertGrowth('', start, peak);
     assert.ok(peak < 1536 * MiB, `serve reached ${Math.round(peak / MiB)} MiB`);
   } finally {
     await reject([worstId, lightId]);
@@ -500,7 +531,7 @@ async function eightLoads(path: string, lightId: string) {
 }
 
 // Fails when: the Inbox or History draws the worst change's whole page outside the heavy-render turn (0.4.0 of fix9: only /changes/<id> takes it).
-test('PG-PA4-02 (E5): eight loads of the Inbox, and then of History, while the worst change is the one they draw: in turns, serve grows by at most 384 MiB, a light page within 2 s', async (t) => {
+test('PG-PA4-02 (E5): eight loads of the Inbox, and then of History, while the worst change is the one they draw: in turns, serve grows by at most two heavy renders and a quarter (709 MiB) and stays under 1.5 GiB, a light page within 2 s', async (t) => {
   const worst = answer(await post(proposeBody('public.w', Array.from({ length: 320 }, (_, j) => ({ key: { id: String(j + 1) }, set: { [COLUMNS[0]!]: 'h' } })))));
   assert.ok(!worst.isError, worst.text.slice(0, 200));
   const worstId = JSON.parse(worst.text).change_id as string;
@@ -516,6 +547,7 @@ test('PG-PA4-02 (E5): eight loads of the Inbox, and then of History, while the w
     assert.deepEqual(r.statuses, [200, 200, 200, 200, 200, 200, 200, 200], `${what}: every load is answered`);
     assert.ok(r.light <= 2000, `${what}: a light page waited ${r.light} ms`);
     assert.ok(r.ends[0]! <= 0.5 * r.ends[7]!, `${what}: the renders did not take turns: the first answer came at ${r.ends[0]} ms and the last at ${r.ends[7]} ms`);
-    assert.ok(r.peak - r.start <= 384 * MiB, `${what}: serve grew from ${Math.round(r.start / MiB)} to ${Math.round(r.peak / MiB)} MiB`);
+    assertGrowth(`${what}: `, r.start, r.peak);
+    assert.ok(r.peak < 1536 * MiB, `${what}: serve reached ${Math.round(r.peak / MiB)} MiB`);
   }
 });

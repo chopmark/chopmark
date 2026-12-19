@@ -1643,6 +1643,21 @@ round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). 
   `pg_xact_status(xid8)` from PUBLIC (granted back after). The crash case raises `wal_writer_delay` so the
   attempt's work is lost in the crash, and checks that the id is "in the future" before it goes on.
 
+### Fourteenth round, Addendum 9 of the P2 rulings (the memory bound of the page test; written by T14 on fix13)
+
+- **A-R14-27. One heavy render.** Its cost is the growth of serve's resident size (`ps`, sampled every
+  5 ms) during one load of the worst page alone, on a serve started afresh for each load, so that nothing
+  an earlier render left behind is reused. The largest over five loads for each of the three ways to the
+  page (the change's page, the Inbox, History), on `chopmark-fix13-default` and PostgreSQL 16, is 315 MiB.
+  The bound for eight loads is 2.25 x 315 = 709 MiB; the test writes it as the render's cost times the
+  factor, and its message says how far the bound was passed. A serve that already holds part of a render
+  (a pending change it has read, an earlier render) grows less, which is why the growth seen in the suite
+  varies (41 to 389 MiB). The turns check (A-R14-18) stays the proof that at most two run at once; the
+  growth bound and the 1.5 GiB ceiling stand beside it, and PG-PA4-02 now has the ceiling too. The
+  growth bound alone would not have failed fix8's red PG-PA4-01 run (620 MiB); its turns check did.
+  `docs/NOTES.md` states these numbers (Addendum 10, J1), and
+  `p2_docs_tests::a4_notes_states_the_numbers_of_the_pages_permit` requires them and no longer 384 MiB.
+
 ## Fifteenth round (0.4.0, the stdio bridge `chopmark mcp`: `S1-rulings-stdio-bridge.md`; written by T13 before the build)
 
 The exact shapes are in `engines/T13/RULINGS-T13.md`; these are the readings behind them.

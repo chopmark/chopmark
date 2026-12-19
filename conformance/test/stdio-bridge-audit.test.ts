@@ -9,10 +9,14 @@
 //   line that names `mcp`, is refused without repeating the command line.
 // AUDIT-H3-01, -02 (S1A-3): a tool name or method too long to send as a header is refused by the bridge,
 //   naming the part; serve's HTTP layer's own refusals get a true sentence with the status.
+// AUDIT-H3-03 (Addendum 10 of the P2 rulings, J4): the same refusals, given while the bridge is still
+//   sending and followed by the connection dropped, get the same sentence. The live case keeps only
+//   what is deterministic: the bridge's own refusals, and a head of 4 MiB that serve never takes.
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -215,9 +219,15 @@ test('AUDIT-H3-01: a tool name or method too long to send as a header is refused
     b.send(message);
     assertBridgeError(await b.answer(id), id, LONG(part), `a ${part} too long (id ${id})`);
   }
-  // Over HTTP, the audit's case: a head of over 400 KiB is refused by serve's HTTP layer, with 431.
-  const http = await httpMcp(s.port, s.token, JSON.stringify(call(3, 'x'.repeat(500 * 1024), {}, true))).catch((e: Error) => ({ status: -1, text: String(e) }));
-  assert.equal(http.status, 431, `serve's answer to a head of over 400 KiB: ${http.status} ${http.text.slice(0, 200)}`);
+  // Over HTTP, a head far over any limit is never taken (Addendum 10, J4). serve's HTTP layer (hyper)
+  // does not refuse a head at one exact size: it refuses once its read buffer holds 417,792 bytes
+  // without a whole head, but one read can take the buffer past that, so heads of 420 to 500 KiB were
+  // taken about half the time (engines/T14/logs/probe-head-pg16.log), and this case, at 500 KiB, was
+  // not deterministic. No read can take the buffer near 4 MiB, so a head of 4 MiB is refused every
+  // time: with 431, or with the connection closed while the head is still going out (a broken pipe
+  // or a reset on this side). Its exact answers are tested against a scripted peer (AUDIT-H3-02, -03).
+  const far = await httpMcp(s.port, s.token, JSON.stringify(call(6, 'x'.repeat(4 * 1024 * 1024), {}, true))).catch((e: Error) => ({ status: -1, text: String(e) }));
+  assert.ok(far.status === 431 || (far.status === -1 && /EPIPE|ECONNRESET/.test(far.text)), `serve's answer to a head of 4 MiB: ${far.status} ${far.text.slice(0, 200)}`);
   // The bridge goes on.
   await assertSame(b, s.port, s.token, call(5, 'describe'), 'a call after them');
   b.end();
@@ -225,17 +235,20 @@ test('AUDIT-H3-01: a tool name or method too long to send as a header is refused
   assertProtocolOnly(b, 'long header values');
 });
 
+/** serve's HTTP layer's own refusals, byte for byte, with the status and what the bridge says they mean. */
+const LAYER_REFUSALS = [
+  [
+    'serve\'s 408',
+    'HTTP/1.1 408 Request Timeout\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 42\r\nconnection: close\r\n\r\nThe request body took too long to arrive.\n',
+    408,
+    'the request\'s body took too long to arrive',
+  ],
+  ['serve\'s 400', 'HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 36\r\n\r\nThe request body could not be read.\n', 400, 'it could not read the request\'s body'],
+  ['hyper\'s 431', 'HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\ndate: Sun, 20 Dec 2026 01:00:00 GMT\r\n\r\n', 431, 'the request\'s headers are larger than it takes'],
+] as const;
+
 test('AUDIT-H3-02: serve\'s HTTP layer\'s own refusals get a true sentence with the status, never "not serve\'s"', async () => {
-  for (const [what, answer, code, reason] of [
-    [
-      'serve\'s 408',
-      'HTTP/1.1 408 Request Timeout\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 42\r\nconnection: close\r\n\r\nThe request body took too long to arrive.\n',
-      408,
-      'the request\'s body took too long to arrive',
-    ],
-    ['serve\'s 400', 'HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 36\r\n\r\nThe request body could not be read.\n', 400, 'it could not read the request\'s body'],
-    ['hyper\'s 431', 'HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\ndate: Sun, 20 Dec 2026 01:00:00 GMT\r\n\r\n', 431, 'the request\'s headers are larger than it takes'],
-  ] as const) {
+  for (const [what, answer, code, reason] of LAYER_REFUSALS) {
     const w = await watchPort({ reply: (_r, socket) => socket.end(answer) });
     const url = `http://127.0.0.1:${w.port}/mcp`;
     try {
@@ -247,6 +260,68 @@ test('AUDIT-H3-02: serve\'s HTTP layer\'s own refusals get a true sentence with 
       await b.exited();
     } finally {
       await w.close();
+    }
+  }
+});
+
+/**
+ * A peer that answers `answer` as soon as a request's head has arrived and then drops the
+ * connection with the rest of the request unread, as serve's HTTP layer does when it refuses
+ * early: "close" closes the socket (the unread rest makes the system reset the connection),
+ * "reset" resets it at once. The bridge, still sending the body, meets a broken pipe or a reset.
+ */
+async function refusingPeer(answer: string, how: 'close' | 'reset'): Promise<{ port: number; received: () => number; close: () => Promise<void> }> {
+  const sockets = new Set<Socket>();
+  let received = 0;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    let head = Buffer.alloc(0);
+    let answered = false;
+    socket.on('data', (d: Buffer) => {
+      received += d.length;
+      if (answered) return;
+      head = Buffer.concat([head, d]);
+      if (head.indexOf('\r\n\r\n') < 0) return;
+      answered = true;
+      socket.write(answer, () => (how === 'close' ? socket.destroy() : socket.resetAndDestroy()));
+    });
+  });
+  const port = await new Promise<number>((resolvePort, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolvePort((server.address() as { port: number }).port));
+  });
+  return {
+    port,
+    received: () => received,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+// Fails when: the bridge, refused while it is still sending (a broken pipe or a reset on its side),
+// says anything but the refusal it was given: that the request was not sent, that nothing answers,
+// that the connection ended before an answer, or that serve may have carried it out (Addendum 10, J4).
+test('AUDIT-H3-03: serve\'s HTTP layer refuses while the bridge is still sending a request of almost 4 MiB and drops the connection: the same true sentence with the status', async () => {
+  const pad = 'p'.repeat(3_900_000);
+  for (const [what, answer, code, reason] of LAYER_REFUSALS) {
+    for (const how of ['close', 'reset'] as const) {
+      const peer = await refusingPeer(answer, how);
+      const url = `http://127.0.0.1:${peer.port}/mcp`;
+      try {
+        const b = bridgeWith({ env: bridgeEnv(s.port, s.token, { CHOPMARK_MCP_URL: url }), cwd: work });
+        b.send(call(1, 'describe', { pad }, true));
+        assertBridgeError(await b.answer(1), 1, REFUSED(url, code, reason), `${what}, then the connection ${how === 'close' ? 'closed' : 'reset'} under the bridge's writes`);
+        assert.ok(peer.received() < pad.length, `${what} (${how}): the peer took the whole request (${peer.received()} bytes), so the bridge never met a broken pipe`);
+        b.end();
+        assert.deepEqual(await b.exited(), { code: 0, signal: null }, b.stderr());
+        assertProtocolOnly(b, `${what} (${how})`);
+      } finally {
+        await peer.close();
+      }
     }
   }
 });

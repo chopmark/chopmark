@@ -148,7 +148,8 @@ test('PG-P23-02 (P2-3): with no session of the roles open, init --replace\'s out
   assert.doesNotMatch(replaced.stdout, /^! /m, 'no warning');
   const log = readFileSync(cluster.logFile).subarray(mark).toString('utf8');
   assert.equal(log.split(COUNT).length - 1, 1, `init counts the roles' other sessions once, with the ruled statement:\n${log.split('\n').filter((l) => /pg_stat_activity/.test(l)).join('\n')}`);
-  assert.match(log, /DETAIL: {2}parameters: \$1 = 'chopmark_reader', \$2 = 'chopmark_writer'/, 'the count names the two roles, as parameters');
+  // PostgreSQL 16 writes "parameters:" in the detail line, 17 and later "Parameters:" (Addendum 10, J2).
+  assert.match(log, /DETAIL: {2}[Pp]arameters: \$1 = 'chopmark_reader', \$2 = 'chopmark_writer'/, 'the count names the two roles, as parameters');
   assert.doesNotMatch(log, /pg_terminate_backend/, 'nothing is ended when nothing is open');
   // Addendum 4, E8 (P2A-11): init never counts its own login checks as sessions left open; three more runs.
   for (let i = 0; i < 3; i++) {

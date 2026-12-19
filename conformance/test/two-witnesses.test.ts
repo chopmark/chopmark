@@ -157,7 +157,8 @@ test('PG-E1-01 (E1): committed and the sealed row: applied; recovery asks the st
   // Addendum 6, G2: the row is read with its xmin, which is the attempt's own transaction.
   assert.ok(log.includes(MARKER_READ), `recovery did not read ${MARKER_READ}`);
   assert.equal(await xminOf(id), xid, "the row's xmin is the attempt's transaction");
-  assert.match(log, new RegExp(`DETAIL: {2}parameters: \\$1 = '${xid}'`), "with the attempt's transaction id");
+  // PostgreSQL 16 writes "parameters:" in the detail line, 17 and later "Parameters:" (Addendum 10, J2).
+  assert.match(log, new RegExp(`DETAIL: {2}[Pp]arameters: \\$1 = '${xid}'`), "with the attempt's transaction id");
 });
 
 // Fails when: an attempt Postgres rolled back, with no row, is anything but "not applied", or its words do not say the database rolled it back.
