@@ -42,6 +42,11 @@ CREATE TABLE t (id integer PRIMARY KEY, v text NOT NULL);
 INSERT INTO t SELECT g, 'before ' || g FROM pg_catalog.generate_series(1, 40) g;
 `;
 const SERVE_ENV = { CHOPMARK_LIMIT_RECOVERY_INTERVAL_MS: '300', CHOPMARK_LIMIT_RECOVERY_LOCK_TIMEOUT_MS: '200', CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '60000' };
+// How long a test waits for recovery. Each round visits every unknown change, and a change that
+// cannot be decided stays unknown, so a round takes longer with each case of this file, and longer
+// on a slower machine (a CI runner running six files at once). The waits end as soon as
+// recovery has done what they wait for; nothing asserts how fast it was.
+const RECOVERY_WAIT_MS = 60_000;
 
 const LOOK = 'A person must look: rows that hold the after values do not prove that this change wrote them, and rows that hold other values do not prove that it did not.';
 const CANNOT_DECIDE = 'Chopmark cannot decide this from the database';
@@ -118,7 +123,7 @@ async function lose(row: number, fault: 'drop-before' | 'drop-after', then: (id:
   const status = await waitFor(`${rounds} recovery rounds`, async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.status !== 'unknown' || (st.recovery && st.recovery.attempts >= rounds) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   return { id, digest, status, xid: String(record(id).attempt?.transactionId ?? ''), logFrom };
 }
 
@@ -245,7 +250,7 @@ test('PG-E1-07 (E1, E2): the attempt\'s transaction in progress: still settling 
     const after = await waitFor('recovery to decide once the transaction ended', async () => {
       const st = await s.agent.call('status', { change_id: id });
       return st.status_reason.includes(CANNOT_DECIDE) ? st : undefined;
-    });
+    }, RECOVERY_WAIT_MS);
     await assertCannotDecide(id, after, abortedWithRow(xid), true, 'the transaction it names rolled back');
   } finally {
     await open.query('ROLLBACK').catch(() => {});
@@ -331,7 +336,10 @@ test('PG-G1-01 (G1): the status statement refused (no right to run it): no verdi
   try {
     let last: any;
     const t0 = Date.now();
-    while (Date.now() - t0 < 4000) {
+    // At least 4 s of rounds that cannot ask, and on until a round has reached this change (a
+    // round visits every unknown change, one after another; see RECOVERY_WAIT_MS).
+    const saysCouldNotAsk = () => flat(last?.status_reason ?? '').includes(couldNotAsk(xid));
+    while (Date.now() - t0 < 4000 || (!saysCouldNotAsk() && Date.now() - t0 < RECOVERY_WAIT_MS)) {
       last = await s.agent.call('status', { change_id: id });
       assert.notEqual(last.status, 'applied', `the seal alone decided while Chopmark could not ask: ${JSON.stringify(last).slice(0, 300)}`);
       await sleep(150);
@@ -349,7 +357,7 @@ test('PG-G1-01 (G1): the status statement refused (no right to run it): no verdi
   const decidedNow = await waitFor('a verdict once Chopmark can ask', async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.status !== 'unknown' || st.status_reason.includes(CANNOT_DECIDE) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   await assertCannotDecide(id, decidedNow, abortedWithRow(xid), true, 'once it can ask');
   assert.equal(await valueOf(14), 'before 14');
 });
@@ -399,8 +407,12 @@ END $$`,
   }
   const sent = Number(/cancels sent: (\d+)/.exec(notice)?.[1] ?? '0');
   assert.ok(sent > 0, `the writer cancelled no status question (${notice}): the case did not run`);
+  // A round that was cancelled last leaves "could not ask" until the next round reaches this change.
   await sleep(1500);
-  const after = await s.agent.call('status', { change_id: id });
+  const after = await waitFor('a round after the cancels', async () => {
+    const st = await s.agent.call('status', { change_id: id });
+    return st.status !== 'unknown' || st.status_reason.includes(CANNOT_DECIDE) ? st : undefined;
+  }, RECOVERY_WAIT_MS);
   await assertCannotDecide(id, after, abortedWithRow(xid), true, `after ${sent} cancels`);
   assert.equal(await valueOf(15), 'before 15');
 });
@@ -500,7 +512,7 @@ test('PG-G2-01 (G2): the audit\'s crash case: the attempt\'s id given out again 
   const status = await waitFor('a verdict on the change', async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.status !== 'unknown' || st.status_reason.includes(CANNOT_DECIDE) || (st.recovery && st.recovery.attempts >= 3) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   await assertCannotDecide(id, status, committedOtherWriter(xid, xmin), true, 'the id given out again');
   assert.equal(await valueOf(20), 'before 20', 'nothing was written');
 });

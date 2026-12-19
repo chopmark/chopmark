@@ -236,6 +236,14 @@ export class FaultProxy {
 
   private accept(client: Socket): void {
     const server = connect(this.targetPort, '127.0.0.1');
+    // The proxy writes each message on its own. With Nagle's algorithm on (Node's default), a
+    // small write waits for the peer's ACK of the one before, and Linux delays that ACK by up to
+    // 40 ms, so on Linux a reply of more than one message could wait that long at each step. In
+    // CI the four files that send the most through this proxy ran 9 to 27 times slower than on
+    // macOS, most other files 3 to 8 times, and the waits for recovery ran out. Turning Nagle off
+    // changes when bytes leave, never which bytes or their order.
+    client.setNoDelay(true);
+    server.setNoDelay(true);
     this.sockets.add(client);
     this.sockets.add(server);
     const fromClient = new Framer(true);

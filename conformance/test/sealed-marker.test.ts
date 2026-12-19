@@ -54,6 +54,11 @@ CREATE TABLE t (id integer PRIMARY KEY, v text NOT NULL);
 INSERT INTO t SELECT g, 'before ' || g FROM pg_catalog.generate_series(1, ${ROWS}) g;
 `;
 const SERVE_ENV = { CHOPMARK_LIMIT_RECOVERY_INTERVAL_MS: '300', CHOPMARK_LIMIT_RECOVERY_LOCK_TIMEOUT_MS: '200', CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '60000' };
+// How long a test waits for recovery. Each round visits every unknown change, and a change that
+// cannot be decided stays unknown, so a round takes longer with each case of this file, and longer
+// on a slower machine (a CI runner running six files at once). The waits end as soon as
+// recovery has done what they wait for; nothing asserts how fast it was.
+const RECOVERY_WAIT_MS = 60_000;
 
 // The words (RULINGS-T12.md, section 2; the same constants as src/engine/postgres/seal_tests.rs).
 const LOOK = 'A person must look: rows that hold the after values do not prove that this change wrote them, and rows that hold other values do not prove that it did not.';
@@ -154,7 +159,7 @@ async function lostReply(row: number, then: (id: string, digest: string) => Prom
   const status = await waitFor(`${rounds} recovery rounds`, async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.status !== 'unknown' || (st.recovery && st.recovery.attempts >= rounds) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   return { id, digest, status, sealedOnRecord };
 }
 
@@ -305,7 +310,7 @@ test('PG-P22-06 (P2-2): a sealed row, and a record with no attempt (a copy of th
     const status = await waitFor('two recovery rounds of the copy', async () => {
       const st = await agent.call('status', { change_id: id });
       return st.status !== 'unknown' || (st.recovery && st.recovery.attempts >= 2) ? st : undefined;
-    });
+    }, RECOVERY_WAIT_MS);
     await assertUnknown(status, SEALED_NO_ATTEMPT, 'a sealed row, no attempt on record', false, browser);
   } finally {
     await agent.close().catch(() => {});
@@ -350,7 +355,7 @@ test('PG-P22-07 (P2-2, A2, A5): a row written before the person approved, for a 
     const later = await waitFor(`${what}: two recovery rounds`, async () => {
       const st = await s.agent.call('status', { change_id: id });
       return st.recovery && st.recovery.attempts >= 2 ? st : undefined;
-    });
+    }, RECOVERY_WAIT_MS);
     await assertUnknown(later, said, `${what}, recovery`, false);
     assert.equal(await valueOf(row), `before ${row}`, `${what}: the row is unchanged`);
     assert.deepEqual(await marker(id), before, `${what}: Chopmark left that row as it is`);
@@ -428,13 +433,13 @@ test('PG-P22-09 (P2-2, A3): the seal column removed from a sealed installation: 
   status = await waitFor('three recovery rounds', async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.status !== 'unknown' || (st.recovery && st.recovery.attempts >= 3) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   await assertUnknown(status, LOST_ROW, 'the column removed, a sealed attempt and its row');
   assert.equal(await valueOf(13), 'after 13');
   const goneStatus = await waitFor('recovery of the change with no row', async () => {
     const st = await s.agent.call('status', { change_id: gone.id });
     return st.status !== 'unknown' || (st.recovery && st.recovery.attempts >= 2) ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   // Addendum 5, F1: Postgres reports the attempt's transaction as rolled back and there is no row, so the
   // change was not applied, also with the column lost (B1's unknown stays where the status is committed
   // or not available: PG-E4-01 and the unit tests).
@@ -453,7 +458,7 @@ test('PG-P22-09 (P2-2, A3): the seal column removed from a sealed installation: 
   const still = await waitFor('two more recovery rounds', async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.recovery && st.recovery.attempts >= status.recovery.attempts + 2 ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   await assertUnknown(still, LOST_ROW, 'after a restart without the column');
   // An approval applies nothing: the row is unchanged, no marker row, never "applied".
   const plain = await propose(14, 'after 14');
@@ -503,7 +508,7 @@ test('PG-P22-09 (P2-2, A3): the seal column removed from a sealed installation: 
   const after = await waitFor('two recovery rounds after init --replace', async () => {
     const st = await s.agent.call('status', { change_id: id });
     return st.recovery && st.recovery.attempts >= still.recovery.attempts + 2 ? st : undefined;
-  });
+  }, RECOVERY_WAIT_MS);
   // The column dropped and added back rewrites no row: the row is still the attempt's own (G2), without its seal.
   assert.equal(await xminOf(id), xidOf(id), "the row is still the attempt's own");
   await assertUnknown(after, committedUnsealed(xidOf(id)), 'after init --replace');
