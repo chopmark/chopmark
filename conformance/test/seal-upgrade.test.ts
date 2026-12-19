@@ -21,6 +21,9 @@
 //   PG-P22-U3  after it, serve says nothing about the seal, and a new change's row is sealed
 //   PG-P22-U4  a 0.3.0 change whose reply was lost, still unknown when init --replace adds the
 //              column: recovery settles it by the released rule (applied), and its row keeps no seal
+//   PG-P22-U5  a change 0.3.0 proposed, still pending when init --replace adds the column: approved
+//              under the build, it applies, with a sealed attempt and a sealed marker row (the same
+//              change approved before init --replace applies by the released rule: PG-P22-U1)
 //   PG-PA1-01  (Addendum 1, A1) an installation the build served without init --replace can still be
 //              served by 0.3.0, which loads its records and applies a change
 //   PG-PA1-02  (A1) after init --replace under the build, 0.3.0 refuses the database, with the words
@@ -340,5 +343,33 @@ test('PG-P22-U4 (P2-2): a 0.3.0 change whose reply was lost, unknown when init -
   assert.equal(st.status, 'applied', `the attempt on record was made without sealing, so its row's digest decides: ${JSON.stringify(st)}`);
   assert.equal(st.status_reason, APPLIED_BY_RECOVERY);
   assert.equal((await y.db.query('SELECT mac FROM chopmark.applied WHERE change_id = $1', [lost])).rows[0].mac, null, 'its row keeps no seal');
+  await stopServe();
+});
+
+// ---- install Z: a change 0.3.0 proposed, still pending when init --replace adds the column ----------------
+
+// Fails when: a change proposed under 0.3.0 and still pending across the upgrade and init --replace cannot be approved under the build, or applies without the seal the installation makes now.
+test('PG-P22-U5 (P2-2): a change 0.3.0 proposed, still pending when init --replace adds the column, is approved under the build and applies with a sealed marker row', { skip: SKIP }, async () => {
+  const z = await install(RELEASE_030);
+  const old = await serve(RELEASE_030, z);
+  const pending = await propose(old, 9, 'team');
+  await stopServe();
+  const proposed = record(z, pending);
+  assert.equal(proposed.status, 'pending');
+  const replaced = await as(BUILD, () => runInit(z, ['--replace']));
+  assert.equal(replaced.code, 0, replaced.stdout + replaced.stderr);
+  assert.equal(await hasSealColumn(z), true);
+  assert.deepEqual(record(z, pending), proposed, 'init --replace keeps the record as it was');
+  const r = await serve(BUILD, z);
+  assert.equal((await r.browser.decide(pending, 'approve', PASSPHRASE)).status, 303);
+  const st = await r.agent.call('status', { change_id: pending });
+  assert.equal(st.status, 'applied', JSON.stringify(st).slice(0, 400));
+  assert.equal((await z.db.query('SELECT plan FROM customers WHERE id = 9')).rows[0].plan, 'team', 'the change was written');
+  // The attempt is made now, on the sealed table: sealed, like a change proposed under the build (PG-P22-U3).
+  assert.equal(record(z, pending).attempt.markerSealed, true, 'the attempt says it was sealed');
+  const row = (await z.db.query('SELECT digest, mac FROM chopmark.applied WHERE change_id = $1', [pending])).rows[0];
+  assert.equal(row.digest, proposed.digest, 'the marker row holds the digest 0.3.0 gave the change');
+  const secret = JSON.parse(readFileSync(join(z.dir, 'config.json'), 'utf8')).lockSecret;
+  assert.equal(row.mac, createHmac('sha256', secret).update(`chopmark marker\n${pending}\n${row.digest}`).digest('hex'), 'the marker row carries the seal');
   await stopServe();
 });

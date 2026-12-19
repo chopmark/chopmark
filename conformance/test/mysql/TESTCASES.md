@@ -2382,3 +2382,18 @@ Unit on the `a922978` source (`engines/T13/unit-a2-red2.log`): 11 `s1a` tests, 7
 and beside a refusal, S-DOWN with `--port 0` for AddrNotAvailable; H3: S-NOTSERVE for serve's 400, a 16,385-byte name sent; D1 to D4 not in
 the docs), 4 green as guards (refused everywhere and refused with unreachable stay S-DOWN; other bodies stay S-NOTSERVE; 16 KiB and a 2025
 line are sent). The 61 proof tool tests are untouched.
+
+### Test fixes after CI, and a pending 0.3.0 change across the upgrade (written by T15 on fix13)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| PG-P22-09 (changed) | sealed-marker.test.ts | after `init --replace`, the two recovery rounds are counted from the record as serve left it, read while no serve runs, not from `still`; the words as before (A-R15-18) | none (test hygiene) |
+| startServer (changed) | helpers/chopmark.ts | without a port, the helper picks one and picks again, at most five times, only when serve exits 1 saying that very port is already in use and the data directory is unchanged; any other failure as before (A-R15-19) | none (test hygiene) |
+| PG-P22-06, two init cases, two init-replace-order cases (changed) | sealed-marker, init, init-replace-order | serve started without a port, on the one the helper picked (the red run at `d9d854a` was one of the init cases) | none (test hygiene) |
+| PG-P22-U5 (new) | seal-upgrade.test.ts | a change 0.3.0 proposed, pending when `init --replace` adds the column: the record is kept as it was; approved under the build, it applies (the row written), the attempt says it was sealed, and the marker row holds 0.3.0's digest and the right seal. Approved before `init --replace`, the same kind of change applies by the released rule (PG-P22-U1) (A-R15-20) | P2-2 |
+
+Runs on `chopmark-fix13-default`, PostgreSQL 16.15, under the lock, each file alone, three times each:
+seal-upgrade 7 of 7, sealed-marker 9 of 9, init 13 of 13, init-replace-order 5 of 5, every time. The
+helper's new branch was also checked alone with a stand-in serve (a taken port once: started on the second
+pick; a given port: not retried; another error, a port taken five times, the data directory changed: each
+reported as before).

@@ -1732,3 +1732,29 @@ The exact shapes are in `engines/T13/RULINGS-T13.md`; these are the readings beh
   statuses stay "not serve's".
 - **A-R15-17. Headers too long.** 16 KiB per mirrored value as sent keeps a head far under hyper's 417,792
   bytes; the first too long, in the order the headers go out, is named.
+
+### Test fixes after CI, and a pending 0.3.0 change across the upgrade (written by T15 on fix13)
+
+- **A-R15-18. PG-P22-09's wait after `init --replace`.** Recovery saves a change's round count and its
+  sentence in one save (`service.rs`, `resolve`), and reads whether the seal column is there in every
+  round, under its lock (`apply.rs`, `recover_in`). So the sentence saved with a count is that round's.
+  The red run on CI at `0506935` (LOST_ROW where the test wanted the committed-and-unsealed words) was the
+  test's: it waited for the count of `still` plus two, and serve went on making rounds with the column
+  lost after `still` (two approvals, a forged row) until it was stopped for `init --replace`. Those rounds
+  could make up the count, and the test then read their sentence before the restarted serve had judged
+  the change. The test now counts from the record as serve left it, read while no serve runs. The product
+  keeps no stale sentence: the first round that sees the column saves the ruled one.
+- **A-R15-19. A port picked for serve can be taken before serve listens.** `freePort` binds port 0 and
+  closes it; serve binds the number later. In between, the system can give the port to any program:
+  another test file's `freePort`, proxy or serve (CI runs six files at once). The red run at `d9d854a`
+  ("Port 41703 on 127.0.0.1 is already in use", init.test.ts) was this. `startServer` without a port now
+  picks the port itself, at most five times. It picks again only when serve exits 1 saying that very port
+  is already in use and the data directory is as it was (serve marks interrupted changes, saves a missing
+  lock secret and sweeps old records before it binds; a start from another state is not retried). Any
+  other failure is reported as before, naming the ports picked before. A start with a port given keeps the
+  old behavior: there the port is in the agent's settings (the scenario, a restart, init's `--port`), and
+  the gap remains.
+- **A-R15-20. A change proposed under 0.3.0 and still pending at the upgrade.** Before `init --replace` it
+  is approved and applies by the released rule: no seal in the row, no `markerSealed` in the attempt
+  (PG-P22-U1, `pending030`). After it, the record is as 0.3.0 wrote it, and approved under the build the
+  change applies with a sealed attempt and a sealed row that holds the digest 0.3.0 gave it (PG-P22-U5).

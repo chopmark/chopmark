@@ -118,7 +118,7 @@ function replaceArgs(project: string, database: string): { args: string[]; env: 
 
 /** serve on the project: it must start on A and still show the change waiting. Returns its first lines. */
 async function serveStillOnA(project: string): Promise<string> {
-  const server = await startServer({ cwd: project, dir: join(project, '.chopmark'), port: await freePort() });
+  const server = await startServer({ cwd: project, dir: join(project, '.chopmark') });
   try {
     // The agent's token for A, as every copy had it before init --replace.
     const agent = await connectAgent(server.base, tokenFrom(template));
@@ -255,7 +255,7 @@ test('a move left half-finished: following serve\'s instructions to finish it gi
   const finish = commandAfter(said, /^ {2}To finish setting up for ok on 127\.0\.0\.1:\d+/);
   const ran = spawnSync('sh', ['-c', finish], { encoding: 'utf8' });
   assert.equal(ran.status, 0, `${finish}\n${ran.stderr}`);
-  const server = await startServer({ cwd: project, dir: join(project, '.chopmark'), port: await freePort() });
+  const server = await startServer({ cwd: project, dir: join(project, '.chopmark') });
   try {
     assert.match(server.output(), new RegExp(`\\nDatabase\\n {2}ok on 127\\.0\\.0\\.1:${b.port}, Postgres `));
   } finally {

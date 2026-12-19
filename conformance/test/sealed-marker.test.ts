@@ -301,11 +301,10 @@ test('PG-P22-06 (P2-2): a sealed row, and a record with no attempt (a copy of th
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'applied');
   await s.agent.close().catch(() => {});
   await s.server.stop();
-  const port = await freePort();
-  const other = await startServer({ cwd: s.projectDir, dir: copy, port, env: SERVE_ENV });
+  const other = await startServer({ cwd: s.projectDir, dir: copy, env: SERVE_ENV });
   const agent = await connectAgent(other.base, s.token);
   try {
-    const browser = await Browser.unlocked(port, PASSPHRASE);
+    const browser = await Browser.unlocked(other.port, PASSPHRASE);
     assert.equal((await browser.decide(id, 'approve', PASSPHRASE)).status, 303);
     const status = await waitFor('two recovery rounds of the copy', async () => {
       const st = await agent.call('status', { change_id: id });
@@ -501,13 +500,17 @@ test('PG-P22-09 (P2-2, A3): the seal column removed from a sealed installation: 
   assert.deepEqual(await rowsNow(), rowsBefore, 'every row is kept as it was');
   assert.equal((await s.db.query('SELECT count(*)::text AS n FROM chopmark.applied WHERE mac IS NOT NULL')).rows[0].n, '0', 'no row is given a seal it did not have');
   assert.equal(config().markerSealed, true, 'still sealed');
+  // The rounds are counted from the record as serve left it, read while no serve runs. Counted from
+  // `still`, the rounds serve made with the column lost, after `still` and before it stopped, could
+  // already make up the count, and the test would read the sentence of a round that saw no column.
+  const roundsBefore: number = record(id).recovery?.attempts ?? 0;
   s.token = tokenFrom(s.projectDir);
   await restart();
   assert.ok(!flat(s.server.output()).includes('column for Chopmark\'s seal'), 'once the column is back, serve says nothing about it');
   // The change whose seal was lost stays unknown: its row now holds no seal (Chopmark's seal was taken away).
   const after = await waitFor('two recovery rounds after init --replace', async () => {
     const st = await s.agent.call('status', { change_id: id });
-    return st.recovery && st.recovery.attempts >= still.recovery.attempts + 2 ? st : undefined;
+    return st.recovery && st.recovery.attempts >= roundsBefore + 2 ? st : undefined;
   }, RECOVERY_WAIT_MS);
   // The column dropped and added back rewrites no row: the row is still the attempt's own (G2), without its seal.
   assert.equal(await xminOf(id), xidOf(id), "the row is still the attempt's own");
