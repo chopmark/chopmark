@@ -37,13 +37,14 @@ async function restart(env: Record<string, string>): Promise<void> {
 
 test('web: a thousand requests without a session do not push out a session that was unlocked', async () => {
   const index = await s.browser.get(s.browser.path('/'));
-  assert.match(index.text, /Changes waiting for review/);
+  // The Inbox (design section 26.4): only an unlocked session is shown it.
+  assert.match(index.text, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">\d+ waiting<\/span>/);
   for (let batch = 0; batch < 44; batch++) {
     await Promise.all(Array.from({ length: 25 }, () => rawRequest(s.port, 'GET', '/', { Host: `localhost:${s.port}` })));
   }
   const again = await s.browser.get(s.browser.path('/'));
   assert.equal(again.status, 200);
-  assert.match(again.text, /Changes waiting for review/, 'the unlocked session was pushed out by requests that had none');
+  assert.match(again.text, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">\d+ waiting<\/span>/, 'the unlocked session was pushed out by requests that had none');
 });
 
 test('web: a request body that arrives too slowly is cut off', async () => {

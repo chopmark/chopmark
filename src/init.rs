@@ -119,6 +119,52 @@ fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, option
     out
 }
 
+/// The commands the review app's Setup pages give (design section 26.13), for a Chopmark
+/// that is set up already and serving on `port` from the folder `cwd`: init again for
+/// Claude Code (it writes .mcp.json with a new agent token; --replace, since the setup is
+/// there; the same data directory, tables and roles, and this port, so the settings it writes
+/// reach this serve), and init again to change the rules. Neither holds a secret: the
+/// connection string, the passphrase and the token are asked for or made by init itself.
+///
+/// The page invites the person to paste the command into a terminal (design section 26.14,
+/// audit D1). A table whose schema or name holds a character the terminal shows as a token,
+/// one that does not show or a look-alike letter (`page::needs_plain_tokens`) could act on
+/// the terminal when pasted, or make the command read differently from what is copied, so
+/// then the command names no table at all and init asks which tables to give Chopmark, as
+/// it already does for a name `--tables` cannot carry. `asks_tables` says so.
+pub(crate) fn setup_commands(program: &Program, dir: &Path, cwd: &Path, config: &Config, port: u16) -> crate::setup::Commands {
+    let role_prefix = config.roles.reader.strip_suffix("_reader").filter(|p| config.roles.writer == format!("{p}_writer")).unwrap_or("chopmark").to_string();
+    let options = InitOptions {
+        dir: dir.to_path_buf(),
+        cwd: cwd.to_path_buf(),
+        database_url: None,
+        passphrase: None,
+        tables: None,
+        role_prefix,
+        port,
+        approver: config.approver_label.clone(),
+        retention_days: config.retention_days,
+        client: Some("claude".into()),
+        client_config: None,
+        apply: false,
+        replace: true,
+        actions: crate::model::Action::ALL.to_vec(),
+        program: program.clone(),
+    };
+    let unsafe_name = config.tables.iter().any(|t| crate::page::needs_plain_tokens(&t.schema) || crate::page::needs_plain_tokens(&t.name));
+    let tables: &[TableSettings] = if unsafe_name { &[] } else { &config.tables };
+    let connect = next_init_command(&options, tables);
+    // Whether the command leaves the tables to init's question: a name it may not carry, or
+    // one --tables cannot (next_init_command's own rule), with tables chosen.
+    let asks_tables = !config.tables.is_empty() && connect == next_init_command(&options, &[]);
+    let mut change = vec![program.command.clone(), "init".to_string(), "--replace".to_string()];
+    if !default_dir(&options) {
+        change.push("--dir".into());
+        change.push(shell_word(&shown_path(dir, cwd)));
+    }
+    crate::setup::Commands { init: format!("{} init", program.command), connect, change: change.join(" "), asks_tables }
+}
+
 /// The init command to run again, with the options of this run. The connection string
 /// is not printed: it may hold a password, and comes from CHOPMARK_DATABASE_URL or the
 /// prompt.

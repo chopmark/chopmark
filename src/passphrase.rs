@@ -115,6 +115,13 @@ impl AttemptLimiter {
         ((ms + 999) / 1000).max(1) as u64
     }
 
+    /// How many more wrong passphrases are allowed before attempts are refused, for the page's
+    /// words ("4 tries left."). It reads the count and changes nothing.
+    pub fn left(&mut self, now: i64) -> usize {
+        self.prune(now);
+        self.max_failures.saturating_sub(self.attempts.len())
+    }
+
     /// Starts an attempt: a ticket, counted as a failure until `succeeded`, or the seconds to wait.
     pub fn begin(&mut self, now: i64) -> Result<u64, u64> {
         let wait = self.retry_after_seconds(now);
@@ -195,4 +202,22 @@ mod tests {
         l.succeeded(c);
         assert_eq!(l.retry_after_seconds(10), 0);
     }
+
+    #[test]
+    fn the_tries_left_are_read_without_changing_the_count() {
+        // Design section 26.3: "Wrong passphrase. 4 tries left."
+        let mut l = AttemptLimiter::new(5, 600);
+        assert_eq!(l.left(0), 5);
+        let t = l.begin(0).unwrap();
+        assert_eq!((l.left(1), l.left(1)), (4, 4));
+        l.succeeded(t);
+        assert_eq!(l.left(2), 5);
+        for _ in 0..5 {
+            l.begin(3).unwrap();
+        }
+        assert_eq!(l.left(4), 0);
+        assert!(l.begin(4).is_err());
+        assert_eq!(l.left(600_004), 5, "the window passed");
+    }
+
 }

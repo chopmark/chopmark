@@ -276,7 +276,8 @@ test('S5: names that print the same are told apart, and what describe shows is w
     assert.equal(proposal.rows[0].cells.find((c: any) => c.column === 'v').before, value, 'the proposal reached another table');
     const page = await s.browser.open(proposal.change_id);
     assert.equal(decodeHtml(/<title>([\s\S]*?)<\/title>/.exec(page.html)![1]!).includes(table), true, 'title');
-    assert.ok(decodeHtml(/<p class="action"[^>]*>([\s\S]*?)<\/p>/.exec(page.html)![1]!).includes(table), 'action sentence');
+    // Design section 26.6: the change's title, the pane's h2, names the table as describe does.
+    assert.ok(decodeHtml(/<h2 class="d-title"[^>]*>([\s\S]*?)<\/h2>/.exec(page.html)![1]!.replace(/<[^>]*>/g, '')).endsWith(` ${table}`), 'the title of the change');
     await s.browser.decide(proposal.change_id, 'reject', PASSPHRASE);
   }
   const spaced = await s.agent.call('propose', { table: 'public."accounts "', reason: 'Promote.', operations: [{ key: { id: '1' }, set: { role: 'admin' } }] });
@@ -286,9 +287,17 @@ test('S5: names that print the same are told apart, and what describe shows is w
   const hidden = await s.agent.call('propose', { table: 'public.accounts', reason: 'Promote.', operations: [{ key: { id: '1' }, set: { [`role${ZW}`]: 'admin' } }] });
   assert.equal(hidden.rows[0].cells.find((c: any) => c.kind === 'asked').column, `"role${ZW}"`);
   const page = await s.browser.open(hidden.change_id);
-  const row = new RegExp(`<tr data-col="role${ZW}" data-kind="asked">\\n<td class="col">([\\s\\S]*?)</td>`).exec(page.html)?.[1] ?? '';
-  assert.match(row, new RegExp(`^<span class="name">&quot;role${ZW}&quot;</span>`), row);
-  assert.match(row, /data-unseen="U\+200B"/, row);
+  // Design section 26.6: the column's header names it, quoted, with the hidden character as the
+  // token, in place; the name is listed with the flagged values, with a link to the header.
+  const header = new RegExp(`<th scope="col" class="hc" id="(h-\\d+)" tabindex="-1" data-col="role${ZW}" title="&quot;role&lt;U\\+200B&gt;&quot;"><span class="th-n">([\\s\\S]*?)</span><span class="ty">`).exec(page.html);
+  assert.ok(header, 'the column has its header');
+  const name = `<span class="name">&quot;role<span class="tok" data-u="U+200B" title="a character that does not show"><span class="vh">${ZW}</span></span>&quot;</span>`;
+  assert.equal(header[2], name);
+  const flag = /<div class="flag-row" data-flag="unseen"><span class="f-where">Column <b>([\s\S]*?)<\/b><\/span><span class="f-what">([\s\S]*?)<\/span><a class="f-go link hit" href="#([^"]+)" data-act="show">/.exec(page.html);
+  assert.ok(flag, 'the column name is flagged');
+  assert.equal(flag[1], name);
+  assert.match(flag[2]!, /^<b>Hidden characters\.<\/b> <span class="note flag" data-unseen="U\+200B">This name holds a character that does not show/);
+  assert.equal(flag[3], header[1], 'the flag links to the column');
   await s.browser.decide(hidden.change_id, 'reject', PASSPHRASE);
 });
 
@@ -466,7 +475,10 @@ test('S8: an undo of an insert whose rows are gone says so; an undo page says wh
   assert.equal((await approve(insert.change_id)).status, 'applied');
   const undo = await s.agent.call('propose_undo', { change_id: insert.change_id, reason: 'Take it back.' });
   const undoPage = await s.browser.open(undo.change_id);
-  assert.match(undoPage.html, new RegExp(`<h1>Undo of change ${insert.change_id.slice(0, 8)}: deletes the rows it inserted into <span class="name">public\\.plain</span></h1>`));
+  // Design section 26.6: the title says what the undo does, to which table; Chopmark's summary
+  // under it says what it undoes, with a link to that change's record.
+  assert.match(undoPage.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="delete">Delete 1 row from <span class="mono"><span class="name">public\.<wbr>plain<\/span><\/span><\/h2>/);
+  assert.match(undoPage.html, new RegExp(`<p class="d-sub undo-of">Undo of <a class="link" href="${s.browser.prefix}/changes/${insert.change_id}\\?in=history">${insert.change_id.slice(0, 8)}</a>: deletes the rows it inserted\\. Nothing else changes\\.</p>`));
   assert.equal((await approve(undo.change_id)).status, 'applied');
   const said = await s.agent.refusal('propose_undo', { change_id: insert.change_id, reason: 'Again.' });
   assert.match(said, /Stale: the row with primary key \["5"\] that the change inserted is no longer in public\.plain; it was deleted since, perhaps by an undo already\./);
@@ -476,7 +488,7 @@ test('S8: a delete Chopmark could not undo: one short sentence on the page, the 
   const proposal = await s.agent.call('propose', { table: 'public.cached', reason: 'Remove.', operations: [{ delete: { id: '1' } }] });
   assert.match(proposal.message, /Chopmark will not be able to undo this delete: column "id" of the row with primary key \["1"\] holds a number from a sequence, which an undo cannot give back: its sequence/);
   const page = await s.browser.open(proposal.change_id);
-  const note = /<p class="note flag" data-undo="none">([^<]*)<\/p>/.exec(page.html)?.[1] ?? '';
+  const note = /<span data-undo="none">([^<]*)<\/span>/.exec(page.html)?.[1] ?? '';
   assert.equal(decodeHtml(note), 'Chopmark will not be able to undo this delete: column id of public.cached takes numbers from a sequence that cannot give them back.');
   const view = await s.browser.changeJson(proposal.change_id);
   assert.match(view.undo_note, /caches 10 numbers at a time/);

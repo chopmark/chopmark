@@ -51,20 +51,38 @@ async function written(rowId: string, changeId: string): Promise<[string, boolea
 
 test('twice: approving the same change a second time is refused, and it is applied exactly once', async () => {
   const id = await propose('1', 'uno');
-  const page = await s.browser.open(id);
+  // The approve form is in the decision bar's approve mode (design section 26.7).
+  const page = await s.browser.open(id, '?decide=approve');
   const first = await s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE });
   assert.equal(first.status, 303);
   const second = await s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE });
   assert.equal(second.status, 409);
-  assert.match(second.text, /This change is applied; only a pending change can be approved/);
+  // The same session's second approval: the page shows the outcome of its own first one, the
+  // receipt, and offers no second decision. A decision that arrives after another session's
+  // says "Approved elsewhere" (live-states.test.ts, design section 26.12).
+  assert.match(second.text, /<h3 id="rcH">Applied\. 1 row written\.<\/h3>/);
+  assert.doesNotMatch(second.text, /name="digest"/, 'no second decision is offered');
   assert.deepEqual(await written('1', id), ['uno', true]);
   assert.equal(await markers(id), 1);
+  // Fix round 1 (audit E16): the page a second click of the same form gets is the receipt of
+  // the first one, the one write: the transaction it names is the marker's, and the live
+  // region is told of that one write, never of a second.
+  const tx = /<dt>Transaction<\/dt><dd><span class="mono">(\d+)<\/span>/.exec(second.text)?.[1];
+  const marker = (await s.db.query('SELECT xact_id::text AS x FROM chopmark.applied WHERE change_id = $1', [id])).rows[0].x;
+  assert.equal(tx, marker, 'the receipt names the transaction that wrote the row');
+  assert.equal((second.text.match(/<h3 id="rcH">/g) ?? []).length, 1);
+  assert.equal(second.text.split(`data-say="Applied. 1 row written in transaction ${marker}."`).length - 1, 1, 'the one write, said once');
+  assert.doesNotMatch(second.text, /data-elsewhere/, 'it was this person\'s own decision');
+  // A later look at the change says what happened, and moves nothing on by itself.
+  const later = await s.browser.open(id);
+  assert.match(later.html, /<h3 id="rcH">Applied\. 1 row written\.<\/h3>/);
+  assert.doesNotMatch(later.html, /data-fresh="true"/);
 });
 
 test('twice: two approvals of one change sent at the same moment apply it exactly once', async () => {
   const id = await propose('2', 'dos');
   const other = await Browser.unlocked(s.port, PASSPHRASE);
-  const [a, b] = await Promise.all([s.browser.open(id), other.open(id)]);
+  const [a, b] = await Promise.all([s.browser.open(id, '?decide=approve'), other.open(id, '?decide=approve')]);
   const results = await Promise.all([
     s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: a.csrf, digest: a.digest, passphrase: PASSPHRASE }),
     other.post(other.path(`/changes/${id}/approve`), { csrf: b.csrf, digest: b.digest, passphrase: PASSPHRASE }),
@@ -90,8 +108,8 @@ test('twice: two Chopmark processes applying the same change concurrently (copie
     await s.db.query('BEGIN');
     await s.db.query('SELECT * FROM counters WHERE id = 3 FOR UPDATE');
     const browser2 = await Browser.unlocked(port2, PASSPHRASE);
-    const page1 = await s.browser.open(id);
-    const page2 = await browser2.open(id);
+    const page1 = await s.browser.open(id, '?decide=approve');
+    const page2 = await browser2.open(id, '?decide=approve');
     const first = s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page1.csrf, digest: page1.digest, passphrase: PASSPHRASE });
     await waitFor('the first apply to wait on the row lock', async () => (await waiting()) === 1);
     const secondApproval = browser2.post(browser2.path(`/changes/${id}/approve`), { csrf: page2.csrf, digest: page2.digest, passphrase: PASSPHRASE });
