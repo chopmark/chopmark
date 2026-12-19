@@ -112,6 +112,7 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 - On the Database page, a long table name keeps its column at 320 pixels on a wide screen; before, the column still grew with the name.
 - When the Database page gives up waiting for the database's catalogs, it now asks Postgres to cancel the read too, as a dropped agent read does.
 - The tests of the review app check what they claim: a decision with another version's digest is refused, a form without Origin is refused even with every other right part, and each security fix of this release has a test that fails without it.
+- On Linux with glibc, Chopmark limits glibc's malloc to one arena when it starts, unless you set `MALLOC_ARENA_MAX`. In the heaviest test, serve's memory fell from 2,680 MiB to 838 MiB (see docs/NOTES.md).
 
 ### Upgrading from 0.3.0
 

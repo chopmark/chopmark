@@ -2,6 +2,7 @@
 
 mod agent;
 mod app;
+mod arena;
 mod bridge;
 mod canonical;
 mod cli;
@@ -126,7 +127,7 @@ const NOT_REPEATED: &str = "Chopmark does not understand this command line. It i
 
 /// The arguments after the program, read without converting them first: no argument is ever
 /// printed where it could be the agent token, and none that is not text makes the program fail.
-async fn run(argv: Vec<std::ffi::OsString>, program: &Program) -> Result<i32, Failure> {
+async fn run(argv: Vec<std::ffi::OsString>, program: &Program, arenas: arena::Arenas) -> Result<i32, Failure> {
     let args = argv.get(1..).unwrap_or(&[]);
     // The stdio bridge takes its own arguments, before the general parser, so that none of them is
     // ever repeated in a message: one could be the agent token (rulings S1-2 and H2).
@@ -143,14 +144,14 @@ async fn run(argv: Vec<std::ffi::OsString>, program: &Program) -> Result<i32, Fa
         return Err(UsageError(bridge::USAGE_TOKEN.into()).into());
     }
     let names_mcp = args.iter().any(|a| a == "mcp");
-    match general(args, program).await {
+    match general(args, program, arenas).await {
         Err(Failure::Usage(_)) if names_mcp => Err(UsageError(NOT_REPEATED.into()).into()),
         other => other,
     }
 }
 
 /// Every command but `mcp`, with the general parser.
-async fn general(args: Vec<String>, program: &Program) -> Result<i32, Failure> {
+async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) -> Result<i32, Failure> {
     let parsed = parse(&args)?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
@@ -194,7 +195,7 @@ async fn general(args: Vec<String>, program: &Program) -> Result<i32, Failure> {
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
-            serve::serve(&dir, chosen, program).await?;
+            serve::serve(&dir, chosen, program, arenas).await?;
             Ok(0)
         }
         other => Err(UsageError(format!("Unknown command {}.", refusal::json_string(other))).into()),
@@ -202,10 +203,12 @@ async fn general(args: Vec<String>, program: &Program) -> Result<i32, Failure> {
 }
 
 fn main() {
+    // First, before any thread starts: on Linux with glibc, glibc's malloc keeps one arena.
+    let arenas = arena::limit_to_one();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let program = program_name(argv.first());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a tokio runtime");
-    let code = match runtime.block_on(run(argv, &program)) {
+    let code = match runtime.block_on(run(argv, &program, arenas)) {
         Ok(code) => code,
         Err(Failure::Usage(e)) => {
             // Exit code 2 and the "chopmark:" prefix are the contract (interface section 1).

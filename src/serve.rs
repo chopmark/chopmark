@@ -111,8 +111,8 @@ pub fn panic_hook(write: fn(&str)) -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>)
 }
 
 /// `program`: how the person started Chopmark, for the commands the review app's Setup
-/// pages give (design section 26.13).
-pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program) -> Result<(), Refusal> {
+/// pages give (design section 26.13). `arenas`: what main's limit on glibc's malloc arenas did.
+pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program, arenas: crate::arena::Arenas) -> Result<(), Refusal> {
     if let Some(why) = platform_refusal(cfg!(unix)) {
         return Err(why.into());
     }
@@ -222,6 +222,10 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // never ends the process by the signal's default action.
     let stop = stop_signals();
 
+    // Said once, at start, and serve goes on (docs/NOTES.md).
+    if arenas == crate::arena::Arenas::Refused {
+        crate::util::log_line(crate::arena::REFUSED);
+    }
     out.lines(&ready_lines(note, &label, &server, &report.objects, report.reach_lines, (interrupted, removed, retention_days), &base_url, (port, init_port)));
 
     let recovering = service.clone();
@@ -371,7 +375,7 @@ mod tests {
         config.engine = Some(engine.into());
         save_config(&dir, &config).unwrap();
         let program = crate::term::Program::from(None, Some("/x/chopmark"), false, None);
-        let said = match serve(&dir, Some(1), &program).await {
+        let said = match serve(&dir, Some(1), &program, crate::arena::Arenas::NothingToDo).await {
             Err(Refusal(lines)) => crate::term::render(&lines, crate::term::Style::PLAIN),
             Ok(()) => "served".into(),
         };
