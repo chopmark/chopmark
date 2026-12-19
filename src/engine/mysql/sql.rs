@@ -176,6 +176,13 @@ pub fn get_lock_waiting(name: &str, seconds: u64) -> Sql {
     Sql(format!("SELECT GET_LOCK('{safe}', {seconds})"))
 }
 
+/// Whether a named lock is free: 1 free, 0 held, NULL on an error (ruling K1).
+pub fn is_free_lock(name: &str) -> Sql {
+    debug_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    Sql(format!("SELECT IS_FREE_LOCK('{safe}')"))
+}
+
 /// Who holds that named lock now (ruling R4-3): the holder's connection id (NULL when none
 /// does), and the user that connection runs as in this account's own view of the process list
 /// (NULL when this account does not see it: without the PROCESS privilege an account sees only

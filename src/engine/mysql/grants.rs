@@ -722,7 +722,7 @@ mod tests {
                 })
                 .collect(),
             primary_key: vec!["id".into()],
-            indexes: indexed.iter().map(|c| super::super::catalog::IndexShape { name: format!("i_{c}"), unique: false, parts: vec![c.to_string()], prefixes: vec![None] }).collect(),
+            indexes: indexed.iter().map(|c| super::super::catalog::IndexShape { name: format!("i_{c}"), unique: false, parts: vec![c.to_string()], prefixes: vec![None], kinds: Vec::new() }).collect(),
             keys: vec![],
             referenced_by: vec![],
             triggers: vec![],

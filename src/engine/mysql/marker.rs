@@ -224,6 +224,12 @@ pub fn turn_key(secret: &str, installation: &str) -> String {
     mac(secret, &format!("chopmark mysql turn\n{installation}"))
 }
 
+/// The key of the lock that says an approval is waiting for H4's turn, or holds it (ruling K1),
+/// keyed as the turn's is.
+pub fn waiting_key(secret: &str, installation: &str) -> String {
+    mac(secret, &format!("chopmark mysql turn wait\n{installation}"))
+}
+
 /// The id of this installation's mark in chopmark.applied: never a change id (those are
 /// UUIDs), and another installation's on the same server has another one.
 pub fn mark_id(secret: &str) -> String {
@@ -414,9 +420,6 @@ pub fn rows_read(change: &crate::model::Change, now: &[Option<Vec<crate::model::
     if now.len() != change.rows.len() || change.rows.is_empty() {
         return unreadable("not every row of the change could be read");
     }
-    let by_itself: std::collections::HashSet<String> = super::preview::RecordShape::from_record(&change.shape)
-        .map(|s| s.table.columns.iter().filter(|c| c.generated() || c.auto_updated()).map(|c| c.name.clone()).collect())
-        .unwrap_or_default();
     let index: std::collections::HashMap<&str, usize> = change.columns.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
     let insert = change.action() == crate::model::Action::Insert;
     let shown = |i: usize| change.columns.get(i).map(|c| crate::engine::words::mysql_shown_name(&c.name)).unwrap_or_default();
@@ -429,11 +432,12 @@ pub fn rows_read(change: &crate::model::Change, now: &[Option<Vec<crate::model::
             None => (!row.after.is_empty()).then_some(&row.after),
         };
         let Some(after) = after else { return unreadable("the record holds no after values for every row") };
+        // Ruling K2 (audit M8-2): every cell the change names (an update's set, an insert's given
+        // values) is compared, whatever MySQL would do to that column by itself; only the columns
+        // it does not name are left out (W1). The apply writes a named cell as given, and MySQL
+        // stores an explicit value as given (an ON UPDATE CURRENT_TIMESTAMP column included).
         let mut cells = Vec::with_capacity(row.asked.0.len());
         for column in row.asked.keys() {
-            if by_itself.contains(column) {
-                continue;
-            }
             match index.get(column.as_str()) {
                 Some(c) => cells.push(*c),
                 None => return unreadable("the record names a column its images do not hold"),
@@ -743,7 +747,7 @@ mod tests {
                 mac,
             ],
             primary_key: vec!["change_id".into()],
-            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec!["change_id".into()], prefixes: vec![None] }],
+            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec!["change_id".into()], prefixes: vec![None], kinds: Vec::new() }],
             keys: vec![],
             referenced_by: vec![],
             triggers: vec![],
@@ -762,7 +766,7 @@ mod tests {
             create_options: String::new(),
             columns: vec![col("only_row", "tinyint", None, None), col("id", "char(36)", Some("ascii"), Some("ascii_bin")), col("created_at", "datetime(6)", None, None)],
             primary_key: vec!["only_row".into()],
-            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec!["only_row".into()], prefixes: vec![None] }],
+            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec!["only_row".into()], prefixes: vec![None], kinds: Vec::new() }],
             keys: vec![],
             referenced_by: vec![],
             triggers: vec![],
@@ -1063,16 +1067,33 @@ mod tests {
     }
 
     #[test]
-    fn w1_a_column_mysql_changes_by_itself_is_never_compared() {
-        // Addendum 7, W1: ON UPDATE CURRENT_TIMESTAMP (and generated columns) in neither direction,
-        // even when the change names it.
+    fn k2_a_cell_the_change_names_is_compared_and_one_it_does_not_name_is_not() {
+        // Ruling K2 (audit M8-2), narrowing W1: a column MySQL sets by itself is left out only
+        // when the change does not name it.
         for extra in ["DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)", "VIRTUAL GENERATED", "STORED GENERATED"] {
+            // Not named: never compared, in either direction.
             let mut c = change("b", false, true);
             wide(&mut c, extra);
-            c.rows[0].asked.0.push(("w".into(), Some("0".into())));
             assert_eq!(rows_read(&c, &now3(Some(("b", "2030")))).rows, Rows::After, "{extra}");
             assert_eq!(rows_read(&c, &now3(Some(("a", "2030")))).rows, Rows::Before, "{extra}");
         }
+        // Named, and the only cell the change names: an ON UPDATE CURRENT_TIMESTAMP column set
+        // from 2020 to 2021. Each world settles, and nothing says it sets what was there already.
+        let mut c = change("a", false, true);
+        wide(&mut c, "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)");
+        c.rows[0].asked = crate::model::OrderedMap(vec![("w".into(), Some("2021".into()))]);
+        c.rows[0].before[2] = Some("2020".into());
+        c.rows[0].after[2] = Some("2021".into());
+        c.attempt.as_mut().unwrap().read_back.as_mut().unwrap()[0][2] = Some("2021".into());
+        assert_eq!(rows_read(&c, &now3(Some(("a", "2021")))).rows, Rows::After, "committed");
+        let before = rows_read(&c, &now3(Some(("a", "2020"))));
+        assert_eq!(before.rows, Rows::Before, "never delivered");
+        assert!(before.before.contains("hold their values from before the change"), "{before:?}");
+        assert!(matches!(rows_read(&c, &now3(Some(("a", "2030")))).rows, Rows::Other(_)), "moved on: neither");
+        // The same named column set to the value it held: that, and only that, is "the same".
+        c.rows[0].after[2] = Some("2020".into());
+        c.attempt.as_mut().unwrap().read_back.as_mut().unwrap()[0][2] = Some("2020".into());
+        assert_eq!(rows_read(&c, &now3(Some(("a", "2020")))).rows, Rows::Same);
     }
 
     #[test]

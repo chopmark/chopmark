@@ -721,41 +721,109 @@ pub fn turn_name(secret: &str, installation: &str) -> String {
     format!("chopmark_turn_{}", &marker::turn_key(secret, installation)[..40])
 }
 
-/// Why a preview or an apply did not get the turn (ruling H4).
+/// The name of the lock that says an approval is waiting for the turn, or holds it (ruling K1):
+/// keyed as the turn's name is, with another message.
+pub fn waiting_name(secret: &str, installation: &str) -> String {
+    format!("chopmark_wait_{}", &marker::waiting_key(secret, installation)[..40])
+}
+
+/// Why a preview or an apply did not get the turn (rulings H4, K1).
 pub(super) enum NoTurn {
-    /// GET_LOCK answered 0: another session held it for the whole wait.
-    Busy,
+    /// GET_LOCK answered 0: another session held the lock for the whole wait, of so many ms.
+    Busy(u64),
+    /// A preview: an approval is waiting for the turn, or holds it, and approvals come first.
+    ApprovalFirst,
     /// GET_LOCK answered NULL, or something else.
     Null(String),
     Failed(WireError),
 }
 
-/// Takes the turn (ruling H4) on this connection, waiting up to the lock time limit; it is held
-/// until the connection ends.
+fn installation_of(engine: &MySqlEngine) -> String {
+    engine.database.installation_id.clone().unwrap_or_default()
+}
+
+/// Whether an approval is waiting for the turn, or holds it (ruling K1): the waiting lock is not
+/// free. An answer other than 1 counts as not free.
+pub(super) async fn approval_waiting(conn: &mut Conn, engine: &MySqlEngine) -> Result<bool, WireError> {
+    let name = waiting_name(&engine.lock_secret, &installation_of(engine));
+    let rows = send::rows(conn, &sql::is_free_lock(&name)).await?;
+    Ok(rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() != Some("1"))
+}
+
+/// A preview takes the turn (rulings H4, K1) on this connection: not while an approval waits for
+/// it or holds it, and given up at once (the preview is refused and its connection ends) when an
+/// approval came while it waited. It waits up to the lock time limit; the turn is held until the
+/// connection ends.
 pub(super) async fn take_turn(conn: &mut Conn, engine: &MySqlEngine) -> Result<(), NoTurn> {
-    let installation = engine.database.installation_id.clone().unwrap_or_default();
+    if approval_waiting(conn, engine).await.map_err(NoTurn::Failed)? {
+        return Err(NoTurn::ApprovalFirst);
+    }
     let seconds = super::settings::lock_seconds(engine.limits.lock_timeout_ms);
-    match send::rows(conn, &sql::get_lock_waiting(&turn_name(&engine.lock_secret, &installation), seconds)).await {
+    let name = turn_name(&engine.lock_secret, &installation_of(engine));
+    match send::rows(conn, &sql::get_lock_waiting(&name, seconds)).await {
         Ok(rows) => match rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() {
+            Some("1") if approval_waiting(conn, engine).await.map_err(NoTurn::Failed)? => Err(NoTurn::ApprovalFirst),
             Some("1") => Ok(()),
-            Some("0") => Err(NoTurn::Busy),
+            Some("0") => Err(NoTurn::Busy(seconds * 1000)),
             other => Err(NoTurn::Null(other.unwrap_or("NULL").to_string())),
         },
         Err(e) => Err(NoTurn::Failed(e)),
     }
 }
 
-/// What a preview or an apply that did not get the turn says (ruling H4), with no full stop.
-pub(super) fn no_turn(no: &NoTurn, lock_timeout_ms: u64) -> String {
-    let what = "a table whose owner wrote expressions that MySQL computes when it writes the table's rows (generated columns, index expressions, CHECK constraints, defaults that are expressions)";
-    match no {
-        NoTurn::Busy => format!(
-            "Another change on {what} is being previewed or applied now, by this Chopmark process or another one of this installation. Chopmark works on such tables one change at a time, and waited {} for its turn. Try again in a moment",
-            super::wire::time_limit_said(super::settings::lock_seconds(lock_timeout_ms) * 1000)
-        ),
-        NoTurn::Null(answer) => format!("MySQL did not give Chopmark its turn on {what}: GET_LOCK answered {answer}, which MySQL gives on an error of its own. Try again in a moment"),
-        NoTurn::Failed(e) => format!("Chopmark could not take its turn on {what} ({})", e.to_string().trim_end_matches('.')),
+/// An apply takes the turn (ruling K1): first the waiting lock, behind any other approval (MySQL
+/// grants a named lock to its waiters in turn), which tells every preview to give the turn up;
+/// then the turn itself, which a preview gives up between two of its rows. Each is waited for in
+/// one GET_LOCK, up to what is left of the apply's time limit (its reply is waited for that long,
+/// and 5 s). Both are held until the connection ends; nothing takes them in the other order, and
+/// no preview waits for the waiting lock, so no two sessions of Chopmark's can wait for each other.
+pub(super) async fn take_turn_for_apply(conn: &mut Conn, engine: &MySqlEngine, reply: std::time::Duration) -> Result<(), NoTurn> {
+    let installation = installation_of(engine);
+    let began = std::time::Instant::now();
+    for name in [waiting_name(&engine.lock_secret, &installation), turn_name(&engine.lock_secret, &installation)] {
+        let seconds = conn.time_left().unwrap_or(std::time::Duration::from_millis(engine.limits.write_timeout_ms)).as_secs();
+        if seconds == 0 {
+            return Err(NoTurn::Busy(began.elapsed().as_millis() as u64));
+        }
+        conn.set_reply_timeout(std::time::Duration::from_secs(seconds) + std::time::Duration::from_secs(5));
+        let answer = send::rows(conn, &sql::get_lock_waiting(&name, seconds)).await;
+        conn.set_reply_timeout(reply);
+        match answer {
+            Ok(rows) => match rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() {
+                Some("1") => {}
+                Some("0") => return Err(NoTurn::Busy(began.elapsed().as_millis() as u64)),
+                other => return Err(NoTurn::Null(other.unwrap_or("NULL").to_string())),
+            },
+            Err(e) => return Err(NoTurn::Failed(e)),
+        }
     }
+    Ok(())
+}
+
+/// What a preview or an apply that did not get the turn says (rulings H4, K1, K5), with no full
+/// stop. It never says who holds the lock: any session of the database that knows its name can.
+pub(super) fn no_turn(no: &NoTurn, apply: bool) -> String {
+    let what = "tables whose owner wrote expressions that MySQL computes when it writes the table's rows (generated columns, index expressions, CHECK constraints, defaults that are expressions)";
+    let who = "That may be another change being previewed or applied by this Chopmark or by another copy of this installation, or another session of the database";
+    match no {
+        NoTurn::Busy(ms) => format!(
+            "Chopmark's turn for {what} was held by another session for the {} this {} waited for it. {who}. Chopmark works on such tables one change at a time. Try again in a moment",
+            super::wire::time_limit_said(*ms),
+            if apply { "approval" } else { "preview" }
+        ),
+        NoTurn::ApprovalFirst => approval_first(false),
+        NoTurn::Null(answer) => format!("MySQL did not give Chopmark its turn for {what}: GET_LOCK answered {answer}, which MySQL gives on an error of its own. Try again in a moment"),
+        NoTurn::Failed(e) => format!("Chopmark could not take its turn for {what} ({})", e.to_string().trim_end_matches('.')),
+    }
+}
+
+/// Why a preview was refused for an approval (ruling K1), with no full stop. `wrote`: the
+/// preview had written rows in its transaction, which its rollback takes back.
+pub(super) fn approval_first(wrote: bool) -> String {
+    format!(
+        "An approval of another change on a table whose owner wrote expressions that MySQL computes when it writes the table's rows is waiting for Chopmark's turn for such tables, as far as Chopmark can tell (the lock that says so is held, and any session of the database that knows its name could hold it), and approvals come before previews, so this preview gave the turn up{}. Try again in a moment",
+        if wrote { " and rolled back what it had written" } else { "" }
+    )
 }
 
 /// The name of the change's lock, as apply takes it (ruling R3-2) and recovery takes it (R4-3).
@@ -812,23 +880,6 @@ pub async fn apply(engine: &MySqlEngine, change: &Change, approver: &str, save_a
         drop_unlocked(conn, &no).await;
         return ApplyOutcome::Busy(said);
     }
-    // Ruling H4: on a table with expressions of its owner, one preview or apply at a time in the
-    // installation; the turn is waited for up to the lock time limit, and not getting it leaves
-    // the change pending, with nothing of it sent.
-    if reviewed.table.has_owner_expressions()
-        && let Err(no) = take_turn(&mut conn, engine).await
-    {
-        let said = format!("{}. {SENT}", no_turn(&no, engine.limits.lock_timeout_ms));
-        if conn.is_open() {
-            conn.close().await;
-        } else {
-            conn.destroy();
-        }
-        return ApplyOutcome::Busy(said);
-    }
-    // Whether this is the first apply of a change this process proposed (ruling E7): known only
-    // here, once the lock is held, and never again for this change.
-    let first = engine.first_apply(&change.id);
     // Which run of the server this session is on (ruling R4-5), read now that the lock is held:
     // without it Chopmark could not show later that the session's thread is its own, and would
     // not end it. Nothing of the change has been sent yet, so the change stays pending.
@@ -844,6 +895,28 @@ pub async fn apply(engine: &MySqlEngine, change: &Change, approver: &str, save_a
         return ApplyOutcome::Busy(said);
     }
     let key = conn.cancel_key();
+    // Rulings H4 and K1: on a table with expressions of its owner, one preview or apply at a time
+    // in the installation, and an approval before any preview. Not getting the turn within the
+    // time limit leaves the change pending, with nothing of it sent; a GET_LOCK whose reply was
+    // lost, or cut by the limit, has its session ended at once (audit M8-7), so neither lock stays
+    // held behind it. Once the turn is held, the apply's own work gets the whole time limit.
+    if reviewed.table.has_owner_expressions() {
+        let reply = reply_deadline(limits.statement_timeout_ms.max(limits.lock_timeout_ms));
+        if let Err(no) = take_turn_for_apply(&mut conn, engine, reply).await {
+            let said = format!("{}. {SENT}", no_turn(&no, true));
+            if conn.is_open() {
+                conn.close().await;
+            } else {
+                conn.destroy();
+                let _ = engine.writer_control.end_and_wait(&key, SETTLE_WAIT).await;
+            }
+            return ApplyOutcome::Busy(said);
+        }
+        conn.set_time_limit(TimeLimit::after(std::time::Instant::now(), limits.write_timeout_ms));
+    }
+    // Whether this is the first apply of a change this process proposed (ruling E7): known only
+    // here, once the lock is held, and never again for this change.
+    let first = engine.first_apply(&change.id);
     let mut started = false;
     let mut marked = false;
     let prepared = match prepare(&mut conn, engine, change, &reviewed, approver, first, &mut started, &mut marked).await {
@@ -952,32 +1025,51 @@ enum Ended {
     Killed(Killed),
 }
 
+/// What recovery's reading said when it found a row for this change in chopmark.applied (ruling
+/// K4, audit M8-4): its own sentence, which says what the row is and what this attempt knows, in
+/// place of "no marker row"; None when it found none.
+fn found_row(read: &str) -> Option<String> {
+    if read.contains("holds no marker row") {
+        return None;
+    }
+    let read = read.trim_end();
+    Some(if read.ends_with('.') { read.to_string() } else { format!("{read}.") })
+}
+
 /// The sentence for a conversation lost before COMMIT that recovery's reading settled as not
 /// committed; it names the KILL only when it went through (audit M2-15).
-fn lost_before_commit(e: &WireError, ended: &Ended) -> String {
+fn lost_before_commit(e: &WireError, ended: &Ended, found: Option<&str>) -> String {
     let how = match ended {
         Ended::Killed(Killed::Done) => "Chopmark ended the connection's session (KILL).".to_string(),
         Ended::Killed(Killed::Gone | Killed::Restarted) => "MySQL no longer listed the connection's session when Chopmark looked.".to_string(),
         Ended::Killed(Killed::NotSent(k) | Killed::NotConfirmed(k)) => format!("Chopmark could not end the connection's session itself ({k})."),
         Ended::RolledBack => "MySQL answered Chopmark's ROLLBACK.".to_string(),
     };
-    format!(
-        "The connection was lost before COMMIT was sent ({e}). {how} Chopmark then took the change's lock in MySQL, which that session held until it ended, and found no marker row for this change in chopmark.applied: this attempt sent no COMMIT, so it committed nothing. Nothing was written."
-    )
+    match found {
+        None => format!(
+            "The connection was lost before COMMIT was sent ({e}). {how} Chopmark then took the change's lock in MySQL, which that session held until it ended, and found no marker row for this change in chopmark.applied: this attempt sent no COMMIT, so it committed nothing. Nothing was written."
+        ),
+        Some(read) => format!("The connection was lost before COMMIT was sent ({e}). {how} Chopmark then took the change's lock in MySQL, which that session held until it ended, and read chopmark.applied: {read}"),
+    }
 }
 
 /// The sentence for a deadlock that recovery's reading settled as not committed.
-fn deadlock_before_commit(e: &impl std::fmt::Display) -> String {
-    format!(
-        "MySQL chose this apply's transaction to end a deadlock with another session and rolled it back ({e}); Chopmark then read chopmark.applied under the change's lock and found no marker row for this change, so nothing of it committed. Nothing was written."
-    )
+fn deadlock_before_commit(e: &impl std::fmt::Display, found: Option<&str>) -> String {
+    match found {
+        None => format!(
+            "MySQL chose this apply's transaction to end a deadlock with another session and rolled it back ({e}); Chopmark then read chopmark.applied under the change's lock and found no marker row for this change, so nothing of it committed. Nothing was written."
+        ),
+        Some(read) => format!(
+            "MySQL chose this apply's transaction to end a deadlock with another session and rolled it back ({e}); Chopmark then read chopmark.applied under the change's lock: {read}"
+        ),
+    }
 }
 
 /// The sentence for a lock wait before the marker row that recovery's reading settled as not
 /// committed (ruling R3-2; audit M6-13, review R6b-12): what was seen, never more. "Not applied"
 /// is final, so the person is told the agent may propose the change again, not to approve it
 /// again; the rollback is named only when MySQL answered it.
-fn waited_before_commit(e: &str, ended: &Ended) -> String {
+fn waited_before_commit(e: &str, ended: &Ended, found: Option<&str>) -> String {
     let how = match ended {
         Ended::RolledBack => "Chopmark rolled the transaction back (MySQL answered its ROLLBACK).".to_string(),
         Ended::Killed(Killed::Done) => "Its ROLLBACK got no certain answer, so Chopmark closed the connection and ended its session (KILL).".to_string(),
@@ -986,8 +1078,12 @@ fn waited_before_commit(e: &str, ended: &Ended) -> String {
             format!("Its ROLLBACK got no certain answer, so Chopmark closed the connection; its KILL of the session got no OK ({k}).")
         }
     };
+    let read = match found {
+        None => "it holds no marker row for this change, so this attempt committed nothing, and the change was most likely not written.".to_string(),
+        Some(read) => read.to_string(),
+    };
     format!(
-        "MySQL ended a statement of this apply after a lock wait ({e}), before its marker row was in chopmark.applied. {how} Chopmark then read chopmark.applied under the change's lock, which every apply of this change holds until its session ends: it holds no marker row for this change, so this attempt committed nothing, and the change was most likely not written. Find out what held the lock (another session's open transaction, LOCK TABLES, or a change to the table itself), then ask the agent to propose the change again if it is still wanted."
+        "MySQL ended a statement of this apply after a lock wait ({e}), before its marker row was in chopmark.applied. {how} Chopmark then read chopmark.applied under the change's lock, which every apply of this change holds until its session ends: {read} Find out what held the lock (another session's open transaction, LOCK TABLES, or a change to the table itself), then ask the agent to propose the change again if it is still wanted."
     )
 }
 
@@ -1005,7 +1101,9 @@ fn time_limit_why(said: &str, cut: bool) -> String {
 /// What became of the session of an apply that reached its time limit (ruling H4).
 fn time_limit_kill(killed: &Killed, gone: bool) -> String {
     match (killed, gone) {
-        (Killed::Done, _) => "Chopmark ended its session (KILL CONNECTION).".into(),
+        // Audit M8-6: "ended" only once MySQL no longer lists the session.
+        (Killed::Done, true) => "Chopmark ended its session (KILL CONNECTION).".into(),
+        (Killed::Done, false) => "Chopmark sent KILL CONNECTION for its session, which MySQL accepted; Chopmark looks again in each recovery round while MySQL lists the session.".into(),
         (Killed::Gone | Killed::Restarted, _) | (_, true) => "MySQL no longer listed its session when Chopmark looked.".into(),
         (Killed::NotSent(k) | Killed::NotConfirmed(k), false) => {
             format!("Chopmark's KILL CONNECTION of its session got no OK yet ({k}); Chopmark sends it again in each recovery round while MySQL lists the session.")
@@ -1041,9 +1139,13 @@ async fn past_time_limit(engine: &MySqlEngine, change: &Change, key: &CancelKey,
         engine.forget_left_session(&change.id);
     }
     match read {
-        RecoveryOutcome::NotApplied(_) => ApplyOutcome::NotApplied(format!(
-            "{why}. {ended} Chopmark then took the change's lock in MySQL, which that session held until it ended, and read chopmark.applied: it holds no marker row for this change, so this attempt committed nothing. Nothing was written."
-        )),
+        RecoveryOutcome::NotApplied(read) => ApplyOutcome::NotApplied(match found_row(&read) {
+            None => format!(
+                "{why}. {ended} Chopmark then took the change's lock in MySQL, which that session held until it ended, and read chopmark.applied: it holds no marker row for this change, so this attempt committed nothing. Nothing was written."
+            ),
+            // Ruling K4: a row was there; recovery's own sentence says what it is.
+            Some(read) => format!("{why}. {ended} Chopmark then took the change's lock in MySQL, which that session held until it ended, and read chopmark.applied: {read}"),
+        }),
         RecoveryOutcome::Applied { transaction_time, .. } => ApplyOutcome::Applied {
             execution: Execution {
                 outcome: "applied".into(),
@@ -1181,12 +1283,15 @@ async fn end_before_commit(engine: &MySqlEngine, change: &Change, mut conn: Conn
     };
     let (settled, ended) = ended;
     match read {
-        RecoveryOutcome::NotApplied(_) => match settled {
-            Settled::Said(outcome) => outcome,
-            Settled::Lost(e) => ApplyOutcome::NotApplied(lost_before_commit(&e, &ended)),
-            Settled::Deadlock(e) => ApplyOutcome::NotApplied(deadlock_before_commit(&e)),
-            Settled::Waited(e) => ApplyOutcome::NotApplied(waited_before_commit(&e, &ended)),
-        },
+        RecoveryOutcome::NotApplied(read) => {
+            let found = found_row(&read);
+            match settled {
+                Settled::Said(outcome) => outcome,
+                Settled::Lost(e) => ApplyOutcome::NotApplied(lost_before_commit(&e, &ended, found.as_deref())),
+                Settled::Deadlock(e) => ApplyOutcome::NotApplied(deadlock_before_commit(&e, found.as_deref())),
+                Settled::Waited(e) => ApplyOutcome::NotApplied(waited_before_commit(&e, &ended, found.as_deref())),
+            }
+        }
         RecoveryOutcome::Applied { transaction_time, .. } => ApplyOutcome::Applied {
             execution: Execution {
                 outcome: "applied".into(),
@@ -1403,6 +1508,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn k4_not_applied_says_no_marker_row_only_when_there_is_none() {
+        let none = marker::missing(false, true, &marker::Rows::Before);
+        let marker::Verdict::NotApplied(none) = none else { panic!() };
+        assert_eq!(found_row(&none), None, "{none}");
+        let unsealed = format!("chopmark.applied already holds a row for this change that does not carry Chopmark's seal, and this record shows no attempt to apply it. {}", crate::engine::words::THIS_ATTEMPT);
+        let found = found_row(&unsealed).expect("a row");
+        let lost = WireError::Lost("x".into());
+        for said in [
+            lost_before_commit(&lost, &Ended::Killed(Killed::Done), Some(&found)),
+            deadlock_before_commit(&"Deadlock found", Some(&found)),
+            waited_before_commit("Lock wait timeout exceeded", &Ended::RolledBack, Some(&found)),
+        ] {
+            assert!(said.contains("does not carry Chopmark's seal") && said.contains(crate::engine::words::THIS_ATTEMPT), "{said}");
+            assert!(!said.contains("no marker row") && !said.contains("Nothing was written."), "{said}");
+        }
+        for said in [lost_before_commit(&lost, &Ended::Killed(Killed::Done), None), deadlock_before_commit(&"Deadlock found", None)] {
+            assert!(said.contains("found no marker row"), "{said}");
+        }
+        // Audit M8-6: "ended" only once the session is seen gone.
+        assert!(time_limit_kill(&Killed::Done, true).contains("ended its session"));
+        let accepted = time_limit_kill(&Killed::Done, false);
+        assert!(accepted.contains("which MySQL accepted") && !accepted.contains("ended its session"), "{accepted}");
+    }
+
+    #[test]
     fn h4_the_turn_is_one_lock_of_the_installation_and_its_refusal_says_why() {
         let name = turn_name("secret-1", "inst-1");
         assert!(name.starts_with("chopmark_turn_") && name.len() == 54 && name.len() <= 64, "{name}");
@@ -1422,9 +1552,23 @@ mod tests {
             assert_ne!(&name["chopmark_turn_".len()..], &unkeyed[..40]);
         }
         assert_eq!(sql::get_lock_waiting(&name, 3).text(), format!("SELECT GET_LOCK('{name}', 3)"));
-        let said = no_turn(&NoTurn::Busy, 3000);
-        assert!(said.contains("Another change on a table whose owner wrote expressions") && said.contains("one change at a time") && said.contains("waited 3 seconds"), "{said}");
-        assert!(!said.ends_with('.'), "{said}");
+        let waiting = waiting_name("secret-1", "inst-1");
+        assert!(waiting.starts_with("chopmark_wait_") && waiting.len() == 54, "{waiting}");
+        assert_ne!(waiting, name);
+        assert_ne!(waiting, waiting_name("secret-2", "inst-1"));
+        assert_eq!(sql::is_free_lock(&waiting).text(), format!("SELECT IS_FREE_LOCK('{waiting}')"));
+        // Ruling K5: the busy sentence says the lock was held and who may hold it, never who does.
+        for apply in [false, true] {
+            let said = no_turn(&NoTurn::Busy(3000), apply);
+            assert!(said.contains("was held by another session for the 3 seconds this") && said.contains("one change at a time") && said.contains("Try again"), "{said}");
+            assert!(said.contains("this Chopmark") && said.contains("another copy of this installation") && said.contains("another session of the database"), "{said}");
+            assert!(!said.contains("is being previewed or applied now"), "{said}");
+            assert!(said.to_lowercase().contains("another change") && !said.ends_with('.'), "{said}");
+        }
+        // Ruling K1: a preview refused for an approval says so, and what its rollback took back.
+        let first = approval_first(true);
+        assert!(first.contains("approvals come before previews") && first.contains("rolled back what it had written") && first.contains("Try again"), "{first}");
+        assert!(!approval_first(false).contains("rolled back"));
     }
 
     #[test]
@@ -1511,9 +1655,9 @@ mod tests {
     #[test]
     fn m2_15_the_lost_connection_sentence_names_the_kill_only_when_it_went_through() {
         let lost = WireError::Refused("the connection closed".into());
-        let said = lost_before_commit(&lost, &Ended::Killed(Killed::Done));
+        let said = lost_before_commit(&lost, &Ended::Killed(Killed::Done), None);
         assert!(said.contains("Chopmark ended the connection's session (KILL). Chopmark then took the change's lock"), "{said}");
-        let failed = lost_before_commit(&lost, &Ended::Killed(Killed::NotSent("no route".into())));
+        let failed = lost_before_commit(&lost, &Ended::Killed(Killed::NotSent("no route".into())), None);
         assert!(!failed.contains("Chopmark ended the connection's session"), "{failed}");
         // Review R6b-12: what shows the session ended is the lock it held, not a guess.
         assert!(failed.contains("Chopmark could not end the connection's session itself (no route). Chopmark then took the change's lock in MySQL, which that session held until it ended"), "{failed}");
@@ -1525,7 +1669,7 @@ mod tests {
     fn m6_13_a_lock_wait_before_the_marker_row_is_final_and_says_what_was_seen() {
         // Audit M6-13, review R6b-12, ASSUMPTIONS A-R7-W11.
         for ended in [Ended::RolledBack, Ended::Killed(Killed::Done), Ended::Killed(Killed::Gone), Ended::Killed(Killed::NotConfirmed("x".into()))] {
-            let said = waited_before_commit("Lock wait timeout exceeded", &ended);
+            let said = waited_before_commit("Lock wait timeout exceeded", &ended, None);
             assert!(said.contains("holds no marker row for this change") && said.contains("lock"), "{said}");
             assert!(!said.contains("Nothing was written") && !said.to_lowercase().contains("approve"), "{said}");
             assert!(said.contains("propose the change again") && said.contains(crate::engine::words::AS_SEEN), "{said}");

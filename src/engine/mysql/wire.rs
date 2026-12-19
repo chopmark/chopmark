@@ -761,10 +761,14 @@ const NOT_SENT: &str = "COMMIT was not sent";
 /// Why it says so of a reply it cannot be sure of.
 const NOT_SURE: &str = "the reply to COMMIT was not one Chopmark can be sure of";
 
+/// How `commit` begins when the write of COMMIT itself failed: no reply arrived, but COMMIT may
+/// not have reached MySQL either, so it is not called a lost reply (audit M8-8).
+const COMMIT_WRITE_FAILED: &str = "the connection failed while COMMIT was being written";
+
 /// Which of the three an unknown outcome of `commit` is, from its own words.
 pub fn commit_reply(outcome: &TxOutcome) -> Option<CommitReply> {
     let TxOutcome::Unknown { why, server_error } = outcome else { return None };
-    Some(if why.starts_with(NOT_SENT) || why.starts_with("no transaction started by this client") {
+    Some(if why.starts_with(NOT_SENT) || why.starts_with("no transaction started by this client") || why.starts_with(COMMIT_WRITE_FAILED) {
         CommitReply::NotSent
     } else if server_error.is_some() || why.starts_with(NOT_SURE) {
         CommitReply::Untrusted
@@ -1553,6 +1557,12 @@ impl Conn {
         self.time_limit
     }
 
+    /// What is left of the time limit, if one is set (ruling K1: an approval waits for the turn
+    /// no longer than this).
+    pub fn time_left(&self) -> Option<Duration> {
+        self.time_limit.map(|l| l.left())
+    }
+
     /// False once the conversation was lost or ended, or while a call's reply is left
     /// unread because its future was dropped (the next call closes the connection).
     pub fn is_open(&self) -> bool {
@@ -2066,7 +2076,7 @@ impl Conn {
         let deadline = self.reply_timeout;
         let run = async {
             if let Err(e) = self.io.write_packet(b"\x03COMMIT").await {
-                return Err(format!("the connection failed while COMMIT was being written, so part or all of it may have reached MySQL ({e})"));
+                return Err(format!("{COMMIT_WRITE_FAILED}, so part or all of it may have reached MySQL ({e})"));
             }
             match self.io.read_packet(MAX_COMMIT_REPLY).await {
                 Ok(p) => {
@@ -2977,10 +2987,16 @@ mod tests {
     #[test]
     fn e8_a_reply_that_never_came_is_told_apart_from_one_that_was_not_trusted() {
         let lost = |why: &str| TxOutcome::Unknown { why: why.into(), server_error: None };
-        for why in ["no reply to COMMIT arrived within 20 seconds", "no whole reply to COMMIT arrived (closed)", "the connection failed while COMMIT was being written, so part or all of it may have reached MySQL (x)"] {
+        for why in ["no reply to COMMIT arrived within 20 seconds", "no whole reply to COMMIT arrived (closed)"] {
             assert_eq!(commit_reply(&lost(why)), Some(CommitReply::Lost), "{why}");
         }
-        for why in [format!("{NOT_SENT}: whether MySQL kept the transaction open is not known"), format!("{NOT_SENT}: the connection was lost"), "no transaction started by this client was open".to_string()] {
+        // Audit M8-8: a COMMIT whose write failed may never have reached MySQL; it is not "lost".
+        for why in [
+            format!("{NOT_SENT}: whether MySQL kept the transaction open is not known"),
+            format!("{NOT_SENT}: the connection was lost"),
+            "no transaction started by this client was open".to_string(),
+            format!("{COMMIT_WRITE_FAILED}, so part or all of it may have reached MySQL (x)"),
+        ] {
             assert_eq!(commit_reply(&lost(&why)), Some(CommitReply::NotSent), "{why}");
             let with_error = TxOutcome::Unknown { why: why.clone(), server_error: Some(ServerError { code: 1213, sql_state: "40001".into(), message: "Deadlock".into() }) };
             assert_eq!(commit_reply(&with_error), Some(CommitReply::NotSent), "an error before COMMIT is not a reply to it: {why}");

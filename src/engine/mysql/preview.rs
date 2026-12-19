@@ -106,7 +106,8 @@ fn time_limit_refusal(limit_ms: u64, cut: bool, killed: &super::wire::Killed) ->
     let said = super::wire::time_limit_said(limit_ms);
     let when = if cut { " while MySQL was still working on one of its statements" } else { "" };
     let ended = match killed {
-        Killed::Done => "ended its session (KILL CONNECTION)".to_string(),
+        // Audit M8-6: MySQL accepted the KILL; the thread may still be finishing its row.
+        Killed::Done => "sent KILL CONNECTION for its session, which MySQL accepted".to_string(),
         Killed::Gone | Killed::Restarted => "found its session gone".to_string(),
         Killed::NotSent(k) | Killed::NotConfirmed(k) => format!("sent KILL CONNECTION for its session, which got no OK yet ({k}); it sends it again while MySQL lists the session"),
     };
@@ -540,7 +541,10 @@ async fn preview_in(
     // installation, before the transaction; waited for up to the lock time limit.
     let turn = first.as_ref().is_some_and(|t| t.has_owner_expressions());
     if turn && let Err(no) = super::apply::take_turn(conn, engine).await {
-        return Err(refuse(format!("{}. Nothing was proposed.", super::apply::no_turn(&no, limits.lock_timeout_ms))));
+        if let super::apply::NoTurn::Failed(e) = no {
+            return Err(Step::Db(e));
+        }
+        return Err(refuse(format!("{}. Nothing was proposed.", super::apply::no_turn(&no, false))));
     }
     match precheck(conn, engine, &engine.database).await? {
         Some((why, false)) => return Err(refuse(format!("Chopmark will not preview a change here: {why}. Nothing was proposed."))),
@@ -622,8 +626,8 @@ async fn preview_in(
 
     // 7. The rows.
     let rows = match action {
-        Action::Update => preview_update(conn, engine, &info, &support, input, options).await?,
-        Action::Insert => preview_insert(conn, engine, &info, &support, input, numbers, took).await?,
+        Action::Update => preview_update(conn, engine, &info, &support, input, options, turn).await?,
+        Action::Insert => preview_insert(conn, engine, &info, &support, input, numbers, took, turn).await?,
         Action::Delete => return Err(refuse(unsupported(&label, Action::Delete, &[catalog::DELETES.to_string()]))),
     };
 
@@ -760,6 +764,7 @@ async fn preview_update(
     support: &Support,
     input: &crate::engine::rows::PreviewInput,
     options: &PreviewOptions,
+    turn: bool,
 ) -> Result<Vec<RowImages>, Step> {
     let label = table_label(&info.schema, &info.name);
     let pk = &info.primary_key;
@@ -816,8 +821,12 @@ async fn preview_update(
     if let Some(expected_before) = &options.expected_before {
         check_expected_before(info, &befores, expected_before)?;
     }
-    // The updates, by key, exactly one row each.
-    for op in &ordered {
+    // The updates, by key, exactly one row each. Ruling K1: holding the turn, the preview looks
+    // before each write for an approval waiting for it, and gives it up.
+    for (written, op) in ordered.iter().enumerate() {
+        if turn && super::apply::approval_waiting(conn, engine).await? {
+            return Err(refuse(format!("{}. Nothing was proposed.", super::apply::approval_first(written > 0))));
+        }
         let k = key_text(pk, &op.key);
         let set: Vec<Part> = op.set.0.iter().map(|(c, v)| (c.as_str(), v.as_deref(), at.get(c.as_str()).and_then(|i| info.columns[*i].collation.as_deref()))).collect();
         match send::run(conn, &sql::update_row(&info.schema, &info.name, &set, &key_parts(info, &op.key))).await {
@@ -901,6 +910,7 @@ async fn preview_insert(
     input: &crate::engine::rows::PreviewInput,
     numbers: &(dyn Fn(u64) -> Result<(), String> + Sync),
     took: &mut bool,
+    turn: bool,
 ) -> Result<Vec<RowImages>, Step> {
     let label = table_label(&info.schema, &info.name);
     let pk = &info.primary_key;
@@ -999,6 +1009,10 @@ async fn preview_insert(
     let mut size: usize = 0;
     for (i, (cells, filled)) in plans.into_iter().enumerate() {
         let n = i + 1;
+        // Ruling K1, as for an update: an approval waiting for the turn comes first.
+        if turn && super::apply::approval_waiting(conn, engine).await? {
+            return Err(refuse(format!("{}. Nothing was proposed.", super::apply::approval_first(i > 0))));
+        }
         let mut given: Vec<(usize, &str, Option<&str>)> = cells.0.iter().filter_map(|(c, v)| at.get(c.as_str()).map(|i| (*i, c.as_str(), v.as_deref()))).collect();
         given.sort_by_key(|(i, _, _)| *i);
         let parts: Vec<Part> = given.iter().map(|(i, c, v)| (*c, *v, info.columns[*i].collation.as_deref())).collect();

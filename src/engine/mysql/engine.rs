@@ -60,8 +60,11 @@ pub struct MySqlEngine {
     /// Where the server is, as a person reads it: "app on localhost (socket)".
     label_place: String,
     /// The changes this process proposed (previewed) and has not begun to apply (ruling E7): only
-    /// of these does the apply know that this process has not tried to apply them before.
-    proposed_here: Mutex<std::collections::HashSet<String>>,
+    /// of these does the apply know that this process has not tried to apply them before. Bounded
+    /// (audit M8-9): an id leaves when its change is applied or reaches any final state, and the
+    /// oldest go past twice the pending limit (a change that lost its id is only said of more
+    /// cautiously, as one this process may have tried).
+    proposed_here: Mutex<ProposedHere>,
 }
 
 /// A database label as the record and the pages show it.
@@ -107,7 +110,16 @@ impl MySqlEngine {
     /// Whether this process proposed the change and has not begun to apply it before (ruling
     /// E7); asked once, by the apply that holds the change's lock.
     pub(super) fn first_apply(&self, change_id: &str) -> bool {
-        self.proposed_here.lock().expect("proposed here").remove(change_id)
+        self.forget_proposed(change_id)
+    }
+
+    /// Takes a change out of `proposed_here` (audit M8-9); whether it was there.
+    pub fn forget_proposed(&self, change_id: &str) -> bool {
+        self.proposed_here.lock().expect("proposed here").forget(change_id)
+    }
+
+    fn note_proposed(&self, change_id: &str) {
+        self.proposed_here.lock().expect("proposed here").note(change_id);
     }
 
     /// Keeps what the narrow read checks of each table read now.
@@ -529,7 +541,7 @@ impl Engine for MySqlEngine {
             left_sessions: Mutex::new(HashMap::new()),
             lock_secret,
             label_place,
-            proposed_here: Mutex::new(std::collections::HashSet::new()),
+            proposed_here: Mutex::new(ProposedHere::new(limits.max_pending_changes)),
         })
     }
 
@@ -589,7 +601,7 @@ impl Engine for MySqlEngine {
 
     async fn preview(&self, work: Work<'_>, input: ProposalInput, options: PreviewOptions, numbers: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<Change, Refusal> {
         let change = super::preview::preview(self, work.permit, input, options, numbers).await?;
-        self.proposed_here.lock().expect("proposed here").insert(change.id.clone());
+        self.note_proposed(&change.id);
         Ok(change)
     }
 
@@ -670,9 +682,64 @@ impl Engine for MySqlEngine {
     }
 }
 
+/// The ids of the changes this process proposed and has not begun to apply (ruling E7), bounded
+/// (audit M8-9): at most twice the pending limit, and never fewer than 64; past that the oldest
+/// go. An id leaves when its change is applied or reaches any final state.
+pub(super) struct ProposedHere {
+    ids: std::collections::VecDeque<String>,
+    most: usize,
+}
+
+impl ProposedHere {
+    pub(super) fn new(max_pending_changes: u64) -> ProposedHere {
+        ProposedHere { ids: std::collections::VecDeque::new(), most: (max_pending_changes as usize).saturating_mul(2).max(64) }
+    }
+
+    pub(super) fn note(&mut self, change_id: &str) {
+        self.ids.push_back(change_id.to_string());
+        while self.ids.len() > self.most {
+            self.ids.pop_front();
+        }
+    }
+
+    /// Takes the id out; whether it was there.
+    pub(super) fn forget(&mut self, change_id: &str) -> bool {
+        match self.ids.iter().position(|id| id == change_id) {
+            Some(at) => {
+                self.ids.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m8_9_the_changes_proposed_here_are_bounded_and_forgotten_at_a_final_state() {
+        let mut here = ProposedHere::new(100);
+        for i in 0..250 {
+            here.note(&format!("c{i}"));
+        }
+        // At most twice the pending limit; the oldest went.
+        assert_eq!(here.ids.len(), 200);
+        assert!(!here.forget("c0") && !here.forget("c49"));
+        // A change applied, or at any other final state, leaves; once only.
+        assert!(here.forget("c50"));
+        assert!(!here.forget("c50"));
+        assert!(here.forget("c249"));
+        assert_eq!(here.ids.len(), 198);
+        // A small pending limit still keeps 64.
+        let mut small = ProposedHere::new(1);
+        for i in 0..100 {
+            small.note(&format!("c{i}"));
+        }
+        assert_eq!(small.ids.len(), 64);
+        assert!(small.forget("c99") && !small.forget("c35"));
+    }
 
     /// The gaps between rounds of one change, judged `kind` every round from `at`, `n` rounds.
     fn gaps(pace: &Pace, id: &str, kind: Round, mut at: Instant, n: usize) -> (Vec<u128>, Vec<String>, Instant) {

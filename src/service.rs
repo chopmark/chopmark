@@ -279,7 +279,11 @@ impl ChangeService {
         change.status_reason = reason.clone();
         change.updated_at = at.clone();
         change.history.push(HistoryEntry { at, status, note: reason });
-        self.store.save(change)
+        self.store.save(change)?;
+        if status.is_final() {
+            self.engine.forget_proposed(&change.id);
+        }
+        Ok(())
     }
 
     // ---- agent tools ------------------------------------------------------

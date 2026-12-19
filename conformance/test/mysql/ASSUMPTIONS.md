@@ -1299,3 +1299,130 @@ the write path, d3-variants for the proof tool).
   only after the ROLLBACK": when the ALTER returned, that connection had sent its ROLLBACK. The stale
   reason must hold `"late"` and `added`. locks.test.ts is run alone with `node --test` on the file
   (the runner's word filter cannot pick it apart from round3-recovery-locks.test.ts).
+
+## Twelfth round (fix round 6: `M6-rulings.md`, Addendum 12, K1 to K5 and the notes; written by T10 before the build)
+
+Addendum 12 is the specification; the audit is `M8-mysql-round5-audit.md`, and its reproductions
+(`engines/A8/a8-round5.test.ts`, `a8-round5b.test.ts`) are where these cases started. New files:
+round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). Evidence: `engines/T10/`.
+
+- **A-R12-1. K1, the tables and the limits.** `wx` is round5-write-cost.test.ts's table (two virtual
+  columns that each build three 17 MB values, a cheap indexed one), with 100 rows: one row written is
+  about 100 MiB and about a second of MySQL's own work (H4's scale; binary log on, `binlog_row_image`
+  FULL). `kb` and `kc` have a CHECK constraint only: tables with expressions of their owner whose writes
+  cost nothing. lockTimeoutMs is 2 s; writeTimeoutMs, the whole operation's limit, is 12 s. A slow
+  proposal is an update of `n` in rows 1 to 60 of `wx` to a value no row holds (about 60 s of MySQL's
+  work), so it runs to its limit unless something ends it. 12 s is about three times the approval bound
+  (A-R12-2, about 4 s), so a build whose approval waits for a preview's whole limit fails the bound with
+  room to spare.
+- **A-R12-2. K1, the approval bound:** the lock time limit, one row's cost, the approval's own usual
+  time, and 1 s. One row's cost: the slower of two plain-client writes of one row of `wxc` (root, a new
+  connection, `START TRANSACTION`, `UPDATE wxc SET n = n + 1 WHERE id = ..`, `ROLLBACK`), timed from the
+  UPDATE to the ROLLBACK's answer, so the rollback of one row is inside it. The usual time: the slower of
+  two approvals of a one-row change on `kb` with the agent quiet, timed as the person's approval is (the
+  page in approve mode, then the form, until the answer; the status is read after the timing). The 1 s
+  is for a machine where mysqld computes the agent's rows on another thread while the apply runs; the
+  quiet approval itself measured 315 and 676 ms in two runs, which is why the slower of two in the same
+  run is taken. With two approvals
+  at once (MY-R6-K1-03) the usual time counts twice. Every approval must be answered 303 and end
+  "applied"; an answer 409 (busy) is a fault whatever its time. The ROLLBACK of three rows of `wxc` is
+  measured and reported, not judged (if it were large, the ruling's "one row" would not cover a preview
+  that gives way after several rows).
+- **A-R12-3. K1, the preview that gives way:** a refusal whose text holds a word that starts with
+  `approv`. In MY-R6-K1-02 it must come no later than the approval bound after the approval was sent.
+  The slow proposals cannot finish within their limit (60 rows, 12 s), so "it simply finishes, as it was
+  nearly done" does not arise here; a slow proposal taken is a fault in MY-R6-K1-02 and harmless
+  elsewhere (it is rejected).
+- **A-R12-4. K1, the audit's history (MY-R6-K1-01):** two loops propose slow changes without pause (as
+  A8-T3), so one proposal holds the turn and another waits for it; six approvals, one after another, 1.5 s
+  apart, each of its own one-row change on `kb`, proposed before the loops start (a proposal on `kb`
+  needs the turn too). "Contested": an UPDATE of `wx` was running when the approval was sent; at least
+  four of the six must be, or the history was not built. Every answer the agent gets is one of: taken,
+  the approval's refusal (A-R12-3), the busy refusal (A-R10-19) or the time limit's (A-R10-22); any
+  other refusal, or no answer within the limit and 60 s, is a fault.
+- **A-R12-5. K1, in order, and H4 unchanged.** MY-R6-K1-03 reads the general log as A-R10-20 does (each
+  writer connection's work on `wx`, `kb` or `kc`, from its first statement that names one in backticks
+  to the end of that transaction); no two may overlap, the slow preview's included. MY-R6-K1-04: with no
+  approval waiting, a proposal on `kb` beside a slow preview is refused with the busy sentence after the
+  lock time limit (0.5 s less to 3 s more, as A-R10-22), and afterwards the slow preview's connection is
+  still running its UPDATE of `wx`: a proposal that waits does not end it. The test then ends the slow
+  preview itself (KILL CONNECTION).
+- **A-R12-6. K5.** The names: every named lock the writer holds while only a preview runs
+  (`performance_schema.metadata_locks`, USER LEVEL LOCK), but a change's own lock (`chopmark_apply_...`).
+  The test ends the preview, and root takes each name with GET_LOCK. The busy sentence keeps A-R10-19's
+  words (`another change`, `another preview` or `another apply`, and `try again`), which
+  round5-write-cost.test.ts relies on, and adds K5's facts: it does not hold "by this Chopmark process
+  or another one of this installation"; it holds `held` or `holds`; and it allows for another session
+  of the database: (another, other, any or some) (MySQL or database, or nothing) (session, connection,
+  client or account), or (sessions, connections or accounts) of (the database or MySQL). Checked on the
+  proposal's refusal and on the visible text of the approval's 409 answer. With K1 an approval may wait
+  for the turn up to the whole operation's limit before it is refused, so it must be answered within the
+  limit, the lock time limit and 3 s, the change still pending. Once root lets go, the same approval
+  applies.
+- **A-R12-7. M8-6.** The preview's thread is the writer's connection seen running its UPDATE of `wx`.
+  When the refusal at the time limit arrives the test reads the process list once. If that thread is
+  still listed, the refusal must not say "ended its session" (or "ended the session", "ended that
+  connection's session", "ended the preview's session"). If it is gone the case passes whatever the
+  words: a build that says "ended" on the KILL's OK can pass by luck when the KILL lands between two
+  rows; a correct build cannot fail.
+- **A-R12-8. K2, the two worlds** (A8-T1 and A8-T5): committed, the proxy forwards COMMIT and drops its
+  reply (`drop-after`); never delivered, the proxy drops COMMIT before MySQL sees it and closes both
+  sides, so MySQL rolls the transaction back (`drop-before`). The world is built when the change's marker
+  row is there (committed) or is not (never). The final status is read within 20 s of the approval
+  (recovery every half second at first). "One write": among the committed transactions in the binary log
+  after the approval, exactly one inserts the change's marker row, exactly one writes the change's row
+  (an UPDATE whose WHERE is that row, or the row's INSERT), and they are the same transaction; "nothing":
+  none of either. The TIMESTAMP columns are read by the test in its own session, only to compare with
+  the text they held before.
+- **A-R12-9. K2, the false sentence:** any text that holds "every value to what it already", anywhere in
+  the status (its JSON, the history included) or on the change's page, in either world.
+- **A-R12-10. K2, the cases.** `mt.changed` is `TIMESTAMP(6) ... DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE
+  CURRENT_TIMESTAMP(6)`. A set of `changed` alone (MY-R6-K2-01, -02); `changed` beside `label` set to
+  the value the row holds (-03, -04: fix5c then compares `label` alone, the same before and after, and
+  calls the row "Same"); `changed` beside `label` that changes (-05, a guard, green on fix5c); an insert
+  into `md` that gives `hits` (DEFAULT 0) and `stamp` (DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE
+  CURRENT_TIMESTAMP(6)) values, the time without its fraction (-06, a guard: MySQL stores it with the
+  fraction, as the preview shows; a build that compares the value as given would never settle); the
+  undo of a change of `changed` alone, committed (-07). Each update sets a value the row does not hold.
+  Neither table has expressions of its owner (the current-time default does not count, H4).
+- **A-R12-11. K3, the tables.** `kv` is the twin (`v INT AS (first * 2) VIRTUAL`, `KEY kv_v (v)`); `kp`,
+  `kq`, `kr` and `ks` are the same with the virtual column named `(v)`, ``(`n`)`` (backticks, and it
+  reads as the free column `n`), `('n')` (a quote) and `(v` (a leading bracket only). In each, `first`
+  feeds the index and `n` feeds none.
+- **A-R12-12. K3, "exactly as on the twin":** an update of `first` is refused with the twin's text once
+  the table's and the index's names are made the same (A-R10-7's form, `Operation 1: column "first"
+  cannot be changed: ... index`); an update of `n` is taken (then rejected); describe says `first` is not
+  changeable, with a note that holds `index`, and `n` is; the writer's UPDATE column privileges on the
+  table are the twin's (`n` only, MY-COLGRANT-01's reading). What fix5c does (catalog.rs reads a part
+  that starts with `(` and ends with `)` as an expression): `(v)` and `('n')` read as expressions that
+  name no column, so `first` is changeable; ``(`n`)`` reads as the expression `n`, so `n` is not
+  changeable and `first` is; `(v` is read as a column, as it should be (the control).
+- **A-R12-13. K4, the row.** Root, in a transaction of its own, inserts a row in `chopmark.applied`
+  with the change's id, the digest propose gave the agent, approver `someone` and no seal (`mac` NULL),
+  and commits it when the case needs. The proxy holds recovery's FOR SHARE read of the change's marker
+  row (A8-T2) until root has committed, so recovery reads the committed row. In MY-R6-K4-04 root commits
+  as soon as the marker INSERT was dropped; recovery's FOR SHARE read then waits for that commit or
+  comes after it.
+- **A-R12-14. K4, the four histories.** Time limit (lockTimeoutMs 3 s, writeTimeoutMs 2 s: the marker
+  INSERT waits on root's row and the limit cuts it; A8-T2). Lock wait (lockTimeoutMs 2 s: the INSERT
+  ends with 1205). Deadlock (lockTimeoutMs 5 s; root first inserts 200 rows into `app.filler`, as
+  MY-LOCK-05 does, so that InnoDB picks the apply as the victim; the apply holds the mark's record in
+  `chopmark.applied`, read FOR SHARE at its step 3, and waits on root's row; root then asks for the
+  mark's record FOR UPDATE; InnoDB rolls the apply back and root gets the record, and commits at once:
+  recovery reads the mark FOR SHARE before the marker row, so a root that kept its transaction open
+  until recovery's read of the marker row was held left recovery waiting on the mark and the change
+  unknown, which was the first try's "not built"). Lost (lockTimeoutMs
+  1 s: the proxy drops the marker INSERT before MySQL sees it, closing both sides). Not built: root
+  refused instead of the apply; the approval answered before recovery read; the row in the table after
+  is not root's unsealed one.
+- **A-R12-15. K4, the sentence** (the status's reason): the change ends "not applied" (this attempt
+  sent no COMMIT: E7, H2); the sentence says why the apply stopped (`time limit`, `lock wait`,
+  `deadlock`, `lost`); it does not hold "no marker row" (in any form: holds, found); it does not hold the
+  bare "Nothing was written." (A-R10-8's form: at its start or after ". "); and it says that the row
+  found does not carry Chopmark's seal (`does not carry`, `without` or `not`, then `seal`, in one
+  sentence: MY-R5-WORDS-03's reading). The change's page must not say "no marker row" either.
+- **A-R12-16. The notes not tested.** M8-7 needs a reply to the turn's GET_LOCK lost while MySQL keeps
+  the session: the proxy's `drop-after` closes the server side too, so MySQL ends the session, and its
+  locks, by itself; a new proxy mode would be needed. M8-8 needs a COMMIT whose write fails partway
+  (the audit reasoned it, and the sentence's bracket already says so). M8-9 is a bound on a set inside
+  the process, not seen from outside.

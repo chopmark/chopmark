@@ -351,14 +351,27 @@ pub fn mysql_owner_expressions(shape: &str) -> Vec<String> {
             }
         }
     }
+    let column_names: Vec<String> = v.pointer("/table/columns").and_then(|c| c.as_array()).into_iter().flatten().map(|c| text(c, "name")).collect();
     for index in v.pointer("/table/indexes").and_then(|i| i.as_array()).into_iter().flatten() {
         let name = mysql_shown_name(&text(index, "name"));
         let parts: Vec<&str> = index.get("parts").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).collect();
-        let expressions = parts.iter().filter(|p| p.starts_with('(') && p.ends_with(')')).count();
+        let kinds: Vec<&str> = index.get("kinds").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        // Ruling K3: what a part is comes from the catalog (`kinds`); a record of an earlier build
+        // has none, and then a part in brackets, or "?", that is no column's name is taken so.
+        let kind = |k: usize| -> &str {
+            match kinds.get(k) {
+                Some(kind) => kind,
+                None if column_names.iter().any(|c| c == parts[k]) => "column",
+                None if parts[k].starts_with('(') && parts[k].ends_with(')') => "expression",
+                None if parts[k] == "?" => "unread",
+                None => "column",
+            }
+        };
+        let expressions = (0..parts.len()).filter(|k| kind(*k) == "expression").count();
         if expressions > 0 {
             named.push(format!("{} in index {name}", if expressions == 1 { "the expression" } else { "the expressions" }));
         }
-        if parts.contains(&"?") {
+        if (0..parts.len()).any(|k| kind(k) == "unread") {
             named.push(format!("a part of index {name} that Chopmark could not read (it may be an expression)"));
         }
     }

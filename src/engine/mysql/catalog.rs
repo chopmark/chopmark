@@ -95,7 +95,7 @@ impl ColumnShape {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexShape {
     pub name: String,
@@ -105,6 +105,55 @@ pub struct IndexShape {
     /// The prefix length of each part, when only a prefix is indexed.
     #[serde(default)]
     pub prefixes: Vec<Option<String>>,
+    /// What each part is, as the catalog gave it (ruling K3): a column (COLUMN_NAME), an
+    /// expression (EXPRESSION), or neither. Never read back from the look of a part: a column may
+    /// be named `(v)`. Empty in a record of an earlier build (`kind` then falls back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<PartKind>,
+}
+
+/// What an index part is (ruling K3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartKind {
+    Column,
+    Expression,
+    /// The catalog gave neither a column nor an expression.
+    Unread,
+}
+
+/// Two shapes of one index are the same when their parts are; the kinds are compared only when
+/// both sides have them, so a record of an earlier build, which has none, still matches the table
+/// it was reviewed on.
+impl PartialEq for IndexShape {
+    fn eq(&self, other: &IndexShape) -> bool {
+        self.name == other.name
+            && self.unique == other.unique
+            && self.parts == other.parts
+            && self.prefixes == other.prefixes
+            && (self.kinds.is_empty() || other.kinds.is_empty() || self.kinds == other.kinds)
+    }
+}
+
+impl IndexShape {
+    /// What part `k` is (ruling K3): as the catalog gave it; for a record of an earlier build, a
+    /// part in brackets is an expression and "?" is unread unless a column of the table bears
+    /// exactly that name.
+    pub fn kind(&self, k: usize, columns: &[ColumnShape]) -> PartKind {
+        if let Some(kind) = self.kinds.get(k) {
+            return *kind;
+        }
+        let Some(part) = self.parts.get(k) else { return PartKind::Unread };
+        if columns.iter().any(|c| c.name == *part) {
+            PartKind::Column
+        } else if part.starts_with('(') && part.ends_with(')') {
+            PartKind::Expression
+        } else if part == "?" {
+            PartKind::Unread
+        } else {
+            PartKind::Column
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -277,17 +326,23 @@ impl TableShape {
         let mut unread = false;
         let mut expressions: Vec<String> = Vec::new();
         for index in &self.indexes {
-            for part in &index.parts {
-                if let Some(expr) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
-                    expressions.push(expr.to_string());
-                } else if part == "?" {
-                    unread = true;
-                } else if let Some(c) = self.column(part)
-                    && c.virtual_generated()
-                {
-                    match &c.generation {
-                        Some(g) => expressions.push(g.clone()),
+            for (k, part) in index.parts.iter().enumerate() {
+                // Ruling K3: what the part is comes from the catalog, never from its brackets.
+                match index.kind(k, &self.columns) {
+                    PartKind::Expression => match part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+                        Some(expr) => expressions.push(expr.to_string()),
                         None => unread = true,
+                    },
+                    PartKind::Unread => unread = true,
+                    PartKind::Column => {
+                        if let Some(c) = self.column(part)
+                            && c.virtual_generated()
+                        {
+                            match &c.generation {
+                                Some(g) => expressions.push(g.clone()),
+                                None => unread = true,
+                            }
+                        }
                     }
                 }
             }
@@ -337,7 +392,7 @@ impl TableShape {
 
     /// Why the column counts as part of an index, or None (rulings M2-1, H1).
     pub fn index_reason(&self, name: &str) -> Option<&'static str> {
-        if self.indexes.iter().any(|i| i.parts.iter().any(|p| p == name)) {
+        if self.indexes.iter().any(|i| i.parts.iter().enumerate().any(|(k, p)| p == name && i.kind(k, &self.columns) == PartKind::Column)) {
             Some(INDEXED)
         } else if self.index_sources.iter().any(|c| c == name) {
             Some(INDEX_SOURCE)
@@ -424,10 +479,10 @@ async fn read_indexes(conn: &mut Conn, schema: &str, name: &str) -> Result<Vec<I
     for r in exact(send::rows(conn, &sql::catalog::indexes(schema, name)).await?, 5)? {
         // A column (a prefix of one still makes it a part of the index), or a functional
         // part's expression in brackets; the prefix length is kept beside it for the shape.
-        let part = match (&r[2], &r[3]) {
-            (Some(c), _) => c.clone(),
-            (None, Some(e)) => format!("({e})"),
-            (None, None) => "?".into(),
+        let (part, kind) = match (&r[2], &r[3]) {
+            (Some(c), _) => (c.clone(), PartKind::Column),
+            (None, Some(e)) => (format!("({e})"), PartKind::Expression),
+            (None, None) => ("?".into(), PartKind::Unread),
         };
         let index = s(&r[0]);
         let unique = r[1].as_deref() == Some("0");
@@ -436,8 +491,9 @@ async fn read_indexes(conn: &mut Conn, schema: &str, name: &str) -> Result<Vec<I
             Some(i) => {
                 i.parts.push(part);
                 i.prefixes.push(prefix);
+                i.kinds.push(kind);
             }
-            None => indexes.push(IndexShape { name: index, unique, parts: vec![part], prefixes: vec![prefix] }),
+            None => indexes.push(IndexShape { name: index, unique, parts: vec![part], prefixes: vec![prefix], kinds: vec![kind] }),
         }
     }
     Ok(indexes)
@@ -1037,13 +1093,13 @@ pub(crate) mod tests {
     #[test]
     fn h1_columns_an_indexed_virtual_column_or_an_index_expression_is_computed_from_count_as_indexed() {
         let mut t = table(vec![column("id", "int"), column("a", "varchar(20)"), column("b", "varchar(20)"), column("c", "varchar(20)"), virtual_column("va", "lower(`A`)"), virtual_column("vb", "upper(`vc`)"), virtual_column("vc", "trim(`b`)")]);
-        t.indexes.push(IndexShape { name: "k_va".into(), unique: false, parts: vec!["va".into()], prefixes: vec![None] });
+        t.indexes.push(IndexShape { name: "k_va".into(), unique: false, parts: vec!["va".into()], prefixes: vec![None], kinds: vec![] });
         let t = t.with_index_sources();
         assert_eq!((t.index_reason("a"), t.index_reason("b"), t.index_reason("c")), (Some(INDEX_SOURCE), None, None));
         // A chain of virtual columns, followed to the end; a functional index part.
         let mut u = t.clone();
-        u.indexes.push(IndexShape { name: "k_vb".into(), unique: false, parts: vec!["vb".into()], prefixes: vec![None] });
-        u.indexes.push(IndexShape { name: "k_f".into(), unique: false, parts: vec!["(lower(`c`))".into()], prefixes: vec![None] });
+        u.indexes.push(IndexShape { name: "k_vb".into(), unique: false, parts: vec!["vb".into()], prefixes: vec![None], kinds: vec![] });
+        u.indexes.push(IndexShape { name: "k_f".into(), unique: false, parts: vec!["(lower(`c`))".into()], prefixes: vec![None], kinds: vec![] });
         let u = u.with_index_sources();
         assert!(u.indexed("a") && u.indexed("b") && u.indexed("c") && u.indexed("id"));
         assert_eq!(u.index_reason("id"), Some(INDEXED));
@@ -1053,12 +1109,45 @@ pub(crate) mod tests {
         let w = w.with_index_sources();
         assert!(w.index_sources_unread && w.index_reason("c") == Some(INDEX_UNREAD));
         let mut x = t.clone();
-        x.indexes.push(IndexShape { name: "k_g".into(), unique: false, parts: vec!["(lower(`gone`))".into()], prefixes: vec![None] });
+        x.indexes.push(IndexShape { name: "k_g".into(), unique: false, parts: vec!["(lower(`gone`))".into()], prefixes: vec![None], kinds: vec![] });
         assert!(x.with_index_sources().index_sources_unread);
         // The locked columns say which reason is theirs.
         let s = support(Some(&u), &[], &own());
         assert_eq!(s.locked("id"), Some(INDEXED));
         assert_eq!(s.locked("a"), Some(INDEX_SOURCE));
+    }
+
+    #[test]
+    fn k3_an_index_part_is_what_the_catalog_says_it_is_never_what_its_name_looks_like() {
+        // Audit M8-3: a virtual column named `(v)`, indexed, computed from `a`.
+        let mut t = table(vec![column("id", "int"), column("a", "int"), column("n", "int"), virtual_column("(v)", "(`a` * 2)")]);
+        t.indexes.push(IndexShape { name: "k".into(), unique: false, parts: vec!["(v)".into()], prefixes: vec![None], kinds: vec![PartKind::Column] });
+        let t = t.with_index_sources();
+        assert_eq!((t.index_reason("a"), t.index_reason("n"), t.index_reason("(v)")), (Some(INDEX_SOURCE), None, Some(INDEXED)));
+        assert!(!t.index_sources_unread);
+        // A record of an earlier build has no kinds: a part that is a column's name is that column.
+        let mut old = t.clone();
+        old.indexes.last_mut().unwrap().kinds.clear();
+        let old = old.with_index_sources();
+        assert_eq!(old.index_reason("a"), Some(INDEX_SOURCE));
+        // An expression part whose text names a column: the expression's columns count, and the
+        // part is no column of its own.
+        let mut f = table(vec![column("id", "int"), column("b", "varchar(20)"), column("(lower(`b`))", "int")]);
+        f.indexes.push(IndexShape { name: "f".into(), unique: false, parts: vec!["(lower(`b`))".into()], prefixes: vec![None], kinds: vec![PartKind::Expression] });
+        let f = f.with_index_sources();
+        assert_eq!((f.index_reason("b"), f.index_reason("(lower(`b`))")), (Some(INDEX_SOURCE), None));
+        // The kinds are kept in the record, and a record without them still matches the table.
+        let json = serde_json::to_value(t.indexes.last().unwrap()).unwrap();
+        assert_eq!(json["kinds"], serde_json::json!(["column"]));
+        let mut bare = t.indexes.last().unwrap().clone();
+        bare.kinds.clear();
+        assert_eq!(&bare, t.indexes.last().unwrap());
+        let mut other = t.indexes.last().unwrap().clone();
+        other.kinds = vec![PartKind::Expression];
+        assert_ne!(&other, t.indexes.last().unwrap());
+        // The words name the same: the virtual column, and no index expression.
+        let said = crate::engine::words::mysql_owner_expressions(&serde_json::json!({ "table": t }).to_string());
+        assert_eq!(said, vec!["`(v)` (a virtual generated column)".to_string()]);
     }
 
     #[test]
@@ -1080,7 +1169,7 @@ pub(crate) mod tests {
             engine: Some("InnoDB".into()),
             create_options: String::new(),
             primary_key: vec![columns[0].name.clone()],
-            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec![columns[0].name.clone()], prefixes: vec![None] }],
+            indexes: vec![IndexShape { name: "PRIMARY".into(), unique: true, parts: vec![columns[0].name.clone()], prefixes: vec![None], kinds: vec![] }],
             columns,
             keys: vec![],
             referenced_by: vec![],
@@ -1121,7 +1210,7 @@ pub(crate) mod tests {
         assert!(support(Some(&v), &[], &own()).reasons[0].contains("view"));
         let mut k = table(vec![column("code", "varchar(10)")]);
         k.primary_key.clear();
-        k.indexes = vec![IndexShape { name: "code_u".into(), unique: true, parts: vec!["code".into()], prefixes: vec![None] }];
+        k.indexes = vec![IndexShape { name: "code_u".into(), unique: true, parts: vec!["code".into()], prefixes: vec![None], kinds: vec![] }];
         assert_eq!(support(Some(&k), &[], &own()).reasons, vec!["it has no primary key"]);
         let mut m = table(vec![column("id", "int")]);
         m.schema = "mysql".into();
@@ -1216,7 +1305,7 @@ pub(crate) mod tests {
         auto.extra = "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)".into();
         let mut t = table(vec![column("id", "int"), column("v", "varchar(20)"), auto]);
         assert!(support(Some(&t), &[], &own()).possible(Action::Update), "in no index: updates go on");
-        t.indexes.push(IndexShape { name: "version_key".into(), unique: true, parts: vec!["id".into(), "updated_at".into()], prefixes: vec![None, None] });
+        t.indexes.push(IndexShape { name: "version_key".into(), unique: true, parts: vec!["id".into(), "updated_at".into()], prefixes: vec![None, None], kinds: vec![] });
         let s = support(Some(&t), &[], &own());
         assert!(!s.possible(Action::Update) && s.possible(Action::Insert));
         assert_eq!(
@@ -1229,7 +1318,7 @@ pub(crate) mod tests {
             let mut g = column("g", "int");
             g.extra = kind.into();
             let mut t = table(vec![column("id", "int"), column("a", "int"), g]);
-            t.indexes.push(IndexShape { name: "g_key".into(), unique: false, parts: vec!["g".into()], prefixes: vec![None] });
+            t.indexes.push(IndexShape { name: "g_key".into(), unique: false, parts: vec!["g".into()], prefixes: vec![None], kinds: vec![] });
             let s = support(Some(&t), &[], &own());
             assert_eq!(!s.possible(Action::Update), stops, "{kind}: {:?}", s.update);
             if stops {
@@ -1243,7 +1332,7 @@ pub(crate) mod tests {
         let mut g = column("g", "int");
         g.extra = "VIRTUAL GENERATED".into();
         let mut t = table(vec![column("id", "int"), column("a", "int"), g]);
-        t.indexes.push(IndexShape { name: "g_key".into(), unique: false, parts: vec!["g".into()], prefixes: vec![None] });
+        t.indexes.push(IndexShape { name: "g_key".into(), unique: false, parts: vec!["g".into()], prefixes: vec![None], kinds: vec![] });
         let s = support(Some(&t), &[], &own());
         assert!(s.possible(Action::Update), "{:?}", s.update);
         let cells = |a: &[&str]| a.iter().map(|x| Some(x.to_string())).collect::<Vec<_>>();
@@ -1255,7 +1344,7 @@ pub(crate) mod tests {
     #[test]
     fn m2_1_an_indexed_column_that_differs_between_the_images_is_named() {
         let mut t = table(vec![column("id", "int"), column("v", "varchar(20)"), column("w", "varchar(20)")]);
-        t.indexes.push(IndexShape { name: "w_key".into(), unique: false, parts: vec!["w".into()], prefixes: vec![None] });
+        t.indexes.push(IndexShape { name: "w_key".into(), unique: false, parts: vec!["w".into()], prefixes: vec![None], kinds: vec![] });
         let cells = |a: &[&str]| a.iter().map(|x| Some(x.to_string())).collect::<Vec<_>>();
         assert_eq!(indexed_change(&t, &cells(&["1", "a", "x"]), &cells(&["1", "b", "x"])), None);
         assert_eq!(indexed_change(&t, &cells(&["1", "a", "x"]), &cells(&["1", "a", "y"])), Some("w"));

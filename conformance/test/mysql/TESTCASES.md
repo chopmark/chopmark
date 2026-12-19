@@ -1879,3 +1879,96 @@ once in ten runs, pinned (the preview held at its touch, the ALTER waiting, then
 preview's connection sends after its ROLLBACK held until the ALTER is done): the proposal is made with
 the old shape, the ALTER ran only after the ROLLBACK, the change approved ends stale naming `"late"`,
 nothing is written. MY-LOCK-01 and MY-LOCK-06 are unchanged.
+
+## Twelfth round (fix round 6: `M6-rulings.md`, Addendum 12; written by T10 before the build)
+
+Input: the audit of round 5's code (`M8-mysql-round5-audit.md`: M8-1 to M8-9) and its reproductions
+(`engines/A8/a8-round5.test.ts`, A8-T1 to T4; `a8-round5b.test.ts`, A8-T5 to T7), Addendum 12 (K1 to
+K5 and the notes) and, for what H3, H4, W1 and J2 mean, Addenda 9 to 11. Assumptions: ASSUMPTIONS.md,
+"Twelfth round" (A-R12-1 to A-R12-16). Evidence: `engines/T10/`. Two new files, so that each stays well
+inside the runner's 600 s: round6-audit.test.ts (the turn: K1, K5, M8-6; the expensive table, no proxy)
+and round6-audit-rows.test.ts (K2, K3, K4; cheap tables, through the proxy). Neither file name is a
+fragment of the other's, so each can be run alone by its full name.
+
+| Case | File | What it proves | Ruling |
+|---|---|---|---|
+| MY-R6-K1-01 | round6-audit | The audit's history (A8-T3): the agent proposes slow changes on `wx` without pause, two always under way; six approvals of changes on `kb` (a CHECK constraint only), one after another: each answered 303 and applied, none busy, each within the lock time limit, one row's cost, its own usual time and 1 s; every answer to the agent is taken, the approval's refusal, the busy one or the time limit's | K1 |
+| MY-R6-K1-02 | round6-audit | One slow preview holds the turn when an approval arrives: the approval applies within that bound; the preview is refused with a sentence that names the approval, within the same bound from the approval; no row of `wx` changed, no change of the preview on record | K1 |
+| MY-R6-K1-03 | round6-audit | Two approvals at once (`kb`, `kc`) while a slow preview holds the turn: both applied, one after the other (the general log: no two connections on tables with expressions at once), each within the lock time limit, one row, twice the usual time and 1 s | K1 |
+| MY-R6-K1-04 | round6-audit | With no approval waiting, H4 as before: beside a slow preview a proposal on `kb` is refused with the busy sentence after the lock time limit, and the slow preview still writes `wx` after it | K1 (H4 kept) |
+| MY-R6-K5-01 | round6-audit | Root holds the named lock a preview held (read from `performance_schema`, A8-T7): a proposal and an approval on `kb` are refused with the busy sentence, which says the lock is held, allows for another session of the database, and does not say as a fact that the holder is this Chopmark process or another one of this installation; once root lets go, the approval applies | K5 |
+| MY-R6-N6-01 | round6-audit | A preview refused at its time limit does not say Chopmark ended its session while MySQL still lists the thread | M8-6 |
+| MY-R6-K2-01, -02 | round6-audit-rows | A set of the ON UPDATE CURRENT_TIMESTAMP column alone: committed, "applied" with one write in the binary log; never delivered, "not applied" with nothing; no sentence says it sets every value to what it already was (A8-T1, A8-T5) | K2 |
+| MY-R6-K2-03, -04 | round6-audit-rows | That column beside an ordinary column set to the value it holds: the same two worlds | K2 |
+| MY-R6-K2-05 | round6-audit-rows | That column beside an ordinary column that changes, both worlds (a guard) | K2 (W1 kept) |
+| MY-R6-K2-06 | round6-audit-rows | An insert that gives a column with a DEFAULT and one with DEFAULT and ON UPDATE CURRENT_TIMESTAMP a value (the time without its fraction), both worlds (a guard) | K2 |
+| MY-R6-K2-07 | round6-audit-rows | The undo of a change of that column alone, committed: "applied", the time back as before | K2 |
+| MY-R6-K3-01 | round6-audit-rows | A virtual column named `(v)`, indexed, computed from `first`: the update of `first` refused with the twin's text (column named `v`), `n` writable, describe and the writer's UPDATE grant as on the twin (A8-T4) | K3 |
+| MY-R6-K3-02 | round6-audit-rows | The same for ``(`n`)`` (backticks; it reads as the free column), `('n')` (a quote) and `(v` (a leading bracket only) | K3 |
+| MY-R6-K4-01 | round6-audit-rows | The apply's time limit while its marker INSERT waits on another session's unsealed row, committed before recovery reads (A8-T2): "not applied", the sentence says a row without Chopmark's seal was found, not "no marker row", not a bare "Nothing was written." | K4 |
+| MY-R6-K4-02 | round6-audit-rows | The same row makes the marker INSERT end after a lock wait (1205) | K4 |
+| MY-R6-K4-03 | round6-audit-rows | The same row, and a deadlock (the apply holds the mark's record, the other session asks for it) that MySQL ends by rolling the apply back | K4 |
+| MY-R6-K4-04 | round6-audit-rows | The connection is lost at the marker INSERT (dropped before MySQL sees it), and the row is committed before recovery reads | K4 |
+
+Not tested, with the reason (A-R12-16): M8-7 (the proxy cannot lose a reply while MySQL keeps the
+session), M8-8 (a COMMIT whose write fails partway), M8-9 (a bound inside the process).
+
+### Runs (twelfth round)
+
+19 December 2026, on `engines/B3/bin/chopmark-fix5c` (the build the audit attacked), each file alone,
+under the lock, `CHOPMARK_TEST_MYSQL_CONCURRENCY=1`, through `conformance/run.mjs` with the file's full
+name. Final logs: `engines/T10/fix5c-a2.log` (round6-audit, 91 s) and `engines/T10/fix5c-b2.log`
+(round6-audit-rows, 119 s).
+
+```
+round6-audit.test.ts       # summary: tests 6, pass 1, fail 5, skipped 0, todo 0, cancelled 0; 1 throwaway directories made
+round6-audit-rows.test.ts  # summary: tests 13, pass 2, fail 11, skipped 0, todo 0, cancelled 0; 1 throwaway directories made
+Cleanup check (both): no throwaway MySQL server, directory or process of this run left behind.
+```
+
+The bound's terms as measured: one row of `wx` from a plain client with its ROLLBACK 1,005 ms (1,072 in
+the first run); the ROLLBACK alone of three rows 1 to 2 ms, so a preview that gives way after several
+rows costs no more than its current row; a quiet approval on `kb` 315 ms (676); the approval bound so
+4.3 s (4.7 s), against the whole operation's limit of 12 s.
+
+Red, for the reason each case's comment names (16):
+- MY-R6-K1-01: all six approvals answered 409 (busy) after 2.27 to 2.31 s, the changes pending; every
+  one came while a preview was writing `wx`; the agent's 15 answers were 12 busy refusals and 3 at the
+  time limit (in the first run five of six were busy and the sixth applied, as it came just as a preview
+  reached its limit).
+- MY-R6-K1-02: the approval answered 409 after 2.3 s; the slow preview ran on to its limit and was
+  answered 9.95 s after the approval, with the time limit's sentence, not one that names an approval.
+- MY-R6-K1-03: both approvals (`kb`, `kc`) answered 409 after 2.3 s.
+- MY-R6-K5-01: the proposal's refusal and the approval's 409 say "is being previewed or applied now, by
+  this Chopmark process or another one of this installation", allow for no other session and do not say
+  the lock is held (root held `chopmark_turn_...`, read from `performance_schema`); once root let go the
+  approval applied (302 ms).
+- MY-R6-N6-01: "closed the connection and ended its session (KILL CONNECTION)" while the preview's
+  thread was still listed.
+- MY-R6-K2-01, -03, -07 (committed) and -02, -04 (never delivered): "unknown" for good, each with "the
+  change sets every value to what it already was" in the status and on the page.
+- MY-R6-K3-01: on `kp` (`(v)`) the update of `first` was taken, describe says `first` is changeable, and
+  the writer may UPDATE `first` and `n`. MY-R6-K3-02: on `kq` (``(`n`)``) `first` taken and `n` refused
+  ("computed into an index"), the writer's UPDATE grant is `first` alone; on `kr` (`('n')`) `first`
+  taken and granted.
+- MY-R6-K4-01 (time limit), -03 (deadlock), -04 (lost): "... no marker row for this change ... Nothing
+  was written.", with no word of the seal, beside root's unsealed row; MY-R6-K4-02 (lock wait): "it holds
+  no marker row for this change, so this attempt committed nothing", no word of the seal. Each page says
+  "no marker row" too.
+
+Green on fix5c, and why (3, plus one table inside a red case):
+- MY-R6-K1-04: fix5c already keeps H4 (the busy refusal after 2.02 s, the slow preview still writing
+  `wx`); it guards the K1 build against letting a waiting proposal end the preview.
+- MY-R6-K2-05 and -06: guards. With an ordinary column that changes, fix5c's comparison of that column
+  decides; an inserted row decides by being there or not. A K2 build that compares a named DEFAULT or ON
+  UPDATE cell as given, not as MySQL stored it, turns them red.
+- In MY-R6-K3-02, `ks` (`(v`, a leading bracket only) behaves as the twin on fix5c: its part does not
+  end with `)`, so fix5c reads it as a column. It is the control; `kq` and `kr` make the case red.
+
+Earlier tries, for the record: the first run of round6-audit-rows (`engines/T10/fix5c-b1.log`) had
+MY-R6-K4-03 "not built: the approval was answered before recovery read the marker row": root kept the
+mark's record (FOR UPDATE) until recovery's read of the marker row was held, but recovery reads the mark
+FOR SHARE first, waited on it, and left the change unknown. Root now commits as soon as it has the
+record (A-R12-14). The first run of round6-audit (`engines/T10/fix5c-a1.log`) gave the same verdicts; the
+approval's answer was then read as the whole page's text, and is now read from its alert section, where
+a 409 says why.

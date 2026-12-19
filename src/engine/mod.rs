@@ -347,6 +347,20 @@ impl AnyEngine {
         }
     }
 
+    /// Tells the engine a change reached a final state (audit M8-9): the MySQL engine forgets
+    /// that this process proposed it; the others keep nothing of the kind.
+    pub fn forget_proposed(&self, change_id: &str) {
+        match self {
+            #[cfg(feature = "mysql")]
+            AnyEngine::MySql(e) => {
+                e.forget_proposed(change_id);
+            }
+            _ => {
+                let _ = change_id;
+            }
+        }
+    }
+
     pub fn id(&self) -> &'static str {
         match self {
             #[cfg(feature = "postgres")]
