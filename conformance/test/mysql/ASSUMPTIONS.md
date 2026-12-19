@@ -1696,3 +1696,24 @@ The exact shapes are in `engines/T13/RULINGS-T13.md`; these are the readings beh
   proof tool keeps in `refactor-expected.json`: the tool must make the plan's edit of an item first and
   the ruled ones after (ruling not enough, RULINGS-T13.md section 9). Until it does, the proof tests that
   run REF-7 are red.
+
+### Fifteenth round, Addendum 2 of the S1 rulings (H1 to H3; written by T13 before the fix)
+
+- **A-R15-13. Which failed connection is "nothing there".** Refused or timed out is nothing there; an
+  address unreachable from here (`AddrNotAvailable`, `NetworkUnreachable`, `HostUnreachable`) says nothing
+  either way; anything else failed. "Serve is not running there" needs one address with nothing there and
+  none failed, so `localhost` on a machine without IPv6 still says it. Otherwise the new sentence, with the
+  system's words for the reason (they differ by system, so the tests match their place and, for too few
+  file descriptors, "too many open files").
+- **A-R15-14. Too few file descriptors, live.** The limit is lowered with `ulimit -n` from 5 to 16: too low
+  and the program cannot start (allowed, with no token on standard error); the case is reached where some
+  of eight requests cannot open a connection (on fix12, from 9).
+- **A-R15-15. Arguments as bytes.** An argument that is not valid UTF-8 is refused before any other check,
+  with `mcp`'s generic words, or, for any other command line, one sentence that repeats nothing. A token
+  option anywhere outside `mcp` gets the bridge's token words before the general parser runs; a usage error
+  on a command line that names `mcp` repeats nothing. Elsewhere the parser's messages are unchanged.
+- **A-R15-16. serve's HTTP layer.** Told by status and exact body: serve's three plain-text refusals of a
+  body (400, 408, 413) and hyper's 431 with an empty body (checked live on fix12). Other bodies with those
+  statuses stay "not serve's".
+- **A-R15-17. Headers too long.** 16 KiB per mirrored value as sent keeps a head far under hyper's 417,792
+  bytes; the first too long, in the order the headers go out, is named.

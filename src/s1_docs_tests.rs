@@ -126,3 +126,30 @@ fn s1_10_the_readme_has_a_section_on_connecting_over_stdio() {
         assert!(stdio.contains(said), "the README's stdio section does not say {said:?}");
     }
 }
+
+// ---- Addendum 2 of the S1 rulings: the notes the audit asked the docs to say (RULINGS-T13.md) -------
+
+const D1_STDERR: &str = "Standard error holds only Chopmark's own lines: the refusals at start, the usage errors, the sentence when chopmark mcp cannot read its standard input or write its standard output, and a panic's message should the program fail. It never holds the token or an argument.";
+const D2_SIGNAL: &str = "When chopmark mcp is stopped by a signal (SIGTERM or SIGINT), the requests in flight get no answer, though serve may already have carried them out; a client that stops it should wait for its answers first.";
+const D3_PORT: &str = "While chopmark serve is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run chopmark init --replace to make a new one.";
+const D4_FILE: &str = "chopmark mcp does not check the token file's permissions: make it readable by your user only (chmod 600).";
+
+/// The text of a section with its prose lines joined, so a sentence wrapped over lines is found.
+fn joined(section: &str) -> String {
+    section.split("\n\n").map(|p| p.lines().map(str::trim).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n\n")
+}
+
+#[test]
+fn s1a_docs_the_interface_says_what_standard_error_holds_what_a_signal_drops_the_port_and_the_file() {
+    let doc = read("docs/INTERFACE.md");
+    let stdio = joined(&section(&section(&doc, "## 3. MCP"), "### Over standard input and output: `chopmark mcp`"));
+    for (what, sentence) in [("D1, standard error", D1_STDERR), ("D2, a signal", D2_SIGNAL), ("D3, the port while serve is stopped", D3_PORT), ("D4, the token file", D4_FILE)] {
+        assert!(stdio.contains(sentence), "the interface's stdio section does not say ({what}):\n{sentence}");
+    }
+}
+
+#[test]
+fn s1a_docs_the_readme_says_who_can_take_the_token_while_serve_is_stopped() {
+    let stdio = joined(&section(&read("README.md"), "## Connect an agent over stdio"));
+    assert!(stdio.contains(D3_PORT), "the README's stdio section does not say (D3):\n{D3_PORT}");
+}

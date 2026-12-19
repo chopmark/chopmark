@@ -60,6 +60,8 @@ const AFTER_BASELINE = [
   { file: 'stdio-bridge-token.test.ts', ruling: 'S1-2' },
   { file: 'stdio-bridge-address.test.ts', ruling: 'S1-3' },
   { file: 'stdio-bridge-bounds.test.ts', ruling: 'S1-7' },
+  // Its audit's fixes (Addendum 2 of the S1 rulings, H1 to H3).
+  { file: 'stdio-bridge-audit.test.ts', ruling: 'S1-H1' },
 ];
 
 function arg(name) {

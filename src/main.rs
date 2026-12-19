@@ -63,12 +63,12 @@ fn os_user() -> String {
 /// and 25): the npm launcher's words when it gives them in CHOPMARK_INVOKED_AS (one of
 /// a fixed set); else `chopmark` when the first `chopmark` on PATH is this program;
 /// else its path from the current folder when it is under it; else its absolute path.
-fn program_name(argv0: Option<&String>) -> Program {
+fn program_name(argv0: Option<&std::ffi::OsString>) -> Program {
     let invoked_as = std::env::var("CHOPMARK_INVOKED_AS").ok();
     let exe = std::env::current_exe().ok();
     let path = match &exe {
         Some(path) => path.to_string_lossy().into_owned(),
-        None => argv0.cloned().unwrap_or_else(|| "chopmark".into()),
+        None => argv0.map_or_else(|| "chopmark".into(), |a| a.to_string_lossy().into_owned()),
     };
     let on_path = exe.as_deref().is_some_and(first_on_path_is);
     let cwd = std::env::current_dir().ok();
@@ -120,16 +120,38 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
+/// The usage error for a command line that is not repeated: one that is not text, or that names
+/// `mcp` (Addendum 2 of the stdio bridge's rulings, H2).
+const NOT_REPEATED: &str = "Chopmark does not understand this command line. It is not repeated here, in case it holds the agent token.";
+
+/// The arguments after the program, read without converting them first: no argument is ever
+/// printed where it could be the agent token, and none that is not text makes the program fail.
+async fn run(argv: Vec<std::ffi::OsString>, program: &Program) -> Result<i32, Failure> {
+    let args = argv.get(1..).unwrap_or(&[]);
     // The stdio bridge takes its own arguments, before the general parser, so that none of them is
-    // ever repeated in a message: one could be the agent token (ruling S1-2).
-    if argv.get(1).is_some_and(|c| c == "mcp") {
-        return bridge::command(argv.get(2..).unwrap_or(&[]), &program.command).await.map_err(|stop| match stop {
+    // ever repeated in a message: one could be the agent token (rulings S1-2 and H2).
+    if args.first().is_some_and(|c| c == "mcp") {
+        return bridge::command(&args[1..], &program.command).await.map_err(|stop| match stop {
             bridge::Stop::Usage(message) => Failure::Usage(UsageError(message)),
             bridge::Stop::Refused(sentence) => Failure::Error(sentence.into()),
         });
     }
-    let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
+    let Some(args) = args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+        return Err(UsageError(NOT_REPEATED.into()).into());
+    };
+    if args.iter().any(|a| bridge::names_token(a)) {
+        return Err(UsageError(bridge::USAGE_TOKEN.into()).into());
+    }
+    let names_mcp = args.iter().any(|a| a == "mcp");
+    match general(args, program).await {
+        Err(Failure::Usage(_)) if names_mcp => Err(UsageError(NOT_REPEATED.into()).into()),
+        other => other,
+    }
+}
+
+/// Every command but `mcp`, with the general parser.
+async fn general(args: Vec<String>, program: &Program) -> Result<i32, Failure> {
+    let parsed = parse(&args)?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
         None => config::default_dir(),
@@ -180,7 +202,7 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().collect();
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let program = program_name(argv.first());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a tokio runtime");
     let code = match runtime.block_on(run(argv, &program)) {

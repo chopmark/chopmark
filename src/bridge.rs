@@ -499,15 +499,21 @@ impl<'de> Visitor<'de> for Meta<'_> {
 // ---- the bridge ---------------------------------------------------------------------------------
 
 /// What came of one request, apart from serve's own JSON answers.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Said {
     Down,
+    /// No connection could be opened, for a reason of this machine's: the system's words for it.
+    NoConnect(String),
     Token,
     Busy,
+    /// Serve's HTTP layer refused the request before its MCP endpoint saw it: the status and why.
+    Refused(u16, &'static str),
     NotServe,
     Cut,
     Slow,
     BigAnswer,
+    /// A mirrored header value too long to send: which part.
+    Long(&'static str),
 }
 
 enum Outcome {
@@ -522,6 +528,21 @@ const TAIL: &str = "if the request proposed a change, the person's review page s
 const BIG_REQUEST: &str = "This request is larger than 4 MiB, the most chopmark serve takes in one request, so chopmark mcp did not send it. Send a smaller request.";
 const SERVE_401: &[u8] = b"A valid bearer token is required.\n";
 const SERVE_503: &[u8] = b"Chopmark is serving as many connections as it allows. Try again in a few seconds.\n";
+
+/// Serve's HTTP layer's own refusals of a request, before its MCP endpoint sees it: the status, the
+/// body exactly, and what it means. hyper answers a head over its limit with 431 and no body.
+const SERVE_REFUSALS: [(u16, &[u8], &str); 4] = [
+    (400, b"The request body could not be read.\n", "it could not read the request's body"),
+    (408, b"The request body took too long to arrive.\n", "the request's body took too long to arrive"),
+    (413, b"The request body is too large.\n", "the request's body is larger than it takes"),
+    (431, b"", "the request's headers are larger than it takes"),
+];
+
+/// The longest mirrored header value sent, as sent (after its base64 form when that applies).
+const HEADER_VALUE: usize = 16 * 1024;
+
+/// The longest reason of a connection that could not be opened, in characters.
+const REASON_CHARS: usize = 200;
 
 pub struct Bridge {
     endpoint: Endpoint,
@@ -555,7 +576,11 @@ impl Bridge {
             Ok(token) => token,
             Err(problem) => return (!peek.notification()).then(|| own_error(peek.id, problem)),
         };
-        let said = match self.exchange(token, line, &peek).await {
+        let mirrored = mirrored(&peek);
+        if let Some((_, part, _)) = mirrored.iter().find(|(_, _, value)| value.len() > HEADER_VALUE) {
+            return (!peek.notification()).then(|| own_error(peek.id.clone(), &self.sentence(Said::Long(*part))));
+        }
+        let said = match self.exchange(token, line, &mirrored).await {
             Outcome::Pass(body) => return Some(body),
             Outcome::Accepted if peek.notification() => return None,
             Outcome::Accepted => Said::NotServe,
@@ -575,6 +600,11 @@ impl Bridge {
                     self.program
                 )
             }
+            Said::NoConnect(reason) => format!("chopmark mcp could not open a connection to {url} ({reason}), so this request was not sent. Send it again in a moment."),
+            Said::Refused(code, reason) => format!(
+                "chopmark serve at {url} refused this request with HTTP status {code} before its MCP endpoint saw it: {reason}. Nothing was carried out. Send it again; if it is refused again, send a smaller request."
+            ),
+            Said::Long(part) => format!("This request's {part} is longer than chopmark mcp can send in a header (16 KiB), so it was not sent. Send it with a shorter {part}."),
             Said::Token => format!(
                 "chopmark serve at {url} refused the agent token, so it did not carry out this request. The token chopmark mcp was given is not this installation's: it may be from an earlier chopmark init, since init --replace makes a new one. Give chopmark mcp the agent token from the latest chopmark init, then start the MCP client again."
             ),
@@ -599,45 +629,53 @@ impl Bridge {
 
     /// The request's head: the ruled headers, and for a request of the 2026-07-28 revision the
     /// three it mirrors from its body.
-    fn head(&self, token: &str, length: usize, peek: &Peek) -> String {
+    fn head(&self, token: &str, length: usize, mirrored: &[(&str, &str, String)]) -> String {
         let mut head = format!(
             "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {length}\r\n",
             self.endpoint.host
         );
-        if let Some(version) = &peek.version {
-            head.push_str(&format!("MCP-Protocol-Version: {}\r\n", header_value(version)));
-            if let Some(method) = &peek.method {
-                head.push_str(&format!("Mcp-Method: {}\r\n", header_value(method)));
-                if let (Some(name), "tools/call") = (&peek.name, method.as_str()) {
-                    head.push_str(&format!("Mcp-Name: {}\r\n", header_value(name)));
-                }
-            }
+        for (name, _, value) in mirrored {
+            head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("Connection: close\r\n\r\n");
         head
     }
 
     /// One request on a connection of its own, and what came of it.
-    async fn exchange(&self, token: &str, line: &[u8], peek: &Peek) -> Outcome {
+    async fn exchange(&self, token: &str, line: &[u8], mirrored: &[(&str, &str, String)]) -> Outcome {
         let connect_by = Instant::now() + self.bounds.connect;
         let mut connected = None;
-        let mut nothing_there = true;
+        // Each address tried ends as nothing there (refused, or no answer in time), unreachable
+        // from here, or failed on this machine. Serve is said not to run there only when something
+        // was nothing there and nothing failed.
+        let mut nothing_there = false;
+        let mut failed = false;
+        let mut reason: Option<String> = None;
         for address in &self.endpoint.addresses {
             match timeout_at(connect_by, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => {
                     connected = Some(stream);
                     break;
                 }
-                Ok(Err(e)) => nothing_there &= nothing_answers(&e),
-                Err(_) => {}
+                Ok(Err(e)) => match Reach::of(&e) {
+                    Reach::NothingThere => nothing_there = true,
+                    other => {
+                        failed |= other == Reach::Failed;
+                        reason = Some(crate::term::visible(&e.to_string()).chars().take(REASON_CHARS).collect());
+                    }
+                },
+                Err(_) => nothing_there = true,
             }
         }
         let Some(mut stream) = connected else {
-            return Outcome::Said(if nothing_there { Said::Down } else { Said::Cut });
+            return Outcome::Said(match reason {
+                Some(reason) if failed || !nothing_there => Said::NoConnect(reason),
+                _ => Said::Down,
+            });
         };
         // The head and the body go out at once, without waiting for the head to be acknowledged.
         let _ = stream.set_nodelay(true);
-        let head = self.head(token, line.len(), peek);
+        let head = self.head(token, line.len(), mirrored);
         let sent_at = Instant::now();
         let (mut from, mut to) = stream.split();
         let reading = read_answer(&mut from, sent_at, &self.bounds);
@@ -661,10 +699,42 @@ impl Bridge {
     }
 }
 
-/// A connection that failed because nothing listens at the address (or nothing answered in time).
-fn nothing_answers(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(e.kind(), ConnectionRefused | TimedOut | AddrNotAvailable | NetworkUnreachable | HostUnreachable)
+/// How a connection to one address failed.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    /// Nothing listens there, or nothing answered in time.
+    NothingThere,
+    /// The address cannot be reached from here.
+    Unreachable,
+    /// Anything else, on this machine: no free file descriptor, no buffer space, permission, ...
+    Failed,
+}
+
+impl Reach {
+    fn of(e: &std::io::Error) -> Reach {
+        use std::io::ErrorKind::*;
+        match e.kind() {
+            ConnectionRefused | TimedOut => Reach::NothingThere,
+            AddrNotAvailable | NetworkUnreachable | HostUnreachable => Reach::Unreachable,
+            _ => Reach::Failed,
+        }
+    }
+}
+
+/// The headers a request of the 2026-07-28 revision mirrors from its body, in the order they are
+/// sent: (header, the part's name in a sentence, the value as sent). None for the 2025 revisions.
+fn mirrored(peek: &Peek) -> Vec<(&'static str, &'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(version) = &peek.version {
+        out.push(("MCP-Protocol-Version", "protocol version", header_value(version)));
+        if let Some(method) = &peek.method {
+            out.push(("Mcp-Method", "method", header_value(method)));
+            if let (Some(name), "tools/call") = (&peek.name, method.as_str()) {
+                out.push(("Mcp-Name", "tool name", header_value(name)));
+            }
+        }
+    }
+    out
 }
 
 /// A header value as the 2026-07-28 revision mirrors it: as it is when every byte is printable
@@ -749,6 +819,10 @@ async fn read_answer<R: AsyncRead + Unpin>(from: &mut R, sent_at: Instant, bound
         401 if www_bearer && body == SERVE_401 => Outcome::Said(Said::Token),
         503 if body == SERVE_503 => Outcome::Said(Said::Busy),
         202 if body.is_empty() => Outcome::Accepted,
+        code if SERVE_REFUSALS.iter().any(|(c, b, _)| *c == code && body == *b) => {
+            let reason = SERVE_REFUSALS.iter().find(|(c, _, _)| *c == code).map_or("", |(_, _, r)| r);
+            Outcome::Said(Said::Refused(code, reason))
+        }
         _ if json && one_object(&body) => Outcome::Pass(body),
         _ => Outcome::Said(Said::NotServe),
     }
@@ -835,18 +909,28 @@ pub enum Stop {
     Refused(String),
 }
 
-const USAGE_TOKEN: &str = "chopmark mcp does not take the agent token as an argument: other programs on this machine can read a program's arguments. Set CHOPMARK_AGENT_TOKEN, or CHOPMARK_AGENT_TOKEN_FILE to the path of a file that holds it.";
+pub const USAGE_TOKEN: &str = "chopmark mcp does not take the agent token as an argument: other programs on this machine can read a program's arguments. Set CHOPMARK_AGENT_TOKEN, or CHOPMARK_AGENT_TOKEN_FILE to the path of a file that holds it.";
 const USAGE_OTHER: &str = "chopmark mcp takes only --url <address>. What it was given is not repeated here, in case it is the agent token.";
 const STDOUT_GONE: &str = "chopmark mcp stopped because it could not write an answer to its standard output, which the MCP client reads.";
+const STDIN_GONE: &str = "chopmark mcp stopped because it could not read its standard input, where the MCP client writes its messages.";
+
+/// An argument that gives the agent token: `--token` or `--agent-token`, with or without a value.
+/// Refused for every command, since a token typed before `mcp` reaches the general parser.
+pub fn names_token(arg: &str) -> bool {
+    ["--token", "--agent-token"].iter().any(|t| arg == *t || arg.strip_prefix(t).is_some_and(|r| r.starts_with('=')))
+}
 
 /// `--url <address>` or `--url=<address>`, at most once, and nothing else. No argument is ever
-/// repeated in a message: it could be the agent token.
-fn arguments(args: &[String]) -> Result<Option<String>, Stop> {
-    let names_token = |a: &str| ["--token", "--agent-token"].iter().any(|t| a == *t || a.strip_prefix(t).is_some_and(|r| r.starts_with('=')));
+/// repeated in a message: it could be the agent token. An argument that is not text is refused
+/// before anything else is looked at.
+fn arguments(args: &[std::ffi::OsString]) -> Result<Option<String>, Stop> {
+    let Some(args) = args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+        return Err(Stop::Usage(USAGE_OTHER.into()));
+    };
     if args.iter().any(|a| names_token(a)) {
         return Err(Stop::Usage(USAGE_TOKEN.into()));
     }
-    match args {
+    match &args[..] {
         [] => Ok(None),
         [one] => match one.strip_prefix("--url=") {
             Some(url) if !url.is_empty() => Ok(Some(url.to_string())),
@@ -860,7 +944,7 @@ fn arguments(args: &[String]) -> Result<Option<String>, Stop> {
 /// `chopmark mcp [--url <address>]`: the address is checked (and refused) before anything is read
 /// or connected to; the token is read once; then every line of standard input is answered, at most
 /// IN_FLIGHT at once, until standard input ends and every request in flight is answered (0).
-pub async fn command(args: &[String], program: &str) -> Result<i32, Stop> {
+pub async fn command(args: &[std::ffi::OsString], program: &str) -> Result<i32, Stop> {
     let given = arguments(args)?;
     let (url, which) = match given {
         Some(url) => (url, "--url"),
@@ -880,8 +964,9 @@ pub async fn command(args: &[String], program: &str) -> Result<i32, Stop> {
 const KEEP: usize = MAX_REQUEST + 1;
 
 /// Reads standard input on a thread of its own and hands each line (without its line end) on; a
-/// line is cut at KEEP bytes. Ends when input ends, fails, or nothing takes the lines any more.
-fn read_lines(mut input: impl Read, lines: &tokio::sync::mpsc::Sender<Vec<u8>>) {
+/// line is cut at KEEP bytes. Ends when input ends, fails, or nothing takes the lines any more;
+/// true when reading failed.
+fn read_lines(mut input: impl Read, lines: &tokio::sync::mpsc::Sender<Vec<u8>>) -> bool {
     let mut chunk = vec![0u8; 256 * 1024];
     let mut line: Vec<u8> = Vec::new();
     // The whole line's length so far, kept or not.
@@ -899,7 +984,7 @@ fn read_lines(mut input: impl Read, lines: &tokio::sync::mpsc::Sender<Vec<u8>>) 
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return true,
         };
         let mut rest = &chunk[..n];
         while !rest.is_empty() {
@@ -915,7 +1000,7 @@ fn read_lines(mut input: impl Read, lines: &tokio::sync::mpsc::Sender<Vec<u8>>) 
             match ends {
                 Some(at) => {
                     if lines.blocking_send(finish(&mut line, length)).is_err() {
-                        return;
+                        return false;
                     }
                     length = 0;
                     rest = &rest[at + 1..];
@@ -928,16 +1013,24 @@ fn read_lines(mut input: impl Read, lines: &tokio::sync::mpsc::Sender<Vec<u8>>) 
     if length > 0 {
         let _ = lines.blocking_send(finish(&mut line, length));
     }
+    false
 }
 
 /// Answers every line: each on a task of its own, at most IN_FLIGHT at once, each answer written
 /// whole, as one line, in the order the answers complete.
 async fn relay(bridge: Arc<Bridge>) -> Result<i32, Stop> {
     let (sender, mut lines) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let unread = Arc::new(AtomicBool::new(false));
+    let failed = unread.clone();
     std::thread::Builder::new()
         .name("chopmark-mcp-input".into())
-        .spawn(move || read_lines(std::io::stdin().lock(), &sender))
-        .map_err(|_| Stop::Refused("chopmark mcp could not start reading its standard input.".into()))?;
+        .spawn(move || {
+            // Set before the sender is dropped, so the loop sees it once the lines end.
+            if read_lines(std::io::stdin().lock(), &sender) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        })
+        .map_err(|_| Stop::Refused(STDIN_GONE.into()))?;
     let slots = Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT));
     let gone = Arc::new(AtomicBool::new(false));
     let mut running = tokio::task::JoinSet::new();
@@ -970,6 +1063,9 @@ async fn relay(bridge: Arc<Bridge>) -> Result<i32, Stop> {
     while running.join_next().await.is_some() {}
     if gone.load(Ordering::Relaxed) {
         return Err(Stop::Refused(STDOUT_GONE.into()));
+    }
+    if unread.load(Ordering::Relaxed) {
+        return Err(Stop::Refused(STDIN_GONE.into()));
     }
     Ok(0)
 }

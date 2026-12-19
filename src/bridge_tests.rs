@@ -543,3 +543,194 @@ fn s1_3_anything_else_is_refused_with_the_first_reason_that_applies() {
         }
     }
 }
+
+// ---- Addendum 2 of the S1 rulings, after the audit (RULINGS-T13.md, "Addendum 2") ----------------------
+//
+// H1 (S1A-1): a connection that could not be opened is said to be so, with the system's reason, and the
+// request is said not to have been sent; never "may have carried the request out", never "not running".
+// H3 (S1A-3): serve's HTTP layer's own refusals get a true sentence with the status; a mirrored header
+// value too long to send is refused by the bridge, naming the part.
+
+/// S-NOCONNECT, with the system's reason as a pattern: the sentence around it is exact.
+fn no_connect(answer: Option<Vec<u8>>, id: Value, url: &str, what: &str) -> String {
+    let bytes = answer.unwrap_or_else(|| panic!("{what}: no answer"));
+    let message: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{what}: not JSON ({e})"));
+    assert_eq!((&message["jsonrpc"], &message["id"], &message["error"]["code"]), (&json!("2.0"), &id, &json!(-32000)), "{what}: {message}");
+    let text = message["error"]["message"].as_str().unwrap_or_else(|| panic!("{what}: no message: {message}"));
+    let head = format!("chopmark mcp could not open a connection to {url} (");
+    let tail = "), so this request was not sent. Send it again in a moment.";
+    assert!(text.starts_with(&head) && text.ends_with(tail), "{what}: not S-NOCONNECT: {text}");
+    let reason = &text[head.len()..text.len() - tail.len()];
+    assert!(!reason.trim().is_empty() && reason.chars().count() <= 200, "{what}: the reason: {reason:?}");
+    assert!(!reason.chars().any(char::is_control), "{what}: the reason holds a control character: {reason:?}");
+    for false_words in ["not running", "carried", "ended before"] {
+        assert!(!text.contains(false_words), "{what}: says {false_words:?}: {text}");
+    }
+    reason.to_string()
+}
+
+/// A bridge whose endpoint connects to `addresses`, in order, under the address `url` (a test-only
+/// endpoint: `endpoint()` would never give these addresses; nothing leaves the machine).
+fn bridge_at(url: &str, addresses: Vec<SocketAddr>) -> Bridge {
+    let host = url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
+    Bridge::new(crate::bridge::Endpoint { url: url.to_string(), host, addresses }, ok(), "chopmark", bounds())
+}
+
+/// A port on 127.0.0.1 where nothing listens.
+fn closed_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("a port");
+    l.local_addr().expect("an address").port()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h1_a_connection_that_fails_on_this_machine_is_not_said_to_be_serve_or_a_cut() {
+    // TCP to the limited broadcast address fails at once, in the kernel, and never as a refusal:
+    // "address family not supported" on macOS, "network unreachable" or "permission denied" on Linux.
+    let url = "http://127.0.0.1:7421/mcp";
+    let started = Instant::now();
+    let answer = bridge_at(url, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 7421)]).answer(&describe(9)).await;
+    no_connect(answer, json!(9), url, "a connect that fails on this machine");
+    assert!(started.elapsed() < Duration::from_secs(1), "answered at once");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h1_an_address_that_cannot_be_assigned_is_not_said_to_be_serve_not_running() {
+    // The audit's AddrNotAvailable (as when outgoing ports run out): on macOS, connecting to port 0 gives it.
+    let url = "http://127.0.0.1:7421/mcp";
+    let answer = bridge_at(url, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]).answer(&describe(9)).await;
+    let reason = no_connect(answer, json!(9), url, "AddrNotAvailable alone");
+    assert!(reason.contains("os error 49") || reason.to_lowercase().contains("assign"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h1_nothing_there_at_every_address_is_still_serve_not_running_there() {
+    let first = closed_port();
+    let url = format!("http://localhost:{first}/mcp");
+    let answer = bridge_at(&url, vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), first), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), first)]).answer(&describe(9)).await;
+    own_error(answer, json!(9), &down(&url, &format!("chopmark serve --port {first}")), "refused at both addresses (or ::1 unreachable)");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h1_one_address_refused_and_one_unreachable_is_serve_not_running_there() {
+    // As localhost on a machine without IPv6: one address refused, the other unreachable from here
+    // (here port 0, which macOS answers with AddrNotAvailable). A guard: fix12 says this already.
+    let port = closed_port();
+    let url = format!("http://localhost:{port}/mcp");
+    let refused = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let unreachable = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    own_error(bridge_at(&url, vec![refused, unreachable]).answer(&describe(9)).await, json!(9), &down(&url, &format!("chopmark serve --port {port}")), "refused, then unreachable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h1_one_address_refused_and_one_failed_is_not_said_to_be_serve_not_running() {
+    let port = closed_port();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let refused = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let failed = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port);
+    let answer = bridge_at(&url, vec![refused, failed]).answer(&describe(9)).await;
+    // On macOS the broadcast address fails ("not supported"); where it is unreachable instead, the
+    // refusal decides and serve is said not to be running there. Either way, never a cut.
+    let bytes = answer.expect("an answer");
+    let message: Value = serde_json::from_slice(&bytes).expect("JSON");
+    let text = message["error"]["message"].as_str().expect("a message").to_string();
+    if cfg!(target_os = "macos") {
+        no_connect(Some(bytes), json!(9), &url, "refused, then failed");
+    } else {
+        assert!(text.starts_with("chopmark mcp could not open a connection to") || text == down(&url, &format!("chopmark serve --port {port}")), "{text}");
+    }
+    assert!(!text.contains("ended before") && !text.contains("carried"), "{text}");
+}
+
+// ---- H3 --------------------------------------------------------------------------------------------
+
+fn refused_by_serve(url: &str, code: u16, reason: &str) -> String {
+    format!(
+        "chopmark serve at {url} refused this request with HTTP status {code} before its MCP endpoint saw it: {reason}. Nothing was carried out. Send it again; if it is refused again, send a smaller request."
+    )
+}
+
+fn too_long(part: &str) -> String {
+    format!("This request's {part} is longer than chopmark mcp can send in a header (16 KiB), so it was not sent. Send it with a shorter {part}.")
+}
+
+/// An answer as serve's HTTP layer writes a refusal of its own: plain text, one line.
+fn serve_text(status: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h3_serves_http_layer_refusals_get_a_true_sentence_with_the_status() {
+    let cases: [(&str, Vec<u8>, u16, &str); 4] = [
+        ("serve's 400", serve_text("400 Bad Request", "The request body could not be read.\n"), 400, "it could not read the request's body"),
+        ("serve's 408", serve_text("408 Request Timeout", "The request body took too long to arrive.\n"), 408, "the request's body took too long to arrive"),
+        ("serve's 413", serve_text("413 Payload Too Large", "The request body is too large.\n"), 413, "the request's body is larger than it takes"),
+        ("hyper's 431", b"HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\ndate: Sun, 20 Dec 2026 01:00:00 GMT\r\n\r\n".to_vec(), 431, "the request's headers are larger than it takes"),
+    ];
+    for (what, bytes, code, reason) in cases {
+        let (port, _r) = answering(bytes);
+        let answer = bridge_to(port, ok()).answer(&describe(9)).await;
+        own_error(answer, json!(9), &refused_by_serve(&url(port), code, reason), what);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h3_the_same_statuses_with_other_bodies_are_not_said_to_be_serves() {
+    for (what, bytes) in [
+        ("a 408 of another server", serve_text("408 Request Timeout", "Timeout.\n")),
+        ("a 400 of another server", serve_text("400 Bad Request", "Bad request\n")),
+        ("a 431 with a body", serve_text("431 Request Header Fields Too Large", "Too large.\n")),
+        ("a 413 in HTML", b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/html\r\ncontent-length: 9\r\n\r\n<b>no</b>".to_vec()),
+    ] {
+        let (port, _r) = answering(bytes);
+        own_error(bridge_to(port, ok()).answer(&describe(9)).await, json!(9), &not_serve(&url(port)), what);
+    }
+}
+
+/// A tools/call line of the 2026-07-28 revision with this tool name, method and protocol version.
+fn modern(name: &str, method: &str, version: &str) -> Vec<u8> {
+    json!({
+        "jsonrpc": "2.0", "id": 9, "method": method,
+        "params": { "name": name, "arguments": {}, "_meta": { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {} } }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h3_a_header_value_over_16_kib_is_not_sent_and_its_part_is_named() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("an address").port();
+    let bridge = bridge_to(port, ok());
+    let long = "x".repeat(16_385);
+    for (what, line, part) in [
+        ("a tool name of 16,385 bytes", modern(&long, "tools/call", "2026-07-28"), "tool name"),
+        ("a tool name of 500 KiB (hyper's 431 over HTTP)", modern(&"x".repeat(500 * 1024), "tools/call", "2026-07-28"), "tool name"),
+        // 6,200 two-byte letters: 12,400 bytes, sent as 16,547 bytes of base64 with its wrapper.
+        ("a tool name not in ASCII, longer once encoded", modern(&"é".repeat(6_200), "tools/call", "2026-07-28"), "tool name"),
+        ("a method of 16,385 bytes", modern("describe", &long, "2026-07-28"), "method"),
+        ("a protocol version of 16,385 bytes", modern("describe", "tools/call", &long), "protocol version"),
+        ("both the method and the version long: the version, first", modern("describe", &long, &long), "protocol version"),
+    ] {
+        own_error(bridge.answer(&line).await, json!(9), &too_long(part), what);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "a request with a header value too long was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1a_h3_a_header_value_of_16_kib_and_a_2025_line_are_sent() {
+    for (what, line) in [
+        ("a tool name of exactly 16,384 bytes", modern(&"x".repeat(16_384), "tools/call", "2026-07-28")),
+        // 6,000 two-byte letters: 12,000 bytes, 16,011 as sent.
+        ("a tool name not in ASCII, 16,011 bytes once encoded", modern(&"é".repeat(6_000), "tools/call", "2026-07-28")),
+        ("a 2025 line mirrors nothing, so its long name is not checked", json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "x".repeat(20_000), "arguments": {} } }).to_string().into_bytes()),
+    ] {
+        let (port, request) = answering(serve_answer("200 OK", BODY));
+        assert_eq!(bridge_to(port, ok()).answer(&line).await.as_deref(), Some(BODY.as_bytes()), "{what}");
+        let request = request.join().expect("the peer");
+        assert!(request.ends_with(&line), "{what}: the line was not sent whole");
+    }
+}

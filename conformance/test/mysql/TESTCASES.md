@@ -2334,3 +2334,24 @@ The proof's own tests (`engines/T13/proof-tool-red.log`): 61, 55 pass, 6 fail: P
 PROOF-P13-02, PROOF-B6-02, PROOF-P2-03 and PROOF-P2-06, which pass before these entries and now run REF-7
 with the help as a build with the command prints it. All six fail because the tool compares an item that
 a ruled change lists without plan R9's edit of the same item (ruling not enough, A-R15-12).
+
+### Fifteenth round, Addendum 2 of the S1 rulings (H1 to H3 and the docs notes, after the audit `S1-audit.md`; written by T13 before the fix)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| AUDIT-H1-01 | stdio-bridge-audit (Postgres) | Under `ulimit -n` 5 to 16, eight requests: each is passed on or answered "could not open a connection ... (Too many open files ...), so this request was not sent"; never a cut or "not running"; the peer got exactly the passed ones | H1 (S1A-1) |
+| AUDIT-H2-01 | stdio-bridge-audit | `mcp` with an argument that is not valid UTF-8 (`--token=<token>\xFF` and others): the generic refusal, exit 2, no panic, no byte of it printed, nothing sent | H2 (S1A-2) |
+| AUDIT-H2-02 | stdio-bridge-audit | A token option before `mcp` or with any command: the token words; a usage error on a command line naming `mcp`, or an argument that is not text: one sentence that repeats nothing; `serve stray` unchanged | H2 (S1A-10) |
+| AUDIT-H3-01 | stdio-bridge-audit | A 2026 tool name of 16,384 bytes is sent (serve's answer, as over HTTP); 16,385 bytes, 500 KiB, a long method: refused by the bridge naming the part; over HTTP serve answers a 500 KiB name with 431 | H3 (S1A-3) |
+| AUDIT-H3-02 | stdio-bridge-audit | serve's 408 and 400 in plain text and hyper's 431: "refused this request with HTTP status <n> before its MCP endpoint saw it", never "not one that chopmark serve's MCP endpoint gives" | H3 |
+| unit `bridge_tests::s1a_*` (9) | src/bridge_tests.rs | A connect that fails on this machine (broadcast; macOS: AddrNotAvailable); refused everywhere stays S-DOWN; refused and unreachable is S-DOWN, refused and failed is not; serve's 400, 408, 413 and hyper's 431 get S-REFUSED, other bodies S-NOTSERVE; header values over 16 KiB as sent (base64 counted) refused naming the part, in order, with no connection; 16 KiB and a 2025 line sent | H1, H3 |
+| unit `s1_docs_tests::s1a_docs_*` (2) | src/s1_docs_tests.rs | INTERFACE's stdio section says D1 to D4 exactly (standard error, a signal, the port while serve is stopped, the token file); the README's says D3 | docs notes |
+
+Runs on `chopmark-fix12-default` (source `a922978`), under the lock: stdio-bridge-audit 5 tests, 0 pass (H1-01: S-CUT at `ulimit -n 9`; H2-01: the
+panic prints `--token=<token>\xFF`; H2-02: `Unexpected argument "<token>"`; H3-01: a 16,385-byte name is sent and serve answers "Tool ... not
+found"; H3-02: S-NOTSERVE for serve's 408). Live check of the 431 (fix12, Postgres): a 2026 name of 300 KiB is answered 200, 500 KiB is 431
+with `content-length: 0`.
+Unit on the `a922978` source (`engines/T13/unit-a2-red2.log`): 11 `s1a` tests, 7 red (H1: S-CUT for a connect that fails on this machine
+and beside a refusal, S-DOWN with `--port 0` for AddrNotAvailable; H3: S-NOTSERVE for serve's 400, a 16,385-byte name sent; D1 to D4 not in
+the docs), 4 green as guards (refused everywhere and refused with unreachable stay S-DOWN; other bodies stay S-NOTSERVE; 16 KiB and a 2025
+line are sent). The 61 proof tool tests are untouched.

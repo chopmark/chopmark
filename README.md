@@ -91,7 +91,7 @@ Some MCP clients start a local server as a command, over standard input and outp
 { "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
 ```
 
-Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
+Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. While chopmark serve is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run chopmark init --replace to make a new one. Make the token file readable by your user only (chmod 600): chopmark mcp does not check its permissions. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
 
 ## What it does
 
