@@ -23,9 +23,22 @@ pub struct FakeEngine {
     pub saves_attempt: bool,
     /// How many applies reached this adapter.
     pub applies: AtomicUsize,
-    /// describe, read and preview panic (ruling E6's test).
+    /// describe, read, preview and undo_proposal panic (the tests of rulings E6 and P1-1).
     pub panics: bool,
+    /// The engine id the adapter reports; None: TEST. Ruling P1-1's tests give Postgres's, so
+    /// that the core and the MCP layer take the install for a Postgres one.
+    pub reports: Option<&'static str>,
 }
+
+/// Unit tests only: held by each test that changes the process's panic hook (MySQL's R4-2 test,
+/// ruling B7's test), so that two of them never swap hooks under each other.
+#[allow(dead_code)]
+pub static PANIC_HOOK_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Unit tests only (ruling P1-1, seam S1 of the test author's rulings): a change record that
+/// holds this text makes `ChangeStore::get` panic when it reads it, under `cfg(test)` only, so
+/// that a test can make the status tool panic. Nothing of it is in the program.
+pub const PANICS_WHEN_READ: &str = "chopmark unit test: the store panics when it reads this record (ruling P1-1)";
 
 impl Engine for FakeEngine {
     fn open(_config: &Config, _limits: &Limits) -> Result<FakeEngine, String> {
@@ -33,7 +46,7 @@ impl Engine for FakeEngine {
     }
 
     fn id(&self) -> &'static str {
-        TEST
+        self.reports.unwrap_or(TEST)
     }
 
     fn family(&self) -> Family {
@@ -75,6 +88,7 @@ impl Engine for FakeEngine {
     }
 
     fn undo_proposal(&self, _original: &Change, _reason: String) -> Result<(ProposalInput, PreviewOptions), Refusal> {
+        assert!(!self.panics, "a scripted fault in undo_proposal");
         Err(Refusal("The test adapter does not undo.".into()))
     }
 

@@ -17,6 +17,16 @@ pub fn off_runtime<R>(work: impl FnOnce() -> R) -> R {
     }
 }
 
+/// The text of a fault (a panic's message), as serve writes it to its log (rulings E6, B7 and C3):
+/// every control character is dropped, and so is every character the pages name as one a person
+/// cannot see or that turns the text around it (`page::unseen_characters`); then at most 500
+/// characters are kept. So the text is one line, shows as it is, and stays short. One rule for
+/// every such line.
+pub fn for_the_log(text: &str) -> String {
+    let unseen = crate::page::unseen_characters(text);
+    text.chars().filter(|c| !c.is_control() && !unseen.contains(c)).take(500).collect()
+}
+
 /// At most this many of the agent's large records are read and drawn, or checked and saved, at
 /// once, off the runtime's threads (`agent_heavy`): so the agent's calls cannot hold the
 /// machine's cores, or serve's memory, by asking at once for many large records (ruling G2).

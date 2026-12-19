@@ -195,7 +195,9 @@ impl ChangeService {
         Ok(())
     }
 
-    /// The id of this install's engine.
+    /// The id of this install's engine. Tests only, since ruling P1-1: the MCP layer no longer
+    /// asks which engine it serves.
+    #[cfg(test)]
     pub fn engine_id(&self) -> &'static str {
         self.engine.id()
     }

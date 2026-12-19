@@ -93,12 +93,27 @@ fn engine_not_built_in(config: &crate::config::Config) -> Option<String> {
     config.engine.as_deref().filter(|e| !crate::engine::built_in_ids().contains(e)).map(crate::engine::without)
 }
 
+/// Serve's panic hook (rulings B7 and C3): each panic's message, and where it happened, filtered
+/// as call_tool's line is (`util::for_the_log`: no control character, no character that does not
+/// show or that turns the text around it, at most 500 characters), handed to `write` as one line.
+/// It does not call the hook it replaces, which would write the message as it is.
+pub fn panic_hook(write: fn(&str)) -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static> {
+    Box::new(move |info| {
+        let payload = info.payload();
+        let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_string());
+        let place = info.location().map(|l| format!(" (at {}:{})", crate::util::for_the_log(l.file()), l.line())).unwrap_or_default();
+        write(&format!("chopmark: a panic: {}{place}", crate::util::for_the_log(&said)));
+    })
+}
+
 /// `program`: how the person started Chopmark, for the commands the review app's Setup
 /// pages give (design section 26.13).
 pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program) -> Result<(), Refusal> {
     if let Some(why) = platform_refusal(cfg!(unix)) {
         return Err(why.into());
     }
+    // From here on, a panic's message reaches serve's log only filtered (ruling B7).
+    std::panic::set_hook(panic_hook(|line| eprintln!("{line}")));
     // An install of an engine this build was made without is refused before any file is
     // touched, serve.lock included (audit R1-1); engine ids are matched exactly (R1-7).
     if let Some(why) = engine_not_built_in(&load_config(dir)?.0) {

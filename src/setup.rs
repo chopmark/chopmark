@@ -217,11 +217,15 @@ fn change_link(root: &str, id: &str) -> String {
 
 /// What a call touched, as the feed says it: Chopmark's own facts only.
 fn target_markup(root: &str, call: &Call) -> String {
+    // A call that stopped on an internal error is not a refusal (ruling B5).
+    if call.target == Target::InternalError {
+        return "<span class=\"ref\">Failed</span> <span class=\"dim\">· an internal error in Chopmark</span>".into();
+    }
     if !call.ok {
         return "<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>".into();
     }
     match &call.target {
-        Target::Nothing => "Answered".into(),
+        Target::Nothing | Target::InternalError => "Answered".into(),
         Target::Tables(n) => plural(*n, "table", "tables"),
         Target::Rows(n) => plural(*n, "row", "rows"),
         Target::Change { table, action, rows, change } => {
@@ -243,7 +247,13 @@ fn feed(root: &str, calls: &[Call]) -> String {
         .map(|c| {
             format!(
                 "<div class=\"feed-row\" role=\"listitem\" data-outcome=\"{}\"><span class=\"t\">{}</span><span class=\"tool\">{}</span><span class=\"x\">{}</span></div>",
-                if c.ok { "ok" } else { "refused" },
+                if c.target == Target::InternalError {
+                    "failed"
+                } else if c.ok {
+                    "ok"
+                } else {
+                    "refused"
+                },
                 hms(c.at_ms),
                 c.tool.as_str(),
                 target_markup(root, c)
@@ -809,6 +819,59 @@ mod tests {
             lock: "",
         });
         app_page("Agent", &shell(&db, Place::Agent, side.clone(), None), "", &body, "")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b5_a_call_that_ended_in_an_internal_error_shows_as_failed_not_refused() {
+        // Ruling B5 (P1A-5): the Agent page shows a third outcome. A call that stopped on an
+        // internal error is "Failed · an internal error in Chopmark", in the manner of the two
+        // labels there are; a refusal stays "Refused · the agent's answer said why". The calls
+        // go through the MCP layer as serve's do, so the page shows what the ring kept.
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-b5-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        let adapter = crate::engine::fake::FakeEngine { panics: true, reports: Some(crate::engine::POSTGRESQL), ..Default::default() };
+        let service = std::sync::Arc::new(crate::service::ChangeService::new(config, crate::config::Limits::default(), &dir, "http://localhost:7420".into(), crate::engine::AnyEngine::Test(adapter)).unwrap());
+        let headers = || crate::mcp::Headers { accept: Some("application/json, text/event-stream".into()), content_type: Some("application/json".into()), ..Default::default() };
+        let call = |tool: &str, args: serde_json::Value| serde_json::to_vec(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } })).unwrap();
+        // describe panics in the adapter (an internal error); status without an id is refused.
+        let s = service.clone();
+        let body = call("describe", serde_json::json!({}));
+        let failed = tokio::spawn(async move { crate::mcp::handle_post(&s, &headers(), &body).await }).await.expect("an answer");
+        assert_eq!(failed.body.expect("a body")["result"]["isError"], serde_json::json!(true));
+        let refused = crate::mcp::handle_post(&service, &headers(), &call("status", serde_json::json!({}))).await;
+        assert_eq!(refused.body.expect("a body")["result"]["content"][0]["text"], serde_json::json!("Give the change id."));
+        let snapshot = service.agent.snapshot();
+        let now = crate::util::now_ms();
+        let side = AgentSide { name: None, connected: true, last_call_ms: None, first_run: false };
+        let html = agent_html(&snapshot, &side, now);
+        assert_page(&html, "the Agent page with a failed call");
+        // Each feed row, as text without its tags.
+        let rows: Vec<String> = html
+            .split("<div class=\"feed-row\"")
+            .skip(1)
+            .map(|row| {
+                let row = &row[..row.find("</div>").unwrap_or(row.len())];
+                let mut text = String::new();
+                // The piece starts inside the row's own opening tag.
+                let mut in_tag = true;
+                for c in row.chars() {
+                    match c {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        _ if !in_tag => text.push(c),
+                        _ => {}
+                    }
+                }
+                text
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let describe = rows.iter().find(|r| r.contains("describe")).expect("the describe call's row");
+        assert!(describe.contains("Failed · an internal error in Chopmark"), "the failed call's row (ruling B5): {describe}");
+        assert!(!describe.contains("Refused"), "a call that failed is not a refusal: {describe}");
+        let status = rows.iter().find(|r| r.contains("status")).expect("the status call's row");
+        assert!(status.contains("Refused · the agent’s answer said why") && !status.contains("Failed"), "a refusal stays a refusal: {status}");
     }
 
     #[test]

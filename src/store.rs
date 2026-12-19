@@ -406,6 +406,9 @@ impl ChangeStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
+        // Unit tests only (ruling P1-1, seam S1): a record that holds this text panics here.
+        #[cfg(test)]
+        assert!(!text.contains(crate::engine::fake::PANICS_WHEN_READ), "a scripted fault in the store");
         parse_change(&text).map(Some).map_err(|e| format!("{} is not a Chopmark change record: {e}", path.display()))
     }
 

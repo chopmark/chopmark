@@ -18,6 +18,12 @@
 // <path> (release binaries; default ~/.cache/chopmark-test/chopmark-0.3.0 and -0.2.0), --lock
 // <dir> or --no-lock (the shared lock for Postgres runs; default CHOPMARK_PROOF_LOCK), --diffs <n>
 // (differences printed per case; default 3; all of them are in <work>/report.txt).
+//
+// Release 0.4.0's rulings: tests/fixtures/proof-expected-0.4.0.json, always read, lists the
+// changes listed capture items must carry, as exact text: init's paragraph (ruling P1-3, with
+// B1) and the words at connect (rulings B6 and C1); AFTER_BASELINE below lists the test files the
+// suite run leaves out because the baseline has nothing to compare them with. The tool's own
+// tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -32,6 +38,14 @@ import { lineDiff } from './normalize-capture.mjs';
 
 const ALL = ['REF-1', 'REF-2', 'REF-3', 'REF-4', 'REF-5', 'REF-6', 'REF-7', 'REF-8c', 'REF-8b', 'REF-9'];
 const PASSPHRASE = 'tests approve with this passphrase';
+
+/**
+ * Postgres test files written after the baseline was captured, each for a ruling. B0's run has
+ * nothing to compare them with, so the suite run of REF-1 and REF-3 leaves them out, and REF-1's
+ * line says so; the ordinary suite run checks them. A file goes here only when a ruling adds
+ * it, never to hide a difference.
+ */
+const AFTER_BASELINE = [{ file: 'init-closing.test.ts', ruling: 'P1-3' }];
 
 function arg(name) {
   const i = process.argv.indexOf(name);
@@ -100,7 +114,7 @@ async function capture({ binary, work, cases, source, earlier030, earlier020, lo
     await part('suite', async () => {
       const t = Date.now();
       console.error('Running the conformance suite with capture (about three minutes)...');
-      const meta = runSuite({ binary, raw: join(work, 'raw-suite'), earlier: existsSync(earlier020) ? earlier020 : undefined, only: suiteFiles });
+      const meta = runSuite({ binary, raw: join(work, 'raw-suite'), earlier: existsSync(earlier020) ? earlier020 : undefined, only: suiteFiles, leaveOut: AFTER_BASELINE.map((a) => a.file) });
       console.error(`  ${meta.tests} tests, ${meta.pass} pass, ${meta.fail} fail, ${meta.skipped} skipped.`);
       writeFileSync(join(work, 'suite.json.gz'), pack(normalizeSuite(join(work, 'raw-suite'))));
       times.suite = Date.now() - t;
@@ -166,10 +180,73 @@ function withoutMachineAddress(suite) {
   return suite;
 }
 
+/**
+ * The changes the rulings of release 0.4.0 make to capture items, as exact text
+ * (tests/fixtures/proof-expected-0.4.0.json). Always read: no option turns it off. Each lists the
+ * items that must carry it, by case and item name, and is one edit of an item's baseline text:
+ * - a paragraph (ruling P1-3, with B1): "\n" + its lines joined by "\n" + "\n", put right after
+ *   the one place its `after` occurs;
+ * - words said instead of others (rulings B6 and C1, "sentences"): `old`, which occurs once,
+ *   replaced by `new`.
+ * An edit whose place is not in the text exactly once gives undefined.
+ */
+const EXPECTED_0_4_0 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'proof-expected-0.4.0.json'), 'utf8'));
+const onlyOnce = (text, part) => {
+  const at = text.indexOf(part);
+  return at >= 0 && text.indexOf(part, at + 1) < 0 ? at : -1;
+};
+const RULED = [
+  ...(EXPECTED_0_4_0.paragraphs ?? []).map((p) => ({
+    ruling: p.ruling,
+    kind: 'the paragraph',
+    items: p.items,
+    edit: (text) => {
+      const at = onlyOnce(text, p.after);
+      if (at < 0) return undefined;
+      const end = at + p.after.length;
+      return `${text.slice(0, end)}\n${p.lines.join('\n')}\n${text.slice(end)}`;
+    },
+  })),
+  ...(EXPECTED_0_4_0.sentences ?? []).map((s) => ({
+    ruling: s.ruling,
+    kind: 'the new words',
+    items: s.items,
+    edit: (text) => {
+      const at = onlyOnce(text, s.old);
+      return at < 0 ? undefined : text.slice(0, at) + s.new + text.slice(at + s.old.length);
+    },
+  })),
+];
+
+/** The listed changes, said for a finding: "the paragraph of ruling P1-3", "the new words of ruling B6". */
+const named = (listed) => listed.map((r) => `${r.kind} of ruling ${r.ruling}`).join(' and ');
+
+/** How an intended finding is named: the plan step, or the rulings of the listed changes. */
+const intent = (f) => (f.ruling ? `ruling ${f.ruling}` : `plan ${f.expected}`);
+
 function compareItems(base, cand, filter, label, expected = [], c = '') {
   const findings = [];
   const keys = [...new Set([...Object.keys(base), ...Object.keys(cand)])].filter(filter);
+  // An item a ruled change lists must be there: one that neither side holds cannot show it.
+  for (const r of RULED) {
+    for (const i of r.items) {
+      if (i.case === c && !keys.includes(i.item)) findings.push({ what: `${label}${i.item}: not captured, so ${named([r])} cannot be checked` });
+    }
+  }
   for (const k of keys) {
+    // An item a ruled change lists is right only when it is the baseline with every listed
+    // change made, exactly, in its one place. Without them, or with anything else changed, it is
+    // different.
+    const listed = RULED.filter((r) => r.items.some((i) => i.case === c && i.item === k));
+    if (listed.length) {
+      const rulings = [...new Set(listed.map((r) => r.ruling))].join(', ');
+      const want = listed.reduce((text, r) => (text === undefined ? undefined : r.edit(text)), base[k]);
+      if (want !== undefined && cand[k] === want) findings.push({ what: `${label}${k}, as ruling ${rulings} intends`, expected: rulings, ruling: rulings, diff: lineDiff(base[k], cand[k]) });
+      else if (cand[k] !== undefined && cand[k] === base[k]) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
+      else if (want === undefined) findings.push({ what: `${label}${k}: the baseline does not hold, exactly once, the place of ${named(listed)}`, diff: lineDiff(base[k] ?? '', cand[k] ?? '', { max: 20 }) });
+      else findings.push({ what: `${label}${k} is not the baseline with ${named(listed)}`, diff: lineDiff(want, cand[k] ?? '', { max: 20 }) });
+      continue;
+    }
     if (base[k] === cand[k]) continue;
     if (base[k] === undefined) findings.push({ what: `${label}${k}: only in the candidate`, diff: lineDiff('', cand[k], { max: 20 }) });
     else if (cand[k] === undefined) findings.push({ what: `${label}${k}: missing in the candidate`, diff: lineDiff(base[k], '', { max: 20 }) });
@@ -193,8 +270,10 @@ function compareAll(baselineDir, work, cases, expected = []) {
   const set = (c, all, notComparable = [], summary = '') => {
     const findings = all.filter((f) => !f.expected);
     const intended = all.filter((f) => f.expected);
-    const steps = [...new Set(intended.map((f) => f.expected))].sort().join(', ');
-    const status = findings.length ? 'different' : intended.length ? `expected (plan ${steps})` : notComparable.length ? 'same, apart from what is not comparable' : 'same';
+    const steps = [...new Set(intended.filter((f) => !f.ruling).map((f) => f.expected))].sort().join(', ');
+    const rulings = [...new Set(intended.filter((f) => f.ruling).map((f) => f.ruling))].sort().join(', ');
+    const why = [steps && `plan ${steps}`, rulings && `ruling ${rulings}`].filter(Boolean).join(', ');
+    const status = findings.length ? 'different' : intended.length ? `expected (${why})` : notComparable.length ? 'same, apart from what is not comparable' : 'same';
     result[c] = { status, findings, expected: intended, notComparable, summary };
   };
   const errors = ['suite', 'scenarios', 'upgrade', 'records']
@@ -244,7 +323,8 @@ function compareAll(baselineDir, work, cases, expected = []) {
         results.push({ what: `the suite's results differ: baseline ${bm.tests} tests, ${bm.pass} pass, ${bm.skipped} skipped, failed [${bm.failed.join('; ')}]; this run ${cm.tests}, ${cm.pass}, ${cm.skipped}, failed [${cm.failed.join('; ')}]` });
       }
       if (partial && cm.failed.length) results.push({ what: `tests failed in this partial run: ${cm.failed.join('; ')}` });
-      const summary = `${partial ? `PARTIAL suite run, only files matching ${only.join(', ')}: ` : 'suite run: '}${cm.tests} tests, ${cm.pass} pass, ${cm.fail} fail, ${cm.skipped} skipped${cRec ? '' : "; the records run's statements not compared, since REF-2 and REF-8 were not asked"}`;
+      const leftOut = (cm.leftOut ?? []).map((f) => `${f} (ruling ${AFTER_BASELINE.find((a) => a.file === f)?.ruling ?? '?'})`);
+      const summary = `${partial ? `PARTIAL suite run, only files matching ${only.join(', ')}: ` : 'suite run: '}${cm.tests} tests, ${cm.pass} pass, ${cm.fail} fail, ${cm.skipped} skipped${leftOut.length ? `; left out, written after the baseline: ${leftOut.join(', ')}` : ''}${cRec ? '' : "; the records run's statements not compared, since REF-2 and REF-8 were not asked"}`;
       if (cases.includes('REF-1')) set('REF-1', [...results, ...differences.filter(ref1)], notComparable.filter(ref1), summary);
       if (cases.includes('REF-3')) set('REF-3', differences.filter((f) => !ref1(f)), notComparable.filter((f) => !ref1(f)));
     }
@@ -305,7 +385,7 @@ function report(result, { diffs, skipped }) {
     const r = result[c];
     if (!r) continue;
     for (const f of r.findings) detail.push(`[${c}] ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
-    for (const f of r.expected) detail.push(`[${c}] expected (plan ${f.expected}): ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
+    for (const f of r.expected) detail.push(`[${c}] expected (${intent(f)}): ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
     for (const f of r.notComparable) detail.push(`[${c}] not comparable: ${f.file ? describe(f) : f.what}${f.reason ? ` (${f.reason})` : ''}`);
   }
   const shown = [];
@@ -315,7 +395,7 @@ function report(result, { diffs, skipped }) {
     for (const f of r.findings.slice(0, diffs)) shown.push(`[${c}] ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
     if (r.findings.length > diffs) shown.push(`[${c}] ... and ${r.findings.length - diffs} more in the report.`);
     // Every expected difference is printed whole: a person sees each one, every time.
-    for (const f of r.expected) shown.push(`[${c}] expected (plan ${f.expected}): ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
+    for (const f of r.expected) shown.push(`[${c}] expected (${intent(f)}): ${f.file ? describe(f) : `${f.what}${f.diff ? `\n${f.diff.replace(/^/gm, '    ')}` : ''}`}`);
     for (const f of r.notComparable) shown.push(`[${c}] not comparable: ${f.file ? `${f.file}: ${f.what}` : f.what}${f.reason ? `\n    why: ${f.reason}` : ''}`);
   }
   return { lines, detail, shown, failed };

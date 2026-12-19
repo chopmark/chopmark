@@ -27,6 +27,10 @@ mod unicode_tables;
 mod util;
 mod view;
 mod web;
+#[cfg(test)]
+mod separate_user_tests;
+#[cfg(test)]
+mod panic_hook_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).

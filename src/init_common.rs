@@ -192,6 +192,18 @@ pub fn note(text: &str, left_width: usize) -> Vec<Line> {
     wrap(text, column, column)
 }
 
+/// The paragraph every init that succeeds ends with, on every engine (ruling P1-3, with B1 of
+/// Addendum 2): who else can read the database passwords, and the fix, which promises no more
+/// than the guide holds. It names no path, so it holds for any data directory.
+pub const SEPARATE_USER: &str = "An agent running as the same operating-system user as Chopmark can read the database passwords in its configuration file and use them. Running Chopmark as a separate user stops that; the guide has the steps and their limits: https://github.com/chopmark/chopmark/blob/main/docs/SEPARATE-USER.md";
+
+/// The blank line and the paragraph of ruling P1-3, the last lines init prints.
+pub fn separate_user_lines() -> Vec<Line> {
+    let mut out = vec![Line::blank()];
+    out.extend(wrap(SEPARATE_USER, 2, 2));
+    out
+}
+
 /// The row of the Files section for the .gitignore: what init did to it, and in a few
 /// words what that means for the client file; then, when git tracks the client file,
 /// how to fix that (design section 22.8).

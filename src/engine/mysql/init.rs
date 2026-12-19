@@ -990,6 +990,8 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     lines.extend([Line::blank(), Line::heading("Next"), Line::plain("  1. Start Chopmark and leave it running:"), Line::command(7, serve)]);
     lines.extend(wrap("2. Point your agent at the address above, then ask it to read a row and propose one small change to it.", 2, 5));
     lines.extend(wrap("3. Open the review page that serve prints, and approve or reject the change with your passphrase.", 2, 5));
+    // Where the passwords are kept, and the fix (ruling P1-3).
+    lines.extend(separate_user_lines());
     out.lines(&lines);
     Ok(0)
 }

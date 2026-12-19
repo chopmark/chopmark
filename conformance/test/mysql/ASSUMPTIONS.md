@@ -1441,3 +1441,98 @@ round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). 
   calls of MY-R5-F3-12 must say pending, as MY-R5-F3-07's do, and describe's answers carry the tables.
   The agent's MCP client (`s.agent`, F3-03 and F3-04) is left as it is: undici closes an idle socket
   itself after 4 s, and no case blocks the event loop near those calls.
+
+## Thirteenth round (0.4.0 hardening: `P1-rulings-postgres-0.4.0.md`, P1-1 to P1-3; written by T11 before the build)
+
+- **A-R13-1. The paragraph's place and words.** The ruling says the closing text gains one short
+  paragraph, the same on both engines. The tests take the end of the closing text: init's standard
+  output ends with one blank line and the paragraph, right after Next, in every init that succeeds
+  (first, --replace, with or without --client, any data directory, and when no table takes a change).
+  The words are fixed by the test author (`engines/T11/RULINGS-T11.md`) and held in one place for the
+  tests, `conformance/test/helpers/separate-user.ts`; the proof tool's list holds the same lines. The
+  paragraph names no path ("its configuration file"), since --dir moves the file, and says "the
+  database passwords", which fits roles and accounts alike. Through a pipe init's prose wraps at 78
+  columns, and init's own `term::wrap(text, 2, 2)` gives exactly these four lines (checked once).
+- **A-R13-2. Why each sentence holds in every state.** "Chopmark keeps the database passwords in its
+  configuration file": true on both engines and for any --dir. "An agent running as the same
+  operating-system user as Chopmark can read it and reach the database directly": the file is readable
+  by the user who owns it and holds both roles' passwords; the sentence does not say that the person's
+  agent runs as that user, so it stays true where init ran as a separate user. "Run Chopmark as a
+  separate user to prevent that": the fix the ruling names; the guide says what it does not cover.
+- **A-R13-3. The list of expected differences.** `tests/fixtures/proof-expected-0.4.0.json`, apart from
+  `refactor-expected.json`, because an entry there that is not seen fails nothing, while the ruling
+  wants a missing paragraph to fail the proof. Its format and the tool's rules are in RULINGS-T11.md and
+  in the file's own "about". The capture items that reach init's closing text are REF-7's success and
+  `--replace` (the refused connection string has no closing text) and REF-9's "init by the build under
+  test". REF-5's init is run by 0.3.0 and does not change.
+- **A-R13-4. P1-1's faults.** Nothing in the released binary may panic on purpose (the ruling). The test
+  adapter reports Postgres's engine id, so the core and the MCP layer take the install for a Postgres
+  one; the MCP layer decides on that id alone (`service.engine_id()`). status reaches no engine, so its
+  panic comes from the store: seam S1, under `cfg(test)` only, makes `ChangeStore::get` panic on a record
+  that holds `engine::fake::PANICS_WHEN_READ`. propose_undo's panic comes from the adapter's
+  `undo_proposal`, reached with release 0.3.0's applied record, which holds its rows. "No database
+  connection that the panicking call was using is used again" has no unit test: the Postgres engine
+  opens one connection per call and keeps none, so the connection goes with the call's future.
+- **A-R13-5. P1-2 is built already.** At `d9d854a` the Postgres client has the in-flight mark
+  (`Conn::in_flight`, `begin_command`, audit R1-3, with eight tests). The new tests cover what the ruling
+  adds in words: the call that finds the mark sends nothing, the socket is closed, the error says so,
+  and normal calls send the same bytes. The error is read for its meaning, not its text: it says the
+  connection is out of step ("earlier call", "previous call" or "out of step") and that it is closed or
+  not used again. Today's sentence does both.
+- **A-R13-6. The docs check.** A sentence is flagged when it names the agent, says the agent never sees,
+  cannot read or does not know something (the list in `src/separate_user_tests.rs`), names something the
+  configuration holds (config.json, the configuration, a secret, passwords, a connection string), and
+  does not say when (an operating-system user, a separate or the same user, another machine). A sentence
+  ends at ". " before a capital letter, a backtick, an asterisk or a bracket. "A database password" in
+  the singular is left out on purpose: the passphrase's sentence is about the passphrase, which the
+  configuration does not hold. On 19 December the check flags exactly four sentences: NOTES.md line 40,
+  INTERFACE.md lines 509 and 1026, DESIGN.md line 256.
+- **A-R13-7. MY-R5-F3-09's describe calls, three at once (the coordinator's ruling of 19 December).**
+  Each describe takes one of the agent's permits for database work, and so does the read probe, which
+  runs from the same moment; health, ping and status take none. serve has four permits
+  (`maxConcurrentDatabaseWork`, the default; the scenario does not change it) and refuses a call that
+  finds none free, without waiting ("already doing 4 things"), which is right. Since every request opens
+  its own connection (A-R12-17), four describe calls and the probe's read were five for four permits in
+  flight together, and one describe was refused about one run in four, on chopmark-fix6 as on
+  chopmark-fix7 (`engines/B8/propose-cost-3.log`, `fix6-propose-cost-2.log`). The block now sends the
+  permits less the probes that take one: three describe calls. With the read probe that fills the four
+  permits exactly, so database work is still at its most while the probes are timed, and every describe
+  must still answer with the tables within 2 s. Nothing is retried and no time limit changed.
+
+## Fix round after the audit (Addendum 2 of the P1 rulings; written by T11 before the build)
+
+- **A-R13-8. B1's paragraph.** The ruled last sentence and the link do not fit four lines after the
+  first two sentences as they were, so the limit is said in one sentence: "An agent running as the
+  same operating-system user as Chopmark can read the database passwords in its configuration file and
+  use them." It stays true in every state (it names an agent that runs as Chopmark's user, not the
+  person's agent), and names no path. The link stands alone on the fourth line, as anything to copy
+  does. `term::wrap(text, 2, 2)` gives the four lines (checked once).
+- **A-R13-9. The guide's tests are word checks.** They look for the words each item of B1, B3 and B8
+  needs (launchd and `UserName`, systemd and `User=`, `/usr/bin/sudo`, `-roleAccount`, the items of the
+  list, "real boundary" once before step 1, both sudo defaults, `sudo -k`, a new passphrase,
+  `pg_terminate_backend` with `pg_stat_activity` and `usename`, who may run it, MySQL's `--replace`). A
+  guard against a missing item, not a proof that the steps work: running the guide on macOS and Linux
+  is a release gate (Addendum 2).
+- **A-R13-10. B4's words.** The reply is read for its parts, not its text: it names the call ("this
+  <tool> call"), says "stopped" and "internal error in Chopmark", "serve's log" and "status", and none
+  of "not affected", "other calls", "unaffected", "not disturbed". MySQL's read reply keeps "Nothing was
+  changed" (a read writes nothing) and must drop "Other reads are not affected".
+- **A-R13-11. B6's scope.** The ruling names the instructions. The propose tool's description, sent in
+  tools/list at connect, still says "on a page you cannot use"; no test here requires that it change
+  (it would change REF-4's two tools/list items and the B0 words pinned in
+  `src/engine/refactor_proof_tests.rs`). Reported to the director. The extended claim check runs the
+  P1-3 check (the configuration's secrets) over every string of the program and the CHANGELOG; it is a
+  word heuristic, as before.
+- **A-R13-12. B5 and B7 without knowing the builder's shapes.** B5's test makes the calls through the
+  MCP layer and draws the Agent page from the ring, so it does not depend on how the ring keeps the
+  third outcome. B7's test needs a seam (`serve::panic_hook(write: fn(&str))`), so its module is written
+  but declared by the builder with the seam, as `refactor_proof_tests.rs` was. A test that changes the
+  process's panic hook takes `engine::fake::PANIC_HOOK_TURN` (MySQL's R4-2 test too).
+- **A-R13-13. B10's test runs the runner.** It gives it a filter that matches only the file it leaves
+  out, so no test can start, before or after the fix, and nothing of an outer run is touched.
+- **A-R13-14. Addendum 3.** C1 changes one clause of propose's description, the same on both engines,
+  and the B0 words test pins that clause and nothing else. C2's reply is fixed word for word by the test
+  author: three sentences, the tool named in the first, no pointer to status. C3's characters are those
+  of the pages' table (`page::unseen_characters`) and the control characters; the test feeds twenty of
+  them (text direction, zero-width, the byte order mark, the soft hyphen, separators, a blank symbol, a
+  private-use character) and requires none in the logged line and the visible words kept.

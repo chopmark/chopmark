@@ -16,6 +16,12 @@
 // environment; mongodb does the same with test/mongodb/run-mongodb.mjs when that runner exists,
 // and else runs test/mongodb/*.test.ts as this runner runs the Postgres files. all runs the
 // three in turn, each as its own run.
+//
+// CHOPMARK_TEST_LEAVE_OUT, whole file names separated by commas, leaves those files out of
+// this runner's run, and the runner says so. Only the refactor proof sets it, for the test files
+// written after its baseline (AFTER_BASELINE in tools/prove-refactor.mjs), and only together with
+// its capture variable, CHOPMARK_TEST_CAPTURE; alone it is refused and nothing runs. Unset,
+// nothing is left out.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -49,17 +55,26 @@ if (engine === 'all') {
 }
 if (engine === 'mysql') handOver(join(HERE, 'test', 'mysql', 'run-mysql.mjs'));
 if (engine === 'mongodb' && existsSync(join(HERE, 'test', 'mongodb', 'run-mongodb.mjs'))) handOver(join(HERE, 'test', 'mongodb', 'run-mongodb.mjs'));
+// The leave-out list is the refactor proof's alone (ruling B10): taken only with the proof's
+// capture variable, so an ordinary run never leaves a file out and still says it passed.
+if ((process.env.CHOPMARK_TEST_LEAVE_OUT ?? '').trim() !== '' && (process.env.CHOPMARK_TEST_CAPTURE ?? '').trim() === '') {
+  console.error('CHOPMARK_TEST_LEAVE_OUT is set without CHOPMARK_TEST_CAPTURE, so nothing was run. Only the refactor proof leaves test files out, and it sets both; unset CHOPMARK_TEST_LEAVE_OUT for an ordinary run.');
+  process.exit(2);
+}
 const testDir = engine === 'mongodb' ? join(HERE, 'test', 'mongodb') : join(HERE, 'test');
 if (!existsSync(testDir)) {
   console.error(`No test files for ${engine} in ${testDir}; nothing to run.`);
   process.exit(0);
 }
 const only = process.argv.slice(2);
-const files = readdirSync(testDir)
+const leaveOut = (process.env.CHOPMARK_TEST_LEAVE_OUT ?? '').split(',').map((n) => n.trim()).filter(Boolean);
+const selected = readdirSync(testDir)
   .filter((name) => name.endsWith('.test.ts'))
   .filter((name) => only.length === 0 || only.some((o) => name.includes(o)))
-  .sort()
-  .map((name) => join(testDir, name));
+  .sort();
+const leftOut = selected.filter((name) => leaveOut.includes(name));
+if (leftOut.length > 0) console.error(`Left out (CHOPMARK_TEST_LEAVE_OUT): ${leftOut.join(', ')}.`);
+const files = selected.filter((name) => !leaveOut.includes(name)).map((name) => join(testDir, name));
 // No file to run: node --test given no file would look for tests itself, everywhere under
 // the current folder, so the runner stops here. A filter that matches no file is a mistake;
 // another engine's folder may hold no test file yet.

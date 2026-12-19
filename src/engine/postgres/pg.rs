@@ -2131,6 +2131,207 @@ mod tests {
         assert!(conn.is_open());
     }
 
+    // ---- ruling P1-2: what the next call sends, and what a normal sequence sends ----------
+    //
+    // The tests above show that the call after a dropped one fails and does not read the
+    // dropped call's reply. The ruling also says that such a call sends nothing, that the
+    // connection is closed and never used again, that the error says so, and that the bytes
+    // of every normal call stay as they were. The server's side here writes nothing after the
+    // drop, so the client holds no unread byte when it closes and the server sees an orderly
+    // end of stream with everything the client sent before it.
+
+    /// Everything the client sends from now on, and whether it closed the socket within two
+    /// seconds (an end of stream or a reset).
+    async fn rest_of_stream(server: &mut TcpStream) -> (Vec<u8>, bool) {
+        let mut got = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut got)).await.is_ok();
+        (got, ended)
+    }
+
+    /// After a call was dropped on `conn`: the next call fails as a lost conversation that says
+    /// the connection is out of step and not used again; COMMIT, an extended query and close
+    /// send nothing either; the client closes the socket and has sent nothing since the
+    /// dropped call's command.
+    async fn next_call_fails_closed_and_sends_nothing(mut conn: Conn, server: &mut TcpStream) {
+        let next = tokio::time::timeout(Duration::from_secs(2), conn.simple("SELECT 'second' AS b"))
+            .await
+            .expect("the next call waited for a reply: it sent its command on a connection that is out of step");
+        let error = match next {
+            Err(e) => e,
+            Ok(results) => panic!("the next call was answered: {:?}", results.iter().map(|r| (&r.rows, &r.tag)).collect::<Vec<_>>()),
+        };
+        assert!(matches!(error, PgError::Lost(_)), "the next call failed otherwise: {error:?}");
+        assert!(error.conversation_lost());
+        let said = error.to_string().to_lowercase();
+        assert!(["earlier call", "previous call", "out of step"].iter().any(|w| said.contains(w)), "the error does not say the connection is out of step: {said}");
+        assert!(["closed", "not use the connection again", "never used again"].iter().any(|w| said.contains(w)), "the error does not say the connection is closed: {said}");
+        assert!(!conn.is_open());
+        assert!(conn.query("SELECT $1::text AS c", &[Some("third")]).await.is_err(), "an extended query was answered");
+        // Ruling B9 (P1A-9): Unknown only. NotSent would say "not applied", which is false when the
+        // dropped call was itself a COMMIT whose outcome nobody read.
+        let commit = conn.commit().await;
+        assert!(matches!(commit, CommitReply::Unknown(_)), "COMMIT on a connection out of step must be Unknown: {commit:?}");
+        conn.close().await;
+        let (sent, ended) = rest_of_stream(server).await;
+        assert!(ended, "the client did not close the connection");
+        assert!(sent.is_empty(), "the client sent {} bytes after the dropped call's command: {:?}", sent.len(), String::from_utf8_lossy(&sent));
+    }
+
+    #[tokio::test]
+    async fn p1_2_after_a_call_dropped_in_the_middle_of_its_reply_the_next_call_sends_nothing() {
+        let (mut conn, mut server) = pair().await;
+        let first = async {
+            let (kind, body) = take_message(&mut server).await;
+            assert_eq!((kind, body.as_slice()), (b'Q', &b"SELECT a FROM t\0"[..]));
+            server.write_all(&[row_description(&["a"]), data_row(&["one"])].concat()).await.unwrap();
+        };
+        let (_, ()) = tokio::join!(dropped(conn.simple("SELECT a FROM t")), first);
+        next_call_fails_closed_and_sends_nothing(conn, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn p1_2_after_a_call_dropped_before_its_reply_the_next_call_sends_nothing() {
+        // Sent, and no byte of the reply yet; an extended query this time.
+        let (mut conn, mut server) = pair().await;
+        let first = async {
+            for kind in [b'P', b'B', b'D', b'E', b'S'] {
+                assert_eq!(take_message(&mut server).await.0, kind);
+            }
+        };
+        let (_, ()) = tokio::join!(dropped(conn.query("SELECT $1::text AS a", &[Some("first")])), first);
+        next_call_fails_closed_and_sends_nothing(conn, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn p1_2_after_a_commit_dropped_before_ready_for_query_the_next_call_sends_nothing() {
+        // The audit's live case, one step on: COMMIT's CommandComplete was read, its
+        // ReadyForQuery was not. A ROLLBACK must not be sent, nor anything else.
+        let (mut conn, mut server) = pair().await;
+        let first = async {
+            let (kind, body) = take_message(&mut server).await;
+            assert_eq!((kind, body.as_slice()), (b'Q', &b"COMMIT\0"[..]));
+            server.write_all(&complete("COMMIT")).await.unwrap();
+        };
+        let (_, ()) = tokio::join!(dropped(conn.commit()), first);
+        let rollback = tokio::time::timeout(Duration::from_secs(2), conn.execute("ROLLBACK"))
+            .await
+            .expect("ROLLBACK waited for a reply: it was sent on a connection that is out of step");
+        assert!(matches!(rollback, Err(PgError::Lost(_))), "ROLLBACK after a dropped COMMIT: {rollback:?}");
+        next_call_fails_closed_and_sends_nothing(conn, &mut server).await;
+    }
+
+    /// Reads one message the client sent and returns its bytes as they came.
+    async fn take_raw(server: &mut TcpStream) -> Vec<u8> {
+        let mut head = [0u8; 5];
+        server.read_exact(&mut head).await.unwrap();
+        let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; length - 4];
+        server.read_exact(&mut body).await.unwrap();
+        [head.to_vec(), body].concat()
+    }
+
+    /// An extended query's five messages, written out by hand from the protocol's definition
+    /// (not with the encoder the client uses): Parse with every parameter's type left to the
+    /// server, Bind with one format code (text) for every parameter and none for the results,
+    /// Describe of the unnamed portal, Execute with no row limit, Sync.
+    fn extended_by_hand(sql: &str, params: &[Option<&str>]) -> Vec<u8> {
+        let mut parse = vec![0u8];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for _ in params {
+            parse.extend_from_slice(&0i32.to_be_bytes());
+        }
+        let mut bind = vec![0u8, 0u8];
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for p in params {
+            match p {
+                Some(text) => {
+                    bind.extend_from_slice(&(text.len() as i32).to_be_bytes());
+                    bind.extend_from_slice(text.as_bytes());
+                }
+                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut execute = vec![0u8];
+        execute.extend_from_slice(&0i32.to_be_bytes());
+        [message(b'P', &parse), message(b'B', &bind), message(b'D', b"P\0"), message(b'E', &execute), message(b'S', b"")].concat()
+    }
+
+    #[tokio::test]
+    async fn p1_2_a_normal_sequence_sends_and_reads_exactly_what_it_did() {
+        // BEGIN, two extended queries (one with a NULL parameter), a simple query, COMMIT and
+        // close: every byte the client sends is compared with the protocol written out by hand,
+        // and every reply is read as before. The in-flight mark adds no byte and drops none.
+        let (mut conn, mut server) = pair().await;
+        let row_with_null = {
+            let mut body = 2i16.to_be_bytes().to_vec();
+            body.extend_from_slice(&1i32.to_be_bytes());
+            body.extend_from_slice(b"y");
+            body.extend_from_slice(&(-1i32).to_be_bytes());
+            message(b'D', &body)
+        };
+        let in_transaction = message(b'Z', b"T");
+        let serve = async {
+            let mut got = Vec::new();
+            got.extend(take_raw(&mut server).await);
+            server.write_all(&[complete("BEGIN"), in_transaction.clone()].concat()).await.unwrap();
+            for _ in 0..5 {
+                got.extend(take_raw(&mut server).await);
+            }
+            server
+                .write_all(&[message(b'1', b""), message(b'2', b""), row_description(&["v"]), data_row(&["x"]), complete("SELECT 1"), in_transaction.clone()].concat())
+                .await
+                .unwrap();
+            for _ in 0..5 {
+                got.extend(take_raw(&mut server).await);
+            }
+            server
+                .write_all(&[message(b'1', b""), message(b'2', b""), row_description(&["y", "n"]), row_with_null.clone(), complete("SELECT 1"), in_transaction.clone()].concat())
+                .await
+                .unwrap();
+            got.extend(take_raw(&mut server).await);
+            server.write_all(&[row_description(&["s"]), data_row(&["on"]), complete("SELECT 1"), in_transaction.clone()].concat()).await.unwrap();
+            got.extend(take_raw(&mut server).await);
+            server.write_all(&[complete("COMMIT"), ready()].concat()).await.unwrap();
+            let (rest, ended) = rest_of_stream(&mut server).await;
+            got.extend(rest);
+            assert!(ended, "close did not end the connection");
+            got
+        };
+        let calls = async {
+            assert_eq!(conn.execute("BEGIN").await.unwrap(), "BEGIN");
+            assert_eq!(conn.transaction_status(), b'T');
+            assert!(conn.is_open());
+            let one = conn.query("SELECT $1::text AS v", &[Some("x")]).await.unwrap();
+            assert_eq!((one.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), one.rows.clone(), one.tag.clone()), (vec!["v".to_string()], vec![vec![Some("x".to_string())]], "SELECT 1".to_string()));
+            assert!(conn.is_open());
+            let two = conn.query("SELECT $1::text AS y, $2::text AS n", &[Some("y"), None]).await.unwrap();
+            assert_eq!(two.rows, vec![vec![Some("y".to_string()), None]]);
+            let three = conn.simple("SELECT current_setting('standard_conforming_strings') AS s").await.unwrap();
+            assert_eq!(three[0].rows, vec![vec![Some("on".to_string())]]);
+            assert!(conn.is_open());
+            assert!(matches!(conn.commit().await, CommitReply::Committed));
+            assert_eq!(conn.transaction_status(), b'I');
+            assert!(conn.is_open(), "a connection whose COMMIT was answered whole stays open");
+            conn.close().await;
+        };
+        let (got, ()) = tokio::join!(serve, calls);
+        let expected = [
+            message(b'Q', b"BEGIN\0"),
+            extended_by_hand("SELECT $1::text AS v", &[Some("x")]),
+            extended_by_hand("SELECT $1::text AS y, $2::text AS n", &[Some("y"), None]),
+            message(b'Q', b"SELECT current_setting('standard_conforming_strings') AS s\0"),
+            message(b'Q', b"COMMIT\0"),
+            message(b'X', b""),
+        ]
+        .concat();
+        assert_eq!(got, expected, "the bytes sent differ:\n got      {:?}\n expected {:?}", String::from_utf8_lossy(&got), String::from_utf8_lossy(&expected));
+    }
+
     use super::*;
 
     #[test]

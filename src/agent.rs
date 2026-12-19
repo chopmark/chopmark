@@ -75,6 +75,9 @@ pub enum Target {
     Change { table: String, action: Action, rows: usize, change: String },
     /// status: the change asked about, and its status.
     Status { change: String, status: Status },
+    /// A call that stopped on an internal error in Chopmark (a panic, caught): not a refusal, and
+    /// shown as its own outcome (ruling B5). Recorded with `ok: false`.
+    InternalError,
 }
 
 /// One call to a tool.
@@ -82,7 +85,7 @@ pub enum Target {
 pub struct Call {
     pub at_ms: i64,
     pub tool: Tool,
-    /// Answered (true) or refused (false).
+    /// Answered (true), or refused or stopped on an internal error (false; the target says which).
     pub ok: bool,
     pub target: Target,
 }

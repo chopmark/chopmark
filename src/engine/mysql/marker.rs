@@ -8,11 +8,12 @@
 // refuses, with the sentences the Postgres engine uses (A-B3).
 //
 // The seal (M2-3). A marker row carries, in its column `mac`, HMAC-SHA256 under the
-// installation's secret (the configuration's lock_secret, which only Chopmark reads) of the
+// installation's secret (the configuration's lock_secret; out of the agent's reach only when
+// Chopmark runs as another operating-system user, ruling P1-3) of the
 // change id and digest. A row is proof that a change was applied only when its seal is right
 // and this installation's record of the change shows an attempt that was saved before its
 // COMMIT (`judge`). Anyone else can write a row (an account with INSERT on chopmark.*), and the
-// agent knows the change id and digest; no one else can make the seal. A row that is not proof
+// agent knows the change id and digest; no one without lock_secret can make the seal. A row that is not proof
 // is never "applied", and is never written over: the change is "not applied" when no attempt of
 // Chopmark's reached COMMIT, and "unknown" when one did. Apply and recovery judge a row with
 // the same function, so they give the same answer (M2-8).

@@ -56,17 +56,27 @@ export function suiteCounts(report) {
   return { tests: count('tests'), pass: count('pass'), fail: count('fail'), skipped: count('skipped'), cancelled: count('cancelled'), failed };
 }
 
-/** Runs the suite against `binary` with capture into `raw` (which must not exist). */
-export function runSuite({ binary, raw, earlier, only = [] }) {
+/**
+ * Runs the suite against `binary` with capture into `raw` (which must not exist). `leaveOut`
+ * names test files (whole names) that are not run: files written after the baseline, which has
+ * nothing to compare them with (AFTER_BASELINE in tools/prove-refactor.mjs). The conformance
+ * runner leaves them out through CHOPMARK_TEST_LEAVE_OUT; the names left out that `only` would
+ * have run are kept in the run's meta.
+ */
+export function runSuite({ binary, raw, earlier, only = [], leaveOut = [] }) {
   // An earlier run's captures in the same folder would be merged with this run's (each test
   // file's records twice, and read-only files that cannot be copied over).
   if (existsSync(join(raw, 'capture'))) throw new Error(`${raw} holds an earlier run's captures; give the proof a new --work folder.`);
+  const leftOut = readdirSync(join(ROOT, 'conformance', 'test'))
+    .filter((n) => n.endsWith('.test.ts') && leaveOut.includes(n) && (only.length === 0 || only.some((o) => n.includes(o))))
+    .sort();
   mkdirSync(join(raw, 'capture'), { recursive: true });
   const started = Date.now();
   const result = spawnSync(process.execPath, [join(ROOT, 'conformance', 'run.mjs'), ...only], {
     cwd: ROOT,
     env: {
       ...process.env,
+      CHOPMARK_TEST_LEAVE_OUT: leaveOut.join(','),
       CHOPMARK_TEST_CAPTURE: join(raw, 'capture'),
       // Each test file's captures under its own name, whatever an earlier tool of this process set.
       CHOPMARK_TEST_CAPTURE_NAME: '',
@@ -79,7 +89,7 @@ export function runSuite({ binary, raw, earlier, only = [] }) {
   const ended = Date.now();
   const report = (result.stdout ?? '') + (result.stderr ?? '');
   writeFileSync(join(raw, 'run.log'), report);
-  const meta = { binary, binarySha256: sha256File(binary), started, ended, exit: result.status, only, ...suiteCounts(report) };
+  const meta = { binary, binarySha256: sha256File(binary), started, ended, exit: result.status, only, ...(leftOut.length ? { leftOut } : {}), ...suiteCounts(report) };
   writeFileSync(join(raw, 'meta.json'), JSON.stringify(meta, null, 2));
   return meta;
 }

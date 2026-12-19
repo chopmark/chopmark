@@ -85,6 +85,25 @@ Each of these was run on 18 December and the command exited 1, naming the differ
 - A copy of a B0 run after midnight UTC with one date a default wrote changed to `2026-12-16`, not a run date, in a statement's parameter and in a record's cell: REF-1 and REF-3 `different` (`$4 = '2026-12-16'` against `'<run-date>'`; the record's digest check fails too).
 - A copy of the refactored build's run with one more line in `help` after the R9 line, and another with the R9 line changed to "PostgreSQL, MySQL.": REF-7 `different` both times, and the R9 entry is reported as not seen.
 
+## Release 0.4.0: the changes its rulings make, and the test files after the baseline
+
+The rulings of 0.4.0 (`P1-rulings-postgres-0.4.0.md`) change what the build says in a few named places. The proof holds them in a small list of its own, `tests/fixtures/proof-expected-0.4.0.json`, which it always reads; no option turns it off. Each entry names its ruling and the capture items that must carry it (`items`, by case and item name), and is one exact edit of an item's baseline text:
+
+- `paragraphs`: the paragraph init ends with (ruling P1-3, with B1 of Addendum 2), for REF-7's `init: success, ...` and `init --replace`, and REF-9's `init by the build under test`. The item must be the baseline's text with `"\n"`, the `lines` joined by `"\n"`, and `"\n"` put right after the one place `after` occurs.
+- `sentences`: words said instead of others, `old` (which occurs once in the baseline's item) replaced by `new`. Ruling B6: the first two sentences an agent gets when it connects, in REF-4's two `initialize` items and `server/discover`. Ruling C1: the `propose` tool's description, in REF-4's two `tools/list` items.
+
+A listed item that is exactly that is expected, and the case's line names the rulings: `REF-4   expected (ruling B6, C1)`, `REF-7   expected (plan R9, ruling P1-3)`, `REF-9   expected (ruling P1-3)`. A listed item without its change is `different`, and the line under it names the ruling (`the paragraph of ruling P1-3 is missing`, `the new words of ruling B6 are missing`). With a word of it changed, in another place, with the old words kept, or with any other change in the same item, it is `different` too. A listed item that was not captured at all fails the proof as well.
+
+The proof's own tests are not in the conformance suite: they need this baseline, which is not in the repository. Run them from the repository's root, where the baseline is:
+
+```sh
+node --test tools/prove-refactor.test.ts
+```
+
+They need no database, no binary and no lock, and take a few seconds. They check the list against runs made from the baseline's own captures (each ruled change passes when exact and fails when missing, partial or changed), that the leave-out list below names only files of the ordinary Postgres suite, and that the runner takes that list only from the proof.
+
+The Postgres suite gained one test file for these rulings after the baseline was captured: `init-closing.test.ts` (ruling P1-3). B0's run has nothing to compare it with, and its tests would change the suite's counts, so the suite run of REF-1 and REF-3 leaves it out (`AFTER_BASELINE` in `tools/prove-refactor.mjs`), and REF-1's line says so: `suite run: 517 tests, ...; left out, written after the baseline: init-closing.test.ts (ruling P1-3)`. Every other file runs, and the counts must still match the baseline's. The conformance runner leaves out the whole file names in `CHOPMARK_TEST_LEAVE_OUT` only when the proof's capture variable, `CHOPMARK_TEST_CAPTURE`, is set too; alone, the variable is refused and nothing runs (ruling B10). The ordinary suite run (`node conformance/run.mjs`) runs every file. A file goes on that list only when a ruling adds it, never to hide a difference.
+
 ## What B1 must know
 
 - Run it after each step: `node tools/prove-refactor.mjs --binary target/release/chopmark` (build the release first; the tool builds nothing). Before plan step R4, add `--skip REF-8b`; from R4 on, run it whole.
@@ -107,4 +126,6 @@ Each of these was run on 18 December and the command exited 1, naming the differ
 - `tests/fixtures/records/`: the REF-2 and REF-8 fixtures and their manifest.
 - `tests/fixtures/refactor-baseline/`: B0's captures (taken at 23:30 UTC on 17 December).
 - `tests/fixtures/refactor-expected.json`: the differences the plan demands.
+- `tests/fixtures/proof-expected-0.4.0.json`: the changes the rulings of 0.4.0 make (above).
+- `tools/prove-refactor.test.ts`: the proof's own tests (above).
 - `src/engine/refactor_proof_tests.rs`: the Rust parts of REF-2 and REF-8 (declared by `src/engine/mod.rs`).

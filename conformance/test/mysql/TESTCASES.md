@@ -1977,3 +1977,109 @@ FOR SHARE first, waited on it, and left the change unknown. Root now commits as 
 record (A-R12-14). The first run of round6-audit (`engines/T10/fix5c-a1.log`) gave the same verdicts; the
 approval's answer was then read as the whole page's text, and is now read from its alert section, where
 a 409 says why.
+
+## Thirteenth round (0.4.0 hardening: `P1-rulings-postgres-0.4.0.md`, P1-1 to P1-3; written by T11 before the build)
+
+Input: rulings P1-1 (a panic in any tool call is an error for that call, on Postgres too), P1-2 (the
+Postgres client refuses to reuse a connection after a dropped call) and P1-3 (the words about where the
+passwords are kept become true). Most of the round is Postgres's or the core's, so most of its cases
+are unit tests or Postgres files; they are listed here too, so that the round reads in one place.
+Assumptions: ASSUMPTIONS.md, "Thirteenth round" (A-R13-1 to A-R13-6). What the builder builds to (the
+paragraph, the list's format, seam S1): `engines/T11/RULINGS-T11.md`. Evidence: `engines/T11/`.
+
+| Case | File | What it proves | Ruling |
+|---|---|---|---|
+| MY-P13-01 | mysql/init-closing | A first init on MySQL ends with a blank line and the paragraph of `helpers/separate-user.ts`, once, right after Next; the limits section stays before Next | P1-3 |
+| MY-P13-02 | mysql/init-closing | init --replace on MySQL ends with the same paragraph | P1-3 |
+| MY-P13-03 | mysql/init-closing | Without --client, into another data directory: the same paragraph, which names no path | P1-3 |
+| PG-P13-01 to -04 | init-closing (Postgres) | The same on Postgres: a first init with the client file, init --replace, init without --client into another directory, and an init whose only table takes no change | P1-3 |
+| PROOF-P13-00 to -07 | proof-paragraphs (Postgres folder; no database) | The paragraph's own rules (at most four lines of 80 columns; the limit, the fix, the guide); the list `tests/fixtures/proof-expected-0.4.0.json` holds it exactly; `prove-refactor.mjs --from` passes the exact paragraph and fails on a changed word, on a missing paragraph (in every item, or in one), on the paragraph in another place, and on another change in the same item | P1-3 |
+| unit `mcp::tests::p1_1_*` (7) | src/mcp.rs | With the engine taken for Postgres's: a panic in describe, read, propose, status (a small record, and a large one read off the runtime's threads) and propose_undo is that call's internal error, with no word of the panic, in both protocol eras; pings and status calls made at the same time and after are answered as usual | P1-1 |
+| unit `pg::tests::p1_2_*` (4) | src/engine/postgres/pg.rs | After a call dropped in the middle of its reply, one dropped before any reply (an extended query) and a COMMIT dropped before ReadyForQuery: the next call fails as a lost conversation that says why, COMMIT is unknown, nothing more is sent and the socket is closed; a normal sequence sends exactly the bytes of the protocol written out by hand | P1-2 |
+| unit `separate_user_tests::p1_3_*` (4) | src/separate_user_tests.rs | No sentence of README.md or docs/ says the agent never sees the configuration's secrets without saying when; NOTES.md's item on the lock secret says both cases; the guide `docs/SEPARATE-USER.md` is there with what the ruling lists, and README.md and DESIGN.md link to it; the check itself catches the four sentences of 19 December | P1-3 |
+
+### Runs (thirteenth round)
+
+19 December 2026, before the build, on the tree at `d9d854a` with these tests.
+
+Unit tests (`cargo test p1_`): 10 fail, 5 pass (`engines/T11/unit-red-1.log`). Red, and why: describe,
+read, propose, propose_undo and the 2026 era (the call's task ends in the panic, "a scripted fault in
+..."); both status cases (seam S1 is missing). With the seam put in for a check and taken out again, the
+status cases end in the panic "a scripted fault in the store" (`unit-red-seam.log`); with the seam and
+with the engine condition in `call_tool` dropped, all twelve MCP tests pass (`unit-green-with-fix.log`).
+The three docs tests: four sentences flagged, NOTES.md's item lacks the same-user case, no guide. Green,
+and why: the four P1-2 tests, because the in-flight mark is already in `d9d854a` (engines refactor,
+audit R1-3). With the mark's check taken out for a check, the three dropped-call tests fail ("the next
+call waited for a reply"); with one more Sync per command, the byte test fails
+(`unit-p1-2-mutant-*.log`). The claim check's own test is green.
+
+Conformance, under the lock, each file alone: `init-closing.test.ts` on `chopmark-fix6-default`, 3 of 3
+fail (no paragraph); `mysql/init-closing.test.ts` on `chopmark-fix6`, 2 of 2 fail (no paragraph);
+`proof-paragraphs.test.ts`, 4 of 8 fail (P13-01: no list; P13-02: the exact paragraph is "different";
+P13-04: a build without the paragraph passes; P13-05: the failure does not name P1-3) and 4 pass as
+guards. With a prototype of the tool's change and the list in place for a check, then taken out, 8 of 8
+pass (`pg-proof-paragraphs-prototype.log`).
+
+A test fix in round5-propose-cost.test.ts (MY-R5-F3-09, A-R13-7; the coordinator's ruling of 19
+December). The last block of F3-09 sent four describe calls over the 1,017-column table at once while
+the probes ran; with the read probe that was five calls for serve's four permits, and one describe was
+refused ("already doing 4 things") about one run in four, on chopmark-fix6 and chopmark-fix7 alike
+(`engines/B8/`). The refusal is right. The block now sends three describe calls, the permits less the
+read probe, so the four permits are full and every describe must answer with the tables within 2 s, the
+probes within 2 s, as before. Runs: the file alone, ten times, on `engines/B3/bin/chopmark-fix7`,
+`CHOPMARK_TEST_MYSQL_CONCURRENCY=1`, under the lock (`engines/T11/propose-cost-1.log` to `-10.log`).
+
+### Fix round after the audit (Addendum 2 of the P1 rulings, B1 to B10; written by T11 before the build)
+
+Input: `P1-audit.md` (P1A-1 to P1A-15) and Addendum 2. Assumptions: A-R13-8 to A-R13-13. What the
+builder builds to: `engines/T11/RULINGS-T11.md`, "Fix round".
+
+| Case | File | What it proves | Ruling |
+|---|---|---|---|
+| MY-P13-01 to -03, PG-P13-01 to -04 | init-closing (both) | Changed, not weakened: init now ends with the paragraph whose last sentence is the ruled one ("Running Chopmark as a separate user stops that; the guide has the steps and their limits:"), fitted to four lines | B1 |
+| unit `separate_user_tests::b1_*` (5), `b8_*`, `b3_*` (2), `b4_*` | src/separate_user_tests.rs | The guide: serve as a launchd daemon (`UserName`) or a systemd unit (`User=`), no shell of the separate user left open; the setup in a plain terminal (tmux and screen named, and why) with `/usr/bin/sudo` (and why); a macOS role account with no password; the new items it does not protect against; "another machine is the real boundary" once, before step 1; sudo's two defaults and `sudo -k`; a new passphrase, the statement that ends the roles' sessions on Postgres, who can run it, and MySQL's `--replace` ending them; "only guess" with its condition; no doc says other calls are not affected, and NOTES says when to restart serve | B1, B3, B4, B8 |
+| unit `separate_user_tests::b6_*` and the CHANGELOG in the claim check | src/separate_user_tests.rs | The claim check reads the CHANGELOG and every string of the program (outside its tests) | B6 |
+| unit `mcp::tests::b4_*`, `e6_*`, `p1_1_*` (changed) | src/mcp.rs | The reply to a call that stopped on a panic, with the engine taken for Postgres's and for MySQL's: names the call, says it stopped on an internal error in Chopmark, that the detail is in serve's log, and status; never that other calls are not affected | B4 |
+| unit `mysql::read::tests::b4_*` | src/engine/mysql/read.rs | MySQL's own reply for a read that panicked claims the same and no more | B4 |
+| unit `mcp::tests::b6_*` | src/mcp.rs | The words at connect begin with the ruled sentences, on both engines, in initialize and server/discover, and hold neither old sentence | B6 |
+| decide-forms (changed) | decide-forms (Postgres) | The instructions begin with the ruled sentences | B6 |
+| unit `setup::tests::b5_*` | src/setup.rs | A call that stopped on a panic shows on the Agent page as "Failed · an internal error in Chopmark", not "Refused"; a refusal stays "Refused" | B5 |
+| unit `panic_hook_tests::b7_*` (2) | src/panic_hook_tests.rs (declared by the builder with the seam) | Serve's panic hook writes one line, without control characters and with at most 500 characters of the message, and does not hand the panic on to the hook it replaced; serve sets it | B7 |
+| unit `pg::tests::p1_2_*` (changed) | src/engine/postgres/pg.rs | COMMIT on a connection out of step is Unknown, and only Unknown | B9 |
+| PROOF-P13-00 to -07 (moved), PROOF-B6-01 to -06, PROOF-B2-01, RUNNER-B10-01 to -03 | tools/prove-refactor.test.ts (outside the suite) | The proof's own tests, moved with their checks; the second named entry (the words at connect: passes exact, fails on a changed word, the old words, two of three items, another change); the leave-out list names only suite files and not the proof's tests; the runner refuses the leave-out list without the proof's capture variable, on postgres and mongodb, and says why | B2, B6, B10 |
+
+### Runs (fix round, before the build)
+
+19 December 2026, on the tree with the builder's round and these tests; binaries `chopmark-fix7` and
+`chopmark-fix7-default`. Logs in `engines/T11/fix-*`.
+
+Unit tests, whole suite (`fix-unit-full.log`): 19 fail, each for its ruling. B6: the instructions still
+begin "You cannot write to the database". B4: the reply says "Other calls are not affected" (the B4
+test, the E6 test and six P1-1 tests, which now check the reply's words too). B1, B3, B4 docs, B8: nine
+guide and docs tests (no `UserName`, no `/usr/bin/sudo`, no `-roleAccount`, no "real boundary", no
+terminal item, no new passphrase, "only guess" without its condition, the CHANGELOG's "other calls are
+not disturbed", one sudo default). B5: the failed call shows "Refused". Green, because the code holds:
+the P1-2 tests with B9's Unknown only, the claim check over the program's strings and the CHANGELOG,
+and the P1-3 docs tests. With the mysql feature (`fix-unit-mysql-read.log`): MySQL's read reply says
+"Other reads are not affected". B7's module, declared for a check: it does not compile, since
+`serve::panic_hook` is missing (`fix-unit-b7-declared.log`); with a prototype of the seam, put in and
+taken out again, both B7 tests pass (`fix-unit-b7-prototype.log`).
+
+Conformance, under the lock, each file alone: `init-closing.test.ts` 3 of 3 fail, `mysql/init-closing`
+2 of 2 fail (the old last sentence), `decide-forms.test.ts` 1 of 11 fails (the old instructions).
+`node --test tools/prove-refactor.test.ts`: 6 of 18 fail (B6-02: REF-4 is "different"; B6-04: the old
+words pass; B6-05: the failure does not name B6; B2-01: AFTER_BASELINE still names
+proof-paragraphs.test.ts; B10-01 and -02: the leave-out list is taken without the capture variable);
+the moved P13 tests, B6-01, -03, -06 and B10-03 pass.
+
+Addendum 3 (C1 to C3), before the build (`engines/T11/c-*`): `mcp::tests::c1_*` (new) and the B0 words
+test (`refactor_proof_tests::ref8_postgres_words_are_b0s_exact_text`, now pinning C1's one change) fail:
+propose still says "on a page you cannot use". The B4 tests (the MCP reply on both engines, MySQL's
+read reply) now require the exact C2 reply and fail on the old one. PROOF-C1-01 to -04 (tools/
+prove-refactor.test.ts): -02 and -03 fail (the tool has no "sentences" yet), -01 and -04 pass.
+`panic_hook_tests::c3_*` (in the undeclared module): with a prototype that drops control characters
+only, it fails on U+202E; with `page::unseen_characters` as well, it passes. Unit suite: 21 fail.
+
+Addendum 5 (E1 to E4, docs only), before the change: `separate_user_tests::e1_*` to `e4_*` fail on the
+guide as it is (commands under sudo by their names, curl without `-q`, no opening notice, the old MySQL
+sentence, the log "readable by you"); the other fourteen docs tests pass (`engines/T11/e-unit-separate-user.log`).

@@ -856,8 +856,10 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         ]);
     }
 
-    // 10. What to do next, as commands that work as printed.
+    // 10. What to do next, as commands that work as printed; then where the passwords are
+    // kept, and the fix (ruling P1-3).
     lines.extend(next_steps(options, &entries, client_path.as_deref()));
+    lines.extend(separate_user_lines());
     out.lines(&lines);
     Ok(0)
 }

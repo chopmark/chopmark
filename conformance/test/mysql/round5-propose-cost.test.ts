@@ -466,11 +466,20 @@ test('MY-R5-F3-09 (F3): the other tools\' large inputs (measured cheap on fix4) 
     for (const ms of p.took) assert.ok(ms <= 2000, `${what}: took ${p.took.join(', ')} ms`);
     assertAnswered(p, 2000, `four of: ${what}`);
   }
-  // describe over a 1,017-column table, four at once.
-  const p = await whileRunning([0, 1, 2, 3].map(() => () => post(tool('describe', {}))));
-  t.diagnostic(`describe with the wide table: took ${p.took.join(', ')} ms, HTTP ${p.replies.map((r) => r.status).join(', ')}`);
-  assertReached(p, 'four describe calls');
+  // describe over a 1,017-column table, as many at once as serve's permits for database work allow
+  // beside the probes (A-R13-7). Each describe takes one of the agent's permits, and so does the read
+  // probe, which runs from the same moment; serve does not wait for a permit, it refuses the call
+  // ("already doing 4 things"), which is right. Four describe calls and the probe's read were five
+  // for four permits, and one describe was refused about one run in four, by timing alone. Three
+  // describe calls and the read probe fill the four permits exactly, so every describe must answer
+  // with the tables, and database work is still at its most while the probes are timed.
+  const permits = 4; // maxConcurrentDatabaseWork, serve's default; this scenario does not change it
+  const probesWithAPermit = 1; // the read probe; health, ping and status take none
+  const describes = permits - probesWithAPermit;
+  const p = await whileRunning(Array.from({ length: describes }, () => () => post(tool('describe', {}))));
+  t.diagnostic(`describe with the wide table, ${describes} at once: took ${p.took.join(', ')} ms, HTTP ${p.replies.map((r) => r.status).join(', ')}`);
+  assertReached(p, `${describes} describe calls`);
   for (const a of p.answers) assert.ok(!a.isError, `describe answers with the tables: ${a.text.slice(0, 200)}`);
   for (const ms of p.took) assert.ok(ms <= 2000, `describe took ${p.took.join(', ')} ms`);
-  assertAnswered(p, 2000, 'four describe calls');
+  assertAnswered(p, 2000, `${describes} describe calls`);
 });

@@ -291,8 +291,9 @@ impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
     }
 }
 
-/// What the agent is told when a read panicked.
-const INTERNAL_ERROR: &str = "Chopmark met an internal error while it handled this read, and stopped the read. This is a fault in Chopmark, not in the read or the database; serve's log holds the detail. Nothing was changed. Other reads are not affected.";
+/// What the agent is told when a read panicked: the same three things as every tool's reply
+/// (rulings B4 and C2), with "read".
+const INTERNAL_ERROR: &str = "This read call stopped on an internal error in Chopmark. The detail is in the log of chopmark serve. If this call was proposing a change, the person's review page shows whether it was recorded.";
 
 pub async fn read(engine: &MySqlEngine, work: Work<'_>, request: &serde_json::Value) -> Result<ReadAnswer, Refusal> {
     match CatchPanic(Box::pin(read_checked(engine, work, request))).await {
@@ -300,7 +301,7 @@ pub async fn read(engine: &MySqlEngine, work: Work<'_>, request: &serde_json::Va
         Err(said) => {
             // What was open is dropped with the read: its connection is ended by the guard, and
             // its permit comes back when MySQL no longer lists its thread.
-            eprintln!("chopmark: the read tool stopped on an internal error (a panic): {}", crate::engine::mysql::wire::printable(said.as_bytes(), 500));
+            eprintln!("chopmark: the read tool stopped on an internal error (a panic): {}", crate::util::for_the_log(&said));
             Err(Refusal(INTERNAL_ERROR.into()))
         }
     }
@@ -605,6 +606,8 @@ mod tests {
 
     #[tokio::test]
     async fn r4_2_a_panic_in_a_request_is_that_requests_answer() {
+        // One test at a time changes the process's panic hook (B7's test does too).
+        let _hook_turn = crate::engine::fake::PANIC_HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let panicked = CatchPanic(Box::pin(async {
@@ -619,6 +622,25 @@ mod tests {
         assert_eq!(panicked, Err("a fault in the parser".to_string()));
         // The next request is served as if nothing had happened.
         assert_eq!(CatchPanic(Box::pin(async { 7 })).await, Ok(7));
-        assert!(INTERNAL_ERROR.contains("internal error") && INTERNAL_ERROR.contains("Nothing was changed"));
+        // The read's reply after a panic is C2's (P1 rulings, Addenda 3 and 4).
+        assert_eq!(
+            INTERNAL_ERROR,
+            "This read call stopped on an internal error in Chopmark. The detail is in the log of chopmark serve. If this call was proposing a change, the person's review page shows whether it was recorded."
+        );
+    }
+
+    #[test]
+    fn b4_the_reads_internal_error_claims_only_what_is_known() {
+        // Rulings B4 and C2 (P1A-4), MySQL's own reply for a read that panicked: the same three
+        // things as every tool's reply, in the same words (RULINGS-T11.md, Fix round, C2), and no
+        // claim about other reads or calls.
+        let lower = INTERNAL_ERROR.to_lowercase();
+        for said in ["not affected", "other reads", "other calls", "unaffected", "not disturbed", "status"] {
+            assert!(!lower.contains(said), "the read's reply says {said:?}: {INTERNAL_ERROR}");
+        }
+        assert_eq!(
+            INTERNAL_ERROR,
+            "This read call stopped on an internal error in Chopmark. The detail is in the log of chopmark serve. If this call was proposing a change, the person's review page shows whether it was recorded."
+        );
     }
 }

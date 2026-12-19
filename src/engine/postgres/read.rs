@@ -99,7 +99,9 @@ fn blank_comments_and_strings(source: &str) -> String {
 /// (pg_advisory_lock, pg_try_advisory_xact_lock, ...), outside comments and
 /// string literals, in any case, quoted or not. A courtesy, not a boundary
 /// (design section 17): what keeps the agent from delaying an apply is that
-/// apply's lock key is derived with a secret the agent never sees.
+/// apply's lock key is derived with a secret from the configuration, which the
+/// agent never sees when Chopmark runs as another operating-system user or on
+/// another machine (an agent running as the same user can read it; ruling P1-3).
 pub fn calls_advisory_lock(sql: &str) -> bool {
     let text = blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase();
     text.contains("pg_advisory_") || text.contains("pg_try_advisory_")

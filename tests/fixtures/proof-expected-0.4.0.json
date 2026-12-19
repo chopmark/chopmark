@@ -1,0 +1,50 @@
+{
+  "about": [
+    "Differences from B0 that the rulings of release 0.4.0 demand, beyond the refactor's own (refactor-expected.json), each as exact text (P1-rulings-postgres-0.4.0.md: ruling P1-3 with Addendum 2, B1; ruling B6; Addendum 3, C1).",
+    "\"paragraphs\": a paragraph the build under test must add to each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"\\n\", the lines joined by \"\\n\", and \"\\n\" put right after the one place where \"after\" occurs.",
+    "\"sentences\": words the build under test must say instead of others in each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"old\", which occurs there exactly once, replaced by \"new\".",
+    "tools/prove-refactor.mjs always reads this file. A listed item without the change, with a word of it changed, with it in another place, with the old words kept, or with any other difference, is different, and the proof fails.",
+    "The conformance suites hold the same paragraph (conformance/test/helpers/separate-user.ts): init's standard output, on Postgres and on MySQL, ends with a blank line and it. The unit tests of src/mcp.rs hold the same new words. Change either only by a ruling, in every place at once."
+  ],
+  "paragraphs": [
+    {
+      "ruling": "P1-3",
+      "name": "init: where the database passwords are kept, and the separate user",
+      "lines": [
+        "  An agent running as the same operating-system user as Chopmark can read the",
+        "  database passwords in its configuration file and use them. Running Chopmark",
+        "  as a separate user stops that; the guide has the steps and their limits:",
+        "  https://github.com/chopmark/chopmark/blob/main/docs/SEPARATE-USER.md"
+      ],
+      "after": "     with your passphrase.\n",
+      "items": [
+        { "case": "REF-7", "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)" },
+        { "case": "REF-7", "item": "REF-7 init --replace" },
+        { "case": "REF-9", "item": "init by the build under test" }
+      ]
+    }
+  ],
+  "sentences": [
+    {
+      "ruling": "B6",
+      "name": "the words an agent gets when it connects",
+      "old": "You cannot write to the database. A person approves every change on a page you cannot use.",
+      "new": "You have no tool that writes to the database. A person approves every change with a passphrase you do not have.",
+      "items": [
+        { "case": "REF-4", "item": "REF-4 mcp legacy initialize 2025-06-18" },
+        { "case": "REF-4", "item": "REF-4 mcp legacy initialize 2025-11-25" },
+        { "case": "REF-4", "item": "REF-4 mcp modern server/discover" }
+      ]
+    },
+    {
+      "ruling": "C1",
+      "name": "the propose tool's description, sent at connect",
+      "old": "Nothing is written until a person approves it on a page you cannot use;",
+      "new": "Nothing is written until a person approves it with a passphrase you do not have;",
+      "items": [
+        { "case": "REF-4", "item": "REF-4 mcp legacy tools/list" },
+        { "case": "REF-4", "item": "REF-4 mcp modern tools/list" }
+      ]
+    }
+  ]
+}
