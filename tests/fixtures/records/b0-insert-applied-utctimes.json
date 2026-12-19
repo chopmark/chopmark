@@ -1,0 +1,176 @@
+{
+  "format": 1,
+  "id": "78d3814f-e957-4da6-86dd-a716635e5897",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:09.063Z",
+  "updatedAt": "2026-12-17T23:14:09.547Z",
+  "database": {
+    "label": "app on 127.0.0.1:57210",
+    "host": "127.0.0.1",
+    "port": "57210",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415227101251691",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "3fe288b5-2703-4e73-a60b-14baf075f991"
+  },
+  "table": {
+    "schema": "public",
+    "name": "visits"
+  },
+  "reason": "Insert, made by B0: the time is filled in UTC.",
+  "shape": {
+    "tableOid": "16396",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "20",
+        "type": "bigint",
+        "generated": false
+      },
+      {
+        "name": "customer_id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "seen_at",
+        "typeOid": "1114",
+        "type": "timestamp without time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "bigint"
+    },
+    {
+      "name": "customer_id",
+      "type": "integer"
+    },
+    {
+      "name": "seen_at",
+      "type": "timestamp without time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "insert",
+  "utcTimes": {
+    "columns": [
+      "seen_at"
+    ],
+    "zone": "Asia/Kolkata",
+    "zoneIsUtc": false
+  },
+  "operations": [
+    {
+      "insert": {
+        "customer_id": "2"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "2"
+      },
+      "afterKey": {
+        "id": "2"
+      },
+      "asked": {
+        "customer_id": "2"
+      },
+      "after": [
+        "2",
+        "2",
+        "2026-12-17 23:14:08.993556"
+      ],
+      "filled": {
+        "id": "sequence",
+        "seen_at": "time"
+      }
+    }
+  ],
+  "digest": "0082ff30fe1f00af5579e070a129dbb55a21ae5ef365d8ee179cc061fc6d0f69",
+  "status": "applied",
+  "statusReason": "Applied.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:09.063Z",
+      "status": "pending",
+      "note": "proposed"
+    },
+    {
+      "at": "2026-12-17T23:14:09.380Z",
+      "status": "approved",
+      "note": "Approved; applying now."
+    },
+    {
+      "at": "2026-12-17T23:14:09.547Z",
+      "status": "applied",
+      "note": "Applied."
+    }
+  ],
+  "authorisation": {
+    "changeId": "78d3814f-e957-4da6-86dd-a716635e5897",
+    "digest": "0082ff30fe1f00af5579e070a129dbb55a21ae5ef365d8ee179cc061fc6d0f69",
+    "database": "app on 127.0.0.1:57210",
+    "approver": "test reviewer",
+    "method": "passphrase",
+    "approvedAt": "2026-12-17T23:14:09.380Z",
+    "note": "Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed."
+  },
+  "attempt": {
+    "startedAt": "2026-12-17T23:14:09.393Z",
+    "transactionId": "737",
+    "transactionTime": "2026-12-17 23:14:09.401606+00",
+    "readBack": [
+      [
+        "2",
+        "2",
+        "2026-12-17 23:14:08.993556"
+      ]
+    ]
+  },
+  "execution": {
+    "outcome": "applied",
+    "transactionId": "737",
+    "transactionTime": "2026-12-17 23:14:09.401606+00",
+    "rowDigests": [
+      {
+        "key": {
+          "id": "2"
+        },
+        "digest": "ed74d341b051d7e2cc39df133f3fb5f68319506227e7959237e6c287b7427c53"
+      }
+    ],
+    "learnedFrom": "commit reply"
+  },
+  "appliedRows": [
+    [
+      "2",
+      "2",
+      "2026-12-17 23:14:08.993556"
+    ]
+  ],
+  "recovery": null,
+  "keyedLock": true,
+  "tableRowsEstimate": 1,
+  "agentName": "chopmark-tests"
+}

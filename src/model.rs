@@ -2,12 +2,64 @@
 // status transitions (interface sections 4, 8 and 10).
 
 use crate::canonical::digest_of;
-use crate::catalog::{DatabaseIdentity, TableShape};
-use crate::pg::Cell;
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+
+/// A cell: the database's text for a value, or null. Nothing else, anywhere.
+pub type Cell = Option<String>;
+
+/// How every reason for something outside the scope of this release ends (design section 21).
+pub const NOT_IN_THIS_RELEASE: &str = "not supported in this release";
+
+/// The database a change was reviewed on, as init and the preview read it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseIdentity {
+    pub label: String,
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub database_oid: String,
+    pub system_identifier: Option<String>,
+    pub server_version: String,
+    /// The random id init stores in chopmark.installation (design section 15.1, finding 1).
+    #[serde(default)]
+    pub installation_id: Option<String>,
+}
+
+/// The table's (or collection's) shape as the engine that previewed the change recorded it:
+/// JSON the core never looks inside. Each engine reads its own (Postgres: `catalog::TableShape`).
+/// Kept as the record's own bytes, so saving a record again never re-serialises it here.
+#[derive(Clone, Debug)]
+pub struct Shape(Box<serde_json::value::RawValue>);
+
+impl Shape {
+    /// The shape's JSON text.
+    pub fn text(&self) -> &str {
+        self.0.get()
+    }
+
+    /// A typed shape as a record holds it: pretty JSON, indented as a field of the record,
+    /// so the record's file has exactly the bytes a typed field would give it.
+    pub fn of<T: Serialize>(value: &T) -> Result<Shape, String> {
+        let pretty = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        serde_json::value::RawValue::from_string(pretty.replace('\n', "\n  ")).map(Shape).map_err(|e| e.to_string())
+    }
+}
+
+impl Serialize for Shape {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Box::<serde_json::value::RawValue>::deserialize(deserializer).map(Shape)
+    }
+}
 
 /// A JSON object that keeps its keys in order (primary key order, for example).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -20,6 +72,15 @@ impl<V> OrderedMap<V> {
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.0.iter().any(|(k, _)| k == key)
+    }
+
+    /// Each key's first value, by key: what `get` gives, made once for many lookups.
+    pub fn first_by_name(&self) -> std::collections::HashMap<&str, &V> {
+        let mut out = std::collections::HashMap::with_capacity(self.0.len());
+        for (k, v) in &self.0 {
+            out.entry(k.as_str()).or_insert(v);
+        }
+        out
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
@@ -343,7 +404,12 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
+    /// 1 for a record of rows (every engine of the rows family); 2 for a record of documents.
     pub format: u32,
+    /// The engine the change was reviewed on. Absent for Postgres, so a Postgres record is
+    /// byte for byte what release 0.3.0 writes, and its digest is unchanged (plan 3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub id: String,
     /// "change" or "undo".
     pub kind: String,
@@ -353,7 +419,7 @@ pub struct Change {
     pub database: DatabaseIdentity,
     pub table: TableName,
     pub reason: String,
-    pub shape: TableShape,
+    pub shape: Shape,
     pub columns: Vec<ChangeColumn>,
     pub primary_key: Vec<String>,
     /// What the change does (design section 23, D1). Absent from a record release 0.2
@@ -385,6 +451,10 @@ pub struct Change {
     pub operations: Vec<Operation>,
     /// One entry per row, in primary-key order.
     pub rows: Vec<RowImages>,
+    /// The documents of a format 2 record (the documents family). Absent from every rows
+    /// record. The core never looks inside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<serde_json::Value>,
     pub digest: String,
     pub status: Status,
     pub status_reason: Option<String>,
@@ -565,6 +635,11 @@ impl Change {
         self.action.unwrap_or_default()
     }
 
+    /// The engine the change was reviewed on: "postgresql" when the record names none.
+    pub fn engine_id(&self) -> &str {
+        self.engine.as_deref().unwrap_or(crate::engine::POSTGRESQL)
+    }
+
     /// What a build before release 0.1 recorded for this change that this release does
     /// not support (design section 21.2), as a sentence; None for any other change.
     pub fn earlier_rules(&self) -> Option<String> {
@@ -581,7 +656,7 @@ impl Change {
         (!held.is_empty()).then(|| {
             format!(
                 "this change was previewed by an earlier version of Chopmark under rules that are {}: {}. Chopmark never applies such a change; ask the agent to propose it again",
-                crate::catalog::NOT_IN_THIS_RELEASE,
+                NOT_IN_THIS_RELEASE,
                 held.join("; ")
             )
         })
@@ -592,9 +667,11 @@ impl Change {
 /// release 0.1 also covered automaticColumns, acknowledgedTriggers and
 /// acceptUnseenEffects; their digests were computed then and are kept as they are.
 /// `action` is covered from release 0.3 on; a record release 0.2 wrote has none, so its
-/// digest is what it was (design section 23, D9).
-const DIGESTED: [&str; 17] = [
+/// digest is what it was (design section 23, D9). `engine` and `documents` the same way: a
+/// Postgres record has neither, so its digest is what it was (plan 3.1).
+const DIGESTED: [&str; 19] = [
     "format",
+    "engine",
     "id",
     "kind",
     "undoOf",
@@ -611,6 +688,7 @@ const DIGESTED: [&str; 17] = [
     "utcTimes",
     "operations",
     "rows",
+    "documents",
 ];
 
 /// Columns of a new row filled with the time in UTC, and the database's ordinary time zone.
@@ -641,17 +719,33 @@ pub fn row_digest(cells: &[Cell]) -> String {
     digest_of(&serde_json::to_value(cells).expect("cells always serialise"))
 }
 
+/// The digest of each row as read back, keyed by its key after the change (moved from apply.rs).
+pub fn row_digests_of(change: &Change, read_back: Option<&Vec<Vec<Cell>>>) -> Vec<RowDigest> {
+    let Some(read_back) = read_back else { return Vec::new() };
+    change
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| RowDigest { key: row.after_key.clone(), digest: read_back.get(i).map(|r| row_digest(r)).unwrap_or_default() })
+        .collect()
+}
+
 /// Classifies every cell of a row from its images.
 pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> {
     if row.after.is_empty() {
         return columns.iter().map(|_| CellKind::Deleted).collect();
     }
+    // The asked and filled cells by name, made once per row, each keeping the first entry of a
+    // name as `OrderedMap::get` finds it: the work grows with the cells, not with columns times
+    // cells (audit M7-54, ruling G2).
+    let asked = row.asked.first_by_name();
+    let filled = row.filled.first_by_name();
     columns
         .iter()
         .enumerate()
         .map(|(i, column)| {
-            if row.before.is_empty() && !row.asked.contains_key(&column.name) {
-                let how = match row.filled.get(&column.name).map(String::as_str) {
+            if row.before.is_empty() && !asked.contains_key(column.name.as_str()) {
+                let how = match filled.get(column.name.as_str()).map(|v| v.as_str()) {
                     Some("default") => "default",
                     Some("time") => "time",
                     Some("uuid") => "uuid",
@@ -663,8 +757,8 @@ pub fn classify_row(columns: &[ChangeColumn], row: &RowImages) -> Vec<CellKind> 
             }
             let before = row.before.get(i).cloned().flatten();
             let after = row.after.get(i).cloned().flatten();
-            if let Some(asked) = row.asked.get(&column.name) {
-                if *asked == after { CellKind::Asked } else { CellKind::AskedDiffers }
+            if let Some(asked) = asked.get(column.name.as_str()) {
+                if **asked == after { CellKind::Asked } else { CellKind::AskedDiffers }
             } else if before == after {
                 CellKind::Unchanged
             } else {

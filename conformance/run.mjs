@@ -7,24 +7,70 @@
 //   node conformance/run.mjs                 every file, against target/release/chopmark
 //   node conformance/run.mjs stale lost      only files whose names contain these words
 //   CHOPMARK_TEST_COMMAND="node prototype/dist/cli.js" node conformance/run.mjs
+//   CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs    the MySQL files instead
+//
+// CHOPMARK_TEST_ENGINE picks the engine whose files run (plan step R10): postgres (the
+// default) runs test/*.test.ts, exactly as before. mysql hands the run to
+// test/mysql/run-mysql.mjs, the MySQL files' own runner (three files at a time, a longer test
+// timeout, and a cleanup of only the servers its run log lists), with the same arguments and
+// environment; mongodb does the same with test/mongodb/run-mongodb.mjs when that runner exists,
+// and else runs test/mongodb/*.test.ts as this runner runs the Postgres files. all runs the
+// three in turn, each as its own run.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 const PG_BIN = process.env.CHOPMARK_TEST_PG_BIN ?? '/opt/homebrew/opt/postgresql@16/bin';
 const PREFIX = 'chopmark-test-';
-const testDir = join(HERE, 'test');
+const ENGINES = ['postgres', 'mysql', 'mongodb'];
+const engine = process.env.CHOPMARK_TEST_ENGINE?.trim() || 'postgres';
+if (engine !== 'all' && !ENGINES.includes(engine)) {
+  console.error(`CHOPMARK_TEST_ENGINE must be postgres, mysql, mongodb or all, not ${JSON.stringify(engine)}.`);
+  process.exit(2);
+}
+/** Runs `script` with this run's arguments, and ends with its exit status. */
+function handOver(script, env) {
+  const run = spawnSync(process.execPath, [script, ...process.argv.slice(2)], { stdio: 'inherit', env: { ...process.env, ...env } });
+  process.exit(run.status ?? 1);
+}
+if (engine === 'all') {
+  let worst = 0;
+  for (const one of ENGINES) {
+    console.error(`Engine: ${one}`);
+    const run = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: 'inherit', env: { ...process.env, CHOPMARK_TEST_ENGINE: one } });
+    worst = Math.max(worst, run.status ?? 1);
+  }
+  process.exit(worst);
+}
+if (engine === 'mysql') handOver(join(HERE, 'test', 'mysql', 'run-mysql.mjs'));
+if (engine === 'mongodb' && existsSync(join(HERE, 'test', 'mongodb', 'run-mongodb.mjs'))) handOver(join(HERE, 'test', 'mongodb', 'run-mongodb.mjs'));
+const testDir = engine === 'mongodb' ? join(HERE, 'test', 'mongodb') : join(HERE, 'test');
+if (!existsSync(testDir)) {
+  console.error(`No test files for ${engine} in ${testDir}; nothing to run.`);
+  process.exit(0);
+}
 const only = process.argv.slice(2);
 const files = readdirSync(testDir)
   .filter((name) => name.endsWith('.test.ts'))
   .filter((name) => only.length === 0 || only.some((o) => name.includes(o)))
   .sort()
   .map((name) => join(testDir, name));
+// No file to run: node --test given no file would look for tests itself, everywhere under
+// the current folder, so the runner stops here. A filter that matches no file is a mistake;
+// another engine's folder may hold no test file yet.
+if (files.length === 0) {
+  if (only.length > 0) {
+    console.error(`No test file in ${testDir} matches ${only.map((o) => JSON.stringify(o)).join(', ')}; nothing was run.`);
+    process.exit(1);
+  }
+  console.error(`No test files for ${engine} in ${testDir}; nothing to run.`);
+  process.exit(0);
+}
 
 const custom = process.env.CHOPMARK_TEST_COMMAND?.trim();
 if (!custom) {
@@ -42,13 +88,17 @@ function leftoverDirs() {
     .map((name) => join(tmpdir(), name));
 }
 
-/** Processes whose command line names a throwaway cluster's directory: Postgres, or Chopmark serving from one. */
-function leftoverProcesses() {
+/**
+ * Processes whose command line names one of `dirs`, this run's throwaway directories: Postgres,
+ * or Chopmark serving from one. Another suite's processes are never among them.
+ */
+function leftoverProcesses(dirs) {
+  const names = dirs.flatMap((d) => [d, `/private${d}`]);
   const result = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
   return (result.stdout ?? '')
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line.includes(`/${PREFIX}`) && !line.includes(' ps -axo'))
+    .filter((line) => names.some((d) => line.includes(d)) && !line.includes(' ps -axo'))
     .map((line) => ({ pid: Number(line.split(/\s+/)[0]), command: line.slice(line.indexOf(' ') + 1) }));
 }
 
@@ -56,12 +106,20 @@ const before = new Set(leftoverDirs());
 if (before.size > 0) {
   console.error(`Note: ${before.size} directories named ${PREFIX}* existed before the tests; they are not counted.`);
 }
-const processesBefore = new Set(leftoverProcesses().map((p) => p.pid));
+// Every throwaway directory this run's test files make is written to the run's log
+// (conformance/run-log.mjs); the cleanup below touches only those, and the processes that
+// name them, never another suite's (audit R1: the runner hazards).
+const runLogDir = mkdtempSync(join(tmpdir(), 'chopmark-runlog-'));
+const runLog = join(runLogDir, 'dirs.log');
+writeFileSync(runLog, '');
 
-const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=6', '--test-timeout=180000', ...files], {
+const result = spawnSync(process.execPath, ['--test', '--import', pathToFileURL(join(HERE, 'run-log.mjs')).href, '--test-reporter=tap', '--test-concurrency=6', '--test-timeout=180000', ...files], {
   stdio: ['ignore', 'pipe', 'inherit'],
   maxBuffer: 64 * 1024 * 1024,
+  env: { ...process.env, CHOPMARK_TEST_RUN_LOG: runLog },
 });
+const ours = [...new Set(readFileSync(runLog, 'utf8').split('\n').filter(Boolean))];
+rmSync(runLogDir, { recursive: true, force: true });
 const output = result.stdout.toString();
 // A pipe is written in the background, and process.exit() does not wait for it: without
 // this, everything after the first 64 or 128 KiB of the report is lost when the output
@@ -74,8 +132,7 @@ const cancelled = Number(/^# cancelled (\d+)/m.exec(output)?.[1] ?? '0');
 const failed = result.status !== 0 || notOk > 0 || cancelled > 0;
 
 let left = 0;
-for (const dir of leftoverDirs()) {
-  if (before.has(dir)) continue;
+for (const dir of ours.filter((d) => existsSync(d))) {
   left++;
   const data = join(dir, 'data');
   if (existsSync(join(data, 'postmaster.pid'))) {
@@ -87,8 +144,7 @@ for (const dir of leftoverDirs()) {
   rmSync(dir, { recursive: true, force: true });
 }
 let stray = 0;
-for (const p of leftoverProcesses()) {
-  if (processesBefore.has(p.pid)) continue;
+for (const p of leftoverProcesses(ours)) {
   stray++;
   console.error(`Leftover process ${p.pid}: ${p.command}; stopping it.`);
   try {

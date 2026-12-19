@@ -11,7 +11,7 @@
 
 use crate::model::Action;
 use crate::page::{edge_space, mixed_alphabet_letters, name_unseen, unseen_characters};
-use crate::pg::Cell;
+use crate::model::Cell;
 use crate::view::{CellView, ChangeView};
 
 /// Where a flag is.

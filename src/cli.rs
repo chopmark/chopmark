@@ -58,6 +58,8 @@ pub fn help(version: &str, name: &str) -> Vec<Line> {
         2,
         2,
     ));
+    // Which engines this build was made with (plan section 4).
+    out.extend(wrap(&format!("Databases this build supports: {}.", crate::engine::built_in().join(", ")), 2, 2));
     out
 }
 
@@ -94,7 +96,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
     while i < rest.len() {
         let arg = &rest[i];
         let Some(option) = arg.strip_prefix("--") else {
-            return Err(UsageError(format!("Unexpected argument {}.", crate::preview::json_string(arg))));
+            return Err(UsageError(format!("Unexpected argument {}.", crate::refusal::json_string(arg))));
         };
         let (name, inline) = match option.split_once('=') {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -161,7 +163,7 @@ pub fn actions(list: &[String]) -> Result<Vec<crate::model::Action>, UsageError>
         let Some(action) = crate::model::Action::parse(name) else {
             return Err(UsageError(format!(
                 "--actions takes update, insert and delete, separated by commas; {} is not one of them.",
-                crate::preview::json_string(name)
+                crate::refusal::json_string(name)
             )));
         };
         if out.contains(&action) {
@@ -255,6 +257,10 @@ mod tests {
             for line in text.lines() {
                 assert!(line.chars().count() <= 78, "{} columns: {line}", line.chars().count());
             }
+            // Which databases this build supports, on a line of its own (plan section 4).
+            // The engines of this build: PostgreSQL alone by default, with MySQL when its feature is on.
+            let supported = if cfg!(feature = "mysql") { "PostgreSQL, MySQL" } else { "PostgreSQL" };
+            assert!(text.ends_with(&format!("\n  Databases this build supports: {supported}.\n")), "{text}");
             let before_release = text.split("In this release").next().unwrap();
             assert!(!before_release.lines().any(|l| l.starts_with("      ")), "a help row wrapped: {before_release}");
             for option in VALUE_OPTIONS.iter().chain(FLAG_OPTIONS.iter()) {

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0",
+    "mysql2": "3.24.6",
     "pg": "8.23.1"
   }
 }

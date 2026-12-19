@@ -8,7 +8,7 @@
 // selection without a page load, shortcuts, copy buttons, the countdown, focus and the
 // live region. Every value placed in the markup goes through `esc` or `text_markup`.
 
-use crate::catalog::DatabaseIdentity;
+use crate::model::DatabaseIdentity;
 use crate::model::{Action, Status};
 use crate::page::{esc, prose_markup, shown_markup, text_markup};
 use crate::store::{ATTENTION_SHOWN, ChangeSummary, Listing};
@@ -546,8 +546,10 @@ pub fn chip_parts(status: Status) -> (&'static str, &'static str, &'static str) 
 /// The short note a list item gives a change that needs a look.
 fn look_note(c: &ChangeSummary) -> &'static str {
     match c.status {
+        Status::Stale if c.other_engine => "made for another kind of database",
         Status::Stale => "rows changed first",
         Status::NotApplied if c.locked => "rows were locked",
+        Status::NotApplied if c.read_note.is_some() => c.read_note.unwrap_or_default(),
         Status::NotApplied => "nothing was written",
         Status::Unknown => "whether it was written",
         Status::Approved => "being written now",
@@ -560,7 +562,7 @@ fn look_note(c: &ChangeSummary) -> &'static str {
 /// listbox with one tab stop.
 fn list_item(c: &ChangeSummary, href: &str, selected: bool, time: &str, time_title: &str, third: &str) -> String {
     let action = c.action.unwrap_or_default();
-    let table = crate::catalog::table_label(&c.table.schema, &c.table.name);
+    let table = (crate::engine::words::words_for(c.engine.as_deref()).shown_object)(&c.table.schema, &c.table.name);
     let third = if third.is_empty() { String::new() } else { format!("<span class=\"i-l3\">{third}</span>") };
     format!(
         "<a class=\"item\" id=\"opt-{id}\" href=\"{href}\" data-id=\"{id}\"{cur}>{kind}<span class=\"i-body\"><span class=\"i-l1\"><span class=\"i-title\">{title}</span><span class=\"i-tbl\" title=\"{table_title}\">{table}</span><span class=\"i-time\" title=\"{tt}\">{time}</span></span><span class=\"i-l2\">{reason}</span>{third}</span></a>",
@@ -1357,4 +1359,16 @@ mod tests {
         assert!(!html.contains("Last hour") && html.contains("aria-label=\"Waiting for you, 20 changes\""));
     }
 
+
+    #[test]
+    fn r1_13_a_change_of_another_engine_is_listed_as_it_is() {
+        // Audit R1-13: the Inbox's note does not say the rows changed.
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-0000000000f1", Status::Stale, "2026-12-18T00:00:00.000Z");
+        change.status_reason = Some("This change was reviewed on a MySQL database; this install is set up for PostgreSQL. Nothing was written.".into());
+        let note = look_note(&ChangeSummary::of(&change, 0));
+        assert_ne!(note, "rows changed first");
+        assert!(note.contains("another"), "{note}");
+        change.status_reason = Some("The table changed since the review: x. Nothing was written.".into());
+        assert_eq!(look_note(&ChangeSummary::of(&change, 0)), "rows changed first");
+    }
 }

@@ -4,14 +4,62 @@
 // "another session"; Chopmark never connects as it.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import pg from 'pg';
 
 export const PG_BIN = process.env.CHOPMARK_TEST_PG_BIN ?? '/opt/homebrew/opt/postgresql@16/bin';
 export const TEMP_PREFIX = 'chopmark-test-';
+
+// Capture for the refactor's proof (tools/prove-refactor.mjs, cases REF-1 and REF-3). Only when
+// CHOPMARK_TEST_CAPTURE names a directory: every cluster then logs every statement and every
+// session's start and end (the default log line prefix is kept, so tests that read the log
+// read it as before), and just before a cluster is removed its log and the files under its
+// directory (not Postgres's data directory) are copied to <capture>/<test file>/cluster-<n>/.
+// With the variable unset nothing here runs. The variable is read when a cluster starts;
+// CHOPMARK_TEST_CAPTURE_NAME, when set, names the folder instead of the test file.
+const CAPTURE_SETTINGS = ['-c log_statement=all', '-c log_connections=on', '-c log_disconnections=on'];
+// Files larger than this are not copied (and are listed in too-large.txt); logs are always copied.
+const CAPTURE_MAX_FILE = 64 * 1024 * 1024;
+let clustersStarted = 0;
+
+function captureCluster(root: string, dir: string, index: number): void {
+  const name = process.env.CHOPMARK_TEST_CAPTURE_NAME?.trim() || basename(process.argv[1] ?? 'unknown');
+  const target = join(root, name, `cluster-${index}`);
+  try {
+    mkdirSync(join(target, 'files'), { recursive: true });
+    // Each path's kind and permission bits, since a copy need not keep them.
+    const modes: string[] = [];
+    const copy = (from: string, to: string, relative: string) => {
+      // Postgres's own data directories (the cluster's, a standby's) are not copied.
+      if (existsSync(join(from, 'PG_VERSION'))) return;
+      for (const name of readdirSync(from).sort()) {
+        if (from === dir && name === 'data') continue;
+        const source = join(from, name);
+        const path = relative ? `${relative}/${name}` : name;
+        const info = lstatSync(source);
+        const kind = info.isDirectory() ? 'dir' : info.isFile() ? 'file' : info.isSymbolicLink() ? 'link' : 'other';
+        modes.push(`${(info.mode & 0o7777).toString(8).padStart(4, '0')} ${kind} ${path}`);
+        if (info.isDirectory()) {
+          mkdirSync(join(to, name), { recursive: true });
+          copy(source, join(to, name), path);
+        } else if (info.isFile() && (info.size <= CAPTURE_MAX_FILE || name.endsWith('.log'))) {
+          copyFileSync(source, join(to, name));
+        } else if (info.isFile()) {
+          tooLarge.push(path);
+        }
+      }
+    };
+    const tooLarge: string[] = [];
+    copy(dir, join(target, 'files'), '');
+    writeFileSync(join(target, 'modes.txt'), modes.join('\n') + '\n');
+    if (tooLarge.length > 0) writeFileSync(join(target, 'too-large.txt'), tooLarge.join('\n') + '\n');
+  } catch (error) {
+    writeFileSync(join(target, 'capture-error.txt'), String(error));
+  }
+}
 const OWNER = 'owner';
 const OWNER_PASSWORD = 'owner-password-for-tests';
 
@@ -59,6 +107,8 @@ process.on('exit', () => {
  */
 export async function startCluster(options: { logStatements?: boolean; settings?: string[]; hba?: string[] } = {}): Promise<Cluster> {
   const dir = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
+  const captureIndex = ++clustersStarted;
+  const capture = process.env.CHOPMARK_TEST_CAPTURE?.trim() ?? '';
   const data = join(dir, 'data');
   const pwfile = join(dir, 'pw');
   writeFileSync(pwfile, OWNER_PASSWORD + '\n', { mode: 0o600 });
@@ -85,6 +135,7 @@ export async function startCluster(options: { logStatements?: boolean; settings?
       '-c max_connections=80',
       '-c log_min_messages=warning',
       options.logStatements ? '-c log_statement=all' : '',
+      ...(capture ? CAPTURE_SETTINGS : []),
       ...(options.settings ?? []).map((setting) => `-c ${setting}`),
     ].join(' ');
     const result = spawnSync(join(PG_BIN, 'pg_ctl'), ['-D', data, '-l', logFile, '-w', '-t', '60', '-o', settings, 'start'], { stdio: 'ignore' });
@@ -121,6 +172,7 @@ export async function startCluster(options: { logStatements?: boolean; settings?
       if (existsSync(join(data, 'postmaster.pid'))) {
         spawnSync(join(PG_BIN, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', '-t', '30', 'stop'], { stdio: 'ignore' });
       }
+      if (capture) captureCluster(capture, dir, captureIndex);
       rmSync(dir, { recursive: true, force: true });
     },
   };

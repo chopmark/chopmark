@@ -1,0 +1,54 @@
+{
+  "about": [
+    "Differences between B0 and the refactored build that plan steps demand (PLAN.md sections 3.1, 4 and 5.2, steps R4 and R9).",
+    "tools/prove-refactor.mjs reports a difference as \"expected (plan <step>)\" only when it matches an entry exactly: for an item or a stored file, the baseline text with each edit applied once (its old text must occur exactly once) must equal the candidate text exactly; for a session, a session of the baseline with exactly this text must be missing in the candidate, one session per entry. Anything else in the same place is still \"different\".",
+    "Texts are as normalised by tools/normalize-capture.mjs. Reviewed by the refactor auditor; add an entry only for a difference the plan demands.",
+    "An entry with \"needs\" is honoured only when that case runs in the same invocation (the R4 entry for REF-1 needs REF-8b, which checks that approving the MySQL record opens no apply session)."
+  ],
+  "expected": [
+    {
+      "step": "R9",
+      "case": "REF-7",
+      "item": "REF-7 chopmark help",
+      "why": "Plan section 4 and step R9: \"chopmark help gains one line in In this release: Databases this build supports: PostgreSQL.\"",
+      "old": "  is reached only with sslmode=verify-full.\n--- stderr\n",
+      "new": "  is reached only with sslmode=verify-full.\n  Databases this build supports: PostgreSQL.\n--- stderr\n"
+    },
+    {
+      "step": "R4",
+      "case": "REF-1",
+      "file": "capture-records.mjs",
+      "cluster": "cluster-1",
+      "who": "apply as chopmark_writer on app",
+      "why": "Plan section 3.1 and step R4: a record whose engine is not the install's is stale before connecting. B0 has no engine field, so approving the fixture ref8-engine-mysql.json opened an apply session that stopped at the identity check (its 14 statements are the same as every other fixture's, which also stop there); the refactored build opens none. REF-8b checks that approving that record opens no apply session.",
+      "disappears": "LOG: statement: SET search_path = pg_catalog, pg_temp; SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET IntervalStyle = 'iso_8601'; SET timezone_abbreviations = 'Default'; SET bytea_output = 'hex'; SET extra_float_digits = 3; SET lc_monetary = 'C'; SET lc_numeric = 'C'; SET lc_time = 'C'; SET client_encoding = 'UTF8'; SET standard_conforming_strings = on; SET array_nulls = on; SET quote_all_identifiers = off; SET constraint_exclusion = off\nLOG: statement: BEGIN ISOLATION LEVEL READ COMMITTED\nLOG: statement: SET LOCAL lock_timeout = '3000ms'; SET LOCAL statement_timeout = '15000ms'\nLOG: statement: SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, YMD'; SET LOCAL IntervalStyle = 'iso_8601'; SET LOCAL timezone_abbreviations = 'Default'; SET LOCAL bytea_output = 'hex'; SET LOCAL extra_float_digits = 3; SET LOCAL lc_monetary = 'C'; SET LOCAL lc_numeric = 'C'; SET LOCAL lc_time = 'C'; SET LOCAL client_encoding = 'UTF8'; SET LOCAL standard_conforming_strings = on; SET LOCAL array_nulls = on; SET LOCAL quote_all_identifiers = off; SET LOCAL constraint_exclusion = off; SELECT pg_catalog.current_setting('search_path'), pg_catalog.current_setting('TimeZone'), pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('timezone_abbreviations'), pg_catalog.current_setting('bytea_output'), pg_catalog.current_setting('extra_float_digits'), pg_catalog.current_setting('lc_monetary'), pg_catalog.current_setting('lc_numeric'), pg_catalog.current_setting('lc_time'), pg_catalog.current_setting('client_encoding'), pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('array_nulls'), pg_catalog.current_setting('quote_all_identifiers'), pg_catalog.current_setting('constraint_exclusion')\nLOG: execute <unnamed>: SELECT pg_catalog.current_database(),\n                    (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()),\n                    pg_catalog.current_setting('server_version_num'),\n                    pg_catalog.current_setting('server_version'),\n                    pg_catalog.pg_is_in_recovery()\nLOG: execute <unnamed>: SELECT pg_catalog.has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')\nLOG: execute <unnamed>: SELECT system_identifier FROM pg_catalog.pg_control_system()\nLOG: execute <unnamed>: SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n              WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation') AND c.relkind = 'r' ORDER BY 1\nLOG: statement: LOCK TABLE chopmark.applied IN ROW EXCLUSIVE MODE\nLOG: statement: LOCK TABLE chopmark.installation IN ACCESS SHARE MODE\nLOG: execute <unnamed>: \nSELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text, c.relpersistence::pg_catalog.text,\n       c.relrowsecurity OR c.relforcerowsecurity, c.relispartition,\n       am.amname::pg_catalog.text,\n       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(t.tgname), ', ' ORDER BY t.tgname) FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid),\n       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(r.rulename), ', ' ORDER BY r.rulename) FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid),\n       EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid),\n       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname) || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod)\n               || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END\n               || COALESCE(' default ' || pg_catalog.pg_get_expr(d.adbin, d.adrelid), '')\n               || CASE WHEN a.attgenerated <> '' THEN ' generated' ELSE '' END\n               || CASE WHEN a.attidentity <> '' THEN ' identity' ELSE '' END\n               || CASE WHEN a.attcollation <> 0 AND a.attcollation <> 100 THEN ' collate ' || pg_catalog.quote_ident(co.collname) ELSE '' END,\n               E'\\n' ORDER BY a.attnum)\n          FROM pg_catalog.pg_attribute a\n          LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum\n          LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation\n         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),\n       (SELECT pg_catalog.string_agg(pg_catalog.pg_get_constraintdef(con.oid), E'\\n' ORDER BY pg_catalog.pg_get_constraintdef(con.oid))\n          FROM pg_catalog.pg_constraint con WHERE con.conrelid = c.oid AND con.contype <> 'n'),\n       (SELECT pg_catalog.string_agg(CASE WHEN i.indisprimary THEN 'primary key: ' ELSE '' END\n               || pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(i.indexrelid), '^CREATE (UNIQUE )?INDEX \\S+ ON ', 'CREATE \\1INDEX ON '),\n               E'\\n' ORDER BY 1)\n          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid),\n       (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(sn.nspname) || '.' || pg_catalog.quote_ident(st.stxname), ', ' ORDER BY sn.nspname, st.stxname)\n          FROM pg_catalog.pg_statistic_ext st JOIN pg_catalog.pg_namespace sn ON sn.oid = st.stxnamespace WHERE st.stxrelid = c.oid)\n  FROM pg_catalog.pg_class c\n  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')\n ORDER BY 1\nLOG: execute <unnamed>: SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT')\n               FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n              WHERE n.nspname = 'chopmark' AND c.relname = 'installation'\nLOG: execute <unnamed>: SELECT id FROM chopmark.installation\nLOG: statement: ROLLBACK",
+      "needs": "REF-8b"
+    },
+    {
+      "step": "R4",
+      "case": "REF-3",
+      "file": "capture-records.mjs",
+      "cluster": "cluster-1",
+      "path": "project/.chopmark/changes/<fixture ref8-engine-mysql.json>.json",
+      "why": "Plan section 3.1 and step R4: the record keeps its engine field when saved again (B0 dropped the field it did not know, so its digest no longer matched the content), and approving it makes it stale before connecting with the sentence of section 3.1, where B0 connected and found another database.",
+      "edits": [
+        {
+          "old": "# MISMATCH digest: not the digest of the content\n",
+          "new": "# digest: matches the content\n"
+        },
+        {
+          "old": "  \"format\": 1,\n  \"id\": \"<fixture ref8-engine-mysql.json>\",",
+          "new": "  \"format\": 1,\n  \"engine\": \"mysql\",\n  \"id\": \"<fixture ref8-engine-mysql.json>\","
+        },
+        {
+          "old": "  \"status\": \"not applied\",\n  \"statusReason\": \"This change was reviewed on another database than the one Chopmark is connected to now (app on 127.0.0.1:<db-port>): server system identifier is <system-identifier>, expected 7720415227101251691. Chopmark writes a change only to the database it was reviewed on. Nothing was written.\",",
+          "new": "  \"status\": \"stale\",\n  \"statusReason\": \"This change was reviewed on a MySQL database; this install is set up for PostgreSQL. Nothing was written.\","
+        },
+        {
+          "old": "      \"status\": \"not applied\",\n      \"note\": \"This change was reviewed on another database than the one Chopmark is connected to now (app on 127.0.0.1:<db-port>): server system identifier is <system-identifier>, expected 7720415227101251691. Chopmark writes a change only to the database it was reviewed on. Nothing was written.\"",
+          "new": "      \"status\": \"stale\",\n      \"note\": \"This change was reviewed on a MySQL database; this install is set up for PostgreSQL. Nothing was written.\""
+        }
+      ]
+    }
+  ]
+}

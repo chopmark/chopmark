@@ -8,10 +8,10 @@
 
 use crate::agent::{Call, Presence, Snapshot, Target, Tool};
 use crate::app::{AgentSide, Health, Shell, icon};
-use crate::catalog::DatabaseIdentity;
+use crate::model::DatabaseIdentity;
 use crate::model::Action;
 use crate::page::{esc, plain_tokens, shown_markup, text_markup, thousands};
-use crate::service::{Describe, DescribeTable};
+use crate::engine::{Described, ObjectSummary, Reason};
 use crate::util::local_time;
 
 /// The commands the Setup pages give, made once when serve starts (`init::setup_commands`),
@@ -331,9 +331,11 @@ pub fn agent_page(a: &AgentView) -> String {
 /// What the Database page shows.
 pub struct DatabaseView<'a> {
     pub database: &'a DatabaseIdentity,
+    /// The words of the install's engine.
+    pub words: &'static crate::engine::words::Words,
     pub health: Option<&'a Health>,
     /// What describe found, or why it could not be read just now.
-    pub tables: Result<&'a Describe, &'a str>,
+    pub tables: Result<&'a Described, &'a str>,
     pub writer_role: &'a str,
     pub reader_role: &'a str,
     pub max_rows: u64,
@@ -347,13 +349,13 @@ pub struct DatabaseView<'a> {
 /// Each reason a table does not take an action, once, with the actions it stops, in the
 /// order found: what serve prints under the table (`catalog::serve_state`), from describe's
 /// own actions.
-fn reasons_by_action(t: &DescribeTable) -> Vec<(Vec<Action>, String)> {
-    let mut out: Vec<(Vec<Action>, String)> = Vec::new();
+fn reasons_by_action(t: &ObjectSummary) -> Vec<(Vec<Action>, &Reason)> {
+    let mut out: Vec<(Vec<Action>, &Reason)> = Vec::new();
     for action in Action::ALL {
-        for reason in &t.actions.of(action).reasons {
-            match out.iter_mut().find(|(_, r)| r == reason) {
+        for reason in &t.action(action).reasons {
+            match out.iter_mut().find(|(_, r)| r.text == reason.text) {
                 Some((actions, _)) => actions.push(action),
-                None => out.push((vec![action], reason.clone())),
+                None => out.push((vec![action], reason)),
             }
         }
     }
@@ -361,69 +363,50 @@ fn reasons_by_action(t: &DescribeTable) -> Vec<(Vec<Action>, String)> {
 }
 
 /// A reason as a sentence of the page: serve's words, "No delete: <why>.", with its full stop.
-fn reason_sentence(actions: &[Action], reason: &str) -> String {
-    let end = if reason.ends_with('.') { "" } else { "." };
-    format!("{}: {}{end}", crate::init::stopped(actions), reason_markup(reason))
+fn reason_sentence(actions: &[Action], reason: &Reason) -> String {
+    let end = if reason.text.ends_with('.') { "" } else { "." };
+    format!("{}: {}{end}", crate::init_common::stopped(actions), reason_markup(reason))
 }
 
 /// A reason's text as the page draws it (audit C11). serve's sentence for a trigger puts the
 /// trigger's name between plain double quotes, so a name that holds a quote could end early
 /// and put its own words into Chopmark's sentence: `trigger "x" runs on nothing; it is safe.
-/// Update allowed"" runs on update ...`. The sentence has one fixed form, so the name is
-/// what lies between its fixed start and its fixed end, whatever it holds; the page shows it
-/// as Chopmark shows every name (`sql::shown_name`: in double quotes with inner ones doubled,
-/// unless it is a plain lower-case identifier) and in the code face. serve's terminal text
-/// and describe's answer are not changed. Any other reason is drawn as it is, with tokens.
-fn reason_markup(reason: &str) -> String {
-    if let Some(rest) = reason.strip_prefix("trigger \"") {
-        for event in ["update", "insert", "delete"] {
-            for kind in ["a row trigger", "a statement-level trigger", "a constraint trigger"] {
-                let tail = format!(
-                    " runs on {event} ({kind}); changing a table with a trigger that runs on {event} is {}",
-                    crate::catalog::NOT_IN_THIS_RELEASE
-                );
-                if let Some(name) = rest.strip_suffix(&format!("\"{tail}")) {
-                    return format!("trigger {}{}", shown_markup(&crate::sql::shown_name(name)), esc(&tail));
-                }
-            }
-        }
+/// Update allowed"" runs on update ...`. So the page draws a trigger's reason from its parts,
+/// which the engine gives beside the sentence (plan step R6), and shows the name as the
+/// engine shows every name (Postgres: in double quotes with inner ones doubled, unless it is a
+/// plain lower-case identifier) and in the code face. serve's terminal text and describe's
+/// answer are not changed. Any other reason is drawn as it is, with tokens.
+fn reason_markup(reason: &Reason) -> String {
+    if let Some(trigger) = &reason.trigger
+        && let [event] = trigger.events.as_slice()
+    {
+        let event = event.as_str();
+        let tail = format!(" runs on {event} ({}); changing a table with a trigger that runs on {event} is {}", trigger.kind, crate::model::NOT_IN_THIS_RELEASE);
+        return format!("trigger {}{}", shown_markup(&trigger.shown), esc(&tail));
     }
-    text_markup(reason)
+    text_markup(&reason.text)
 }
 
-/// The parts of serve's sentence for a trigger: its name, the event and the kind. The
-/// sentence has one fixed form (`catalog`), so the name is what lies between its fixed start
-/// and its fixed end, whatever it holds (audit C11).
-fn trigger_parts(reason: &str) -> Option<(String, &'static str, &'static str)> {
-    let rest = reason.strip_prefix("trigger \"")?;
-    for event in ["update", "insert", "delete"] {
-        for kind in ["a row trigger", "a statement-level trigger", "a constraint trigger"] {
-            let tail = format!("\" runs on {event} ({kind}); changing a table with a trigger that runs on {event} is {}", crate::catalog::NOT_IN_THIS_RELEASE);
-            if let Some(name) = rest.strip_suffix(&tail) {
-                return Some((name.to_string(), event, kind));
-            }
-        }
-    }
-    None
-}
-
-/// A trigger's sentence, once for every action it stops (name, events, kind).
-type TriggerLine = (Vec<Action>, Option<(String, Vec<&'static str>, &'static str)>, String);
+/// A trigger's sentence, once for every action it stops (name, shown name, events, kind).
+type TriggerLine<'a> = (Vec<Action>, Option<(String, String, Vec<&'static str>, &'static str)>, &'a Reason);
 
 /// The reasons of a table as the page says them: serve's, each once with the actions it stops,
 /// and one sentence for a trigger that stops several actions, where serve says one per action
 /// (craft S8, walk-through F20): "Not supported: trigger audit_all runs on update, insert and
 /// delete (a row trigger), which this release does not support."
-fn reason_lines(t: &DescribeTable) -> Vec<String> {
+fn reason_lines(t: &ObjectSummary) -> Vec<String> {
     let mut lines: Vec<TriggerLine> = Vec::new();
     for (actions, reason) in reasons_by_action(t) {
-        match trigger_parts(&reason) {
-            Some((name, event, kind)) => match lines.iter_mut().find(|(_, tr, _)| tr.as_ref().is_some_and(|(n, _, k)| *n == name && *k == kind)) {
-                Some((acts, Some((_, events, _)), _)) => {
+        match reason.trigger.as_ref().and_then(|tr| match tr.events.as_slice() {
+            [event] => Some((tr, event.as_str())),
+            _ => None,
+        }) {
+            Some((tr, event)) => match lines.iter_mut().find(|(_, x, _)| x.as_ref().is_some_and(|(n, _, _, k)| *n == tr.name && *k == tr.kind)) {
+                Some((acts, Some((_, _, events, _)), _)) => {
                     acts.extend(actions);
                     events.push(event);
                 }
-                _ => lines.push((actions, Some((name, vec![event], kind)), reason)),
+                _ => lines.push((actions, Some((tr.name.clone(), tr.shown.clone(), vec![event], tr.kind)), reason)),
             },
             None => lines.push((actions, None, reason)),
         }
@@ -431,7 +414,7 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
     lines
         .into_iter()
         .map(|(mut actions, trigger, reason)| match trigger {
-            Some((name, events, kind)) if events.len() > 1 => {
+            Some((_, shown, events, kind)) if events.len() > 1 => {
                 actions.sort_by_key(|a| Action::ALL.iter().position(|x| x == a));
                 actions.dedup();
                 let events = match events.as_slice() {
@@ -440,11 +423,11 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
                 };
                 format!(
                     "{}: trigger {} runs on {events} ({kind}), which this release does not support.",
-                    crate::init::stopped(&actions),
-                    shown_markup(&crate::sql::shown_name(&name))
+                    crate::init_common::stopped(&actions),
+                    shown_markup(&shown)
                 )
             }
-            _ => reason_sentence(&actions, &reason),
+            _ => reason_sentence(&actions, reason),
         })
         .collect()
 }
@@ -455,17 +438,17 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
 /// the browser check of fix round 1, phase 3; craft S9). Shorter names keep the mock's layout.
 const LONG_TABLE_NAME: usize = 24;
 
-fn table_row(t: &DescribeTable, max_rows: u64) -> String {
-    let can: Vec<Action> = Action::ALL.into_iter().filter(|a| t.actions.of(*a).possible).collect();
+fn table_row(t: &ObjectSummary, max_rows: u64) -> String {
+    let can: Vec<Action> = Action::ALL.into_iter().filter(|a| t.action(*a).possible).collect();
     // A long name wraps at its parts, in a column of at most 320 pixels (craft S9).
-    let name = crate::page::with_breaks(&shown_markup(&t.table));
-    let class = if t.table.chars().count() > LONG_TABLE_NAME { "t long" } else { "t" };
+    let name = crate::page::with_breaks(&shown_markup(&t.shown));
+    let class = if t.shown.chars().count() > LONG_TABLE_NAME { "t long" } else { "t" };
     let reasons = reason_lines(t);
     if can.is_empty() {
         let why: String = reasons.iter().map(|r| format!("<span class=\"lim\">{r}</span>")).collect();
         return format!(
             "<tr class=\"ro\" data-table=\"{}\"><th scope=\"row\" class=\"{class}\">{name}</th><td><span class=\"act ro\">{}Read only</span></td><td class=\"wrap\">{why}</td></tr>",
-            esc(&t.table),
+            esc(&t.shown),
             icon::WARN_SM
         );
     }
@@ -483,10 +466,10 @@ fn table_row(t: &DescribeTable, max_rows: u64) -> String {
     };
     let mut lines: Vec<String> = Vec::new();
     if can.contains(&Action::Update) {
-        for c in t.columns.iter().filter(|c| !c.changeable) {
+        for c in t.fields.iter().filter(|c| !c.changeable) {
             let note = c.note.as_deref().unwrap_or("");
             let note = note.strip_prefix("not changeable: ").unwrap_or(note);
-            lines.push(format!("<span class=\"lim\"><span class=\"mono\">{}</span> cannot change: {}.</span>", shown_markup(&c.name), text_markup(note)));
+            lines.push(format!("<span class=\"lim\"><span class=\"mono\">{}</span> cannot change: {}.</span>", shown_markup(&c.shown), text_markup(note)));
         }
     }
     for r in &reasons {
@@ -500,7 +483,7 @@ fn table_row(t: &DescribeTable, max_rows: u64) -> String {
     };
     format!(
         "<tr data-table=\"{}\"><th scope=\"row\" class=\"{class}\">{name}</th><td><span class=\"acts\">{}{}{}</span></td>{limits}</tr>",
-        esc(&t.table),
+        esc(&t.shown),
         slot(Action::Update),
         slot(Action::Insert),
         slot(Action::Delete)
@@ -536,16 +519,16 @@ pub fn database_page(d: &DatabaseView) -> String {
     let facts = format!(
         "<div class=\"facts f5\">{}{}{}{}{}</div>",
         fact("Host", &format!("<div class=\"fact-v\"><span class=\"mono\">{}:{}</span></div>", esc(&db.host), esc(&db.port))),
-        fact("Server", &format!("<div class=\"fact-v plain\">PostgreSQL {}</div>", esc(&db.server_version))),
+        fact("Server", &format!("<div class=\"fact-v plain\">{}</div>", esc(&(d.words.server_line)(&db.server_version)))),
         fact("Writes as", &format!("<div class=\"fact-v\"><span class=\"mono\"><span class=\"name\">{}</span></span></div>", text_markup(d.writer_role))),
         fact("Agent reads as, read only", &format!("<div class=\"fact-v\"><span class=\"mono\"><span class=\"name\">{}</span></span></div>", text_markup(d.reader_role))),
         fact("Round trip", &format!("<div class=\"fact-v plain\">{}</div>", esc(&round_trip))),
     );
     let tables = match d.tables {
         Ok(describe) => {
-            let all = &describe.tables;
-            let changeable: Vec<&DescribeTable> = all.iter().filter(|t| Action::ALL.iter().any(|a| t.actions.of(*a).possible)).collect();
-            let read_only: Vec<&DescribeTable> = all.iter().filter(|t| !Action::ALL.iter().any(|a| t.actions.of(*a).possible)).collect();
+            let all = &describe.objects;
+            let changeable: Vec<&ObjectSummary> = all.iter().filter(|t| Action::ALL.iter().any(|a| t.action(*a).possible)).collect();
+            let read_only: Vec<&ObjectSummary> = all.iter().filter(|t| !Action::ALL.iter().any(|a| t.action(*a).possible)).collect();
             let found = all.iter().filter(|t| t.found).count();
             // "it can read all 4", but "it can read 1" when there is one table.
             let reads = if found == all.len() && found > 1 { format!("it can read all {found}") } else { format!("it can read {found}") };
@@ -638,13 +621,13 @@ mod tests {
         // does nothing in a table's layout, so a long name marks its cell, and the stylesheet
         // gives that column a fixed width on a wide screen; a phone's cards are as wide as the screen.
         let long = "public.customer_billing_adjustments_archive_2026_q4_reconciliation";
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.customers", [vec![], vec![], vec![]], vec![("id", true, None)], true),
             (long, [vec![], vec![], vec![]], vec![("id", true, None)], true),
             ("public.subscriptions_202", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
             ("public.subscriptions_2026", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
         ]);
-        let html: String = describe.tables.iter().map(|t| table_row(t, 500)).collect();
+        let html: String = describe.objects.iter().map(|t| table_row(t, 500)).collect();
         assert!(html.contains("<tr data-table=\"public.customers\"><th scope=\"row\" class=\"t\"><span class=\"name\">public.<wbr>customers</span></th>"), "{html}");
         assert!(html.contains(&format!("<tr data-table=\"{long}\"><th scope=\"row\" class=\"t long\"><span class=\"name\">public.<wbr>customer_<wbr>billing_<wbr>adjustments_<wbr>archive_<wbr>2026_<wbr>q4_<wbr>reconciliation</span></th>")), "{html}");
         // 24 characters keep the auto layout; 25 take the fixed column, read-only rows too.
@@ -659,17 +642,17 @@ mod tests {
     fn a_trigger_on_one_event_keeps_serves_sentence_and_one_on_several_is_one_sentence() {
         let on = |event: &str, name: &str| format!("trigger \"{name}\" runs on {event} (a row trigger); changing a table with a trigger that runs on {event} is not supported in this release");
         let (u, d) = (on("update", "audit"), on("delete", "audit"));
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.half", [vec![u.as_str()], vec![], vec![]], vec![("id", true, None)], true),
             ("public.two", [vec![u.as_str()], vec![], vec![d.as_str()]], vec![("id", true, None)], true),
         ]);
         // On one event, serve's own sentence.
-        assert_eq!(reason_lines(&describe.tables[0]), ["No update: trigger <span class=\"name\">audit</span> runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release."]);
+        assert_eq!(reason_lines(&describe.objects[0]), ["No update: trigger <span class=\"name\">audit</span> runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release."]);
         // On two, one sentence that names both actions and both events.
-        assert_eq!(reason_lines(&describe.tables[1]), ["No update or delete: trigger <span class=\"name\">audit</span> runs on update and delete (a row trigger), which this release does not support."]);
+        assert_eq!(reason_lines(&describe.objects[1]), ["No update or delete: trigger <span class=\"name\">audit</span> runs on update and delete (a row trigger), which this release does not support."]);
         // The name is what lies between the sentence's fixed start and end, whatever it holds.
-        assert_eq!(trigger_parts(&on("delete", "x\" runs on")), Some(("x\" runs on".to_string(), "delete", "a row trigger")));
-        assert_eq!(trigger_parts("it has no primary key"), None);
+        assert_eq!(crate::engine::trigger_parts(&on("delete", "x\" runs on")), Some(("x\" runs on".to_string(), "delete", "a row trigger")));
+        assert_eq!(crate::engine::trigger_parts("it has no primary key"), None);
     }
 
     #[test]
@@ -678,7 +661,7 @@ mod tests {
         let ledger_insert = "trigger \"audit\" runs on insert (a row trigger); changing a table with a trigger that runs on insert is not supported in this release";
         let ledger_delete = "trigger \"audit\" runs on delete (a row trigger); changing a table with a trigger that runs on delete is not supported in this release";
         let not_granted = "init did not grant Chopmark's writer role DELETE on public.notes (the table did not support it when init ran, or --actions left it out), so it may not delete from public.notes. To grant it, run chopmark init --replace (with the same --dir)";
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.events", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
             ("public.customers", [vec![], vec![], vec![]], vec![("id", true, None), ("email", false, Some("generated by the database"))], true),
             ("public.ledger", [vec![ledger_update], vec![ledger_insert], vec![ledger_delete]], vec![], true),
@@ -691,6 +674,7 @@ mod tests {
         let health = healthy(now);
         let cmds = commands();
         let view = DatabaseView {
+            words: crate::engine::words::words_for(None),
             database: &db,
             health: Some(&health),
             tables: Ok(&describe),
@@ -766,11 +750,12 @@ mod tests {
         fn refs(v: &[String]) -> Vec<&str> {
             v.iter().map(String::as_str).collect()
         }
-        let describe = crate::service::describe_sample(vec![("public.ledger", [refs(u), refs(i), refs(d)], vec![], true)]);
+        let describe = crate::engine::describe_sample(vec![("public.ledger", [refs(u), refs(i), refs(d)], vec![], true)]);
         let db = db();
         let cmds = commands();
         let body = database_page(&DatabaseView {
             database: &db,
+            words: crate::engine::words::words_for(None),
             health: None,
             tables: Ok(&describe),
             writer_role: "chopmark_writer",
@@ -928,11 +913,12 @@ mod tests {
         let table = |schema: &str, name: &str| crate::catalog::TableSettings { schema: schema.into(), name: name.into(), actions: None, sequences: vec![] };
         let config = |tables: Vec<crate::catalog::TableSettings>| crate::config::Config {
             version: 1,
+            engine: None,
             created_at: String::new(),
             database: db(),
             reader_url: String::new(),
             writer_url: String::new(),
-            roles: crate::config::Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into() },
+            roles: crate::config::Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into(), host: None },
             tables,
             port: 7440,
             token_sha256: String::new(),
@@ -947,15 +933,15 @@ mod tests {
         let dir = std::path::Path::new("/p/.chopmark");
         let cwd = std::path::Path::new("/p");
         // A plain name is named, and nothing more is said.
-        let fine = crate::init::setup_commands(&program, dir, cwd, &config(vec![table("public", "things")]), 7440);
+        let fine = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table("public", "things")]), 7440);
         assert_eq!(fine.connect, "npx chopmark init --tables public.things --port 7440 --client claude --replace");
         assert!(!fine.asks_tables);
         // One evil name among plain ones: no --tables at all.
-        let bad = crate::init::setup_commands(&program, dir, cwd, &config(vec![table("public", "things"), table("public", evil)]), 7440);
+        let bad = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table("public", "things"), table("public", evil)]), 7440);
         assert_eq!(bad.connect, "npx chopmark init --port 7440 --client claude --replace");
         assert!(bad.asks_tables);
         for (schema, name) in [("s\u{202E}", "t"), ("public", "p\u{430}ypal"), ("public", "a\u{200B}b")] {
-            let c = crate::init::setup_commands(&program, dir, cwd, &config(vec![table(schema, name)]), 7440);
+            let c = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table(schema, name)]), 7440);
             assert!(!c.connect.contains("--tables") && c.asks_tables, "{schema}.{name}: {}", c.connect);
         }
         // The page: the command shown and copied as one text, and the sentence near it.

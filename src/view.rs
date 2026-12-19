@@ -2,8 +2,8 @@
 // change (interface section 5). One shape for both, so the person and the
 // agent see the same text.
 
-use crate::model::{Action, CellKind, Change, HistoryEntry, Key, Status, classify_row};
-use crate::pg::Cell;
+use crate::engine::words::{Words, words_for};
+use crate::model::{Action, CellKind, Cell, Change, HistoryEntry, Key, Status, classify_row};
 use serde::Serialize;
 
 #[derive(Serialize, Clone, Debug)]
@@ -41,6 +41,13 @@ pub struct CellView {
     /// Present only for asked cells: the text the agent asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<Cell>,
+    /// How the page says a cell filled from the engine's counter ("from sequence").
+    #[serde(skip)]
+    pub sequence_source: &'static str,
+    /// For a cell of a column the database sets by itself whenever the row changes (MySQL's
+    /// ON UPDATE CURRENT_TIMESTAMP, plan 6.12): the page's note on it.
+    #[serde(skip)]
+    pub auto: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -109,6 +116,10 @@ pub struct IdentityView {
 pub struct ChangeView {
     pub change_id: String,
     pub kind: String,
+    /// The engine the change was reviewed on; absent for Postgres, so a Postgres change's
+    /// view is what release 0.3.0 gave (plan 3.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     /// "update", "insert" or "delete" (design section 23, D8).
     pub action: Action,
     pub undo_of: Option<String>,
@@ -135,6 +146,14 @@ pub struct ChangeView {
     /// The schema and name, for the page's flags on names that hold unseen characters.
     #[serde(skip)]
     pub table_parts: (String, String),
+    /// Columns of the table the database computes on every read, which Chopmark never reads and
+    /// the rows do not show (MySQL's virtual generated columns, ruling H1); for the page.
+    #[serde(skip)]
+    pub not_read: Vec<String>,
+    /// What the database computes by itself when it writes rows of the table (MySQL's generated
+    /// columns and index expressions, ruling H3), as one note; for the page.
+    #[serde(skip)]
+    pub computed_note: Option<String>,
     /// Every column (exact name, type) in table order, for the page.
     #[serde(skip)]
     pub columns: Vec<(String, String)>,
@@ -226,11 +245,12 @@ fn stale_view(change: &Change) -> Option<StaleView> {
 }
 
 /// A key with its columns as Chopmark shows them (design section 23.16, S5).
-pub fn shown_key(key: &Key) -> Key {
-    crate::model::OrderedMap(key.0.iter().map(|(k, v)| (crate::sql::shown_name(k), v.clone())).collect())
+pub fn shown_key(words: &Words, key: &Key) -> Key {
+    crate::model::OrderedMap(key.0.iter().map(|(k, v)| ((words.shown_name)(k), v.clone())).collect())
 }
 
 fn receipt_view(change: &Change) -> Option<ReceiptView> {
+    let words = words_for(change.engine.as_deref());
     if change.authorisation.is_none() && change.execution.is_none() {
         return None;
     }
@@ -248,25 +268,29 @@ fn receipt_view(change: &Change) -> Option<ReceiptView> {
             outcome: e.outcome.clone(),
             transaction_id: e.transaction_id.clone(),
             transaction_time: e.transaction_time.clone(),
-            row_digests: e.row_digests.iter().map(|r| RowDigestView { key: shown_key(&r.key), digest: r.digest.clone() }).collect(),
+            row_digests: e.row_digests.iter().map(|r| RowDigestView { key: shown_key(words, &r.key), digest: r.digest.clone() }).collect(),
             learned_from: e.learned_from.clone(),
         }),
     })
 }
 
 pub fn change_view(change: &Change, review_url: String) -> ChangeView {
+    // Names are shown as the change's own engine shows them (plan section 2.7).
+    let words = words_for(change.engine.as_deref());
+    let auto_updated = (words.auto_updated)(change.shape.text());
     let mut counts = Counts { rows: change.rows.len(), ..Counts::default() };
     let rows = change
         .rows
         .iter()
         .map(|row| {
             let kinds = classify_row(&change.columns, row);
+            let asked_by_name = row.asked.first_by_name();
             let mut changed = Vec::new();
             let mut untouched = Vec::new();
             for (i, column) in change.columns.iter().enumerate() {
                 let kind = kinds[i];
                 let mut cell = CellView {
-                    column: crate::sql::shown_name(&column.name),
+                    column: (words.shown_name)(&column.name),
                     name: column.name.clone(),
                     index: i,
                     type_name: column.type_name.clone(),
@@ -280,7 +304,18 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                         _ => None,
                     },
                     asked: None,
+                    sequence_source: words.sequence_source,
+                    auto: None,
                 };
+                // The engine's own words for a number from its counter, and for a column it
+                // sets by itself whenever the row changes (plan 6.12).
+                if let (CellKind::Filled("sequence"), Some(note)) = (kind, words.sequence_cell_note) {
+                    cell.note = note.to_string();
+                }
+                if kind == CellKind::Database && auto_updated.contains(&column.name) {
+                    cell.note = words.auto_cell_note.to_string();
+                    cell.auto = Some(words.auto_page_note);
+                }
                 if let (CellKind::Filled("time"), Some(utc)) = (kind, &change.utc_times)
                     && utc.columns.contains(&column.name)
                 {
@@ -289,7 +324,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                     cell.utc = Some(warning.map(|_| utc.zone.clone()));
                 }
                 if matches!(kind, CellKind::Asked | CellKind::AskedDiffers) {
-                    cell.asked = Some(row.asked.get(&column.name).cloned().flatten());
+                    cell.asked = Some(asked_by_name.get(column.name.as_str()).copied().cloned().flatten());
                 }
                 match kind {
                     CellKind::Unchanged => untouched.push(cell),
@@ -314,12 +349,16 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
                     }
                 }
             }
-            RowView { key: shown_key(&row.key), changed, untouched }
+            RowView { key: shown_key(words, &row.key), changed, untouched }
         })
         .collect();
+    let not_read: Vec<String> = (words.not_read)(change.shape.text()).into_iter().filter(|n| !change.columns.iter().any(|c| c.name == *n)).collect();
     ChangeView {
+        not_read,
+        computed_note: (words.computed_on_write)(change.shape.text()),
         change_id: change.id.clone(),
         kind: change.kind.clone(),
+        engine: change.engine.clone(),
         action: change.action(),
         undo_of: change.undo_of.clone(),
         status: change.status,
@@ -335,7 +374,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
             system_identifier: change.database.system_identifier.clone(),
             server_version: change.database.server_version.clone(),
         },
-        table: crate::catalog::table_label(&change.table.schema, &change.table.name),
+        table: (words.shown_object)(&change.table.schema, &change.table.name),
         reason: change.reason.clone(),
         digest: change.digest.clone(),
         undo_note: change.undo_note.clone(),
@@ -394,9 +433,49 @@ pub fn next_step(status: Status) -> &'static str {
     }
 }
 
+/// The next step for an unknown change recovery cannot decide (MySQL, ruling R3-5): it will not
+/// settle by itself.
+pub const CANNOT_DECIDE_NEXT_STEP: &str = "Do not propose this change again. Tell the person that Chopmark cannot decide this from the database, and that a person must look: status_reason says what Chopmark found.";
+
+/// The next step for a change recovery found not applied on MySQL (ruling R3-5, audit M5-81).
+pub const NOT_APPLIED_AS_SEEN_NEXT_STEP: &str = "Tell the person what Chopmark found (status_reason): the change was most likely not written. Fix the cause and propose again only if that is still wanted.";
+
+/// The next step for a MySQL change whose apply wrote nothing beside a row in chopmark.applied
+/// that is not its proof, for a record read from disk (ruling E7): whether the change was written
+/// before is not known.
+pub const NOT_APPLIED_THIS_ATTEMPT_NEXT_STEP: &str = "Tell the person what Chopmark found (status_reason): this attempt wrote nothing, and whether the change was written before is not known. Propose it again only if the person still wants it after looking at the rows.";
+
+/// The next step for any other unknown MySQL change (audit M6-14, M6-16): true whether the apply
+/// sent COMMIT or not, and whether what stops recovery passes by itself or needs a person.
+pub const UNKNOWN_WHILE_READING_NEXT_STEP: &str =
+    "Do not propose this change again. Tell the person what status_reason says: Chopmark keeps reading the database to find out whether the change was written, and status shows the outcome once it can tell.";
+
+/// The next step for a change that went stale because it was reviewed on another kind of
+/// database (audit R1-13): no other data would make it apply here.
+pub const OTHER_ENGINE_NEXT_STEP: &str =
+    "Do not propose this change again here: it was reviewed on another kind of database, and this install never writes it. Nothing was written.";
+
+/// The next step for this change: `next_step` of its status, or the one for a change of another
+/// kind of database.
+pub fn next_step_of(view: &ChangeView) -> &'static str {
+    if crate::store::was_other_engine(view.status, view.status_reason.as_deref()) {
+        OTHER_ENGINE_NEXT_STEP
+    } else if view.status == Status::Unknown && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) {
+        CANNOT_DECIDE_NEXT_STEP
+    } else if crate::engine::words::unknown_while_reading(view.engine.as_deref(), view.status, view.status_reason.as_deref()) {
+        UNKNOWN_WHILE_READING_NEXT_STEP
+    } else if crate::engine::words::not_applied_as_seen(view.engine.as_deref(), view.status, view.status_reason.as_deref()) {
+        NOT_APPLIED_AS_SEEN_NEXT_STEP
+    } else if crate::engine::words::not_applied_this_attempt(view.engine.as_deref(), view.status, view.status_reason.as_deref()) {
+        NOT_APPLIED_THIS_ATTEMPT_NEXT_STEP
+    } else {
+        next_step(view.status)
+    }
+}
+
 pub fn status_view(view: ChangeView) -> StatusView {
     StatusView {
-        next_step: next_step(view.status),
+        next_step: next_step_of(&view),
         person_message: view.person_message.clone(),
         change_id: view.change_id,
         status: view.status,
@@ -437,13 +516,13 @@ pub struct ProposalResult {
 /// database says that numbers were taken (design section 23, A3).
 pub fn proposal_message(change: &Change) -> String {
     let mut message = if change.rows.iter().any(|r| r.filled.0.iter().any(|(_, how)| how == "sequence")) {
-        "Nothing has been written to a table. Previewing this insert took numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back. A person reviews this change at review_url and approves or rejects it there.".to_string()
+        format!("{} A person reviews this change at review_url and approves or rejects it there.", words_for(change.engine.as_deref()).numbers_message)
     } else {
         "Nothing has been written. A person reviews this change at review_url and approves or rejects it there.".to_string()
     };
     // Dates and times filled in UTC (design section 23.16, S7).
     if let Some(utc) = &change.utc_times {
-        let names: Vec<String> = utc.columns.iter().map(|c| crate::sql::shown_name(c)).collect();
+        let names: Vec<String> = utc.columns.iter().map(|c| (words_for(change.engine.as_deref()).shown_name)(c)).collect();
         let (word, verb) = if names.len() == 1 { ("Column", "was") } else { ("Columns", "were") };
         message.push_str(&format!(" {word} {} {verb} filled with the time in UTC, since the column has no time zone.", names.join(", ")));
         if let Some(w) = zone_warning(utc) {
@@ -491,6 +570,63 @@ mod tests {
     use super::*;
     use crate::model::{ChangeColumn, OrderedMap, RowImages};
 
+    #[test]
+    fn r3_5_the_next_step_is_true_for_a_change_recovery_cannot_decide_or_saw_not_applied() {
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000041", Status::Unknown, "2026-12-18T00:00:00.000Z");
+        change.engine = Some("mysql".into());
+        change.status_reason = Some("Unknown. Chopmark cannot decide this from the database: recovery found the same thing three times in a row.".into());
+        let step = status_view(change_view(&change, "u".into())).next_step;
+        assert_eq!(step, CANNOT_DECIDE_NEXT_STEP);
+        assert!(!step.contains("status will settle it"));
+        change.status = Status::NotApplied;
+        change.status_reason = Some("Not applied. The reply was lost; recovery found no marker row. chopmark.applied holds no marker row for this change, and its rows hold their values from before the change, so it was most likely not written.".into());
+        let step = status_view(change_view(&change, "u".into())).next_step;
+        assert_eq!(step, NOT_APPLIED_AS_SEEN_NEXT_STEP);
+        assert!(!step.contains("Nothing was written"));
+        // Postgres keeps its own next step, byte for byte.
+        change.engine = None;
+        assert_eq!(status_view(change_view(&change, "u".into())).next_step, next_step(Status::NotApplied));
+        change.status = Status::Unknown;
+        change.status_reason = Some("Unknown. The reply to COMMIT was lost.".into());
+        assert_eq!(status_view(change_view(&change, "u".into())).next_step, next_step(Status::Unknown));
+    }
+
+    #[test]
+    fn r6b_19_a_postgres_record_never_takes_a_mysql_next_step() {
+        // Review R6b-19: a Postgres record whose reason holds the MySQL phrases (quoted in a
+        // database's error text, say) keeps Postgres's next step, byte for byte.
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000042", Status::Unknown, "2026-12-18T00:00:00.000Z");
+        for engine in [None, Some("postgresql".to_string())] {
+            change.engine = engine;
+            change.status = Status::Unknown;
+            change.status_reason = Some("Unknown. Chopmark cannot decide this from the database: x".into());
+            assert_eq!(status_view(change_view(&change, "u".into())).next_step, next_step(Status::Unknown));
+            change.status = Status::NotApplied;
+            change.status_reason = Some("Not applied. x, so it was most likely not written.".into());
+            assert_eq!(status_view(change_view(&change, "u".into())).next_step, next_step(Status::NotApplied));
+        }
+    }
+
+    #[test]
+    fn m6_14_m6_16_an_unknown_mysql_change_is_told_only_what_is_true_in_every_state() {
+        // Audit M6-14, M6-16: an apply that never sent COMMIT, or a state only a person can end,
+        // is not told "status will settle it"; the cannot-decide state keeps its own step.
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000043", Status::Unknown, "2026-12-18T00:00:00.000Z");
+        change.engine = Some("mysql".into());
+        change.status_reason = Some("Unknown. Recovery could not connect to MySQL (refused). Chopmark keeps trying.".into());
+        let step = status_view(change_view(&change, "u".into())).next_step;
+        assert_eq!(step, UNKNOWN_WHILE_READING_NEXT_STEP);
+        assert!(!step.contains("status will settle it") && step.contains("Do not propose this change again"), "{step}");
+        change.status_reason = Some("Unknown. Chopmark cannot decide this from the database: x".into());
+        assert_eq!(status_view(change_view(&change, "u".into())).next_step, CANNOT_DECIDE_NEXT_STEP);
+        // M6-13: a lock wait before the marker row, settled not applied: propose, and nothing more claimed.
+        change.status = Status::NotApplied;
+        change.status_reason = Some("MySQL ended a statement of this apply after a lock wait (x), before its marker row was in chopmark.applied. ... so this attempt committed nothing, and the change was most likely not written.".into());
+        let step = status_view(change_view(&change, "u".into())).next_step;
+        assert_eq!(step, NOT_APPLIED_AS_SEEN_NEXT_STEP);
+        assert!(step.contains("propose") && !step.contains("Nothing was written") && !step.contains("approve"), "{step}");
+    }
+
     /// A one-row change of `action` on (id, v): an update sets v to null, an insert adds a
     /// row, a delete removes one.
     fn one_row(action: Action) -> Change {
@@ -532,5 +668,20 @@ mod tests {
         assert_eq!(updated.len(), 1, "only the changed cell");
         assert_eq!(updated[0]["before"], "x");
         assert!(updated[0].get("after").is_some_and(|a| a.is_null()), "a null after is present and null: {}", updated[0]);
+    }
+
+    #[test]
+    fn r1_13_a_change_of_another_engine_is_told_as_it_is() {
+        // Audit R1-13: a change made stale because it was reviewed on another kind of database
+        // keeps its status, but the agent is not told the rows changed.
+        let mut change = one_row(Action::Update);
+        change.status = Status::Stale;
+        change.status_reason = Some("This change was reviewed on a MySQL database; this install is set up for PostgreSQL. Nothing was written.".into());
+        let next = status_view(change_view(&change, "u".into())).next_step;
+        assert!(!next.contains("read the rows first"), "{next}");
+        assert!(next.contains("another kind of database"), "{next}");
+        // Any other stale change keeps its words.
+        change.status_reason = Some("The table changed since the review: x. Nothing was written.".into());
+        assert_eq!(status_view(change_view(&change, "u".into())).next_step, "Propose the change again from the current data: read the rows first. Nothing was written.");
     }
 }

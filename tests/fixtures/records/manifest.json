@@ -1,0 +1,117 @@
+[
+  {
+    "file": "0.2.0-update-pending.json",
+    "id": "7b06faed-79dd-44a2-93e8-e7aef74d41a9",
+    "madeBy": "release 0.2.0",
+    "binarySha256": "91e2cb690a67eac60119d8b379c9600164c5bcca2a1cd90c745efdc22bed4b5d",
+    "what": "an update, pending"
+  },
+  {
+    "file": "0.2.0-update-applied.json",
+    "id": "5dcb1df6-9861-4e00-920b-6e725511fa5a",
+    "madeBy": "release 0.2.0",
+    "binarySha256": "91e2cb690a67eac60119d8b379c9600164c5bcca2a1cd90c745efdc22bed4b5d",
+    "what": "an update, applied, with its receipt"
+  },
+  {
+    "file": "0.3.0-update-pending.json",
+    "id": "6a4412ae-72e7-4291-8495-e784422cc421",
+    "madeBy": "release 0.3.0",
+    "binarySha256": "3d98b1f04cddf851144a2393de5c4523f70febe6e92beec85e06b048193ae9c9",
+    "what": "an update, pending"
+  },
+  {
+    "file": "0.3.0-update-applied.json",
+    "id": "b3068dd9-ab8b-4099-ac2d-0c50d5a02272",
+    "madeBy": "release 0.3.0",
+    "binarySha256": "3d98b1f04cddf851144a2393de5c4523f70febe6e92beec85e06b048193ae9c9",
+    "what": "an update, applied, with its receipt"
+  },
+  {
+    "file": "0.3.0-insert-applied.json",
+    "id": "e1e5b87d-bb6e-42cc-9e30-5f32444d342b",
+    "madeBy": "release 0.3.0",
+    "binarySha256": "3d98b1f04cddf851144a2393de5c4523f70febe6e92beec85e06b048193ae9c9",
+    "what": "an insert, applied"
+  },
+  {
+    "file": "0.3.0-delete-pending.json",
+    "id": "f45aa9da-6589-414a-ade4-cf087a48f31a",
+    "madeBy": "release 0.3.0",
+    "binarySha256": "3d98b1f04cddf851144a2393de5c4523f70febe6e92beec85e06b048193ae9c9",
+    "what": "a delete, pending"
+  },
+  {
+    "file": "b0-update-pending-statistics.json",
+    "id": "eb6271fe-0987-4d06-916c-9057ee7a93f4",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "an update, pending: statistics, agentName, tableRowsEstimate"
+  },
+  {
+    "file": "b0-insert-applied-utctimes.json",
+    "id": "78d3814f-e957-4da6-86dd-a716635e5897",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "an insert, applied: utcTimes, keyedLock, receipt"
+  },
+  {
+    "file": "b0-undo-of-insert-pending.json",
+    "id": "3c4c89b2-734e-4f55-b9b2-dfd7bc731217",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "an undo of an insert, pending: undoOf, undoNote, undoSummary"
+  },
+  {
+    "file": "b0-update-stale-dismissed.json",
+    "id": "1fd9fdf2-fe3b-455d-a3a4-f6e92c9c31a8",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "an update, stale and dismissed: staleRows, dismissedAt"
+  },
+  {
+    "file": "b0-delete-applied.json",
+    "id": "750425dc-ca99-4ef7-8e8f-367249715565",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "a delete, applied"
+  },
+  {
+    "file": "b0-delete-pending-undonote.json",
+    "id": "4bc20df7-84d4-4ea2-a0fb-3d2c1b8a15d6",
+    "madeBy": "B0",
+    "binarySha256": "3c791b5314ea9a78b3d6af016d077416acadcd781daa1d75329c441443b76b43",
+    "what": "a delete, pending, that an undo could not put back: undoNote, undoSummary"
+  },
+  {
+    "file": "pre-0.1-update-pending.json",
+    "id": "6f1d3c2a-4b5e-4c7d-8e9f-0a1b2c3d4e51",
+    "madeBy": "by hand from 0.2.0-update-pending.json",
+    "what": "the form of a record made before release 0.1: automaticColumns, digested (design section 21.2)"
+  },
+  {
+    "file": "ref8-engine-mysql.json",
+    "id": "6f1d3c2a-4b5e-4c7d-8e9f-0a1b2c3d4e52",
+    "madeBy": "by hand from b0-update-pending-statistics.json",
+    "what": "REF-8: \"engine\": \"mysql\" (plan section 3.1), digested with engine"
+  },
+  {
+    "file": "ref8-format-3.json",
+    "id": "6f1d3c2a-4b5e-4c7d-8e9f-0a1b2c3d4e53",
+    "madeBy": "by hand from b0-update-pending-statistics.json",
+    "what": "REF-8: a format this build does not know"
+  },
+  {
+    "file": "ref8-format-1-without-rows.json",
+    "id": "6f1d3c2a-4b5e-4c7d-8e9f-0a1b2c3d4e54",
+    "madeBy": "by hand from b0-update-pending-statistics.json",
+    "what": "REF-8: format 1 without rows"
+  },
+  {
+    "file": "ref8-format-3-without-rows.json",
+    "id": "6f1d3c2a-4b5e-4c7d-8e9f-0a1b2c3d4e55",
+    "madeBy": "by hand from b0-update-pending-statistics.json",
+    "what": "REF-8: a format this build does not know, without rows (audit R1-9); read by the unit tests only, not by the records run, whose baseline was captured before it",
+    "recordsRun": false
+  }
+]

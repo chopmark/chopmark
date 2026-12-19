@@ -5,6 +5,34 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Runs work that can take a while on one thread (reading, parsing and drawing a large record)
+/// so that it does not hold one of serve's runtime threads: on the multi-thread runtime the
+/// thread hands its other tasks on first (`block_in_place`), so the review page, the agent's
+/// other calls and recovery go on meanwhile (ruling G2). Elsewhere (a test's runtime, no
+/// runtime) it simply runs. What it returns is the same either way.
+pub fn off_runtime<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// At most this many of the agent's large records are read and drawn, or checked and saved, at
+/// once, off the runtime's threads (`agent_heavy`): so the agent's calls cannot hold the
+/// machine's cores, or serve's memory, by asking at once for many large records (ruling G2).
+static AGENT_HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// A record at least this large counts as large for `agent_heavy`.
+pub const LARGE_RECORD: u64 = 256 * 1024;
+
+/// `off_runtime` for work the agent's calls ask for on a large record: it waits its turn, without
+/// holding a thread, behind at most AGENT_HEAVY others. The review page's own work does not wait
+/// here.
+pub async fn agent_heavy<R>(work: impl FnOnce() -> R) -> R {
+    let _turn = AGENT_HEAVY.acquire().await;
+    off_runtime(work)
+}
+
 /// Fills a buffer from the operating system's random source. A machine
 /// without one cannot run Chopmark safely, so this stops the process.
 pub fn random_bytes<const N: usize>() -> [u8; N] {

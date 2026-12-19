@@ -107,7 +107,7 @@ pub const TABLES_TIMEOUT: Duration = Duration::from_secs(5);
 /// The last read of the tables for the Database page: when, and what it found or why not.
 struct TablesRead {
     at: tokio::time::Instant,
-    result: Result<Arc<crate::service::Describe>, String>,
+    result: Result<Arc<crate::engine::Described>, String>,
 }
 
 /// Whether the last read of the tables may still be shown.
@@ -317,7 +317,7 @@ impl Web {
     /// (TABLES_RETRY after a failure), never by two requests at once, and not at all while
     /// the last health check found the database unreachable. Only an unlocked session's page
     /// asks (design section 26.13).
-    async fn tables(&self) -> Result<Arc<crate::service::Describe>, String> {
+    async fn tables(&self) -> Result<Arc<crate::engine::Described>, String> {
         let mut last = self.tables.lock().await;
         if tables_fresh(last.as_ref())
             && let Some(t) = last.as_ref()
@@ -562,8 +562,9 @@ impl Web {
             if csrf.is_some() {
                 self.health().await;
             }
+            // Drawing a page can take a while for a large change: off the runtime's threads (G2).
             return match csrf {
-                Some(csrf) => self.inbox(&req, &csrf, &root, None, Asked::from_query(&query(&req)), None, String::new()),
+                Some(csrf) => crate::util::off_runtime(|| self.inbox(&req, &csrf, &root, None, Asked::from_query(&query(&req)), None, String::new())),
                 None => self.locked_page(&req, "/"),
             };
         }
@@ -575,7 +576,7 @@ impl Web {
                 self.health().await;
             }
             return match csrf {
-                Some(csrf) => self.history(&req, &csrf, &root, &query(&req), None),
+                Some(csrf) => crate::util::off_runtime(|| self.history(&req, &csrf, &root, &query(&req), None)),
                 None => self.locked_page(&req, "/"),
             };
         }
@@ -632,18 +633,20 @@ impl Web {
         }
         if let Some(id) = rest.strip_suffix(".json") {
             return match csrf {
-                Some(_) => self.change_json(id),
+                Some(_) => crate::util::off_runtime(|| self.change_json(id)),
                 None => text(403, UNLOCK_FIRST),
             };
         }
         match csrf {
             Some(csrf) => {
                 let q = query(&req);
-                if q.get("in").is_some_and(|v| v == "history") {
-                    self.history(&req, &csrf, &root, &q, Some(rest))
-                } else {
-                    self.inbox(&req, &csrf, &root, Some(rest), Asked::from_query(&q), None, String::new())
-                }
+                crate::util::off_runtime(|| {
+                    if q.get("in").is_some_and(|v| v == "history") {
+                        self.history(&req, &csrf, &root, &q, Some(rest))
+                    } else {
+                        self.inbox(&req, &csrf, &root, Some(rest), Asked::from_query(&q), None, String::new())
+                    }
+                })
             }
             None => self.locked_page(&req, &format!("/changes/{rest}")),
         }
@@ -924,6 +927,7 @@ impl Web {
         let shell = Shell { root, csrf, database: &service.config.database, waiting: service.store.pending().0, place: Place::Database, health: health.clone(), ends: self.session_ends(sid.as_deref()), agent: self.agent_side() };
         let view = crate::setup::database_page(&crate::setup::DatabaseView {
             database: &service.config.database,
+            words: service.words(),
             health: health.as_ref(),
             tables: match &tables {
                 Ok(d) => Ok(d.as_ref()),
@@ -1636,7 +1640,7 @@ mod tests {
     async fn the_tables_for_the_database_page_are_kept_thirty_seconds_and_a_failure_five() {
         // Design section 26.13: page loads do not read the catalogs each time.
         assert!(!tables_fresh(None));
-        let read = TablesRead { at: tokio::time::Instant::now(), result: Ok(Arc::new(crate::service::describe_sample(vec![]))) };
+        let read = TablesRead { at: tokio::time::Instant::now(), result: Ok(Arc::new(crate::engine::describe_sample(vec![]))) };
         let failed = TablesRead { at: tokio::time::Instant::now(), result: Err("no answer".into()) };
         tokio::time::advance(Duration::from_millis(4_999)).await;
         assert!(tables_fresh(Some(&read)) && tables_fresh(Some(&failed)));

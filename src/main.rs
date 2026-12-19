@@ -2,31 +2,23 @@
 
 mod agent;
 mod app;
-mod apply;
 mod canonical;
-mod catalog;
 mod cli;
 mod config;
-mod defaults;
 mod detail;
+mod engine;
 mod flags;
-mod init;
-mod marker;
+mod init_common;
 mod mcp;
 mod model;
 mod page;
 mod passphrase;
-mod pg;
-mod preview;
-mod privileges;
 mod prompt;
-mod read;
+mod refusal;
 mod replace;
-mod rows;
 mod serve;
 mod service;
 mod setup;
-mod sql;
 mod store;
 mod style;
 mod term;
@@ -35,6 +27,12 @@ mod unicode_tables;
 mod util;
 mod view;
 mod web;
+
+// The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
+// move into src/engine/postgres/ (plan step R2).
+pub(crate) use engine::postgres::sql;
+#[cfg(feature = "postgres")]
+pub(crate) use engine::postgres::{apply, catalog, defaults, marker, pg, preview, privileges, read, rows};
 
 use cli::{UsageError, parse, port, positive};
 use std::path::PathBuf;
@@ -128,7 +126,7 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
             let port_value = port(parsed.single("port")?, "--port")?;
             let retention = positive(parsed.single("retention-days")?, "--retention-days")?;
             let actions = if parsed.has("actions") { Some(cli::actions(&parsed.list("actions"))?) } else { None };
-            let options = init::InitOptions {
+            let options = init_common::InitOptions {
                 dir,
                 cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}").into()))?,
                 database_url: env_nonempty("CHOPMARK_DATABASE_URL"),
@@ -145,14 +143,14 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
                 actions: actions.unwrap_or_else(|| model::Action::ALL.to_vec()),
                 program: program.clone(),
             };
-            Ok(init::run_init(options, &prompt::Io::console()).await)
+            Ok(init_common::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
             serve::serve(&dir, chosen, program).await?;
             Ok(0)
         }
-        other => Err(UsageError(format!("Unknown command {}.", preview::json_string(other))).into()),
+        other => Err(UsageError(format!("Unknown command {}.", refusal::json_string(other))).into()),
     }
 }
 
