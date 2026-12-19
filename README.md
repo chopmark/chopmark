@@ -19,6 +19,7 @@
 <a href="https://chopmark.dev/blog/">Blog</a> ·
 <a href="https://chopmark.dev/security/">What it stops</a> ·
 <a href="#install">Install</a> ·
+<a href="#connect-an-agent-over-stdio">Connect an agent</a> ·
 <a href="#build-and-run-from-source">Build from source</a>
 </p>
 
@@ -28,7 +29,7 @@
 
 Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row changes (updates, inserts and deletes), but not write them. A person sees every cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
 
-> **Status: version 0.3.0 is released: updates, inserts and deletes, one kind of change at a time, on plain tables.** You approve with a passphrase; passkeys are not built. It is not yet reviewed for production use. Being released changes none of that. The code has had a structured automated security audit, which read the source and could not run it. It has not had a security review by a person. The inserts and deletes of 0.3.0 came after that audit and have not been audited.
+> **Status: this build is the coming release 0.4.0. It is not yet reviewed for production use.** It changes Postgres rows by update, insert and delete, one kind of change at a time, on plain tables. You approve with a passphrase; passkeys are not built. The code has had a structured automated security audit, which read the source and could not run it. The inserts and deletes of 0.3.0 came after that audit and have not been audited. The [CHANGELOG](CHANGELOG.md) lists the security fixes since 0.3.0, and the findings of the audit rounds of the MySQL engine (M2 and M4 to M8), which is not in the default build. The unit tests and the conformance suite run in CI on every push, against Postgres 16 on Linux. The suite has also run against Postgres 16, 17 and 18 on macOS. It has not yet run against Postgres 13 to 15. No person has reviewed the code for security.
 
 <div align="center">
 <img src="docs/assets/review-sheet.webp" width="100%" alt="An agent proposes changing one customer's plan from free to pro. The review sheet shows the database, the table, the primary key, the agent's reason, and the cell before and after. Nothing has been written.">
@@ -66,6 +67,81 @@ Before `init`, Postgres must let Chopmark's two roles (`chopmark_reader` and `ch
 
 It runs on macOS 11 or later (Apple silicon and Intel) and on Linux with glibc 2.28 or later (x86_64 and arm64). It does not run on Windows. No install scripts run. Downloads and `SHA256SUMS` are on the [GitHub release](https://github.com/chopmark/chopmark/releases/tag/v0.3.0); to check a download, see [docs/RELEASING.md](docs/RELEASING.md#how-a-user-checks-a-download).
 
+The npm packages and the downloads on the GitHub release are the default build: they serve Postgres, and have no MySQL code. MySQL is built only with `cargo build --release --features mysql` ([docs/NOTES.md](docs/NOTES.md)). `chopmark help` ends with the databases its build supports.
+
+## Connect an agent over stdio
+
+Some MCP clients start a local server as a command, over standard input and output. For them, `chopmark mcp` carries the agent's messages to `chopmark serve`, which must be running; the bridge never starts it. It holds only the agent token and serve's address. It never reads `.chopmark/`.
+
+```json
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+```
+
+Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead; set one of the two, not both. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. While chopmark serve is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run chopmark init --replace to make a new one. Make the token file readable by your user only (chmod 600): chopmark mcp does not check its permissions. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
+
+Through npm, the command is `npx` and its arguments are `-y`, `chopmark` and `mcp`; `-y` lets npx install the package without asking. To run one exact release, write `chopmark@<version>` in place of `chopmark`. The npm package has `chopmark mcp` from release 0.4.0 on; release 0.3.0 does not have it. Until 0.4.0 is on npm, build from source ([below](#build-and-run-from-source)) and give the binary's path as the command. The settings for four clients follow.
+
+### Claude Code
+
+```sh
+claude mcp add --transport stdio --env CHOPMARK_AGENT_TOKEN=<token> chopmark -- npx -y chopmark mcp
+```
+
+Add `--scope user` to use it in every project. This writes the token into Claude Code's settings. `npx chopmark init --client claude` writes an HTTP entry for the same endpoint, with the token, into `./.mcp.json` instead.
+
+### Cursor
+
+In `.cursor/mcp.json` (this project) or `~/.cursor/mcp.json` (every project). `${env:CHOPMARK_AGENT_TOKEN}` reads the token from the environment Cursor was started in, so the token stays out of the file:
+
+```json
+{
+  "mcpServers": {
+    "chopmark": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "chopmark", "mcp"],
+      "env": { "CHOPMARK_AGENT_TOKEN": "${env:CHOPMARK_AGENT_TOKEN}" }
+    }
+  }
+}
+```
+
+### VS Code
+
+In `.vscode/mcp.json`. VS Code asks for the token the first time the server starts and keeps it out of the file:
+
+```json
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "chopmark-agent-token",
+      "description": "Chopmark agent token, printed by npx chopmark init",
+      "password": true
+    }
+  ],
+  "servers": {
+    "chopmark": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "chopmark", "mcp"],
+      "env": { "CHOPMARK_AGENT_TOKEN": "${input:chopmark-agent-token}" }
+    }
+  }
+}
+```
+
+### Codex
+
+In `~/.codex/config.toml`. `env_vars` passes the token, and the address when you set one, on from the shell that starts Codex, so the token is not written into the file:
+
+```toml
+[mcp_servers.chopmark]
+command = "npx"
+args = ["-y", "chopmark", "mcp"]
+env_vars = ["CHOPMARK_AGENT_TOKEN", "CHOPMARK_MCP_URL"]
+```
+
 ## Build and run from source
 
 Needs Rust (1.89 or later), a C compiler (for the cryptography, aws-lc; no CMake or other tool on macOS and Linux), and a Postgres 13 or later database whose owner (or another user with `CREATEROLE` and grant rights on the tables) you can connect as. Chopmark serve runs on macOS and Linux; it does not run on Windows yet (see below).
@@ -82,16 +158,6 @@ tools/audit.sh                                   # checks every crate in Cargo.l
 Run both from your project directory: `init` writes Chopmark's configuration and data to `./.chopmark/` (it holds the two roles' passwords; the directory ignores itself in git) and, with `--client claude`, the agent's configuration to `./.mcp.json`, which holds the agent token; `init` adds it to the `.gitignore` beside it, then asks git whether it tracks that file and whether it ignores it. It says git will not pick the file up only when git says so, and warns when git already tracks it: a `.gitignore` entry does not apply to a tracked file, so the token would go into the next commit of it. For scripts, `init` also takes `CHOPMARK_DATABASE_URL`, `CHOPMARK_PASSPHRASE`, `--tables`, `--apply` and other options; `chopmark help` lists them.
 
 The [quick start](https://chopmark.dev/docs/quick-start/) walks through the same steps with what each one prints. [docs/NOTES.md](docs/NOTES.md) lists what to know when you run it: which tables are supported and why, connections and encryption, roles and grants, limits, and what "applied" can and cannot mean.
-
-## Connect an agent over stdio
-
-Some MCP clients start a local server as a command, over standard input and output. For them, `chopmark mcp` carries the agent's messages to `chopmark serve`, which must be running; the bridge never starts it. It holds only the agent token and serve's address. It never reads `.chopmark/`.
-
-```json
-{ "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
-```
-
-Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. While chopmark serve is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run chopmark init --replace to make a new one. Make the token file readable by your user only (chmod 600): chopmark mcp does not check its permissions. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
 
 ## What it does
 

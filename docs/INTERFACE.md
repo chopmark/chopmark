@@ -483,6 +483,14 @@ Some MCP clients start a local server as a command and talk to it over its stand
 { "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
 ```
 
+Run through the npm package, the command is `npx`, with the arguments `-y`, `chopmark` and `mcp`:
+
+```json
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+```
+
+The npm launcher runs the program from the platform package with the same arguments, environment, standard streams, signals and exit code, and sets only `CHOPMARK_INVOKED_AS` (section 1). `-y` lets npx install the package without asking. `chopmark@<version>` in place of `chopmark` runs one exact release. The npm package has `chopmark mcp` from release 0.4.0 on.
+
 - **The token.** From `CHOPMARK_AGENT_TOKEN`, or from the file `CHOPMARK_AGENT_TOKEN_FILE` names (read once, at most 4096 bytes); an empty value counts as unset. White space at both ends is removed; what is left must be 1 to 512 letters, digits and `- _ . ~ + / =`. It is never taken as an argument, and it is sent only in the `Authorization` header to the checked address. With no token, both variables, a file that cannot be read, or a value that is not a token, the bridge still starts, sends nothing, and answers each request with a sentence that says what to set. chopmark mcp does not check the token file's permissions: make it readable by your user only (chmod 600).
 - **The address.** From `--url`, else `CHOPMARK_MCP_URL`, else `http://localhost:7420/mcp`. It does not read serve's port from `config.json`: when serve listens on another port, give the address of the MCP endpoint that serve prints when it starts. The address must be `http`, with no user or password, on `localhost`, `127.0.0.1` or `[::1]` as written, and the path `/mcp` alone. `localhost` is resolved once, at start, and only `127.0.0.1` and `::1` among its addresses are used. Any other address ends the bridge at start, before it reads a line or connects: `chopmark: chopmark mcp will not use <which>: <reason>. It talks only to chopmark serve on this machine, over http, at localhost, 127.0.0.1 or [::1], as in http://localhost:7420/mcp.`, exit 1. The address itself is not repeated.
 - **Serve must be running.** The bridge never starts or stops serve: `chopmark serve` holds the database passwords and the review app, and starting it is the person's act. When nothing answers at the address, each request is answered with an error that says so and gives the command that starts serve. The bridge cannot tell a stopped serve from a wrong port, so the sentence names both. It tries again with the next request, so serve started later is reached without restarting the client. While chopmark serve is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run chopmark init --replace to make a new one.
@@ -602,6 +610,8 @@ Input `{ "change_id": string }`. Output:
 | stale | `Propose the change again from the current data: read the rows first. Nothing was written.` |
 | not applied | `Tell the person what the database answered (status_reason). Nothing was written. Fix the cause and propose again only if that is still wanted.` |
 | unknown | `Do not propose this change again. Tell the person. Chopmark is finding out whether it was written; status will settle it.` |
+
+An unknown change that Chopmark cannot decide from the database will not settle by itself, and gets its own `next_step`: `Do not propose this change again. Tell the person that Chopmark cannot decide this from the database, and that a person must look: status_reason says what Chopmark found.` On Postgres such a change's `status_reason` starts `Unknown. Chopmark cannot decide this from the database: `, followed by what Chopmark read in `chopmark.applied` or what Postgres reported of the attempt's transaction (section 8; ruling E2).
 
 ### `propose_undo`
 

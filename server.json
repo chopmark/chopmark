@@ -1,0 +1,61 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.chopmark/chopmark",
+  "title": "Chopmark",
+  "description": "Postgres MCP server: agents read and propose row changes, and a person approves every write.",
+  "websiteUrl": "https://chopmark.dev",
+  "repository": {
+    "url": "https://github.com/chopmark/chopmark",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "icons": [
+    {
+      "src": "https://chopmark.dev/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    },
+    {
+      "src": "https://chopmark.dev/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": ["180x180"]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "chopmark",
+      "version": "0.3.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "valueHint": "mcp",
+          "description": "Runs the stdio bridge to chopmark serve, which the person starts and keeps running."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CHOPMARK_AGENT_TOKEN",
+          "description": "The agent token that chopmark init printed.",
+          "format": "string",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "CHOPMARK_MCP_URL",
+          "description": "Address of chopmark serve's MCP endpoint, as serve prints it under Agent. Only http on localhost, 127.0.0.1 or [::1].",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "http://localhost:7420/mcp"
+        }
+      ]
+    }
+  ]
+}

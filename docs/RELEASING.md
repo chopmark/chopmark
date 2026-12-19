@@ -52,7 +52,7 @@ On GitHub: nothing secret. No token or secret is stored in the repository. The r
 
 ## Release steps
 
-1. On `main`, set the new version in `Cargo.toml`, run `cargo build` so that `Cargo.lock` records it, and merge.
+1. On `main`, set the new version in `Cargo.toml`, run `cargo build` so that `Cargo.lock` records it, set the same version in the listing files (below, "The listing files"), and merge. CI's `listings` job fails until they all name the version in `Cargo.toml`.
 2. Run a dry run on that commit: Actions, `release`, Run workflow, on `main`. Wait until every job is green. Download the `release` artifact and look at it.
 3. Tag the same commit and push the tag:
 
@@ -78,6 +78,57 @@ On GitHub: nothing secret. No token or secret is stored in the repository. The r
 If the staging job stops part of the way, use "Re-run failed jobs". A version already public with the same tarball is skipped; one public with other contents stops the job. A workflow cannot list staged packages (a trusted publisher may stage and nothing else), and npm refuses to stage a version that is already staged; so the job stages the rest and names the ones it could not. `npx --yes npm@11.21.3 stage list <name>` shows the staged one: check it against `SHA256SUMS` and approve it, or reject it and run the job again.
 
 A version with a hyphen (`0.3.0-rc.1`) is staged under the npm tag `next`, not `latest`. A staged package's tag cannot be changed: reject it and stage it again. npm never lets a version be published twice, and a staged version holds its number, so a bad release is fixed with a new version.
+
+## Listing in MCP directories
+
+The files below list Chopmark in MCP directories, as a server that an agent's client starts with `npx -y chopmark@<version> mcp`. The npm package has `chopmark mcp` from 0.4.0 on, so submit nothing below before 0.4.0 is public on npm.
+
+### The listing files
+
+Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `listings` job) checks that they do. Today they name 0.3.0, which has no `chopmark mcp`: their formats need a version, and 0.4.0 is not in `Cargo.toml` yet. Release step 1 sets the new version in each:
+
+- `server.json`: `version` and `packages[0].version`. The registry never takes the same version twice: a fix to metadata alone needs a new version, such as `0.4.0-1`.
+- `gemini-extension.json`: `version`, and `chopmark@<version>` in `args`.
+- `plugins/claude/.claude-plugin/plugin.json`: `version`. `plugins/claude/.mcp.json`: `chopmark@<version>` in `args`.
+- `plugins/cursor/.cursor-plugin/plugin.json`: `version`. `plugins/cursor/mcp.json`: `chopmark@<version>` in `args`.
+
+`npm/chopmark/package.json` holds `mcpName`, `io.github.chopmark/chopmark`, the registry name in `server.json`; `tools/npm-pack.mjs` copies it into the published launcher, and the registry checks it there. The registry name is permanent. Publishing under `io.github.chopmark` needs an owner of the `chopmark` GitHub organisation.
+
+At 0.4.0 also: in the README's "Connect an agent over stdio", remove the sentence that begins "Until 0.4.0 is on npm"; and bring the status lines in the README and `docs/NOTES.md` in line with the PostgreSQL versions CI has passed on.
+
+### After the npm packages are approved
+
+```sh
+npm view chopmark@<version> mcpName              # io.github.chopmark/chopmark
+npx -y chopmark@<version> mcp </dev/null; echo $?   # 0: the bridge starts, and exits when its input ends
+```
+
+### The official MCP Registry
+
+The npm version must be public first. With `mcp-publisher` (modelcontextprotocol.io/registry/quickstart), from the repository root:
+
+```sh
+mcp-publisher validate server.json
+mcp-publisher login github --token "<token>"     # an owner of the chopmark organisation; a classic token with read:org,
+                                                 # or a fine-grained one with Organization > Members > Read-only, and no repository scopes
+mcp-publisher publish server.json
+curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.chopmark/chopmark"
+mcp-publisher logout
+```
+
+The interactive `mcp-publisher login github` grants only a personal namespace. In GitHub Actions, `mcp-publisher login github-oidc` is the other way. The registry is a preview, and says that its data may be reset.
+
+### Each listing
+
+- **Claude directory.** The plugin is `plugins/claude` (its icon is `.claude-plugin/icon.png`, a copy of `docs/assets/icon-1024.png`). First time: on claude.ai/directory/manage, Submit new, Plugin bundle, repository `chopmark/chopmark`, plugin path `plugins/claude`; Validate; answer the data handling and compliance pages; keep the GitHub push webhook, choose whether passing versions publish themselves, and submit for review. `claude plugin validate ./plugins/claude` checks the folder locally.
+- **Cursor Marketplace.** The plugin is `plugins/cursor`. First time: submit the repository at cursor.com/marketplace/publish. Every plugin and every update is reviewed by hand. If the repository ever holds more than one Cursor plugin, add `.cursor-plugin/marketplace.json` at the root, naming `plugins/cursor`.
+- **Gemini CLI extensions gallery.** It reads `gemini-extension.json` at the repository root, in repositories with the topic `gemini-cli-extension`, and looks for updates by the latest GitHub release tag. Add the topic once. Whether the gallery still takes new extensions has not been confirmed.
+- **Glama.** It reads `glama.json` at the repository root, which names the maintainer's GitHub account. First time: Add MCP Server on glama.ai/mcp/servers with the repository URL, then claim the listing at its `/admin` page.
+- **awesome-mcp-servers** (`punkpeye/awesome-mcp-servers`). First time, after Glama: a pull request that adds one line to the Databases section, with the Glama link.
+- **mcpservers.org.** First time: the form at mcpservers.org/submit, with the registry name.
+- **GitHub MCP Registry** (github.com/mcp). Look a few days after publishing to the official registry; if Chopmark is not there, write to GitHub as its blog of October 2025 says.
+
+The README gives no install buttons. A VS Code link by registry name (`vscode:mcp/by-name/io.github.chopmark/chopmark`) and a Cursor install link were drafted but not tested; add one only after it works from the README on a real machine.
 
 ## Provenance while the repository is private
 

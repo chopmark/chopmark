@@ -1,0 +1,25 @@
+{
+  "name": "chopmark",
+  "version": "0.3.0",
+  "description": "Postgres MCP server: the agent reads and proposes row changes, and a person approves every write.",
+  "mcpServers": {
+    "chopmark": {
+      "command": "npx",
+      "args": ["-y", "chopmark@0.3.0", "mcp"]
+    }
+  },
+  "settings": [
+    {
+      "name": "Chopmark agent token",
+      "description": "The agent token that npx chopmark init printed. It lets the agent read and propose; it cannot approve.",
+      "envVar": "CHOPMARK_AGENT_TOKEN",
+      "sensitive": true
+    },
+    {
+      "name": "Chopmark serve address",
+      "description": "Leave empty unless chopmark serve uses another port than 7420. Then give the MCP address serve prints under Agent.",
+      "envVar": "CHOPMARK_MCP_URL",
+      "sensitive": false
+    }
+  ]
+}

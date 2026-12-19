@@ -1,0 +1,31 @@
+{
+  "name": "chopmark",
+  "displayName": "Chopmark",
+  "version": "0.3.0",
+  "description": "Postgres MCP server: the agent reads and proposes row changes, and a person approves every write.",
+  "author": {
+    "name": "Sparsh Prakash",
+    "url": "https://chopmark.dev"
+  },
+  "homepage": "https://chopmark.dev",
+  "repository": "https://github.com/chopmark/chopmark",
+  "license": "Apache-2.0",
+  "keywords": ["postgres", "postgresql", "database", "mcp", "approval", "human-in-the-loop"],
+  "documentationUrl": "https://chopmark.dev/docs/",
+  "supportUrl": "https://github.com/chopmark/chopmark/issues",
+  "userConfig": {
+    "agent_token": {
+      "type": "string",
+      "title": "Chopmark agent token",
+      "description": "The agent token that npx chopmark init printed. It lets the agent read and propose; it cannot approve.",
+      "required": true,
+      "sensitive": true
+    },
+    "mcp_url": {
+      "type": "string",
+      "title": "Chopmark serve address",
+      "description": "The MCP address that chopmark serve prints under Agent. Change it only when serve uses another port than 7420.",
+      "default": "http://localhost:7420/mcp"
+    }
+  }
+}

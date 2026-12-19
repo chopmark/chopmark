@@ -1,5 +1,7 @@
 # Checks every push and pull request on Linux: the unit tests, a release build,
-# the conformance suite against PostgreSQL 16, and the npm launcher test.
+# the conformance suite against PostgreSQL 16, and the npm launcher test; then
+# the same release binary against PostgreSQL 13, 14, 15, 17 and 18; and that the
+# files the MCP directories read name the version in Cargo.toml.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -26,6 +28,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      binary: ${{ steps.kept.outputs.binary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,6 +44,21 @@ jobs:
       - name: Release build
         run: tools/build-release.sh
 
+      - name: Pack the release binary for the other PostgreSQL versions
+        # A tar keeps the file's mode, which an artifact does not.
+        run: tar -czf "$RUNNER_TEMP/chopmark-ci.tar.gz" -C target/release chopmark
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/chopmark-ci.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Say that the binary is kept
+        id: kept
+        run: echo "binary=true" >> "$GITHUB_OUTPUT"
+
       - name: Install PostgreSQL 16
         # The script comes with Ubuntu's postgresql-common package, as does the
         # key it trusts for PostgreSQL's own apt repository.
@@ -48,26 +67,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends postgresql-16
 
       - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
-        # old-record.test.ts runs a 0.2.0 binary, seal-upgrade.test.ts a 0.3.0 one; without
-        # them those cases skip. The archives are this repository's own public release files,
-        # so no token is used. Each must match the SHA-256 written here, copied from that
-        # release's SHA256SUMS, before anything in it is unpacked.
-        run: |
-          fetch() {
-            local version=$1 digest=$2
-            local name="chopmark-$version-x86_64-unknown-linux-gnu"
-            local archive="$RUNNER_TEMP/$name.tar.gz"
-            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-              --output "$archive" "https://github.com/chopmark/chopmark/releases/download/v$version/$name.tar.gz"
-            echo "$digest  $archive" | sha256sum --check --strict -
-            mkdir "$RUNNER_TEMP/$name"
-            tar -xzf "$archive" -C "$RUNNER_TEMP/$name" --strip-components=1 "$name/chopmark"
-            mkdir -p "$HOME/.cache/chopmark-test"
-            install -m 0755 "$RUNNER_TEMP/$name/chopmark" "$HOME/.cache/chopmark-test/chopmark-$version"
-            test "$("$HOME/.cache/chopmark-test/chopmark-$version" version)" = "$version"
-          }
-          fetch 0.2.0 a772f0f65696cf50c8ca707b8803a96051a445de46f5b1daaf86b0ab4f7cf354
-          fetch 0.3.0 14af45f54806976f4bf195e966c3c8f17bd6e46864175bd5b4fa962881604678
+        run: tools/ci-earlier-releases.sh
 
       - name: Conformance suite
         env:
@@ -84,3 +84,67 @@ jobs:
         run: |
           node tools/npm-pack.mjs "$RUNNER_TEMP/npm" linux-x64=target/release/chopmark
           node tools/npm-test.mjs "$RUNNER_TEMP/npm"
+
+  postgres:
+    # The release binary built once by the job above, against PostgreSQL 13, 14, 15,
+    # 17 and 18. It runs once that job has kept the binary, even if the suite failed
+    # there, and each version reports on its own. PostgreSQL 13, 14 and 15 have not
+    # passed yet: this job is the first to run the suite on them.
+    name: Conformance (x86_64 Linux, PostgreSQL ${{ matrix.postgres }})
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["13", "14", "15", "17", "18"]
+    env:
+      PG_VERSION: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL ${{ matrix.postgres }}
+        # From PostgreSQL's own apt repository, as for 16 above.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_VERSION"
+
+      - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
+        run: tools/ci-earlier-releases.sh
+
+      - name: Conformance suite
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_PG_BIN="/usr/lib/postgresql/$PG_VERSION/bin"
+          export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.2.0"
+          openssl version
+          node --version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          node conformance/run.mjs
+
+  listings:
+    name: Listing files name the version in Cargo.toml
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the versions
+        run: node tools/listing-versions.mjs

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "chopmark": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "chopmark@0.3.0", "mcp"],
+      "env": {
+        "CHOPMARK_AGENT_TOKEN": "${CHOPMARK_AGENT_TOKEN}"
+      }
+    }
+  }
+}
