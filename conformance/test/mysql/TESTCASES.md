@@ -2266,3 +2266,71 @@ without `xmin` (for a check), p2_docs E1 (Addendum 4's limit still in NOTES) and
 witness_tests and seal_tests fail to compile only on the missing `xmin`, `own_row`,
 `tx_status_after_error`, `TxStatus::Future`, `TxStatus::CouldNotAsk` and `Judged::CouldNotAsk`. Proof tool
 tests: 54, 53 pass (PROOF-E1-02: the tool fails REF-1 without naming P2-E1).
+
+## Fifteenth round (0.4.0, the stdio bridge `chopmark mcp`: `S1-rulings-stdio-bridge.md`, S1-1 to S1-11; written by T13 before the build)
+
+Input: rulings S1-1 to S1-11. The bridge is engine-blind, so its cases are Postgres files with one MySQL
+twin; they are listed here so that the rounds read in one place. Assumptions: ASSUMPTIONS.md, "Fifteenth
+round" (A-R15-1 to A-R15-12). What the builder builds to (the command line, the token and address rules,
+every sentence, the request and what is passed on, the bounds, the seam for the unit tests, the help
+lines): `engines/T13/RULINGS-T13.md`. Every file talks to `chopmark mcp` only over its standard input and
+output, as a child process (`conformance/test/helpers/bridge.ts`), and compares with serve over HTTP.
+
+| Case | File | What it proves | Ruling |
+| --- | --- | --- | --- |
+| STDIO-01 | stdio-bridge (Postgres) | A notification reaches serve (the Agent page hears from the agent) and nothing is written | S1-4 |
+| STDIO-02 | stdio-bridge | initialize in 2025-06-18, 2025-11-25, 2024-11-05 and an unknown version, server/discover, ping in both eras: serve's bytes | S1-4 |
+| STDIO-03 | stdio-bridge | tools/list in both eras: serve's bytes, the five tools and no other | S1-4 |
+| STDIO-04 | stdio-bridge | describe, read, propose, status, propose_undo (2025), describe and status (2026, headers mirrored): serve's bytes; the two that make a change with ids and digests as placeholders | S1-4 |
+| STDIO-05 | stdio-bridge | A refused read and propose, no such change, an unknown tool (a name that is not ASCII in 2026, through the base64 Mcp-Name), invalid JSON, a batch, a bad id, params not an object, an unknown method in both eras, an unsupported version, an answer sent as a request: serve's bytes | S1-4 |
+| STDIO-06 | stdio-bridge | Standard output: protocol messages only, one per line; standard error filtered, no token; exit 0 at the end of input | S1-6 |
+| TOKEN-01 to -04 | stdio-bridge-token | The bridge works with `./.chopmark` and `CHOPMARK_DIR` unreadable; named pipes there show it opens no `config.json` or `serve.lock`; on macOS a sandbox denies it the real data directory while both point there; lsof shows no file of Chopmark and no connection but to serve | S1-1 |
+| TOKEN-05 | stdio-bridge-token | The token from the file (white space at both ends removed) and from the variable | S1-2 |
+| TOKEN-06 | stdio-bridge-token | `--token`, `--agent-token`, a positional token, anything but `--url`: exit 2, the ruled words, the argument never repeated, nothing sent | S1-2 |
+| TOKEN-07, -08 | stdio-bridge-token | No token, both variables, a file missing, unreadable, or with an escape character in its path: the bridge starts, answers each request with its sentence, writes nothing for a notification, sends nothing | S1-2, S1-6 |
+| TOKEN-09 | stdio-bridge-token | A value that is not a token (a header in it, a space, 513 characters, two lines, an empty or a 5000-byte file) is never sent; 512 characters is sent | S1-2 |
+| TOKEN-10 | stdio-bridge-token | The token is in no argument of the bridge, and it starts no process | S1-2 |
+| TOKEN-11 | stdio-bridge-token | A wrong token: the token's sentence, never "not running" | S1-11 |
+| ADDRESS-01 | stdio-bridge-address | 26 addresses that are not http on localhost, 127.0.0.1 or [::1] with the path /mcp: exit 1 before input, the ruled sentence with its reason, the address never repeated, no connection on 127.0.0.1 or ::1 | S1-3 |
+| ADDRESS-02 | stdio-bridge-address | The three hosts (and LOCALHOST) reach serve; --url wins over CHOPMARK_MCP_URL | S1-3 |
+| ADDRESS-03 | stdio-bridge-address | serve not running: the sentence with `chopmark serve --port <n>` (and `npx chopmark`); no process started, nothing on the port; once serve runs the same bridge is answered; stopped and started again, the same | S1-5 |
+| ADDRESS-04 | stdio-bridge-address | Another HTTP server, a 401 or 503 that is not serve's, a peer that is not HTTP: the sentence for an answer that is not serve's, never "not running" or the token's | S1-11 |
+| ADDRESS-05 | stdio-bridge-address | serve at its connection limit (64 idle connections): the busy sentence, then served | S1-11 |
+| BOUNDS-01 | stdio-bridge-bounds | Exactly 4 MiB is sent whole; 4 MiB + 1 is refused for that request with its id, never sent; the bridge goes on; serve's own limit is the same | S1-7 |
+| BOUNDS-02 | stdio-bridge-bounds | A 256 MiB line: the bridge stays under 64 MiB resident; an id after the cut is null; the bridge goes on | S1-7 |
+| BOUNDS-03 | stdio-bridge-bounds | Malformed lines and bytes that are not UTF-8 get serve's protocol errors; blank lines nothing; CR LF ends a line | S1-7 |
+| BOUNDS-04 | stdio-bridge-bounds | A slow read and 20 quick requests: each answered once, with its own id, the quick ones first, each serve's | S1-7 |
+| BOUNDS-05 | stdio-bridge-bounds | Input ends with a read in flight: it is answered, then exit 0; a last line without a line end is a line | S1-7 |
+| MY-STDIO-01, -02 | mysql/stdio-bridge | On MySQL: the connect words (MySQL's own), tools/list, describe, read and a refused read through the bridge are serve's bytes | S1-9 |
+| unit `bridge_tests::*` (25) | src/bridge_tests.rs (declared by the builder) | Against scripted peers: the request's exact head and body, the 2026 headers and base64 Mcp-Name; an answer in pieces, a slow one, none, a head or body that stops or trickles, a cut, a close on accept, wrong and missing lengths, not HTTP, chunked, an event stream, a head over 64 KiB, a length over the bound (refused at once), bodies that are not one JSON object on one line, serve's JSON errors of any status, a 202, serve's 401 and 503 and another 401; nothing listening; a token problem sends nothing; the address rules and localhost's resolution | S1-8, S1-3, S1-5, S1-2, S1-11 |
+| unit `s1_docs_tests::*` (4) | src/s1_docs_tests.rs | The help holds the proof list's three S1-10 lines and the R9 line; INTERFACE.md (command list, option and variable rows, the stdio section with the exact settings and the sentence on HTTP) and README.md (the stdio section) | S1-10 |
+| PROOF-S1-01 to -07 | tools/prove-refactor.test.ts (outside the suite) | The help's three entries: required, a wrong word fails, R9's line still required, anything unnamed fails, the row in another place fails | S1-10 |
+
+### Runs (fifteenth round, before the build)
+
+20 December 2026, on the tree at `794b2e6` with these tests, each file alone, under the lock
+(`engines/T13/run-conformance.sh`), against `engines/B3/bin/chopmark-fix11-default` (`chopmark-fix11` for
+MySQL):
+
+```
+stdio-bridge.test.ts           # tests 6, pass 0, fail 6
+stdio-bridge-token.test.ts     # tests 11, pass 0, fail 11
+stdio-bridge-address.test.ts   # tests 5, pass 0, fail 5
+stdio-bridge-bounds.test.ts    # tests 5, pass 0, fail 5
+mysql/stdio-bridge.test.ts     # tests 2, pass 0, fail 2
+```
+
+Red, every case for one reason: there is no command `mcp` (the bridge exits 2 with
+`chopmark: Unknown command "mcp".` before it answers). A stand-in written only to check the tests (a Node
+script that follows RULINGS-T13.md, run for `mcp` beside the real build; not in the repository) passes
+all of them but BOUNDS-02, where Node's own resident size (91 MiB) is over the bound meant for the build.
+
+Unit (`engines/T13/unit-*.log`): `s1_docs_tests` 4 of 4 red (the help has no `mcp` lines; INTERFACE.md and
+the README have no stdio section). `bridge_tests`, declared for a check and taken out again, fails to
+compile only on `unresolved import crate::bridge`; against a stub of the seam it compiles. `cli::tests`
+still pass.
+
+The proof's own tests (`engines/T13/proof-tool-red.log`): 61, 55 pass, 6 fail: PROOF-S1-02 and -05, and
+PROOF-P13-02, PROOF-B6-02, PROOF-P2-03 and PROOF-P2-06, which pass before these entries and now run REF-7
+with the help as a build with the command prints it. All six fail because the tool compares an item that
+a ruled change lists without plan R9's edit of the same item (ruling not enough, A-R15-12).

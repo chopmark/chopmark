@@ -9,20 +9,23 @@ Words used below: a **cell** is Postgres's text for one value, or `null`. Cells 
 ```
 chopmark init  [options]
 chopmark serve [options]
+chopmark mcp   [--url <address>]
 chopmark help        (also --help, -h)
 chopmark version     (also --version)
 ```
 
 Options take a value as `--name value` or `--name=value`. List options accept a comma-separated list and may be repeated. An unknown option, a missing value, or an unknown command is a usage error.
 
-`chopmark version` prints the version alone on one line (`0.3.0`), never styled, for scripts. `chopmark help` prints the help text: `Chopmark <version>`, one sentence, then the sections `Usage`, `Options for init and serve`, `Options for init`, `Options for serve`, `Environment` and `In this release`, each line at most 80 columns. `In this release` ends with one line naming the databases the build was made with: `Databases this build supports: PostgreSQL.` The options removed in release 0.1 are not in it. `init` given a `mysql://` or `mongodb://` connection string, and `serve` given the configuration of an engine the build was made without, refuse before connecting: `This build of Chopmark was made without MySQL support.`
+`chopmark mcp` takes `--url <address>` (or `--url=<address>`) once, and nothing else; section 3 says what it does. Its arguments are read apart from the other commands', and none is ever repeated in a message, since one could be the agent token. Given `--token` or `--agent-token`, with or without a value, it says `chopmark mcp does not take the agent token as an argument: other programs on this machine can read a program's arguments. Set CHOPMARK_AGENT_TOKEN, or CHOPMARK_AGENT_TOKEN_FILE to the path of a file that holds it.` Given anything else, it says `chopmark mcp takes only --url <address>. What it was given is not repeated here, in case it is the agent token.` Both are usage errors: nothing is read from standard input and nothing is connected to.
+
+`chopmark version` prints the version alone on one line (`0.3.0`), never styled, for scripts. `chopmark help` prints the help text: `Chopmark <version>`, one sentence, then the sections `Usage`, `Options for init and serve`, `Options for init`, `Options for serve`, `Options for mcp`, `Environment` and `In this release`, each line at most 80 columns. `In this release` ends with one line naming the databases the build was made with: `Databases this build supports: PostgreSQL.` The options removed in release 0.1 are not in it. `init` given a `mysql://` or `mongodb://` connection string, and `serve` given the configuration of an engine the build was made without, refuse before connecting: `This build of Chopmark was made without MySQL support.`
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Success. For `serve`: stopped by SIGINT or SIGTERM. |
-| 1 | Refused or failed. The reason is on standard error. |
+| 0 | Success. For `serve`: stopped by SIGINT or SIGTERM. For `mcp`: standard input ended and every request in flight was answered. |
+| 1 | Refused or failed. The reason is on standard error. For `mcp`: its address was refused at start (section 3), or it could not write to standard output. |
 | 2 | Usage error. Standard error says `chopmark: <message>` and `  Run "<program> help" for usage.`, where `<program>` is how the person started Chopmark (below). |
 
 ### What is printed, and how (design section 25)
@@ -55,6 +58,7 @@ Every line the program writes follows these rules. What scripts wait for is unch
 | `--actions <update,insert,delete>` | init | The actions the writer may take (design section 23, D2). Each is granted on a table only when the table supports it; the default is all three. A value other than those three, one given twice, or none: usage error (`--actions takes update, insert and delete, separated by commas; "<value>" is not one of them.`, `--actions names <action> twice.`). |
 | `--apply` | init | Run the SQL without asking to type `apply`. |
 | `--replace` | init | Set up again over an existing configuration (new role passwords, new grants, new token). When the configuration was for another database, its change records are moved aside (section 4). |
+| `--url <address>` | mcp | The address of serve's MCP endpoint. Default: `CHOPMARK_MCP_URL`, else `http://localhost:7420/mcp`. Only `http` on `localhost`, `127.0.0.1` or `[::1]`, with the path `/mcp` (section 3). |
 
 Names in `--tables` are split on `.`; names containing a dot cannot be given by flag.
 
@@ -77,6 +81,9 @@ Removed options (design section 21.2). These four are refused by name, with eith
 | `CHOPMARK_PASSPHRASE` | init | Approval passphrase, at least 12 characters. Without it, init asks twice with a hidden prompt. |
 | `CHOPMARK_DIR` | both | Data directory. |
 | `CHOPMARK_PORT` | serve | Port to listen on. |
+| `CHOPMARK_MCP_URL` | mcp | The address of serve's MCP endpoint, when `--url` is not given. Unset or empty: `http://localhost:7420/mcp`. |
+| `CHOPMARK_AGENT_TOKEN` | mcp | The agent token. It is never taken as an argument. |
+| `CHOPMARK_AGENT_TOKEN_FILE` | mcp | The path of a file that holds the agent token, instead of `CHOPMARK_AGENT_TOKEN`. |
 | `CHOPMARK_LIMIT_<NAME>` | both | Override one limit (section 9) with a positive whole number. `NAME` is the limit's name in upper snake case, for example `CHOPMARK_LIMIT_MAX_IMAGE_BYTES`. |
 | `HOME` | both | The per-user root certificate file is `$HOME/.postgresql/root.crt` (section 1, connection strings). |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | both | When set, the operating system's trusted roots are read from these instead of the system's store. Only `verify-full` uses those roots (section 1, connection strings). |
@@ -467,6 +474,24 @@ The client file written by `init --client claude` (other entries in an existing 
 ```
 
 The token is 32 random bytes in base64url (43 characters). Chopmark keeps only its SHA-256.
+
+### Over standard input and output: `chopmark mcp`
+
+Some MCP clients start a local server as a command and talk to it over its standard input and output. `chopmark mcp` is that command, for an agent of `chopmark serve` (rulings S1-1 to S1-11). It is a bridge. It reads one JSON-RPC message per line from standard input, sends each to serve's endpoint above with the agent token, and writes serve's answer to standard output, one per line, as serve wrote it: no field is added, dropped or moved. It has no tools of its own. Serve checks the token, applies the limits and runs the tools, as it does over HTTP. The client settings, with the agent token from `chopmark init` in place of `<token>`:
+
+```json
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+```
+
+- **The token.** From `CHOPMARK_AGENT_TOKEN`, or from the file `CHOPMARK_AGENT_TOKEN_FILE` names (read once, at most 4096 bytes); an empty value counts as unset. White space at both ends is removed; what is left must be 1 to 512 letters, digits and `- _ . ~ + / =`. It is never taken as an argument, and it is sent only in the `Authorization` header to the checked address. With no token, both variables, a file that cannot be read, or a value that is not a token, the bridge still starts, sends nothing, and answers each request with a sentence that says what to set.
+- **The address.** From `--url`, else `CHOPMARK_MCP_URL`, else `http://localhost:7420/mcp`. It does not read serve's port from `config.json`: when serve listens on another port, give the address of the MCP endpoint that serve prints when it starts. The address must be `http`, with no user or password, on `localhost`, `127.0.0.1` or `[::1]` as written, and the path `/mcp` alone. `localhost` is resolved once, at start, and only `127.0.0.1` and `::1` among its addresses are used. Any other address ends the bridge at start, before it reads a line or connects: `chopmark: chopmark mcp will not use <which>: <reason>. It talks only to chopmark serve on this machine, over http, at localhost, 127.0.0.1 or [::1], as in http://localhost:7420/mcp.`, exit 1. The address itself is not repeated.
+- **Serve must be running.** The bridge never starts or stops serve: `chopmark serve` holds the database passwords and the review app, and starting it is the person's act. When nothing answers at the address, each request is answered with an error that says so and gives the command that starts serve. The bridge cannot tell a stopped serve from a wrong port, so the sentence names both. It tries again with the next request, so serve started later is reached without restarting the client.
+- **What it sends.** One HTTP/1.1 `POST /mcp` per line, on a connection of its own, with `Content-Type: application/json`, `Accept: application/json, text/event-stream` and the line as the body. For a request of the 2026-07-28 revision it also sends `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`, `Mcp-Name`, taken from the body (a value that is not printable ASCII is sent as `=?base64?...?=`). A malformed line is sent as it is, and serve's error is passed on. A blank line is skipped.
+- **Its own answers.** When serve gave no answer to pass on, the bridge answers the request with a JSON-RPC error of code `-32000` and the request's id (null when it has none that is a string or an integer). Its sentences say what happened and what to do: no usable token; serve refused the token; serve is serving as many connections as it allows; nothing answers at the address; the answer was not one serve's endpoint gives; the connection ended before a whole answer; the answer took too long; the answer was larger than 64 MiB; the request was larger than 4 MiB, serve's limit, and was not sent. A notification never gets one.
+- **Bounds.** At most 8 requests wait for serve at once; the next line waits to be read. A connection must be made within 5 seconds, serve's answer must start within 120 seconds and end within 10 seconds more, its head is at most 64 KiB and its body at most 64 MiB. A line longer than 4 MiB is cut as it is read: the bridge keeps its first 4 MiB and one byte, and drops the rest. An answer is passed on only when it is HTTP/1.x with one `Content-Length`, `Content-Type: application/json` and one JSON object on one line; a chunked or event-stream answer is refused, since serve sends neither.
+- **Standard output** carries protocol messages only, one per line. Nothing else is written there. Standard error carries only the start refusal, a usage error, or the message the bridge writes when it cannot write to standard output and stops (exit 1). It is made visible as all of Chopmark's output is, and never holds the token. When standard input ends, the bridge finishes the requests in flight, writes their answers and exits with status 0.
+
+The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint.
 
 ### `describe`
 

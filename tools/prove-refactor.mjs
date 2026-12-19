@@ -55,6 +55,11 @@ const AFTER_BASELINE = [
   { file: 'seal-upgrade.test.ts', ruling: 'P2-2' },
   { file: 'replace-sessions.test.ts', ruling: 'P2-3' },
   { file: 'two-witnesses.test.ts', ruling: 'P2-E1' },
+  // The stdio bridge, `chopmark mcp`: a command B0 does not have.
+  { file: 'stdio-bridge.test.ts', ruling: 'S1-4' },
+  { file: 'stdio-bridge-token.test.ts', ruling: 'S1-2' },
+  { file: 'stdio-bridge-address.test.ts', ruling: 'S1-3' },
+  { file: 'stdio-bridge-bounds.test.ts', ruling: 'S1-7' },
 ];
 
 function arg(name) {
@@ -687,6 +692,18 @@ function downgraded(c, base, cand) {
   return { findings, baseItems: drop(base.items), candItems: drop(cand.items) };
 }
 
+/** `text` with a plan step's edit made (one `old`/`new`, or several in `edits`, each exactly once), or undefined. */
+function planEdit(entry, text) {
+  const edits = Array.isArray(entry.edits) ? entry.edits : [{ old: entry.old, new: entry.new }];
+  for (const e of edits) {
+    if (typeof e.old !== 'string' || typeof e.new !== 'string' || e.old === '') return undefined;
+    const at = onlyOnce(text, e.old);
+    if (at < 0) return undefined;
+    text = text.slice(0, at) + e.new + text.slice(at + e.old.length);
+  }
+  return text;
+}
+
 function compareItems(base, cand, filter, label, expected = [], c = '') {
   const findings = [];
   const keys = [...new Set([...Object.keys(base), ...Object.keys(cand)])].filter(filter);
@@ -703,9 +720,18 @@ function compareItems(base, cand, filter, label, expected = [], c = '') {
     const listed = RULED.filter((r) => r.items.some((i) => i.case === c && i.item === k));
     if (listed.length) {
       const rulings = [...new Set(listed.map((r) => r.ruling))].join(', ');
-      const want = listed.reduce((text, r) => (text === undefined ? undefined : r.edit(text)), base[k]);
-      if (want !== undefined && cand[k] === want) findings.push({ what: `${label}${k}, as ruling ${rulings} intends`, expected: rulings, ruling: rulings, diff: lineDiff(base[k], cand[k]) });
-      else if (cand[k] !== undefined && cand[k] === base[k]) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
+      // A plan step that edits the same item (tests/fixtures/refactor-expected.json) makes its edit
+      // first, then the ruled ones (Addendum 1 of the stdio bridge's rulings); the item is right only
+      // with both, and the finding names both.
+      const plan = expected.filter((e) => !e.used && e.case === c && e.item === k);
+      const planned = plan.reduce((text, e) => (text === undefined ? undefined : planEdit(e, text)), base[k]);
+      const want = listed.reduce((text, r) => (text === undefined ? undefined : r.edit(text)), planned);
+      if (want !== undefined && cand[k] === want) {
+        for (const e of plan) e.used = true;
+        const steps = plan.map((e) => e.step).join(', ');
+        const as = plan.length ? `as plan ${steps} and ruling ${rulings} intend` : `as ruling ${rulings} intends`;
+        findings.push({ what: `${label}${k}, ${as}`, expected: rulings, ruling: rulings, ...(plan.length ? { plan: steps } : {}), diff: lineDiff(base[k], cand[k]) });
+      } else if (cand[k] !== undefined && (cand[k] === base[k] || (plan.length && cand[k] === planned))) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
       else if (want === undefined) findings.push({ what: `${label}${k}: the baseline does not hold, exactly once, the place of ${named(listed)}`, diff: lineDiff(base[k] ?? '', cand[k] ?? '', { max: 20 }) });
       else findings.push({ what: `${label}${k} is not the baseline with ${named(listed)}`, diff: lineDiff(want, cand[k] ?? '', { max: 20 }) });
       continue;
@@ -733,7 +759,7 @@ function compareAll(baselineDir, work, cases, expected = []) {
   const set = (c, all, notComparable = [], summary = '') => {
     const findings = all.filter((f) => !f.expected);
     const intended = all.filter((f) => f.expected);
-    const steps = [...new Set(intended.filter((f) => !f.ruling).map((f) => f.expected))].sort().join(', ');
+    const steps = [...new Set([...intended.filter((f) => !f.ruling).map((f) => f.expected), ...intended.filter((f) => f.plan).flatMap((f) => f.plan.split(', '))])].sort().join(', ');
     const rulings = [...new Set(intended.filter((f) => f.ruling).map((f) => f.ruling))].sort().join(', ');
     const why = [steps && `plan ${steps}`, rulings && `ruling ${rulings}`].filter(Boolean).join(', ');
     const status = findings.length ? 'different' : intended.length ? `expected (${why})` : notComparable.length ? 'same, apart from what is not comparable' : 'same';

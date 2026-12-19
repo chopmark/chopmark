@@ -2,6 +2,7 @@
 
 mod agent;
 mod app;
+mod bridge;
 mod canonical;
 mod cli;
 mod config;
@@ -39,6 +40,10 @@ mod p2_e8_tests;
 mod log_line_tests;
 #[cfg(test)]
 mod p2_addendum_tests;
+#[cfg(test)]
+mod s1_docs_tests;
+#[cfg(test)]
+mod bridge_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).
@@ -116,6 +121,14 @@ fn env_nonempty(name: &str) -> Option<String> {
 }
 
 async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
+    // The stdio bridge takes its own arguments, before the general parser, so that none of them is
+    // ever repeated in a message: one could be the agent token (ruling S1-2).
+    if argv.get(1).is_some_and(|c| c == "mcp") {
+        return bridge::command(argv.get(2..).unwrap_or(&[]), &program.command).await.map_err(|stop| match stop {
+            bridge::Stop::Usage(message) => Failure::Usage(UsageError(message)),
+            bridge::Stop::Refused(sentence) => Failure::Error(sentence.into()),
+        });
+    }
     let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),

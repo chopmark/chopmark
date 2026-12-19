@@ -12,7 +12,8 @@
     "\"configs\" (REF-3, Addendum 1 of the P2 rulings, A3): a config.json the build writes records that the installation is sealed, as its last field. A config.json is right when it is the baseline's, or the baseline's with its end \"pretty\"[0] (or, written on one line, \"compact\"[0]) replaced by \"pretty\"[1] (\"compact\"[1]); in the scenario's cluster, whose installation the build makes, the field is required. Any other difference in a config.json is different.",
     "\"downgrade\" (REF-9, Addendum 1, A1): once the build has made the installation, release 0.3.0 refuses it. REF-9 is expected when its item \"item\" is exactly \"text\" (what 0.3.0 printed before it stopped), the checks named in \"failingChecks\" fail and every other check passes, and the items named in \"missingItems\" are not captured. 0.3.0 starting, another word, another check failing or another item is different, and names the ruling.",
     "Addendum 4 of the P2 rulings. \"after-in-rounds\" (E1): in every round of a loop whose name starts with \"loops\", right after each event that begins with \"after\" (the marker read and its DETAIL line, whatever number the change's id has), one of the events of \"insert\" (the normaliser names the parameter of pg_xact_status <xid> by its place). \"rolled-back\" (E1): in a change record that holds an attempt, every \"old\" becomes \"new\" with {xid} the attempt's transactionId as the record gives it. \"changedFiles\" (E6): \"cases\" names the test cases of the file that a ruling changed; \"parts\" what they touch: \"storedUnder\" (stored paths with that prefix are not compared), \"extraRounds\" (rounds of loops with that prefix may be added; every baseline round must still be there), \"newOn\" (sessions and loops of that database are new, not compared), \"gone\" (these baseline sessions, by who and the sha256 of their text, and these stored paths are no longer captured). Everything else in the file is compared as in any file. \"configs\" (E6) names the field and its value, and requires them in every config.json written in the pretty form.",
-    "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it."
+    "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it.",
+    "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\"."
   ],
   "paragraphs": [
     {
@@ -152,6 +153,42 @@
         {
           "case": "REF-9",
           "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the command mcp in Usage",
+      "old": "  chopmark serve [options]   serve the MCP endpoint and the review page\n",
+      "new": "  chopmark serve [options]   serve the MCP endpoint and the review page\n  chopmark mcp [options]     connect an agent over stdio to a running serve\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the section Options for mcp",
+      "old": "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n",
+      "new": "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n\nOptions for mcp\n  --url <address>          serve's MCP address (default: CHOPMARK_MCP_URL)\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the three variables of mcp",
+      "old": "  CHOPMARK_PORT            port for serve\n",
+      "new": "  CHOPMARK_PORT            port for serve\n  CHOPMARK_MCP_URL         serve's address for mcp (default port 7420)\n  CHOPMARK_AGENT_TOKEN     agent token for mcp (never as an argument)\n  CHOPMARK_AGENT_TOKEN_FILE   a file that holds the agent token, for mcp\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
         }
       ]
     }

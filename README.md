@@ -83,6 +83,16 @@ Run both from your project directory: `init` writes Chopmark's configuration and
 
 The [quick start](https://chopmark.dev/docs/quick-start/) walks through the same steps with what each one prints. [docs/NOTES.md](docs/NOTES.md) lists what to know when you run it: which tables are supported and why, connections and encryption, roles and grants, limits, and what "applied" can and cannot mean.
 
+## Connect an agent over stdio
+
+Some MCP clients start a local server as a command, over standard input and output. For them, `chopmark mcp` carries the agent's messages to `chopmark serve`, which must be running; the bridge never starts it. It holds only the agent token and serve's address. It never reads `.chopmark/`.
+
+```json
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+```
+
+Put the agent token from `chopmark init` in place of `<token>`, or set `CHOPMARK_AGENT_TOKEN_FILE` to the path of a file that holds it instead. The token is never given as an argument. When serve listens on another port than 7420, set `CHOPMARK_MCP_URL` to the address serve prints under `Agent`. The HTTP settings still work: chopmark mcp carries the same messages to the same endpoint. [docs/INTERFACE.md](docs/INTERFACE.md) (section 3) has the details.
+
 ## What it does
 
 - `chopmark init` checks that your database user can create what is needed, shows which of your tables Chopmark can handle exactly (and why not), prints the SQL for two roles (a reader and a writer) and the `chopmark` schema, and runs it only after you type `apply`. It sets an approval passphrase (stored only as a slow salted hash) and can write the MCP client configuration for Claude Code. When a table is not supported, it says why; no option changes that.

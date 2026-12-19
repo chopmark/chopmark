@@ -16,16 +16,18 @@ pub fn help(version: &str, name: &str) -> Vec<Line> {
         Line::blank(),
         Line::heading("Usage"),
     ];
-    out.extend(columns(
-        2,
-        &[
-            (format!("{name} init [options]"), "set Chopmark up: roles, schema, passphrase".to_string()),
-            (format!("{name} serve [options]"), "serve the MCP endpoint and the review page".to_string()),
-            (format!("{name} help"), "this help (also --help, -h)".to_string()),
-            (format!("{name} version"), "the version (also --version)".to_string()),
-        ],
-        40,
-    ));
+    let usage = [
+        (format!("{name} init [options]"), "set Chopmark up: roles, schema, passphrase".to_string()),
+        (format!("{name} serve [options]"), "serve the MCP endpoint and the review page".to_string()),
+        (format!("{name} mcp [options]"), "connect an agent over stdio to a running serve".to_string()),
+        (format!("{name} help"), "this help (also --help, -h)".to_string()),
+        (format!("{name} version"), "the version (also --version)".to_string()),
+    ];
+    // The left column leaves room for the widest right text on one line of 78 columns (two spaces
+    // before, three between). With the npm launcher's longer name, a left text wider than that
+    // is followed by its right text whole, and no row wraps.
+    let widest_right = usage.iter().map(|(_, r)| crate::term::width(r)).max().unwrap_or(0);
+    out.extend(columns(2, &usage, 78usize.saturating_sub(2 + 3 + widest_right)));
     out.extend([Line::blank(), Line::heading("Options for init and serve")]);
     out.extend(rows(&[("--dir <path>", "data directory (default ./.chopmark)")]));
     out.extend([Line::blank(), Line::heading("Options for init")]);
@@ -43,12 +45,18 @@ pub fn help(version: &str, name: &str) -> Vec<Line> {
     ]));
     out.extend([Line::blank(), Line::heading("Options for serve")]);
     out.extend(rows(&[("--port <n>", "port (default: CHOPMARK_PORT, else init's port)")]));
+    // The stdio bridge (ruling S1-10). It takes this one option, parsed apart (bridge.rs).
+    out.extend([Line::blank(), Line::heading("Options for mcp")]);
+    out.extend(rows(&[("--url <address>", "serve's MCP address (default: CHOPMARK_MCP_URL)")]));
     out.extend([Line::blank(), Line::heading("Environment")]);
     out.extend(rows(&[
         ("CHOPMARK_DATABASE_URL", "connection string for init (else asked, hidden)"),
         ("CHOPMARK_PASSPHRASE", "approval passphrase for init (else asked, hidden)"),
         ("CHOPMARK_DIR", "data directory"),
         ("CHOPMARK_PORT", "port for serve"),
+        ("CHOPMARK_MCP_URL", "serve's address for mcp (default port 7420)"),
+        ("CHOPMARK_AGENT_TOKEN", "agent token for mcp (never as an argument)"),
+        ("CHOPMARK_AGENT_TOKEN_FILE", "a file that holds the agent token, for mcp"),
         ("CHOPMARK_LIMIT_*", "override a limit: CHOPMARK_LIMIT_MAX_ROWS=100"),
         ("NO_COLOR", "no bold or green in the terminal"),
     ]));

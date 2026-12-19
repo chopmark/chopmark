@@ -1642,3 +1642,57 @@ round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). 
 - **A-R14-26. Live faults.** The refused status question is made by revoking EXECUTE on
   `pg_xact_status(xid8)` from PUBLIC (granted back after). The crash case raises `wal_writer_delay` so the
   attempt's work is lost in the crash, and checks that the id is "in the future" before it goes on.
+
+## Fifteenth round (0.4.0, the stdio bridge `chopmark mcp`: `S1-rulings-stdio-bridge.md`; written by T13 before the build)
+
+The exact shapes are in `engines/T13/RULINGS-T13.md`; these are the readings behind them.
+
+- **A-R15-1. The bridge's own answers.** Where serve gave no answer to pass on, the bridge answers a
+  request with a JSON-RPC error built as serve builds its own, code -32000 for every sentence, the
+  request's id when it is a string or an integer (else null). A notification never gets one. Its
+  sentences say what happened and what to do; each is true in every state that can show it (S1-11).
+- **A-R15-2. A token problem does not stop the bridge.** S1-2 says so for a missing token; the same is
+  read for both variables set, a file that cannot be read, and a value that is not a token, so the
+  agent can tell the person in every case. The token is read once, at start.
+- **A-R15-3. What a token is.** White space removed at both ends, then 1 to 512 characters from the set
+  serve accepts in the header (letters, digits, `- _ . ~ + / =`). Anything else could add a header to
+  the request, so it is never sent. A token file is read up to 4096 bytes.
+- **A-R15-4. The address, as written.** Only `localhost`, `127.0.0.1` and `[::1]`, compared as written
+  (no other name is resolved, and no parser may turn `127.1` or `2130706433` into an accepted host);
+  `localhost` is resolved once and only its loopback results are used; the path is `/mcp` alone. A
+  refused address is never repeated in the sentence: it may hold a user, a password or the token. The
+  default is `http://localhost:7420/mcp`: config.json is never read. The default is checked by a unit
+  test only, because a person's own serve may listen on 7420.
+- **A-R15-5. Every line goes to serve as it is.** The bridge parses a line only for its id, whether it is
+  a notification, and the three 2026 headers. Malformed lines go to serve, which answers them (-32700,
+  -32600), so the bridge's answer is serve's. Blank lines are skipped. A line ends at LF, a CR before it
+  is dropped.
+- **A-R15-6. What is passed on.** A body with `Content-Type: application/json`, a `Content-Length`, that
+  is one JSON object with no line end inside: as received, whatever the status (serve answers protocol
+  errors with 400 and 404). serve's 401 and 503 are told by their exact bodies; anything else is "not an
+  answer of serve's MCP endpoint". Chunked and event-stream answers are not read, because serve never
+  sends them (interface section 3).
+- **A-R15-7. "Serve is not running" (S1-5 against S1-11).** When nothing answers at the address, the
+  bridge cannot tell a stopped serve from a wrong port; the sentence says serve is not running *at that
+  address* and gives both ways out. The command to start serve names the program as the person started
+  it (`CHOPMARK_INVOKED_AS`) and the address's port when it is not 7420.
+- **A-R15-8. Bounds.** A line over 4 MiB is cut while it is read (the first 4 MiB and one byte kept), so
+  memory is bounded: measured as the bridge staying under 64 MiB resident while a 256 MiB line passes.
+  At most 8 requests in flight. serve's answer: its head within 120 s (the longest call serve makes for an
+  agent is MySQL's 60 s write timeout), its body within 10 s more (serve's own body bound), a head of at
+  most 64 KiB, a body of at most 64 MiB. "A peer that never answers, bounded by the same limits as
+  serve's" is read so (S1-8).
+- **A-R15-9. Overlap.** "Requests may overlap" is read as: a fast answer is not held behind a slow one.
+  Answers are written whole, in the order they complete.
+- **A-R15-10. Showing the data directory is not read (S1-1).** serve and the bridge are the same user, so
+  no permission makes the directory unreadable to one only. The tests make the default places unreadable,
+  put named pipes in place of `config.json` and `serve.lock` (any open of them shows), deny the real
+  directory with `sandbox-exec` on macOS, and list the running bridge's files and connections with lsof.
+- **A-R15-11. Comparing with HTTP (S1-4).** Byte for byte, against the same bytes POSTed with the headers
+  the bridge must send. propose and propose_undo make a new change each time, so their two answers are
+  compared with every change id and 64-digit hex value as a placeholder.
+- **A-R15-12. The help and the proof (S1-10).** Three lines and one section are added to the help, in
+  three "sentences" entries of the proof list. The help item also carries plan step R9's line, which the
+  proof tool keeps in `refactor-expected.json`: the tool must make the plan's edit of an item first and
+  the ruled ones after (ruling not enough, RULINGS-T13.md section 9). Until it does, the proof tests that
+  run REF-7 are red.

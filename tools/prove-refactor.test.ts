@@ -36,6 +36,10 @@
 //   wrong word fails, and anything unnamed still fails.
 // PROOF-PA1-01 to -05, PROOF-PA3-01 to -04 (Addendum 1 of the P2 rulings, A1 and A3): REF-9's named
 //   result, release 0.3.0's refusal of an installation the build sealed; the configuration's new field.
+// PROOF-S1-01 to -07 (S1-rulings-stdio-bridge.md, ruling S1-10; engines/T13/RULINGS-T13.md, written by the
+//   test author before the build): `chopmark help` lists the command mcp, as three "sentences" entries of
+//   REF-7's help item, which also carries plan step R9's line. The entries are required, a wrong word
+//   fails, the plan's line is still required, and anything unnamed still fails.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -103,10 +107,32 @@ function withNewPropose(text: string, item: Item, words = PROPOSE_NEW): string {
   return once(text, PROPOSE_OLD, words, item.item);
 }
 
+/** Ruling S1-10: the help's three changes, each `old` with lines added right after it. */
+const HELP_ITEM = { case: 'REF-7', item: 'REF-7 chopmark help' };
+const HELP_EDITS: [string, string][] = [
+  [
+    '  chopmark serve [options]   serve the MCP endpoint and the review page\n',
+    '  chopmark serve [options]   serve the MCP endpoint and the review page\n  chopmark mcp [options]     connect an agent over stdio to a running serve\n',
+  ],
+  [
+    "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n",
+    "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n\nOptions for mcp\n  --url <address>          serve's MCP address (default: CHOPMARK_MCP_URL)\n",
+  ],
+  [
+    '  CHOPMARK_PORT            port for serve\n',
+    "  CHOPMARK_PORT            port for serve\n  CHOPMARK_MCP_URL         serve's address for mcp (default port 7420)\n  CHOPMARK_AGENT_TOKEN     agent token for mcp (never as an argument)\n  CHOPMARK_AGENT_TOKEN_FILE   a file that holds the agent token, for mcp\n",
+  ],
+];
+
+/** The help with ruling S1-10's lines (or `edits`). */
+function withMcpHelp(text: string, edits: [string, string][] = HELP_EDITS): string {
+  return edits.reduce((t, [old, replacement]) => once(t, old, replacement, HELP_ITEM.item), text);
+}
+
 /**
  * A run kept as prove-refactor.mjs keeps one (`--from`): the baseline's scenario and upgrade
- * captures, with R9's help line as the refactored build prints it (tests/fixtures/
- * refactor-expected.json), each init item as `editInit` makes it, each item of the words at
+ * captures, with the help as `editHelp` makes it (by default R9's line, as the refactored build
+ * prints it (tests/fixtures/refactor-expected.json), and the lines of ruling S1-10), each init item as `editInit` makes it, each item of the words at
  * connect as `editConnect` makes it (by default, as ruling B6 has them) and each tools/list item
  * as `editTools` makes it (by default, as ruling C1 has it).
  */
@@ -117,11 +143,13 @@ function runWith(
   editSeal: (text: string, item: Item) => string = withSealColumn,
   editServe: (text: string, item: Item) => string = (text) => text,
   downgrade: (ref9: Ref9) => void = refusedBy030,
+  editHelp: (baseline: string, withR9: (text: string) => string) => string = (text, withR9) => withMcpHelp(withR9(text)),
 ): string {
   const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
   const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
   const r9 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'refactor-expected.json'), 'utf8')).expected.find((e: { step: string }) => e.step === 'R9');
-  scenarios.items[r9.item] = once(scenarios.items[r9.item], r9.old, r9.new, r9.item);
+  // The help: R9's line (the plan) and, by default, the command mcp (ruling S1-10).
+  scenarios.items[r9.item] = editHelp(scenarios.items[r9.item], (text) => once(text, r9.old, r9.new, r9.item));
   for (const item of INIT_ITEMS) {
     const items = item.case === 'REF-7' ? scenarios.items : upgrade['REF-9'].items;
     assert.equal(typeof items[item.item], 'string', `the baseline has no item ${item.item}`);
@@ -1046,4 +1074,81 @@ test('RUNNER-B10-03: with the proof\'s capture variable set too, the list is tak
   } finally {
     rmSync(capture, { recursive: true, force: true });
   }
+});
+
+// ---- the help lists the command mcp (ruling S1-10; engines/T13/RULINGS-T13.md) ------------------------
+
+/** The baseline's help item. */
+function baselineHelp(): string {
+  return unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz'))).items[HELP_ITEM.item];
+}
+
+/** A run whose help item is `edit` of the baseline's (R9's edit given), with everything else as the build makes it. */
+function runWithHelp(editHelp: (baseline: string, withR9: (text: string) => string) => string): string {
+  return runWith((text, item) => withParagraph(text, item), withNewWords, withNewPropose, withSealColumn, (text) => text, refusedBy030, editHelp);
+}
+
+test('PROOF-S1-01: the list holds the help\'s three changes under ruling S1-10, exactly, each in its one place', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  const entries = list.sentences.filter((e: { ruling: string }) => e.ruling === 'S1-10');
+  assert.equal(entries.length, 3, 'three "sentences" entries of ruling S1-10');
+  assert.deepEqual(
+    entries.map((e: { old: string; new: string }) => [e.old, e.new]),
+    HELP_EDITS,
+  );
+  const help = baselineHelp();
+  for (const e of entries) {
+    assert.equal(typeof e.name, 'string');
+    assert.deepEqual(e.items, [HELP_ITEM]);
+    assert.ok(e.new.startsWith(e.old) && e.new.length > e.old.length, `${e.name}: lines are added after the place, nothing is changed`);
+    for (const line of e.new.split('\n')) assert.ok([...line].length <= 78, `${e.name}: ${[...line].length} columns: ${line}`);
+    const at = help.indexOf(e.old);
+    assert.ok(at >= 0 && help.indexOf(e.old, at + 1) < 0, `${e.name}: its place is not in the baseline's help exactly once`);
+  }
+});
+
+test('PROOF-S1-02: with R9\'s line and the three changes in the help, the proof passes and names both', () => {
+  const { code, out } = prove(runWithHelp((text, withR9) => withMcpHelp(withR9(text))), 'REF-7');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-7\s+expected\b.*S1-10/m, out);
+  assert.match(out, /REF-7 chopmark help, as plan R9 and ruling S1-10 intend/, out);
+});
+
+test('PROOF-S1-03: one word of a new help line changed fails the proof, which names the help', () => {
+  const wrong = HELP_EDITS.map(([old, replacement], i): [string, string] => [old, i === 0 ? replacement.replace('connect an agent', 'connect any agent') : replacement]);
+  const { code, out } = prove(runWithHelp((text, withR9) => withMcpHelp(withR9(text), wrong)), 'REF-7');
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-7\s+different\b/m, out);
+  assert.match(out, /REF-7 chopmark help/, out);
+});
+
+test('PROOF-S1-04: a build whose help does not list the command fails the proof, which names S1-10', () => {
+  const { code, out } = prove(runWithHelp((text, withR9) => withR9(text)), 'REF-7');
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-7\s+different\b/m, out);
+  assert.match(out, /S1-10/, out);
+});
+
+test('PROOF-S1-05: the command\'s lines without R9\'s line fail the proof: the plan\'s line is still required', () => {
+  const { code, out } = prove(runWithHelp((text) => withMcpHelp(text)), 'REF-7');
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-7\s+different\b/m, out);
+  assert.match(out, /REF-7 chopmark help/, out);
+});
+
+test('PROOF-S1-06: the three changes and another changed line in the help fail the proof', () => {
+  const { code, out } = prove(
+    runWithHelp((text, withR9) => once(withMcpHelp(withR9(text)), '  --dir <path>             data directory (default ./.chopmark)\n', '  --dir <path>             data directory (default ./.chopmark or CHOPMARK_DIR)\n', HELP_ITEM.item)),
+    'REF-7',
+  );
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-7\s+different\b/m, out);
+});
+
+test('PROOF-S1-07: the command\'s row in another place in Usage fails the proof', () => {
+  const row = '  chopmark mcp [options]     connect an agent over stdio to a running serve\n';
+  const moved = (text: string) => once(once(text, row, '', HELP_ITEM.item), '  chopmark version           the version (also --version)\n', `  chopmark version           the version (also --version)\n${row}`, HELP_ITEM.item);
+  const { code, out } = prove(runWithHelp((text, withR9) => moved(withMcpHelp(withR9(text)))), 'REF-7');
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-7\s+different\b/m, out);
 });

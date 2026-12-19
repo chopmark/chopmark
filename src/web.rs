@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-const MAX_MCP_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MCP_BODY: usize = 4 * 1024 * 1024;
 const MAX_FORM_BODY: usize = 16 * 1024;
 const SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 /// Sessions that have not given the passphrase; past this many the oldest of them goes.
