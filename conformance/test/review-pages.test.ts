@@ -15,8 +15,14 @@ import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers
 /** The small warning mark before a cell's "Now ..., was ... when proposed" line (design section 26.6). */
 const WARN_MARK = '<svg class="i sm" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10.3 4.6 2.9 17.5a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 10v3.5"/><path d="M12 17h.01"/></svg>';
 
+// Autovacuum is off for the table. Once it analyses the table, Postgres has an estimate of its
+// rows, and an update's or a delete's facts gain "of about N rows in the table" (design section
+// 26.14, D3). Autovacuum does that about 80 s after the cluster starts, so in a slow full run
+// "Rows deleted" lost its exact match and alone it never did. With it off the table has no
+// estimate for the whole file, whatever the run's speed; live-states.test.ts tests the estimate.
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text, note text);
+ALTER TABLE customers SET (autovacuum_enabled = false);
 INSERT INTO customers SELECT g, 'free', 'note ' || g FROM generate_series(1, 80) g;
 `;
 
@@ -725,7 +731,10 @@ function item(html: string, id: string): string {
 }
 
 test('decided inserts and deletes are records: "Rows inserted" and "Rows deleted", and nothing says what approving will do', async () => {
-  // Design section 24.13, M8.
+  // Design section 24.13, M8. The table has no estimate (autovacuum is off for it, see SCHEMA), so
+  // the delete's fact is the count alone.
+  const estimate = (await s.db.query("SELECT reltuples::bigint::text AS n FROM pg_catalog.pg_class WHERE oid = 'public.customers'::pg_catalog.regclass")).rows[0].n;
+  assert.equal(estimate, '-1', 'Postgres has no estimate of the table');
   const ins = (await s.agent.call('propose', { table: 'public.customers', reason: 'Add row 82.', operations: [{ insert: { id: '82', plan: 'free', note: null } }] })).change_id;
   const del = (await s.agent.call('propose', { table: 'public.customers', reason: 'Remove row 79.', operations: [{ delete: { id: '79' } }] })).change_id;
   for (const [id, rows, done, word] of [
