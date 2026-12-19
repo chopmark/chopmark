@@ -3,15 +3,17 @@
 // and its digest was computed over the fields release 0.2 covered. The first test
 // writes such a record from one this build made, as release 0.2 would have written it;
 // the second, run only when CHOPMARK_TEST_EARLIER_COMMAND names a release 0.2 build,
-// makes the record with that build itself.
+// makes the record with that build itself, on an installation that build made (Addendum 3 of the
+// P2 rulings, D-3), which this build then reads after init --replace.
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { Browser, connectAgent, startServer } from './helpers/chopmark.ts';
-import { PASSPHRASE, changeFiles, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
+import { createAppDatabase, freePort } from './helpers/cluster.ts';
+import { PASSPHRASE, changeFiles, rowsAsText, startScenario, tokenFrom, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text, note text);
@@ -121,32 +123,75 @@ test('old record: a statistics object with a user function, made after a release
 
 const EARLIER = process.env.CHOPMARK_TEST_EARLIER_COMMAND?.trim();
 
-test('old record: a change proposed by a release 0.2 build is approved and applied by this one', { skip: !EARLIER && 'CHOPMARK_TEST_EARLIER_COMMAND is not set' }, async () => {
+/** Runs `binary` for what `work` does (the helpers read CHOPMARK_TEST_COMMAND at each call). */
+async function as<T>(binary: string, work: () => Promise<T>): Promise<T> {
   const current = process.env.CHOPMARK_TEST_COMMAND;
-  await s.agent.close();
-  await s.server.stop();
-  process.env.CHOPMARK_TEST_COMMAND = EARLIER!;
-  // Release 0.2 granted the writer SELECT and UPDATE only, and refuses anything more.
-  await s.db.query('REVOKE INSERT, DELETE ON customers, measured FROM chopmark_writer');
-  let id = '';
+  process.env.CHOPMARK_TEST_COMMAND = binary;
   try {
-    await restart();
-    const proposal = await s.agent.call('propose', { table: 'public.customers', reason: 'Upgrade.', operations: [{ key: { id: '2' }, set: { plan: 'pro' } }] });
-    id = proposal.change_id;
-    assert.ok(!('action' in proposal), 'made by release 0.2');
-    await s.agent.close();
-    await s.server.stop();
+    return await work();
   } finally {
     if (current === undefined) delete process.env.CHOPMARK_TEST_COMMAND;
     else process.env.CHOPMARK_TEST_COMMAND = current;
-    await s.db.query('GRANT INSERT, DELETE ON customers, measured TO chopmark_writer');
   }
-  const record = changeFiles(s.dataDir).find((c) => c.id === id);
+}
+
+// Ruling P2-2, Addendum 3 (D-3): release 0.2 cannot serve an installation this build made (the marker
+// table has the seal column, which 0.2 refuses, as 0.3.0 does: Addendum 1, A1). So release 0.2 makes its
+// own installation, in a database of its own, and its record there; this build then reads that record,
+// after `init --replace` sets the installation up again, and approves and applies it.
+test('old record: a change proposed by a release 0.2 build, on an installation it made, is read, approved and applied by this one', { skip: !EARLIER && 'CHOPMARK_TEST_EARLIER_COMMAND is not set' }, async () => {
+  await s.agent.close();
+  await s.server.stop();
+  const url = await createAppDatabase(s.cluster, 'earlier', 'CREATE TABLE customers (id integer PRIMARY KEY, plan text, note text); INSERT INTO customers VALUES (1, \'free\', \'a\'), (2, \'free\', \'b\');');
+  const project = join(s.cluster.dir, 'earlier-project');
+  mkdirSync(project, { recursive: true });
+  const dir = join(project, '.chopmark');
+  const port = await freePort();
+  const init = (extra: string[]) =>
+    runCli(['init', '--dir', dir, '--role-prefix', 'earlier', '--tables', 'public.customers', '--port', String(port), '--approver', 'test reviewer', '--client', 'claude', '--client-config', join(project, '.mcp.json'), '--apply', ...extra], {
+      cwd: project,
+      env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE },
+    });
+  const serveIt = async () => {
+    const server = await startServer({ cwd: project, dir, port });
+    return { server, agent: await connectAgent(server.base, tokenFrom(project)) };
+  };
+  // Release 0.2 makes the installation and the record.
+  const made = await as(EARLIER!, () => init([]));
+  assert.equal(made.code, 0, `release 0.2's init: ${made.stdout}${made.stderr}`);
+  let id = '';
+  const old = await as(EARLIER!, serveIt);
+  try {
+    const proposal = await old.agent.call('propose', { table: 'public.customers', reason: 'Upgrade.', operations: [{ key: { id: '2' }, set: { plan: 'pro' } }] });
+    id = proposal.change_id;
+    assert.ok(!('action' in proposal), 'made by release 0.2');
+  } finally {
+    await old.agent.close().catch(() => {});
+    await old.server.stop();
+  }
+  const record = changeFiles(dir).find((c) => c.id === id);
   assert.equal(record.digest, digest(record), 'the digest of a 0.2 record is as this test computes it');
   assert.ok(!('statistics' in record.shape), 'release 0.2 kept no statistics in the shape');
-  await restart();
-  assert.equal((await s.browser.decide(id, 'approve', PASSPHRASE)).status, 303);
-  const status = await s.agent.call('status', { change_id: id });
-  assert.equal(status.status, 'applied', status.status_reason);
-  assert.equal((await rowsAsText(s.db, 'customers'))[1]!.plan, 'pro');
+  // This build sets the installation up again and reads the record.
+  const replaced = await init(['--replace']);
+  assert.equal(replaced.code, 0, `this build's init --replace: ${replaced.stdout}${replaced.stderr}`);
+  const now = await serveIt();
+  try {
+    const browser = await Browser.unlocked(port, PASSPHRASE);
+    const view = await browser.changeJson(id);
+    assert.equal(view.status, 'pending');
+    assert.equal(view.digest, record.digest, 'the stored 0.2 digest is kept');
+    assert.equal((await browser.decide(id, 'approve', PASSPHRASE)).status, 303);
+    const status = await now.agent.call('status', { change_id: id });
+    assert.equal(status.status, 'applied', status.status_reason);
+  } finally {
+    await now.agent.close().catch(() => {});
+    await now.server.stop();
+  }
+  const db = await s.cluster.connect('earlier');
+  try {
+    assert.equal((await rowsAsText(db, 'customers'))[1]!.plan, 'pro');
+  } finally {
+    await db.end();
+  }
 });

@@ -349,25 +349,9 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The most values one change names on MySQL, counted over all its operations: key values, set
-/// values, inserted values (ruling G2). More is refused before any work on the list.
-pub const MAX_VALUES: usize = 20_000;
-
-/// The values a proposal's operations name, counted from the agent's arguments as they came
-/// (each operation's key, set, insert and delete maps by their length), before anything else
-/// reads them (ruling G2); None when the operations are not a list (parse_input says why).
-pub fn values_named(operations: Option<&serde_json::Value>) -> Option<usize> {
-    let ops = operations?.as_array()?;
-    Some(ops.iter().map(|op| ["key", "set", "insert", "delete"].iter().map(|k| op.get(*k).and_then(serde_json::Value::as_object).map_or(0, serde_json::Map::len)).sum::<usize>()).sum())
-}
-
-/// The refusal of a change that names more than MAX_VALUES values (ruling G2).
-pub fn too_many_values(n: usize) -> String {
-    format!(
-        "This change names {} values over its operations (key values, set values and inserted values counted together), and on MySQL one change names at most 20,000. Nothing was proposed. Send smaller changes, each of at most 20,000 values.",
-        n
-    )
-}
+/// The most values one change names, counted over all its operations (ruling G2): the limit
+/// and its one sentence are shared with every engine of the rows family (engine/rows.rs).
+pub use crate::engine::rows::{MAX_VALUES, too_many_values, values_named};
 
 /// Each operation names at most as many columns as its table has, in its key, its set and its
 /// insert (ruling F3); checked before any name is looked up.
@@ -457,7 +441,7 @@ pub async fn preview(
     let Operations::Rows(operations) = input.operations;
     // Ruling G2, for every way a change is made (propose counts it before parsing; an undo is
     // made from its record): at most MAX_VALUES values.
-    let values: usize = operations.iter().map(|op| op.key.0.len() + op.set.0.len() + op.insert.as_ref().map_or(0, |m| m.0.len()) + op.delete.as_ref().map_or(0, |m| m.0.len())).sum();
+    let values = crate::engine::rows::values_in(&operations);
     if values > MAX_VALUES {
         return Err(Refusal(too_many_values(values)));
     }

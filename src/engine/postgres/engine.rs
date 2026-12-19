@@ -11,6 +11,7 @@ use crate::engine::{
 use crate::model::{Action, Attempt, Cell, Change, DatabaseIdentity, Operation, OrderedMap, TableName, key_text};
 use crate::pg::{Conn, ConnInfo};
 use crate::preview::{PreviewContext, preview_change};
+use crate::marker::SealState;
 use crate::privileges::{Access, Expected, problem_parts, public_lines};
 use crate::refusal::Refusal;
 use super::describe::{self, GrantedToEveryone};
@@ -36,12 +37,31 @@ pub struct PostgresEngine {
     pub(super) granted: Mutex<GrantedToEveryone>,
     /// When read last asked what the roles can reach, without finding a problem.
     pub(super) last_read_check: Mutex<Option<Instant>>,
+    /// The configuration says this installation is sealed (ruling A3).
+    pub(super) marker_sealed: bool,
+    /// When init last put a lost seal column back (ruling B1).
+    pub(super) marker_lost_at: Option<String>,
+    /// The seal state serve start, apply or recovery last saw under its lock, and when (ms since
+    /// 1970), for the Database page (ruling P2-2, audit P2A-10). None until serve start has looked.
+    pub(super) seal_seen: Mutex<Option<(SealState, i64)>>,
 }
 
 impl PostgresEngine {
     /// Keeps what a check found everyone may reach, for describe.
     fn note_access(&self, access: &Access) {
         *self.granted.lock().expect("granted") = GrantedToEveryone::from_access(access);
+    }
+
+    /// Keeps the seal state a check saw, and when, for the Database page.
+    fn note_seal(&self, state: SealState) {
+        *self.seal_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((state, crate::util::now_ms()));
+    }
+
+    /// What the Database page says of the seal column, as last seen, and when it was seen:
+    /// release 0.3.0's table, or a lost column; nothing on a sealed table. A column dropped
+    /// since is seen by the next serve start, apply or recovery round (audit P2A-10).
+    pub fn marker_note(&self) -> Option<(&'static str, i64)> {
+        (*self.seal_seen.lock().unwrap_or_else(|e| e.into_inner())).and_then(|(state, at)| crate::marker::note(state).map(|said| (said, at)))
     }
 }
 
@@ -66,6 +86,13 @@ fn summary_of(t: &describe::DescribeTable) -> ObjectSummary {
     }
 }
 
+impl PostgresEngine {
+    /// What apply and recovery need for the seal (ruling P2-2).
+    fn seal<'a>(&'a self, on_state: &'a (dyn Fn(SealState) + Sync)) -> crate::apply::Seal<'a> {
+        crate::apply::Seal { secret: &self.lock_secret, config_sealed: self.marker_sealed, lost_at: self.marker_lost_at.as_deref(), on_state }
+    }
+}
+
 impl Engine for PostgresEngine {
     fn open(config: &Config, limits: &Limits) -> Result<PostgresEngine, String> {
         let reader = ConnInfo::parse(&config.reader_url)?;
@@ -84,6 +111,9 @@ impl Engine for PostgresEngine {
             expected,
             granted: Mutex::new(GrantedToEveryone::from_access(&Access::default())),
             last_read_check: Mutex::new(Some(Instant::now())),
+            marker_sealed: config.marker_sealed,
+            marker_lost_at: config.marker_lost_at.clone(),
+            seal_seen: Mutex::new(None),
         })
     }
 
@@ -139,7 +169,7 @@ impl Engine for PostgresEngine {
             // that nothing someone else left there runs (design section 22.11).
             let access = expected.check(&mut writer).await?;
             let marker = crate::marker::check(&mut writer).await?;
-            let fit = marker.is_empty() && access.problems.is_empty();
+            let fit = marker.differences.is_empty() && access.problems.is_empty();
             if fit {
                 identity.installation_id = read_installation_id(&mut writer).await?;
             }
@@ -148,8 +178,9 @@ impl Engine for PostgresEngine {
         .await;
         writer.close().await;
         // A standby is never the judge (design section 22.6).
-        let (mut identity, access, marker, fit) =
+        let (mut identity, access, checked, fit) =
             checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
+        let marker = checked.differences;
         // Not read: the marker or reach refusal below says why; the other values still count here.
         if !fit {
             identity.installation_id = config.database.installation_id.clone();
@@ -176,7 +207,18 @@ impl Engine for PostgresEngine {
         // moment its service was made, straight after these checks.
         self.note_access(&access);
         *self.last_read_check.lock().expect("last check") = Some(Instant::now());
-        Ok(StartReport { server: format!("{} {}", crate::engine::words::POSTGRES.product, identity.server_version), identity, objects: summary, reach_lines: public_lines(&access) })
+        // The seal (rulings P2-2, A3): on a table without the column serve starts and says so,
+        // once; a table release 0.3.0 made works under the released rule, and a sealed
+        // installation whose column is gone applies nothing until it is back.
+        let state = crate::marker::seal_state(checked.seal_column, config.marker_sealed);
+        self.note_seal(state);
+        Ok(StartReport {
+            server: format!("{} {}", crate::engine::words::POSTGRES.product, identity.server_version),
+            identity,
+            objects: summary,
+            reach_lines: public_lines(&access),
+            marker_note: crate::marker::note(state),
+        })
     }
 
     /// Whether the database answers: a new connection as the reader role, `SELECT 1`, within
@@ -223,11 +265,23 @@ impl Engine for PostgresEngine {
     }
 
     fn parse_proposal(&self, args: &Value, limits: &Limits) -> Result<ProposalInput, Refusal> {
+        // Ruling P2-1: at most 20,000 values in one change, counted before any work on the list,
+        // with MySQL's limit and words.
+        if let Some(refusal) = crate::engine::rows::over_value_limit(args.get("operations")) {
+            return Err(refusal);
+        }
         crate::engine::rows::parse_input(args.get("table"), args.get("reason"), args.get("operations"), limits).map(ProposalInput::from)
     }
 
     async fn preview(&self, work: Work<'_>, input: ProposalInput, options: PreviewOptions, numbers: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<Change, Refusal> {
         let Operations::Rows(operations) = input.operations;
+        // Ruling P2-1, for every way a change is made (propose counts it before parsing; an undo is
+        // made from its record): at most 20,000 values, before any name is looked up or anything
+        // connects.
+        let values = crate::engine::rows::values_in(&operations);
+        if values > crate::engine::rows::MAX_VALUES {
+            return Err(Refusal(crate::engine::rows::too_many_values(values)));
+        }
         let input = PreviewInput { table: input.object, reason: input.reason, action: input.action, operations };
         let note = |access: &Access| self.note_access(access);
         let ctx = PreviewContext {
@@ -326,11 +380,15 @@ impl Engine for PostgresEngine {
         let note = |access: &Access| self.note_access(access);
         let reach = crate::apply::Reach { expected: &self.expected, on_access: &note };
         let key = crate::apply::lock_key(&self.lock_secret, change);
-        crate::apply::apply_change(&self.writer, &self.limits, change, approver, &reach, &key, |attempt| save_attempt(attempt)).await
+        let seen = |state: SealState| self.note_seal(state);
+        let seal = self.seal(&seen);
+        crate::apply::apply_change(&self.writer, &self.limits, change, approver, &reach, &seal, &key, |attempt| save_attempt(attempt)).await
     }
 
     async fn recover(&self, change: &Change) -> RecoveryOutcome {
-        crate::apply::recover_change(&self.writer, &self.limits, change, &crate::apply::lock_key(&self.lock_secret, change)).await
+        let seen = |state: SealState| self.note_seal(state);
+        let seal = self.seal(&seen);
+        crate::apply::recover_change(&self.writer, &self.limits, change, &seal, &crate::apply::lock_key(&self.lock_secret, change)).await
     }
 
     /// About how many rows a table holds, as Postgres estimates it (`pg_class.reltuples`),

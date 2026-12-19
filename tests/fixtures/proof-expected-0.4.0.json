@@ -1,10 +1,18 @@
 {
   "about": [
-    "Differences from B0 that the rulings of release 0.4.0 demand, beyond the refactor's own (refactor-expected.json), each as exact text (P1-rulings-postgres-0.4.0.md: ruling P1-3 with Addendum 2, B1; ruling B6; Addendum 3, C1).",
+    "Differences from B0 that the rulings of release 0.4.0 demand, beyond the refactor's own (refactor-expected.json), each as exact text (P1-rulings-postgres-0.4.0.md: ruling P1-3 with Addendum 2, B1; ruling B6; Addendum 3, C1. P2-rulings-postgres-0.4.0.md: rulings P2-2 and P2-3, with engines/T12/RULINGS-T12.md for their exact form).",
     "\"paragraphs\": a paragraph the build under test must add to each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"\\n\", the lines joined by \"\\n\", and \"\\n\" put right after the one place where \"after\" occurs.",
     "\"sentences\": words the build under test must say instead of others in each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"old\", which occurs there exactly once, replaced by \"new\".",
     "tools/prove-refactor.mjs always reads this file. A listed item without the change, with a word of it changed, with it in another place, with the old words kept, or with any other difference, is different, and the proof fails.",
-    "The conformance suites hold the same paragraph (conformance/test/helpers/separate-user.ts): init's standard output, on Postgres and on MySQL, ends with a blank line and it. The unit tests of src/mcp.rs hold the same new words. Change either only by a ruling, in every place at once."
+    "The conformance suites hold the same paragraph (conformance/test/helpers/separate-user.ts): init's standard output, on Postgres and on MySQL, ends with a blank line and it. The unit tests of src/mcp.rs hold the same new words. Change either only by a ruling, in every place at once.",
+    "\"statements\" (REF-1): edits of the statements the build sends, applied to the baseline's sessions and loop rounds (the suite's clusters, the scenario's and the records run's) before they are compared. \"statement\": every event whose statement text is \"old\" has \"new\" instead, and \"addParameter\" appended to its parameters (\", \" + addParameter) when given. \"after\": after every event that is exactly \"after\", the event \"insert\". \"count-sessions\": in every session whose \"who\" starts with \"sessions\", that holds an event starting with \"roles\" (init giving an existing role a new password) and the event \"afterLast\" (it committed), the event \"insert\" right after the last \"afterLast\", with {reader} and {writer} the names in the session's first and second such events. The baseline so edited must then equal the candidate exactly; a session or round the edits changed that the candidate holds unchanged is a difference that names the ruling. A session named in \"commitNotReturned\" (by file and \"who\") is one whose COMMIT never returned to init: no count is expected after it.",
+    "\"records\" (REF-3): in every change record (a stored path that ends in changes/<name>.json) of the suite's and the scenario's clusters, \"old\", which occurs at most once, is replaced by \"new\"; the records run's records, which releases wrote, are compared unchanged. A record the edit changes that the candidate holds unchanged is a difference that names the ruling.",
+    "\"changedFiles\": test files of the ordinary suite whose expectations a ruling changed, so that the build under test runs other statements and writes other records there on purpose. Their clusters are reported as not comparable, with the ruling and the reason; their tests still run, and the suite's counts and failures must still match the baseline's.",
+    "The seal is named by its place (Addendum 3, D-5): in the parameters of the marker INSERT (INSERT INTO chopmark.applied (change_id, digest, approver, mac) ...), a $4 of 64 lowercase hex digits is written <seal> before 64-digit values are numbered, so no number moves; nothing is worked out from a configuration. The same digits anywhere else are numbered as any 64-digit hex value is. Ports are rewritten only where a port stands: after a host and a colon, or after the word \"port\"; never digits inside another value.",
+    "\"configs\" (REF-3, Addendum 1 of the P2 rulings, A3): a config.json the build writes records that the installation is sealed, as its last field. A config.json is right when it is the baseline's, or the baseline's with its end \"pretty\"[0] (or, written on one line, \"compact\"[0]) replaced by \"pretty\"[1] (\"compact\"[1]); in the scenario's cluster, whose installation the build makes, the field is required. Any other difference in a config.json is different.",
+    "\"downgrade\" (REF-9, Addendum 1, A1): once the build has made the installation, release 0.3.0 refuses it. REF-9 is expected when its item \"item\" is exactly \"text\" (what 0.3.0 printed before it stopped), the checks named in \"failingChecks\" fail and every other check passes, and the items named in \"missingItems\" are not captured. 0.3.0 starting, another word, another check failing or another item is different, and names the ruling.",
+    "Addendum 4 of the P2 rulings. \"after-in-rounds\" (E1): in every round of a loop whose name starts with \"loops\", right after each event that begins with \"after\" (the marker read and its DETAIL line, whatever number the change's id has), one of the events of \"insert\" (the normaliser names the parameter of pg_xact_status <xid> by its place). \"rolled-back\" (E1): in a change record that holds an attempt, every \"old\" becomes \"new\" with {xid} the attempt's transactionId as the record gives it. \"changedFiles\" (E6): \"cases\" names the test cases of the file that a ruling changed; \"parts\" what they touch: \"storedUnder\" (stored paths with that prefix are not compared), \"extraRounds\" (rounds of loops with that prefix may be added; every baseline round must still be there), \"newOn\" (sessions and loops of that database are new, not compared), \"gone\" (these baseline sessions, by who and the sha256 of their text, and these stored paths are no longer captured). Everything else in the file is compared as in any file. \"configs\" (E6) names the field and its value, and requires them in every config.json written in the pretty form.",
+    "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it."
   ],
   "paragraphs": [
     {
@@ -18,9 +26,39 @@
       ],
       "after": "     with your passphrase.\n",
       "items": [
-        { "case": "REF-7", "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)" },
-        { "case": "REF-7", "item": "REF-7 init --replace" },
-        { "case": "REF-9", "item": "init by the build under test" }
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        },
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "serve on a marker table without the seal column says so, once",
+      "lines": [
+        "chopmark.applied has no column for Chopmark's seal, so the marker rows",
+        "Chopmark writes now carry none and prove a change applied by their digest",
+        "alone, as in release 0.3.0, until chopmark init --replace (with the same",
+        "--dir) adds the column."
+      ],
+      "after": "Chopmark 0.3.0\n",
+      "items": [
+        {
+          "case": "REF-5",
+          "item": "serve: the ready lines"
+        },
+        {
+          "case": "REF-5",
+          "item": "serve: everything it printed"
+        }
       ]
     }
   ],
@@ -31,9 +69,18 @@
       "old": "You cannot write to the database. A person approves every change on a page you cannot use.",
       "new": "You have no tool that writes to the database. A person approves every change with a passphrase you do not have.",
       "items": [
-        { "case": "REF-4", "item": "REF-4 mcp legacy initialize 2025-06-18" },
-        { "case": "REF-4", "item": "REF-4 mcp legacy initialize 2025-11-25" },
-        { "case": "REF-4", "item": "REF-4 mcp modern server/discover" }
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-06-18"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-11-25"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern server/discover"
+        }
       ]
     },
     {
@@ -42,8 +89,254 @@
       "old": "Nothing is written until a person approves it on a page you cannot use;",
       "new": "Nothing is written until a person approves it with a passphrase you do not have;",
       "items": [
-        { "case": "REF-4", "item": "REF-4 mcp legacy tools/list" },
-        { "case": "REF-4", "item": "REF-4 mcp modern tools/list" }
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy tools/list"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern tools/list"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: the statement that adds the seal column, right after the table is made",
+      "old": "pg_catalog.pg_current_xact_id()\n  );\n  COMMENT ON TABLE chopmark.applied",
+      "new": "pg_catalog.pg_current_xact_id()\n  );\n  ALTER TABLE chopmark.applied ADD COLUMN IF NOT EXISTS mac pg_catalog.text;\n  COMMENT ON TABLE chopmark.applied",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        },
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-7, a first init)",
+      "old": "  30 statements as app_owner on app.",
+      "new": "  31 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-7, init --replace)",
+      "old": "  41 statements as app_owner on app.",
+      "new": "  42 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-9, the install the build makes)",
+      "old": "  21 statements as app_owner on app.",
+      "new": "  22 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    }
+  ],
+  "statements": [
+    {
+      "ruling": "P2-2",
+      "name": "the marker row carries the seal, as a parameter",
+      "kind": "statement",
+      "old": "INSERT INTO chopmark.applied (change_id, digest, approver) VALUES ($1, $2, $3) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
+      "new": "INSERT INTO chopmark.applied (change_id, digest, approver, mac) VALUES ($1, $2, $3, $4) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
+      "addParameter": "$4 = '<seal>'"
+    },
+    {
+      "ruling": "P2-2",
+      "name": "apply and recovery read the seal with the marker row",
+      "kind": "statement",
+      "old": "SELECT digest, xact_id, applied_at FROM chopmark.applied WHERE change_id = $1",
+      "new": "SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1"
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init adds the seal column right after making the table",
+      "kind": "after",
+      "after": "LOG: statement: CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY,\n      digest     pg_catalog.text NOT NULL,\n      applied_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),\n      approver   pg_catalog.text NOT NULL,\n      xact_id    pg_catalog.xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id()\n  )",
+      "insert": "LOG: statement: ALTER TABLE chopmark.applied ADD COLUMN IF NOT EXISTS mac pg_catalog.text"
+    },
+    {
+      "ruling": "P2-3",
+      "name": "init counts the roles' other sessions after giving them new passwords",
+      "kind": "count-sessions",
+      "sessions": "init as ",
+      "roles": "LOG: statement: ALTER ROLE ",
+      "afterLast": "LOG: statement: COMMIT",
+      "insert": "LOG: execute <unnamed>: SELECT a.usename::pg_catalog.text, pg_catalog.count(*)::pg_catalog.text FROM pg_catalog.pg_stat_activity a WHERE a.usename IN ($1, $2) AND a.pid <> pg_catalog.pg_backend_pid() GROUP BY 1 ORDER BY 1\nDETAIL: parameters: $1 = '{reader}', $2 = '{writer}'",
+      "commitNotReturned": [
+        {
+          "file": "init-replace-order.test.ts",
+          "who": "init as app_owner on slowcommit",
+          "why": "the test kills init while its COMMIT waits for a synchronous standby that does not exist; the server logged the COMMIT, but it never returned to init, so no count can follow it (Addendum 3, D-4)"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-E1",
+      "name": "recovery asks Postgres for the status of the attempt's transaction",
+      "kind": "after-in-rounds",
+      "loops": "recovery as ",
+      "after": "LOG: execute <unnamed>: SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\nDETAIL: parameters: $1 = '<uuid-",
+      "insert": [
+        "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = '<xid>'",
+        "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = NULL"
+      ]
+    }
+  ],
+  "records": [
+    {
+      "ruling": "P2-2",
+      "name": "the attempt on record says its marker row was sealed",
+      "old": "\"attempt\": {\n    \"startedAt\": ",
+      "new": "\"attempt\": {\n    \"markerSealed\": true,\n    \"startedAt\": "
+    },
+    {
+      "ruling": "P2-E1",
+      "name": "a change whose attempt Postgres rolled back says so",
+      "kind": "rolled-back",
+      "old": "The transaction ended without committing (no marker row). Nothing was written.",
+      "new": "The database rolled this attempt back: Postgres reports its transaction {xid} as aborted, and chopmark.applied holds no row for this change.",
+      "xidFrom": "\"transactionId\": \""
+    }
+  ],
+  "changedFiles": [
+    {
+      "ruling": "P2-2",
+      "file": "marker-first.test.ts",
+      "why": "its first test approves, from a copy of the records made before the change's attempt, a change whose sealed marker row is there; release 0.3.0 and B0 call it applied, and ruling P2-2 makes it unknown (no attempt on record), so the copy's apply ends unknown and recovery then reads the change in rounds B0 never ran",
+      "cases": [
+        "marker first: a sealed marker row beside a record with no attempt (a copy) ends unknown, not stale, although the table changed since"
+      ],
+      "parts": {
+        "storedUnder": [
+          "project/copy/"
+        ],
+        "extraRounds": [
+          "recovery as "
+        ]
+      }
+    },
+    {
+      "ruling": "P2-2",
+      "file": "once.test.ts",
+      "why": "its third test applies one change from two copies of one installation; the copy whose record holds no attempt finds the first copy's sealed marker row, and ruling A2 (Addendum 3, D-2) makes it unknown where 0.3.0 and B0 said applied from the marker of an earlier attempt, so the copy's session and records differ on purpose",
+      "cases": [
+        "twice: two Chopmark processes applying the same change concurrently (copied data directory) write it exactly once; the copy, whose record holds no attempt, ends unknown"
+      ],
+      "parts": {
+        "storedUnder": [
+          "project/copy-of-chopmark/"
+        ],
+        "extraRounds": [
+          "recovery as "
+        ]
+      }
+    },
+    {
+      "ruling": "P2-2",
+      "file": "old-record.test.ts",
+      "why": "release 0.2 cannot serve an installation this build sealed (Addendum 1, A1), so its third test now has release 0.2 make its own installation and record in a database of its own, and this build reads it after init --replace (Addendum 3, D-3): other sessions and files than B0's",
+      "cases": [
+        "old record: a change proposed by a release 0.2 build, on an installation it made, is read, approved and applied by this one"
+      ],
+      "parts": {
+        "newOn": [
+          "earlier"
+        ],
+        "storedUnder": [
+          "earlier-project/"
+        ],
+        "gone": {
+          "sessions": [
+            {
+              "who": "serve check as chopmark_reader on app",
+              "sha256": "adeb4c45c8a7b74bbc16bde13ab7f704678396258f2b36f5286cee13d25fa534"
+            },
+            {
+              "who": "serve check as chopmark_writer on app",
+              "sha256": "17fc30ca74b294eeb1220dad58aef4ee0582b79cf5236d89fab53f03dda9c8fc"
+            },
+            {
+              "who": "preview as chopmark_writer on app",
+              "sha256": "33590cd6dd3e92c357befa7aba9c7f788c3295b2e3f15ff3a1a05fb4d483fa7b"
+            },
+            {
+              "who": "serve check as chopmark_reader on app",
+              "sha256": "ee3b63dfe1bd75765459c07cf3f83dbaf1c310c9415658c15590d42b8a0069b5"
+            },
+            {
+              "who": "serve check as chopmark_writer on app",
+              "sha256": "3a2f236c046c01f56bf6211bc2d1634e960ac70235a87f1b475496f375c446cf"
+            },
+            {
+              "who": "apply as chopmark_writer on app",
+              "sha256": "9c59c616e72b91667fb7a74133fad86480db0486fcd8b50c09fb2a42fb5899fe"
+            }
+          ],
+          "stored": [
+            "project/.chopmark/changes/<record update public.customers 'Upgrade.' #2>.json"
+          ]
+        }
+      }
+    }
+  ],
+  "configs": [
+    {
+      "ruling": "P2-A3",
+      "name": "the configuration records that the installation is sealed",
+      "pretty": [
+        "\n}\n",
+        ",\n  \"markerSealed\": true\n}\n"
+      ],
+      "compact": [
+        "}",
+        ",\"markerSealed\":true}"
+      ],
+      "requiredIn": "every config.json written in the pretty form (ending in \"\\n}\\n\") in the suite's and the scenario's clusters",
+      "field": "markerSealed",
+      "value": true
+    }
+  ],
+  "downgrade": [
+    {
+      "ruling": "P2-A1",
+      "name": "release 0.3.0 refuses an installation the build sealed",
+      "case": "REF-9",
+      "item": "0.3.0 serve: the ready lines",
+      "text": "chopmark: chopmark.applied and chopmark.installation are not as init made them, so Chopmark will not start:\n  NO:  chopmark.applied has a column Chopmark did not make: mac.\nTo put them right, an administrator can run:\n  ALTER TABLE chopmark.applied DROP COLUMN mac;\nWhether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security.\n",
+      "failingChecks": [
+        "0.3.0 loads the configuration and starts",
+        "0.3.0 loads the record as pending",
+        "0.3.0 takes the approval",
+        "0.3.0 applies the change",
+        "its row changed"
+      ],
+      "missingItems": [
+        "0.3.0 status"
       ]
     }
   ]

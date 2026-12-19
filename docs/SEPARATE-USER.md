@@ -31,13 +31,19 @@ If you already ran `init` as yourself:
 1. Decide every pending change first: the new data directory starts empty. Then stop the old serve.
 2. In step 3, choose a new passphrase that you never used for Chopmark. The stored form of the old one is in your old configuration, and the agent may already have read it.
 3. In step 3, use the same `--role-prefix` as before. `init` gives the roles new passwords, so the copies in your old configuration stop working. On MySQL, `init` asks for `--replace` when the accounts exist, and `init --replace` ends the accounts' sessions, then drops the accounts and makes them again.
-4. On Postgres, new passwords do not end sessions that are already open. After step 3 and before step 5, end the two roles' sessions:
+4. On Postgres, `init` in step 3 (and `init --replace`) ends the sessions the two roles still had open with their old passwords, once the new ones are in force, and says how many it ended. If the role running `init` may not end them, `init` says how many are still open, of which role, and gives the statement that ends them. Either way, check that none is left before step 5:
+
+   ```sql
+   SELECT usename, pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE usename IN ('<reader>', '<writer>') GROUP BY usename;
+   ```
+
+   It should return no rows. If it does, end them as `init` said, as a superuser or as a role that is a member of `pg_signal_backend`:
 
    ```sql
    SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename IN ('<reader>', '<writer>');
    ```
 
-   Run it as a superuser, or as a role that is a member of `pg_signal_backend`. `<reader>` and `<writer>` are the role names `init` printed (`chopmark_reader` and `chopmark_writer` by default).
+   `<reader>` and `<writer>` are the role names `init` printed (`chopmark_reader` and `chopmark_writer` by default).
 5. Delete your old data directory (`.chopmark/` in your project), and give your agent the new token (step 4).
 
 What an agent did with the old passwords before the move stays done. The move cannot undo it.

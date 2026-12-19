@@ -282,7 +282,7 @@ impl MySqlEngine {
             for (settings, info) in config.tables.iter().zip(&shapes) {
                 objects.push(self.listed(settings, info.as_ref()));
             }
-            Ok(Ok(StartReport { server: format!("MySQL {}", now.server_version), identity: now, objects, reach_lines: Vec::new() }))
+            Ok(Ok(StartReport { server: format!("MySQL {}", now.server_version), identity: now, objects, reach_lines: Vec::new(), marker_note: None }))
         }
         .await;
         writer.close().await;

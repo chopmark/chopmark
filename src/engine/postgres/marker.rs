@@ -12,6 +12,15 @@
 // taking a lock on chopmark.applied that no ALTER TABLE can pass until it
 // commits, and recovery after taking a lock on it too; any difference refuses
 // (recovery stays "unknown").
+//
+// The seal (ruling P2-2). From release 0.4.0 chopmark.applied has a last column,
+// `mac` (text, nullable, no default), which init adds with ALTER TABLE ... ADD
+// COLUMN IF NOT EXISTS: a table release 0.3.0 made gets it, and keeps its rows.
+// Every marker row Chopmark writes into it carries the seal (`engine::marker_seal`),
+// and a row is proof only as `apply::verdict` says (the seal is one witness of three). The check accepts exactly
+// two shapes of chopmark.applied: release 0.3.0's, and the same with the seal
+// column. Which one a table has, with what the configuration remembers, is the
+// installation's `SealState` (ruling A3).
 
 use crate::pg::{Cell, Conn, PgError};
 use crate::term::{Line, quoted};
@@ -50,10 +59,12 @@ SELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text, c.relpersistence:
  ORDER BY 1";
 
 /// How init makes a table: its columns (name, then type, not null, default), its
-/// constraints, its indexes, as the query above describes them.
+/// constraints, its indexes, as the query above describes them. `optional`: columns a table
+/// may have or not, as described (the seal's, which release 0.3.0's table lacks).
 struct Expected {
     name: &'static str,
     columns: &'static [&'static str],
+    optional: &'static [&'static str],
     constraints: &'static str,
     indexes: &'static str,
 }
@@ -68,12 +79,16 @@ const EXPECTED: [Expected; 2] = [
             "approver text not null",
             "xact_id xid8 not null default pg_current_xact_id()",
         ],
+        // The seal (ruling P2-2): nullable, no default, added last by init. A table made by
+        // release 0.3.0 has none until init --replace adds it; any other kind is a difference.
+        optional: &[SEAL_COLUMN],
         constraints: "PRIMARY KEY (change_id)",
         indexes: "primary key: CREATE UNIQUE INDEX ON chopmark.applied USING btree (change_id)",
     },
     Expected {
         name: "installation",
         columns: &["only_row boolean not null default true", "id text not null", "created_at timestamp with time zone not null default now()"],
+        optional: &[],
         constraints: "CHECK (only_row)\nPRIMARY KEY (only_row)",
         indexes: "primary key: CREATE UNIQUE INDEX ON chopmark.installation USING btree (only_row)",
     },
@@ -152,7 +167,17 @@ fn compare(rows: &[Vec<Cell>], missing_counts: bool) -> Vec<Difference> {
                 Some(_) => {}
             }
         }
-        for (name, _) in actual.iter().filter(|(n, _)| !expected.columns.iter().any(|w| w.split_once(' ').is_some_and(|(wn, _)| wn == *n))) {
+        // A column the table may lack: when it is there, it is exactly as init makes it.
+        for want in expected.optional {
+            let (name, description) = want.split_once(' ').unwrap_or((want, ""));
+            if let Some((_, is)) = actual.iter().find(|(n, _)| *n == name)
+                && *is != description
+            {
+                add(format!("column {name} of {table} is \"{is}\", not \"{description}\""), None);
+            }
+        }
+        let known = |n: &str| expected.columns.iter().chain(expected.optional).any(|w| w.split_once(' ').is_some_and(|(wn, _)| wn == n));
+        for (name, _) in actual.iter().filter(|(n, _)| !known(n)) {
             add(format!("{table} has a column Chopmark did not make: {name}"), Some(format!("ALTER TABLE {table} DROP COLUMN {name};")));
         }
         let constraints = cell(row, 10);
@@ -177,10 +202,75 @@ fn compare(rows: &[Vec<Cell>], missing_counts: bool) -> Vec<Difference> {
     out
 }
 
-/// How the marker tables differ from what init made, read on this connection.
-pub async fn check(conn: &mut Conn) -> Result<Vec<Difference>, PgError> {
+/// The seal column of chopmark.applied as the catalog query describes it (ruling P2-2).
+const SEAL_COLUMN: &str = "mac text";
+
+/// Whether chopmark.applied, as the catalog's rows (QUERY) describe it, has the seal column as
+/// init makes it.
+pub fn has_seal_column(rows: &[Vec<Cell>]) -> bool {
+    rows.iter().find(|r| cell(r, 0) == "applied").is_some_and(|r| cell(r, 9).lines().any(|l| l == SEAL_COLUMN))
+}
+
+/// Whether chopmark.applied exists, as the catalog's rows describe it, without the seal column:
+/// a table release 0.3.0 made, or one that lost the column.
+fn applied_without_seal(rows: &[Vec<Cell>]) -> bool {
+    rows.iter().any(|r| cell(r, 0) == "applied") && !has_seal_column(rows)
+}
+
+/// The installation's seal, from the marker table and the configuration (rulings P2-2, A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealState {
+    /// chopmark.applied has the seal column: new marker rows carry the seal.
+    Sealed,
+    /// No seal column, and this installation was never sealed: release 0.3.0's table, taken
+    /// under the released rule until init --replace adds the column.
+    NeverSealed,
+    /// No seal column, and the configuration says this installation is sealed: the column was
+    /// taken away. No row there is proof, and nothing is applied until it is back.
+    Lost,
+}
+
+/// The seal state from whether chopmark.applied has the column now and whether the
+/// configuration says this installation is sealed.
+pub fn seal_state(has_column: bool, config_sealed: bool) -> SealState {
+    match (has_column, config_sealed) {
+        (true, _) => SealState::Sealed,
+        (false, false) => SealState::NeverSealed,
+        (false, true) => SealState::Lost,
+    }
+}
+
+/// What serve says at start, and the Database page, on a chopmark.applied never sealed.
+pub const UNSEALED: &str = "chopmark.applied has no column for Chopmark's seal, so the marker rows Chopmark writes now carry none and prove a change applied by their digest alone, as in release 0.3.0, until chopmark init --replace (with the same --dir) adds the column.";
+
+/// What serve says at start, and the Database page, when a sealed installation's column is gone (A3).
+pub const COLUMN_LOST: &str = "chopmark.applied has lost the column for Chopmark's seal, which this installation's marker rows carry, so Chopmark applies no change and takes no row there as proof until chopmark init --replace (with the same --dir) adds the column again.";
+
+/// Why an approval applies nothing while the column is lost (A3). Known of this attempt only; it
+/// starts with `words::SEAL_LOST_APPLY`, which the pages read.
+pub const APPLY_LOST: &str = "Chopmark applies no change while chopmark.applied lacks the column for Chopmark's seal, which this installation's marker rows carry; run chopmark init --replace (with the same --dir) to add it again. This attempt wrote nothing.";
+
+/// What serve and the Database page say in a seal state: one sentence, or nothing.
+pub fn note(state: SealState) -> Option<&'static str> {
+    match state {
+        SealState::Sealed => None,
+        SealState::NeverSealed => Some(UNSEALED),
+        SealState::Lost => Some(COLUMN_LOST),
+    }
+}
+
+/// How the marker tables differ from what init made, and whether chopmark.applied has the seal
+/// column, as read on one connection.
+pub struct Checked {
+    pub differences: Vec<Difference>,
+    pub seal_column: bool,
+}
+
+/// How the marker tables differ from what init made, read on this connection, and whether
+/// chopmark.applied has the seal column.
+pub async fn check(conn: &mut Conn) -> Result<Checked, PgError> {
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
-    Ok(differences(&rows))
+    Ok(Checked { differences: differences(&rows), seal_column: has_seal_column(&rows) })
 }
 
 /// Locks the marker tables that exist, chopmark.applied in `applied_mode` and
@@ -189,7 +279,7 @@ pub async fn check(conn: &mut Conn) -> Result<Vec<Difference>, PgError> {
 /// extended statistics, whose expressions it folds, so a marker table is read only once
 /// it is known to be as init made it. The locks keep ALTER TABLE out until the
 /// transaction ends; CREATE STATISTICS is not kept out by them (design section 23.16, S4).
-pub async fn lock_and_check(conn: &mut Conn, applied_mode: &str) -> Result<Vec<Difference>, PgError> {
+pub async fn lock_and_check(conn: &mut Conn, applied_mode: &str) -> Result<Checked, PgError> {
     let present = conn
         .catalog_query(
             "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -217,16 +307,25 @@ SELECT 'table', c.relname::pg_catalog.text, pg_catalog.pg_get_userbyid(c.relowne
  WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
 ORDER BY 1, 2";
 
+/// What init reads of the marker tables before it runs anything on them.
+pub struct BeforeInit {
+    pub differences: Vec<Difference>,
+    /// chopmark.applied exists without the seal column: a table release 0.3.0 made, or one
+    /// that lost the column, which init's ALTER TABLE puts back.
+    pub applied_without_seal: bool,
+}
+
 /// Before init runs any statement that reads or writes them (design section 22.11): a
 /// `chopmark` schema that exists must be the operator's, and each marker table that exists
 /// must be the operator's and as init makes it. Only the catalogs are read, so nothing of
 /// what another role may have left there runs. What does not exist yet is no difference.
 /// No SQL is offered: what is there was made by someone else. Names are shown with their
 /// control characters as tokens (`term::quoted`), for the terminal and the agent alike.
-pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Difference>, PgError> {
+/// From the same reads: whether chopmark.applied exists without the seal column.
+pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<BeforeInit, PgError> {
     let owners = conn.catalog_query(OWNERS, &[]).await?.rows;
     if owners.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BeforeInit { differences: Vec::new(), applied_without_seal: false });
     }
     let mut out = Vec::new();
     for r in &owners {
@@ -242,7 +341,7 @@ pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Vec<Di
     }
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
     out.extend(compare(&rows, false).into_iter().map(|d| Difference { text: d.text, fix: None }));
-    Ok(out)
+    Ok(BeforeInit { differences: out, applied_without_seal: applied_without_seal(&rows) })
 }
 
 /// What init says, running nothing, when a chopmark schema made before it is not as
@@ -304,6 +403,14 @@ pub fn parts(differences: &[Difference]) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pages_know_the_apply_that_met_a_lost_seal_column() {
+        assert!(APPLY_LOST.starts_with(crate::engine::words::SEAL_LOST_APPLY));
+        assert!(crate::engine::words::not_applied_seal_lost(None, crate::model::Status::NotApplied, Some(APPLY_LOST)));
+        assert!(crate::engine::words::not_applied_this_attempt(None, crate::model::Status::NotApplied, Some(APPLY_LOST)));
+        assert!(!crate::engine::words::not_applied_seal_lost(None, crate::model::Status::NotApplied, Some("The transaction ended without committing (no marker row). Nothing was written.")));
+    }
 
     /// The rows Postgres 16 gives for the tables as init makes them (read from a real server).
     fn as_made() -> Vec<Vec<Cell>> {

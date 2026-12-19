@@ -16,6 +16,38 @@ pub struct PreviewInput {
     pub operations: Vec<Operation>,
 }
 
+/// The most values one change names, counted over all its operations: key values, set values,
+/// inserted values (MySQL ruling G2; Postgres ruling P2-1). More is refused before any work on
+/// the list, on every engine of the rows family.
+pub const MAX_VALUES: usize = 20_000;
+
+/// The values a proposal's operations name, counted from the agent's arguments as they came
+/// (each operation's key, set, insert and delete maps by their length), before anything else
+/// reads them; None when the operations are not a list (parse_input says why).
+pub fn values_named(operations: Option<&Value>) -> Option<usize> {
+    let ops = operations?.as_array()?;
+    Some(ops.iter().map(|op| ["key", "set", "insert", "delete"].iter().map(|k| op.get(*k).and_then(Value::as_object).map_or(0, serde_json::Map::len)).sum::<usize>()).sum())
+}
+
+/// The values the operations of a change name, counted the same way, for a change made from a
+/// record (an undo), which does not pass through `values_named`.
+pub fn values_in(operations: &[Operation]) -> usize {
+    operations.iter().map(|op| op.key.0.len() + op.set.0.len() + op.insert.as_ref().map_or(0, |m| m.0.len()) + op.delete.as_ref().map_or(0, |m| m.0.len())).sum()
+}
+
+/// The refusal of a change that names more than MAX_VALUES values: one sentence for every
+/// engine, the number in plain digits.
+pub fn too_many_values(n: usize) -> String {
+    format!(
+        "This change names {n} values over its operations (key values, set values and inserted values counted together), and one change names at most 20,000. Nothing was proposed. Send smaller changes, each of at most 20,000 values."
+    )
+}
+
+/// The value limit for a proposal's arguments, as the agent sent them: the refusal, or None.
+pub fn over_value_limit(operations: Option<&Value>) -> Option<Refusal> {
+    values_named(operations).filter(|n| *n > MAX_VALUES).map(|n| Refusal(too_many_values(n)))
+}
+
 /// Checks the shape of the agent's input (interface section 7).
 pub fn parse_input(table: Option<&Value>, reason: Option<&Value>, operations: Option<&Value>, limits: &Limits) -> Result<PreviewInput, Refusal> {
     let reason = parse_reason(reason)?;

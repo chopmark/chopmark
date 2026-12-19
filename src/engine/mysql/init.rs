@@ -937,6 +937,9 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         limits: Some(serde_json::to_value(limits).map_err(|e| e.to_string())?),
         lock_secret: Some(lock_secret),
         operator: Some(current.clone()),
+        // MySQL's marker rows are always sealed; the field is Postgres's (ruling A3).
+        marker_sealed: false,
+        marker_lost_at: None,
     };
     match &plan {
         Some(plan) => crate::replace::finish(&options.dir, plan, &database.label, config_text(&config)?.as_bytes())?,

@@ -113,7 +113,13 @@ pub async fn handle_post(service: &ChangeService, headers: &Headers, body: &[u8]
     if content_type != "application/json" {
         return reply(415, rpc_error(Value::Null, -32600, "Unsupported Media Type: Content-Type must be application/json", None));
     }
-    let message: Value = match serde_json::from_slice(body) {
+    // A large body (256 KiB or more) is parsed off the runtime's threads and answered in turns, two
+    // at a time (ruling P2-1): its JSON takes many times its size in memory until it is answered,
+    // so serve's memory stays bounded when an agent sends several at once.
+    let large = body.len() as u64 >= crate::util::LARGE_RECORD;
+    let _turn = if large { crate::util::large_request_turn().await } else { None };
+    let parsed: Result<Value, _> = if large { crate::util::off_runtime(|| serde_json::from_slice(body)) } else { serde_json::from_slice(body) };
+    let message: Value = match parsed {
         Ok(v) => v,
         Err(_) => return reply(400, rpc_error(Value::Null, -32700, "Parse error: Invalid JSON", None)),
     };
@@ -308,9 +314,16 @@ async fn call_tool(service: &ChangeService, params: &Map<String, Value>, agent: 
     let (outcome, target) = match CatchPanic(Box::pin(run)).await {
         Ok(answer) => answer,
         Err(said) => {
-            eprintln!("chopmark: the {name} tool stopped on an internal error (a panic): {}", crate::util::for_the_log(&said));
+            // A log line that cannot be written is dropped; it never ends serve (ruling P1A-17).
+            crate::util::log_line(&format!("chopmark: the {name} tool stopped on an internal error (a panic): {}", crate::util::for_the_log(&said)));
             (Err(crate::refusal::Refusal(internal_error(name))), Target::InternalError)
         }
+    };
+    // An engine that caught a panic of its own (MySQL's read) answers with the same words: that
+    // call is recorded as an internal error too, not as a refusal (ruling P1A-18).
+    let target = match &outcome {
+        Err(refusal) if refusal.0 == internal_error(name) => Target::InternalError,
+        _ => target,
     };
     service.agent.record(crate::agent::Call { at_ms: crate::util::now_ms(), tool, ok: outcome.is_ok(), target });
     Ok(match outcome {

@@ -2083,3 +2083,186 @@ only, it fails on U+202E; with `page::unseen_characters` as well, it passes. Uni
 Addendum 5 (E1 to E4, docs only), before the change: `separate_user_tests::e1_*` to `e4_*` fail on the
 guide as it is (commands under sudo by their names, curl without `-q`, no opening notice, the old MySQL
 sentence, the log "readable by you"); the other fourteen docs tests pass (`engines/T11/e-unit-separate-user.log`).
+
+## Fourteenth round (0.4.0, the second Postgres round: `P2-rulings-postgres-0.4.0.md`, P2-1 to P2-4; written by T12 before the build)
+
+Input: rulings P2-1 (the value limit and the page's cost on Postgres), P2-2 (the sealed marker row),
+P2-3 (`init --replace` ends the two roles' sessions) and P2-4 (P1A-17, P1A-18, P1A-22). Most of the round
+is Postgres's or the core's; its cases are listed here so that the rounds read in one place.
+Assumptions: ASSUMPTIONS.md, "Fourteenth round" (A-R14-1 to A-R14-12). What the builder builds to (the
+words, the column, the record's field, the truth table, the statements, the seams, the proof's new
+kinds): `engines/T12/RULINGS-T12.md`. Measurements and logs: `engines/T12/ev/`, `engines/T12/*.log`.
+
+| Case | File | What it proves | Ruling |
+|---|---|---|---|
+| PG-P21-01, -02 | value-limit (Postgres) | 20,001 values (an update; inserted values) are refused within 2 s with MySQL's sentence (now one shared sentence), before any statement on the table | P2-1 |
+| PG-P21-03 | value-limit | Exactly 20,000 values are taken | P2-1 |
+| PG-P21-04 to -06 | value-limit | At the limit on the 1,600-column table: four proposals, four status calls, four page loads at once; the review page's health, a ping, a status call and a read each answered within 2 s | P2-1 |
+| PG-P21-07 | value-limit | 200,000 names in one operation (set, insert, key) refused within 2 s for the value limit, before any name is looked up | P2-1 |
+| PG-P21-08 | value-limit | The largest change the byte budgets take (rows of every column), four at once: refused within 2 s each, others within 2 s, serve grows less than 256 MiB | P2-1 |
+| PG-P21-09 | value-limit | Proof (b): 200 rows setting one column each: proposals, status calls, page loads, four at once each; others within 2 s; serve under 1.5 GiB | P2-1 |
+| PG-P21-10 | value-limit | Four rounds of four page loads at the limit: serve ends within 128 MiB of the first round, never over 1.5 GiB | P2-1 |
+| PG-P22-01 | sealed-marker | A new installation: init adds `mac` right after making the table; the first row's seal is the HMAC of "chopmark marker\n" + id + "\n" + digest under lockSecret, sent as `$4`, not in the statement's text; the attempt says `"markerSealed": true` first; no sentence about a missing seal | P2-2 |
+| PG-P22-02 | sealed-marker | Sealed and right, the reply to COMMIT lost: recovery says applied, 0.3.0's words | P2-2 |
+| PG-P22-03, -04 | sealed-marker | A sealed attempt, and its row with the seal taken away or wrong (another secret's, another change's, 64 other digits) before recovery reads it: unknown, the ruled sentence; never applied, never "not applied", never "Nothing was written" | P2-2 |
+| PG-P22-05 | sealed-marker | A sealed attempt, and a row with another digest: unknown | P2-2 |
+| PG-P22-06 | sealed-marker | A sealed row and a record with no attempt (a copy of the records): unknown | P2-2 (R3-2, R3-3) |
+| PG-P22-07 | sealed-marker | A row Chopmark did not seal, written with the writer's password before the approval (no seal, 64 wrong digits, another digest): not applied, "this attempt wrote nothing", the row unchanged and left as it is, the page not saying "Nothing was written" | P2-2 |
+| PG-P22-08 | sealed-marker | The check accepts exactly two shapes: `mac` of another type, with a default, or named otherwise is refused at serve start with what differs | P2-2 |
+| PG-P22-09 | sealed-marker | The column removed after a sealed attempt exists: unknown, also after a restart; serve starts on the old shape and says the sentence once, and the Database page; init --replace adds the column back, changes nothing else, and the change stays unknown | P2-2 |
+| PG-P22-U1 to -U4 | seal-upgrade | Release 0.3.0's install (needs `~/.cache/chopmark-test/chopmark-0.3.0`, or CHOPMARK_TEST_RELEASE_030): served before `--replace` (the sentence, the released rule for a lost reply, an unsealed attempt); `--replace` adds the column and nothing else (columns, constraints, indexes, grants, owner, rows, chopmark.installation); after it, a new row is sealed; a 0.3.0 change still unknown across `--replace` is settled by the released rule | P2-2 |
+| marker-first, first case (changed) | marker-first | A sealed row beside a record with no attempt (a copy) ends unknown, still before the checks that would end it stale (was: applied, "marker from an earlier attempt") | P2-2 |
+| PG-P23-01 | replace-sessions | An operator granted pg_signal_backend: the reader's and writer's sessions opened with the old passwords are gone after `--replace`, none left, "✓ Ended 2 sessions ..." | P2-3 |
+| PG-P23-02 | replace-sessions | No such session: no added line, the check marks as before, one new statement (the count, the two roles as parameters), nothing ended | P2-3 |
+| PG-P23-03 | replace-sessions | The default operator (CREATEROLE, not a superuser), three sessions open: init says 3, each role's count, that it may not end them, the statement and who can run it; never "no longer"; the sessions indeed still answer | P2-3 |
+| unit `seal_tests::p2_2_*` (14, one under the mysql feature) | src/engine/postgres/seal_tests.rs (declared by the builder) | The shared seal (a Node-computed vector); the two shapes and every third one refused; serve's sentence; the attempt's field and 0.3.0's bytes; the truth table, every row, with the exact sentences and the words that must not appear | P2-2 |
+| unit `p2_docs_tests::*` (5) | src/p2_docs_tests.rs | The CHANGELOG says Postgres now refuses more than 20,000 values (outside its MySQL part), names the seal and `init --replace`; NOTES states the released rule's limit and that `--replace` ends the sessions; the guide's manual step becomes a check | P2-1, P2-2, P2-3 |
+| unit `log_line_tests::p1a_17_*` (3) | src/log_line_tests.rs (declared by the builder) | A child process with its standard error closed: serve's hook, `log_line` and a panicking MCP call write without panicking, and the process ends its test (no SIGABRT); serve, the MCP layer and MySQL's read write their lines with `log_line` | P2-4 (P1A-17) |
+| unit `mysql::read::tests::p1a_18_*` | src/engine/mysql/read.rs (seam S2) | A panic in MySQL's read (the real engine, before it connects) is recorded as InternalError ("Failed" on the Agent page), with C2's reply | P2-4 (P1A-18) |
+| unit `panic_hook_tests::p1a_22_*`; `pg` `never_used_again` (changed) | src/panic_hook_tests.rs, src/engine/postgres/pg.rs | The hook's line names the thread, filtered; COMMIT after a dropped call is Unknown only | P2-4 (P1A-22) |
+| PROOF-P2-01 to -13 | tools/prove-refactor.test.ts (outside the suite) | The entries of P2-2 and P2-3 (init's statement and count, serve's sentence, the statements, the records, the changed file, the files after the baseline): required, a wrong word fails, anything unnamed fails | P2-2, P2-3 |
+
+### Runs (fourteenth round, before the build)
+
+19 December 2026, on the tree at `25925b0` with these tests, against `engines/B3/bin/chopmark-fix8-default`
+(and `chopmark-fix8` for the mysql feature), under the lock, each file alone (`engines/T12/run-conformance.sh`).
+
+```
+value-limit.test.ts       # tests 10, pass 6, fail 4
+sealed-marker.test.ts     # tests 9, pass 0, fail 9
+seal-upgrade.test.ts      # tests 4, pass 0, fail 4
+replace-sessions.test.ts  # tests 3, pass 0, fail 3
+marker-first.test.ts      # tests 3, pass 2, fail 1
+```
+
+Red, for the reason each case names (21):
+- PG-P21-01, -02: 20,001 values taken. PG-P21-07: "Operation 1: public.u has no column "c0"." after looking
+  the first name up. PG-P21-08: taken after 8.1 to 12.6 s each; serve 389 to 975 MiB.
+- PG-P22-01: no `ALTER TABLE ... ADD COLUMN` after the CREATE TABLE. PG-P22-02: recovery says applied, as it
+  must, but the attempt does not say it was sealed. PG-P22-03: "applied" beside a row without a seal. -04,
+  -08, -09: no `mac` column. -05: 0.3.0's "holds a different digest for this change id." -06: "applied",
+  "marker from an earlier attempt". -07: "Applied by an earlier attempt ... Nothing was written now." with
+  the row unchanged: the false "applied" the seal stops.
+- PG-P22-U1: no sentence at start. -U2: no statement adds the column. -U3, -U4: no column.
+- PG-P23-01: the writer's session opened with the old password still answers. -02: no line is added (as
+  it must), but no count is sent. -03: no words about open sessions.
+- marker-first, first case: "applied", "Applied by an earlier attempt ...".
+
+Green, and why: PG-P21-03 to -06, -09, -10 (on fix8 the limit's own cost is small: 0.9 to 1.2 s for 20,000
+values, probes at most 53 ms, serve at most 808 MiB, and serve gives memory back between rounds: 300,
+282, 272, 275 MiB); marker-first's second and third cases (unchanged).
+
+Unit (`engines/T12/unit-default-red2.log`, `unit-mysql-red.log`, `unit-declared-red.log`): `p2_docs_tests` 5 of
+5 red (no such sentences yet; the P2-1 test reads only the CHANGELOG outside its MySQL part, where the
+MySQL limit is already said); `p1a_22` red (the line has no thread name); the four dropped-call tests
+with `never_used_again` requiring Unknown green (the in-flight mark gives Unknown already);
+`p1a_18` red ("the ring records the read that panicked as Nothing"). `seal_tests.rs` and
+`log_line_tests.rs`, declared for a check and taken out again: they do not compile, and every error
+names a missing seam (`engine::marker_seal`, `marker::has_seal_column`, `marker::UNSEALED`,
+`apply::{judge_marker, Judged, MarkerRow}`, `Attempt::marker_sealed`, `util::log_line`).
+
+The proof's own tests (`node --test tools/prove-refactor.test.ts`, `engines/T12/proof-tool-red.log`): 35,
+28 pass, 7 fail: PROOF-P2-02, -06, -07, -09, -10, -12, -13 (the tool reads no `statements`, `records` or
+`changedFiles` yet, and AFTER_BASELINE does not name the four new files). PROOF-P2-01, -03 to -05 pass
+(the existing kinds cover the init and serve items); -08 and -11 pass as guards. PROOF-P13-01 and
+PROOF-B6-01 changed to look for their own ruling's entry among the others.
+
+### Addendum 1 of the P2 rulings (A1 to A5; written by T12 before the build)
+
+What the builder builds to: `engines/T12/RULINGS-T12.md`, "Addendum 1". Assumptions A-R14-13 to -18.
+
+| Case | File | What it proves | Ruling |
+|---|---|---|---|
+| PG-PA1-01 (new) | seal-upgrade | An installation the build served without `init --replace` can still be served by 0.3.0, which reads its records and applies a change | A1 |
+| PG-PA1-02 (new) | seal-upgrade | After `init --replace` under the build, 0.3.0 refuses the database with the measured words (exit 1, standard error only); the column stays | A1 |
+| PG-P22-U1 (changed) | seal-upgrade | Also: on 0.3.0's table, never sealed, a row written for a pending change is never proof (unknown, UNSEALED_NO_ATTEMPT, nothing written), and serve does not mark the configuration sealed | A2, A3 |
+| PG-P22-U2 (changed) | seal-upgrade | Also: after `--replace` the configuration says `"markerSealed": true` | A3 |
+| PG-P22-01 (changed) | sealed-marker | Also: a new installation's configuration says `"markerSealed": true`, last | A3 |
+| PG-P22-03, -04, -09 (changed) | sealed-marker | The row's words are "does not carry Chopmark's seal" (true also where a seal was taken away) | A3 |
+| PG-P22-07 (changed) | sealed-marker | A row written before the approval for a change with no attempt (no seal, wrong digits, a seal copied from another change, another digest): unknown with UNSEALED_NO_ATTEMPT or DIFFERENT_NO_ATTEMPT, from the apply and after two recovery rounds; nothing written; the row left as it is; the page not saying "Nothing was written" (was: not applied) | A2, A5 |
+| PG-P22-09 (changed) | sealed-marker | The column dropped from a sealed installation: LOST_ROW for a change with a row, from recovery and after a restart; serve says COLUMN_LOST once and the Database page; an approval applies nothing (APPLY_LOST); a row for a pending change makes it unknown (LOST_ROW); `--replace` puts the column back and changes nothing else; then the change is unknown with UNSEALED_WITH_ATTEMPT and a new row is sealed | A3 |
+| PG-PA4-01 (new) | value-limit | Eight loads of the worst page (320 rows of the 1,600-column table) at once: all 200, in turns (the first answer before half the time of the last), serve up by at most 384 MiB and under 1.5 GiB; a light page and the health check within 2 s | A4 |
+| unit `seal_tests::a2_*`, `a3_*` (4), `a5_*`; the others changed | src/engine/postgres/seal_tests.rs | The new truth table (one verdict for the apply and recovery, `SealState`), the configuration's field and a 0.3.0 configuration, the seal state, the three new sentences, the A5 states with their sentences | A2, A3, A5 |
+| unit `p2_addendum_tests::a4_*` (3) | src/p2_addendum_tests.rs (declared by the builder) | The ruled numbers; eight heavy renders through the permit, at most two at once, all answered; the change page uses it | A4 |
+| unit `p2_docs_tests::a1_*`, `a4_*`, `a5_*` | src/p2_docs_tests.rs | CHANGELOG ("Upgrading from 0.3.0") and NOTES on going back; NOTES states the page's numbers and the states unknown on Postgres | A1, A4, A5 |
+| PROOF-PA1-01 to -05, PROOF-PA3-01 to -04 | tools/prove-refactor.test.ts | REF-9's named result (0.3.0's refusal) and the configuration's field: required, a wrong word fails, anything else fails | A1, A3 |
+
+Runs on `chopmark-fix8-default`, under the lock, each file alone: sealed-marker 9 tests, 0 pass (all red:
+fix8 has no column; -07 "applied", "Applied by an earlier attempt ..."; -09 the configuration not sealed);
+seal-upgrade 6 tests, 1 pass (PG-PA1-01 green, as it must be: fix8 changes nothing 0.3.0 cannot read; -PA1-02
+red: 0.3.0 starts, there is no column); value-limit 11 tests, 6 pass (PG-PA4-01 red: the eight answers came
+together, 2,052 to 2,210 ms, and serve went from 428 to 1,048 MiB; the light page answered within 80 ms).
+Unit: `p2_docs_tests` 8 of 8 red; the undeclared modules fail to compile only on the missing seams. The proof's
+tests: 44, 30 pass, 14 fail; besides the seven named before, PROOF-PA1-02, -03, PROOF-PA3-02, -03, and
+PROOF-P13-02, PROOF-B6-02, PROOF-P2-03 (which now also take REF-9's new result) fail until the tool reads
+`downgrade` and `configs`.
+
+### Addendum 3 of the P2 rulings (D-1 to D-5, C1; written by T12 after the build `chopmark-fix9`)
+
+- D-1: SEALED_NO_ATTEMPT now says "(another copy of Chopmark, or this one before its records were restored
+  from a copy, may have written it)" in seal_tests, sealed-marker, marker-first and once; the guards stand.
+- D-2: once.test.ts's third test expects the copy "unknown" with that sentence, the row written once; in the
+  proof's `changedFiles`; doc test `p2_docs_tests::d2_*` for the CHANGELOG's sentence.
+- D-3: old-record.test.ts's third test: release 0.2 makes its own installation and record (database
+  `earlier`); this build reads it after `init --replace`, approves and applies it; in `changedFiles`.
+- D-4: the proof's count of sessions names the init whose COMMIT never returned (PROOF-PD4-01).
+- D-5: the seal named by its place, and the port rule (PROOF-PD5-01, -02, on the normaliser's functions).
+- C1: PG-P23-01 requires the one-argument `pg_terminate_backend`.
+
+Runs on `chopmark-fix9-default`, each file alone, under the lock: old-record 3 of 3 pass; once 2 of 3,
+sealed-marker 8 of 9, marker-first 2 of 3 (each red only on the old sentence, D-1); replace-sessions 2 of 3
+(red: `pg_terminate_backend(a.pid, 5000)`, C1). Unit: `seal_tests` 21 of 22 (a2 red on the old sentence),
+`p2_docs_tests::d2_*` red. Proof tool tests: 47, 42 pass; PROOF-P2-06, -12, PD4-01 red (slowcommit's count),
+PD5-01 red (`withSealNamed` still needs the secrets), PD5-02 red ("a54321b" rewritten). Postgres here: 16.15
+(the suite's), 17.12, 18.7; no 13 or 14.
+
+### Addendum 4 of the P2 rulings (E1 to E8, after the audit; written by T12 before the build)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| `witness_tests::e1_*` (8) | src/engine/postgres/witness_tests.rs (the builder declares it) | `tx_status` reads `pg_xact_status`'s answer as four kinds; `verdict` gives applied only with a committed transaction and the right row; not applied ("The database rolled this attempt back") when every attempt rolled back and no row; settling while in progress; cannot decide for the rest, with the sentence; the marker rules when the status is not available; several attempts; B1 and A2 kept | E1 |
+| PG-E1-01 to -09 | conformance/test/two-witnesses.test.ts | the table live: applied, and recovery asks `pg_xact_status` with the attempt's id; not applied after a COMMIT dropped before the server; the audit's live case (seal read from the server's log, row inserted by the writer role): cannot decide, never applied; a forged row; a removed row; a row without the right seal; a transaction in progress (settling, then decided); a status the server refuses (the marker rules); no COMMIT when the attempt cannot be saved | E1, E2 |
+| PG-E4-01 | conformance/test/two-witnesses.test.ts | init --replace stops after its COMMIT with the column lost before: `markerLostAt` on record, and no "Nothing was written"; the column lost, committed, no row: unknown (B1) | E4, F1 |
+| PG-P22-09 (changed), `witness_tests::e1_not_applied_*`, `e1_the_seal_lost_*` | sealed-marker.test.ts, witness_tests.rs | rolled back and no row: "not applied" in every seal state, also with the column lost or put back; B1's unknown only for committed or not available | F1 (Addendum 5) |
+| PG-P22-03 to -09 (changed) | conformance/test/sealed-marker.test.ts | committed cases take E1's sentences; every unknown says "Chopmark cannot decide this from the database", the agent's next step is the cannot-decide one, and the page says none of the lost-reply words ("sent the commit" only where one was sent) | E1, E2 |
+| PG-PA4-02 | conformance/test/value-limit.test.ts | eight loads of the Inbox, then of History, with the worst change the one they draw: turns, at most 384 MiB more, a light page within 2 s | E5 |
+| PROOF-E1-01 to -03, PROOF-E6-01 to -04 | tools/prove-refactor.test.ts | the status query in recovery rounds and the rolled-back words; `changedFiles` names its cases and parts, and anything else in those files still fails; `configs` names the field and its value | E1, E6 |
+| `p2_docs_tests::e1_*`, `e3_*`, `e7_*` | src/p2_docs_tests.rs | NOTES and DESIGN: the seal is a secret in logs, the settings named, what the two witnesses do and do not protect, the limit; no two-argument `pg_terminate_backend`; the upgrade section names new passwords, a new agent token, and what to update | E1, E3, E7 |
+| `p2_e8_tests::p2a_9_*` (2) | src/p2_e8_tests.rs | a time with a non-ASCII character does not panic; one change's panic in recovery does not end the round (FakeEngine seams `recover_panics_for`, `recover_applies`) | E8 (P2A-9) |
+| PG-P22-07 (added check), PG-PA1-01 (added check) | sealed-marker, seal-upgrade | the Database page says "when last checked" with the time | E8 (P2A-10) |
+| PG-P23-02 (extended) | replace-sessions.test.ts | three more `--replace` runs with no session open: no session reported | E8 (P2A-11) |
+| `seal_tests` (sentences) | src/engine/postgres/seal_tests.rs | "does not carry the seal this installation makes now" | E8 (P2A-12) |
+
+Runs on `chopmark-fix9-default`, each file alone, under the lock: two-witnesses 10 tests, 2 pass (PG-E1-08 and
+-09 green, as they must be on fix9; the rest red: no `pg_xact_status` asked, 0.3.0's "Nothing was written",
+the audit's live case "applied", a committed attempt's removed row "not applied", an open transaction
+"applied", `markerLostAt` not on record after the interrupted init); sealed-marker 9, 3 pass (the six red on
+the E1 sentences, D-1 and the cannot-decide words); seal-upgrade 6, 5 pass (U1 red on P2A-12's words; P2A-10
+is checked last); replace-sessions 3, 2 pass (C1 still red); value-limit 12, 11 pass (PG-PA4-02 red: the
+Inbox's eight answers came together at 1,784 to 1,872 ms and serve went from 512 to 1,670 MiB). Unit:
+`p2_docs_tests` E1, E3, E7 red; `p2_e8_tests` both red (a slice inside '€'; the other change left unknown);
+`seal_tests` 3 red on P2A-12 and D-1; `witness_tests`, declared for a check, fails to compile only on
+`TxStatus`, `tx_status`, `verdict` and `Judged::Settling`. Proof tool tests: 54, 34 pass; the 20 red fail
+first because the tool does not know the kind "after-in-rounds" (PD5-01 and -02 as before).
+
+### Addendum 6 of the P2 rulings (G1 to G5, after the re-check on fix10; written by T12 before the build)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| `witness_tests` (14) | src/engine/postgres/witness_tests.rs | an error is CouldNotAsk (no verdict), 22023 is Future (cannot decide), only NULL is NotAvailable; `own_row` compares xmin with the xid8's low 32 bits; applied needs committed (or NotAvailable), the attempt's own row and the right seal; a row of another transaction is cannot decide; every status, state and row walked: never applied on the seal alone | G1, G2, G3 |
+| PG-E1-01 (added check), PG-E1-06, PG-E1-08 (changed) | two-witnesses.test.ts | the read takes xmin; an UPDATE makes the row another transaction's; an id not given out yet is cannot decide | G1, G2 |
+| PG-G1-01 | two-witnesses.test.ts | the status statement refused (EXECUTE revoked): never applied, still settling with "could not ask", nothing saved; decided once it can ask | G1 |
+| PG-G1-02 | two-witnesses.test.ts | the audit's live case: the writer cancels the status question for 20 s beside a replayed seal: never applied | G1 (P2A-17) |
+| PG-G2-01 | two-witnesses.test.ts | the audit's crash case: the attempt's id in the future after a crash, given out again and committed, a row with the logged seal by the writer: cannot decide, naming the writer's transaction | G2 (P2A-18) |
+| PG-P22-03 to -05, -09 (changed) | sealed-marker.test.ts | UPDATEd rows are another transaction's; the row after the column came back is still the attempt's own | G2 |
+| G5 checks | sealed-marker.test.ts | where nothing was written the timeline never says "began writing it"; the apply's case says "Chopmark began the attempt" | G5 |
+| `p2_docs_tests::g4_*`, `e1_*` (changed) | src/p2_docs_tests.rs | NOTES states what remains and how xmin reads (frozen, dump and restore, 13 to 18); Addendum 4's limit is gone | G3, G4 |
+
+Runs on `chopmark-fix10-default`, each file alone, under the lock: two-witnesses 13 tests, 7 pass (red:
+PG-E1-01 no xmin read, -06 the old sentence, -08 "applied", PG-G1-01 "applied" while it could not ask,
+PG-G1-02 "applied" during the cancels, PG-G2-01 "applied" after the crash); sealed-marker 9, 3 pass (-03 to
+-05 the old sentence, -06, -07, -09 "began writing it"). Unit: with witness_tests set aside and seal_tests
+without `xmin` (for a check), p2_docs E1 (Addendum 4's limit still in NOTES) and G4 red, the rest green;
+witness_tests and seal_tests fail to compile only on the missing `xmin`, `own_row`,
+`tx_status_after_error`, `TxStatus::Future`, `TxStatus::CouldNotAsk` and `Judged::CouldNotAsk`. Proof tool
+tests: 54, 53 pass (PROOF-E1-02: the tool fails REF-1 without naming P2-E1).

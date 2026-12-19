@@ -86,6 +86,9 @@ pub struct ChangeService {
     creating: Mutex<()>,
     /// Outcomes decided but not yet saved, by change id.
     unsaved: Mutex<HashMap<String, Change>>,
+    /// Unknown changes whose last recovery round took no verdict (Postgres, ruling G1), with what
+    /// that round could not do, by change id. In memory only: nothing of it is saved.
+    no_verdict: Mutex<HashMap<String, String>>,
     /// When insert previews took sequence numbers in the last hour, and how many (design
     /// section 23, A3: maxSequenceValuesPerHour).
     sequence_window: Mutex<std::collections::VecDeque<(Instant, u64)>>,
@@ -161,6 +164,7 @@ impl ChangeService {
             agent_work: std::sync::Arc::new(tokio::sync::Semaphore::new(work)),
             creating: Mutex::new(()),
             unsaved: Mutex::new(HashMap::new()),
+            no_verdict: Mutex::new(HashMap::new()),
             sequence_window: Mutex::new(std::collections::VecDeque::new()),
             agent: crate::agent::AgentLog::new(crate::util::now_ms()),
         })
@@ -202,6 +206,12 @@ impl ChangeService {
         self.engine.id()
     }
 
+    /// What the Database page says of the marker table's seal column (ruling P2-2), and when the
+    /// engine last looked, or None.
+    pub fn marker_note(&self) -> Option<(&'static str, i64)> {
+        self.engine.marker_note()
+    }
+
     /// The words of this install's engine, for what the pages and the agent are told.
     pub fn words(&self) -> &'static crate::engine::words::Words {
         crate::engine::words::words_for(self.config.engine.as_deref())
@@ -218,7 +228,15 @@ impl ChangeService {
     }
 
     pub fn view(&self, change: &Change) -> ChangeView {
-        change_view(change, self.review_url(&change.id))
+        let mut view = change_view(change, self.review_url(&change.id));
+        // An unknown change whose last recovery round could not ask the database (ruling G1): its
+        // reason says so while that lasts; its record is unchanged.
+        if view.status == Status::Unknown
+            && let Some(said) = self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).get(&change.id)
+        {
+            view.status_reason = Some(format!("Unknown. {said}"));
+        }
+        view
     }
 
     /// About how many rows the table holds, as the database estimates it, for the page
@@ -595,7 +613,7 @@ impl ChangeService {
             if change.status != Status::Approved {
                 continue;
             }
-            if let Err(e) = self.resolve(change).await {
+            if let Err(e) = self.resolve_caught(change).await {
                 crate::term::Printer::err().error(&format!("Recovery of change {} failed: {e}", candidate.id));
             }
         }
@@ -606,11 +624,37 @@ impl ChangeService {
             if change.status != Status::Unknown {
                 continue;
             }
-            if let Err(e) = self.resolve(change).await {
+            if let Err(e) = self.resolve_caught(change).await {
                 crate::term::Printer::err().error(&format!("Recovery of change {} failed: {e}", candidate.id));
             }
         }
         Ok(())
+    }
+
+    /// One change's recovery round, with a panic in it caught (audit P2A-9, ruling E8): it is
+    /// logged through the filtered log line, the change stays as it was, and the round goes on
+    /// with the other changes; the next round tries it again.
+    async fn resolve_caught(&self, change: Change) -> Result<(), String> {
+        let id = change.id.clone();
+        match crate::util::CatchPanic(Box::pin(self.resolve(change))).await {
+            Ok(result) => result,
+            Err(said) => {
+                crate::util::log_line(&format!(
+                    "chopmark: recovery of change {} stopped on an internal error (a panic): {}",
+                    crate::util::for_the_log(&id),
+                    crate::util::for_the_log(&said)
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the change's record on disk is no longer the one `change` was read from.
+    fn changed_meanwhile(&self, change: &Change) -> bool {
+        match self.store.get(&change.id) {
+            Ok(Some(now)) => serde_json::to_value(&now).ok() != serde_json::to_value(change).ok(),
+            _ => false,
+        }
     }
 
     /// Decides an unknown or orphaned approved change from the marker, under the change's lock in the database.
@@ -619,12 +663,26 @@ impl ChangeService {
         {
             let _until_saved = UntilSaved { engine: &self.engine, id: change.id.clone() };
             let outcome = self.engine.recover(&change).await;
+            // No verdict (Postgres, ruling G1: Chopmark could not ask the database): nothing is
+            // saved, the change's record stays as it is, and its sentence is shown while it lasts.
+            if let RecoveryOutcome::NoVerdict(said) = &outcome {
+                self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).insert(change.id.clone(), said.clone());
+                return Ok(());
+            }
+            self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).remove(&change.id);
+            // The record changed while this round read the database (by hand, or by another
+            // program): the verdict rests on the record as it was when the round began, the
+            // attempt's transaction id among it (ruling E1), so it is not taken, and nothing is
+            // saved over the record as it is now. The next round reads it again.
+            if !matches!(outcome, RecoveryOutcome::Later) && self.changed_meanwhile(&change) {
+                return Ok(());
+            }
             let at = now_iso();
             let result = match &outcome {
                 RecoveryOutcome::Applied { .. } => "applied",
                 RecoveryOutcome::NotApplied(_) => "not applied",
                 RecoveryOutcome::Unknown(_) => "unknown",
-                RecoveryOutcome::Later => return Ok(()),
+                RecoveryOutcome::Later | RecoveryOutcome::NoVerdict(_) => return Ok(()),
             };
             change.recovery = Some(Recovery {
                 attempts: change.recovery.as_ref().map(|r| r.attempts).unwrap_or(0) + 1,
@@ -679,7 +737,7 @@ impl ChangeService {
                     change.updated_at = at;
                     self.store.save(&change)?;
                 }
-                RecoveryOutcome::Later => {}
+                RecoveryOutcome::Later | RecoveryOutcome::NoVerdict(_) => {}
             }
         }
         Ok(())

@@ -34,6 +34,26 @@
 // Section 21.2: a change an earlier version previewed under rules this release
 // does not support (acknowledged triggers, automatic columns, accept unseen
 // effects) is never applied; apply refuses it before it connects.
+//
+// The seal (ruling P2-2, with Addenda 1 and 2). Where chopmark.applied has the
+// seal column, the marker row carries HMAC-SHA256 under the lock secret of the
+// change id and digest, sent as a parameter, and the attempt on record says so.
+// A marker row is judged by one function for apply and recovery (`verdict`, below):
+// the seal (or, for an attempt made without the seal, release 0.3.0's digest) is one
+// witness of three, and never enough alone. A row for a change whose record holds no
+// attempt is never proof. A sealed installation whose table lost the column takes
+// no row as proof and applies nothing until init --replace puts the column back.
+//
+// Three witnesses (rulings E1, F1 and G1 to G3 of the second Postgres round). A seal can be
+// seen in the server's log and written again by an account that can insert into the table,
+// so recovery also asks Postgres what became of the attempt's transaction (`pg_xact_status`
+// on the id the attempt recorded before COMMIT was sent), and the marker row counts only
+// when that transaction wrote it (its `xmin`). Applied needs the transaction committed (or
+// no longer known to the server), the row its own, and the right seal (the digest, for an
+// attempt made without sealing). A transaction rolled back with no row is not applied; one
+// in progress is still settling; an error from the status question gives no verdict at all
+// (Chopmark could not ask); every other case cannot be decided from the database. No
+// verdict rests on the seal alone.
 
 use crate::catalog::{TableSettings, TableShape, Compatibility, TableInfo, compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape};
 use crate::config::Limits;
@@ -43,6 +63,7 @@ use crate::pg::{Cell, CommitReply, Conn, ConnInfo, OverBudget, PgError, RowBudge
 use crate::preview::json_string;
 use crate::rows::{delete_rows, insert_row, insert_rows, key_from_row, select_rows, sequence_stands_past, set_local_timeouts, update_row};
 use crate::sql::qualified;
+use crate::marker::SealState;
 use crate::util::{keyed_hash, now_iso, sha256_hex};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -105,38 +126,351 @@ fn show(cell: Option<&Cell>) -> String {
     }
 }
 
-struct Marker {
-    digest: String,
-    transaction_id: String,
-    transaction_time: String,
+/// A row of chopmark.applied as apply and recovery read it. `seal`: the `mac` column, None
+/// where the row has none or the table has no such column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerRow {
+    pub digest: String,
+    pub seal: Option<String>,
+    pub transaction_id: String,
+    pub transaction_time: String,
+    /// The row's `xmin`, as text: the transaction that wrote this row version (ruling G2).
+    pub xmin: String,
 }
 
-async fn read_marker(conn: &mut Conn, change_id: &str) -> Result<Option<Marker>, PgError> {
-    let result = conn.query("SELECT digest, xact_id, applied_at FROM chopmark.applied WHERE change_id = $1", &[Some(change_id)]).await?;
-    Ok(result.rows.first().map(|r| Marker {
-        digest: r[0].clone().unwrap_or_default(),
-        transaction_id: r[1].clone().unwrap_or_default(),
-        transaction_time: r[2].clone().unwrap_or_default(),
+/// Reads the change's marker row; the seal only when the table has the column now, as the
+/// check under this transaction's lock said (`seal_column`), so a table whose column was
+/// removed is still read, and its rows judged without a seal.
+async fn read_marker(conn: &mut Conn, change_id: &str, seal_column: bool) -> Result<Option<MarkerRow>, PgError> {
+    // The row and the transaction that wrote it in one statement, so one snapshot (ruling G2).
+    let sql = if seal_column {
+        "SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1"
+    } else {
+        "SELECT digest, xact_id, applied_at, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1"
+    };
+    let result = conn.query(sql, &[Some(change_id)]).await?;
+    let at = |r: &Vec<Cell>, i: usize| r.get(i).cloned().flatten();
+    Ok(result.rows.first().map(|r| MarkerRow {
+        digest: at(r, 0).unwrap_or_default(),
+        transaction_id: at(r, 1).unwrap_or_default(),
+        transaction_time: at(r, 2).unwrap_or_default(),
+        seal: if seal_column { at(r, 3) } else { None },
+        xmin: at(r, if seal_column { 4 } else { 3 }).unwrap_or_default(),
     }))
 }
 
-/// What a marker row found by apply says: applied by an earlier attempt, when its digest
-/// is this change's.
-fn outcome_of_marker(change: &Change, marker: Marker) -> ApplyOutcome {
-    if marker.digest != change.digest {
-        return ApplyOutcome::NotApplied("chopmark.applied holds a different record for this change id. Nothing was written.".into());
+/// What a marker row, or its absence, says of a change.
+#[derive(Debug, PartialEq)]
+pub enum Judged {
+    Applied,
+    NotApplied(String),
+    /// Unknown, and Chopmark cannot decide this from the database: the sentence says what
+    /// was seen (ruling E2).
+    Unknown(String),
+    /// Unknown, and recovery can still decide: the attempt's transaction is still in progress.
+    Settling(String),
+    /// No verdict (ruling G1): the status question failed, so Chopmark could not ask. Nothing is
+    /// saved; recovery asks again.
+    CouldNotAsk(String),
+}
+
+/// What Postgres says of a transaction (`pg_catalog.pg_xact_status`, Postgres 13 and later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxStatus {
+    Committed,
+    Aborted,
+    InProgress,
+    /// The server's own answer, NULL: the transaction is too old for it to keep its status.
+    NotAvailable,
+    /// The server has not given the id out yet (SQLSTATE 22023): the database is not in the state
+    /// the attempt ran in (ruling G1).
+    Future,
+    /// The question failed (cancelled, timed out, refused, the connection lost) or the answer
+    /// was not one of the server's words: Chopmark could not ask (ruling G1).
+    CouldNotAsk,
+}
+
+/// Reads what `pg_xact_status` answered: exactly "committed", "aborted" or "in progress"; NULL is
+/// not available; anything else means Chopmark could not ask.
+pub fn tx_status(answer: Option<&str>) -> TxStatus {
+    match answer {
+        Some("committed") => TxStatus::Committed,
+        Some("aborted") => TxStatus::Aborted,
+        Some("in progress") => TxStatus::InProgress,
+        None => TxStatus::NotAvailable,
+        Some(_) => TxStatus::CouldNotAsk,
     }
-    let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
-    ApplyOutcome::Applied {
-        execution: Execution {
-            outcome: "applied".into(),
-            transaction_id: marker.transaction_id,
-            transaction_time: marker.transaction_time,
-            row_digests: row_digests_of(change, read_back.as_ref()),
-            learned_from: "marker from an earlier attempt".into(),
+}
+
+/// What the status question's error means (ruling G1): SQLSTATE 22023, an id in the future, is
+/// Future; any other error, or none (a lost connection), means Chopmark could not ask.
+pub fn tx_status_after_error(sqlstate: Option<&str>) -> TxStatus {
+    if sqlstate == Some("22023") { TxStatus::Future } else { TxStatus::CouldNotAsk }
+}
+
+/// Whether a marker row was written by the attempt's transaction (ruling G2): its `xmin`, 32 bits,
+/// equals the attempt's transaction id (an xid8, 64 bits) modulo 2^32. The epoch is checked by
+/// the status question, which takes the whole xid8. Text that does not parse is not the attempt's.
+pub fn own_row(xmin: &str, transaction_id: &str) -> bool {
+    match (xmin.parse::<u32>(), transaction_id.parse::<u64>()) {
+        (Ok(xmin), Ok(id)) => u64::from(xmin) == id % (1u64 << 32),
+        _ => false,
+    }
+}
+
+/// The statement recovery asks the status with, right after it reads the marker row; `$1` is
+/// the attempt's transaction id, or NULL when the record holds none.
+const STATUS_SQL: &str = "SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text";
+
+/// What a person can check (Postgres keeps no record of who wrote a row).
+const PG_LOOK: &str = "A person must look: rows that hold the after values do not prove that this change wrote them, and rows that hold other values do not prove that it did not.";
+const LEFT: &str = "Chopmark left that row as it is.";
+
+/// The verdicts of `judge_marker` and `judge_missing` (RULINGS-T12.md, section 2 and Addenda 1
+/// and 2). Each says what was seen, never that the change was or was not written.
+fn unsealed_with_attempt() -> String {
+    format!("chopmark.applied holds a row for this change that does not carry the seal this installation makes now, so that row proves nothing either way, and whether Chopmark's earlier attempt committed is not known. {LEFT} {PG_LOOK}")
+}
+fn different_with_attempt() -> String {
+    format!("chopmark.applied holds a different record for this change id (another digest), so the marker row of Chopmark's earlier attempt is not there as it was written, and whether that attempt committed is not known. {LEFT} {PG_LOOK}")
+}
+fn sealed_no_attempt() -> String {
+    format!("chopmark.applied holds a row for this change that carries Chopmark's seal, but this record shows no attempt to apply it (another copy of Chopmark, or this one before its records were restored from a copy, may have written it). {LEFT} {PG_LOOK}")
+}
+fn unsealed_no_attempt() -> String {
+    format!("chopmark.applied holds a row for this change that does not carry the seal this installation makes now, and this record shows no attempt to apply it, so whether the change was written is not known. {LEFT} {PG_LOOK}")
+}
+fn different_no_attempt() -> String {
+    format!("chopmark.applied holds a different record for this change id (another digest), which is not a marker row sealed by Chopmark for this change, and this record shows no attempt to apply it, so whether the change was written is not known. {LEFT} {PG_LOOK}")
+}
+fn lost_row() -> String {
+    format!("chopmark.applied holds a row for this change, but the table has lost the column for Chopmark's seal, so that row proves nothing either way, and whether the change was written is not known. {LEFT} {PG_LOOK}")
+}
+fn lost_no_row() -> String {
+    format!("chopmark.applied holds no row for this change, but that table was changed after this installation was sealed (it lost the column for Chopmark's seal), so a missing row proves nothing either way, and whether the change was written is not known. {PG_LOOK}")
+}
+/// Release 0.3.0's words, kept for a change whose attempt was made without the seal.
+const RELEASED_DIFFERENT: &str = "chopmark.applied holds a different digest for this change id.";
+
+/// The verdicts that rest on the status of the attempt's transaction (ruling E1, RULINGS-T12.md
+/// Addendum 4); `xid` is the attempt's transaction id.
+fn rolled_back(xid: &str) -> String {
+    format!("The database rolled this attempt back: Postgres reports its transaction {xid} as aborted, and chopmark.applied holds no row for this change.")
+}
+fn in_progress(xid: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as still in progress, so whether it will commit is not known yet. Chopmark will ask again.")
+}
+fn aborted_with_row(xid: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as rolled back, but chopmark.applied holds a row for this change, which that transaction did not write. {LEFT} {PG_LOOK}")
+}
+fn committed_no_row(xid: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as committed, but chopmark.applied holds no row for this change: the row was removed, or that transaction id now names another transaction (after a failover or a restore). {PG_LOOK}")
+}
+fn committed_unsealed(xid: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as committed, but the row chopmark.applied holds for this change does not carry the seal this installation makes now: the row was changed, or that transaction id now names another transaction (after a failover or a restore). {LEFT} {PG_LOOK}")
+}
+fn could_not_ask(xid: &str) -> String {
+    format!("Chopmark could not ask the database what became of the transaction of its attempt ({xid}), so whether the change was written is not known yet. Chopmark will ask again.")
+}
+fn future(xid: &str) -> String {
+    format!("Postgres has not yet given out the transaction id of Chopmark's attempt ({xid}), so the database is not in the state the attempt ran in (after a crash that lost recent work, a failover or a restore), and whether the change was written is not known. {PG_LOOK}")
+}
+fn committed_other_writer(xid: &str, xmin: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as committed, but the row chopmark.applied holds for this change was written by another transaction ({xmin}): the row was written again, or that transaction id now names another transaction (after a crash, a failover or a restore). {LEFT} {PG_LOOK}")
+}
+fn not_known_no_row(xid: &str) -> String {
+    format!("Postgres no longer knows the transaction of Chopmark's attempt ({xid}) (it is too old), and chopmark.applied holds no row for this change, so whether the change was written is not known. {PG_LOOK}")
+}
+fn not_known_row(xid: &str) -> String {
+    format!("Postgres no longer knows the transaction of Chopmark's attempt ({xid}) (it is too old), and the row chopmark.applied holds for this change does not show that this transaction wrote it for this change (it was written by another transaction, holds another digest, or does not carry the seal this installation makes now), so whether the change was written is not known. {LEFT} {PG_LOOK}")
+}
+/// An attempt on record that names no transaction (a record edited by hand, or written by a build
+/// that kept none): the status cannot be asked, and no row can be shown to be the attempt's own.
+fn no_id(row: bool) -> String {
+    if row {
+        format!("Postgres cannot be asked what became of Chopmark's attempt, because this record names no transaction for it, so the row chopmark.applied holds for this change cannot be shown to be that attempt's, and whether the change was written is not known. {LEFT} {PG_LOOK}")
+    } else {
+        format!("Postgres cannot be asked what became of Chopmark's attempt, because this record names no transaction for it, and chopmark.applied holds no row for this change, so whether the change was written is not known. {PG_LOOK}")
+    }
+}
+fn committed_other_digest(xid: &str) -> String {
+    format!("Postgres reports the transaction of Chopmark's attempt ({xid}) as committed, but chopmark.applied holds a different record for this change id (another digest). {LEFT} {PG_LOOK}")
+}
+
+/// The reason of a state Chopmark cannot decide from the database (ruling E2): MySQL's form,
+/// so that the page and the agent's next step take their words from it.
+fn cannot_decide(sentence: &str) -> String {
+    format!("{}: {sentence}", crate::engine::words::CANNOT_DECIDE)
+}
+
+/// Whether the row carries Chopmark's seal for this change and the row's digest, under this
+/// installation's secret, compared in constant time.
+fn sealed_by_chopmark(row: &MarkerRow, change: &Change, secret: &str) -> bool {
+    row.seal.as_deref().is_some_and(|s| crate::util::same_secret(s.as_bytes(), crate::engine::marker_seal(secret, &change.id, &row.digest).as_bytes()))
+}
+
+/// The seal and digest check of a row of chopmark.applied found with a change's id (ruling P2-2,
+/// Addenda 1 and 2), and its sentences. `verdict` uses it only for a change whose record holds no
+/// attempt, where no row is ever proof (A2); for a change with an attempt, "applied" also needs
+/// the transaction's status and the row's own writer (rulings E1, G2, G3), which this does not
+/// see, so nothing calls it for one. Pure.
+pub fn judge_marker(row: &MarkerRow, change: &Change, secret: &str, state: SealState) -> Judged {
+    if state == SealState::Lost {
+        return Judged::Unknown(lost_row());
+    }
+    let same_digest = row.digest == change.digest;
+    match &change.attempt {
+        Some(attempt) if attempt.marker_sealed => match (same_digest, sealed_by_chopmark(row, change, secret)) {
+            (false, _) => Judged::Unknown(different_with_attempt()),
+            (true, true) => Judged::Applied,
+            (true, false) => Judged::Unknown(unsealed_with_attempt()),
         },
-        applied_rows: read_back,
+        // Made without the seal: release 0.3.0's rule, the digest alone.
+        Some(_) if same_digest => Judged::Applied,
+        Some(_) => Judged::Unknown(RELEASED_DIFFERENT.into()),
+        None if !same_digest => Judged::Unknown(different_no_attempt()),
+        None if state == SealState::Sealed && sealed_by_chopmark(row, change, secret) => Judged::Unknown(sealed_no_attempt()),
+        None => Judged::Unknown(unsealed_no_attempt()),
     }
+}
+
+/// The verdict when chopmark.applied holds no row for the change (ruling B1), or None where
+/// release 0.3.0's rule stands ("not applied"). With the seal column lost, a missing row proves
+/// nothing for any change; after init put it back (`lost_at`), nothing for an attempt made
+/// before the loss was repaired. Pure.
+pub fn judge_missing(change: &Change, state: SealState, lost_at: Option<&str>) -> Option<Judged> {
+    if state == SealState::Lost {
+        return Some(Judged::Unknown(lost_no_row()));
+    }
+    let (SealState::Sealed, Some(lost_at), Some(attempt)) = (state, lost_at, &change.attempt) else { return None };
+    // A time that cannot be read is taken as before the repair: the missing row then proves nothing.
+    let before = match (crate::util::ms_from_iso(&attempt.started_at), crate::util::ms_from_iso(lost_at)) {
+        (Some(started), Some(lost)) => started < lost,
+        _ => true,
+    };
+    before.then(|| Judged::Unknown(lost_no_row()))
+}
+
+/// The one verdict for the apply and for recovery (rulings E1, F1 and G1 to G3, RULINGS-T12.md
+/// Addenda 4 to 6): the marker row, or its absence, together with the status Postgres gives for
+/// the transaction of each attempt on the record (`attempts`, as (transaction id, status); empty
+/// when the record holds no attempt or no id). None only where the record holds no attempt and
+/// there is no row (release 0.3.0's rule). No path gives Applied without the transaction
+/// committed (or no longer known), the row its own and the seal right. Pure.
+pub fn verdict(row: Option<&MarkerRow>, change: &Change, secret: &str, state: SealState, lost_at: Option<&str>, attempts: &[(String, TxStatus)]) -> Option<Judged> {
+    let find = |status: TxStatus| attempts.iter().rev().find(|(_, s)| *s == status).map(|(xid, _)| xid.as_str());
+    // 1. The question failed: no verdict, recovery asks again (G1).
+    if let Some(xid) = find(TxStatus::CouldNotAsk) {
+        return Some(Judged::CouldNotAsk(could_not_ask(xid)));
+    }
+    // 2. A transaction still open: recovery asks again.
+    if let Some(xid) = find(TxStatus::InProgress) {
+        return Some(Judged::Settling(in_progress(xid)));
+    }
+    // 3. An id the server has not given out yet: not the database the attempt ran in (G1).
+    if let Some(xid) = find(TxStatus::Future) {
+        return Some(Judged::Unknown(future(xid)));
+    }
+    let rolled = attempts.last().filter(|_| attempts.iter().all(|(_, s)| *s == TxStatus::Aborted)).map(|(xid, _)| xid.as_str());
+    // 4. Every attempt rolled back and no row: nothing was written, whatever happened to the
+    // marker table (F1).
+    if let (Some(xid), None) = (rolled, row) {
+        return Some(Judged::NotApplied(rolled_back(xid)));
+    }
+    // 5. The seal column lost, or lost and put back after this attempt (A3, B1).
+    if state == SealState::Lost {
+        return Some(Judged::Unknown(if row.is_some() { lost_row() } else { lost_no_row() }));
+    }
+    if row.is_none()
+        && let Some(judged) = judge_missing(change, state, lost_at)
+    {
+        return Some(judged);
+    }
+    // The row is proof for an attempt only when that attempt's transaction wrote it (G2), with the
+    // change's digest and, for a sealed attempt, the right seal (the digest alone for an attempt
+    // made without sealing).
+    let sealed = change.attempt.as_ref().is_some_and(|a| a.marker_sealed);
+    let right = |r: &MarkerRow| r.digest == change.digest && (!sealed || sealed_by_chopmark(r, change, secret));
+    // 6. A committed attempt.
+    if let Some(xid) = find(TxStatus::Committed) {
+        return Some(match row {
+            None => Judged::Unknown(committed_no_row(xid)),
+            Some(r) if !own_row(&r.xmin, xid) => Judged::Unknown(committed_other_writer(xid, &r.xmin)),
+            Some(r) if r.digest != change.digest => Judged::Unknown(committed_other_digest(xid)),
+            Some(r) if right(r) => Judged::Applied,
+            Some(_) => Judged::Unknown(committed_unsealed(xid)),
+        });
+    }
+    // 7. Every attempt rolled back, and a row is there: someone else wrote it.
+    if let Some(xid) = rolled {
+        return Some(Judged::Unknown(aborted_with_row(xid)));
+    }
+    // 8. The server no longer knows the transaction: the row must still be the attempt's own, with
+    // the right seal (G3).
+    if let Some(xid) = find(TxStatus::NotAvailable) {
+        return Some(match row {
+            None => Judged::Unknown(not_known_no_row(xid)),
+            Some(r) if own_row(&r.xmin, xid) && right(r) => Judged::Applied,
+            Some(_) => Judged::Unknown(not_known_row(xid)),
+        });
+    }
+    // An attempt on record that names no transaction: nothing can be asked, and no row shown to be
+    // its own (G3: no verdict rests on the seal alone).
+    if change.attempt.is_some() {
+        return Some(Judged::Unknown(no_id(row.is_some())));
+    }
+    // 9. No attempt on record: a row is never proof (A2); no row is release 0.3.0's rule.
+    row.map(|r| judge_marker(r, change, secret, state))
+}
+
+/// What the apply says of a marker row it found: applied by an earlier attempt only where the
+/// row is proof; otherwise its verdict's sentence, passed on as it is. The apply never has an
+/// attempt on record, so no status is asked.
+fn outcome_of_marker(change: &Change, row: MarkerRow, secret: &str, state: SealState, lost_at: Option<&str>) -> ApplyOutcome {
+    // The apply never has an attempt on record: the verdict is A2's, and never "applied".
+    let judged = verdict(Some(&row), change, secret, state, lost_at, &[]).unwrap_or_else(|| Judged::Unknown(unsealed_no_attempt()));
+    match judged {
+        Judged::Applied => {
+            let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
+            ApplyOutcome::Applied {
+                execution: Execution {
+                    outcome: "applied".into(),
+                    transaction_id: row.transaction_id,
+                    transaction_time: row.transaction_time,
+                    row_digests: row_digests_of(change, read_back.as_ref()),
+                    learned_from: "marker from an earlier attempt".into(),
+                },
+                applied_rows: read_back,
+            }
+        }
+        Judged::NotApplied(why) => ApplyOutcome::NotApplied(why),
+        Judged::Settling(why) | Judged::CouldNotAsk(why) => ApplyOutcome::Unknown(why),
+        Judged::Unknown(why) => ApplyOutcome::Unknown(format!("Unknown. {}", cannot_decide(&why))),
+    }
+}
+
+/// What the apply says when chopmark.applied holds no row for the change, or None to go on.
+/// With the seal column lost, an approval applies nothing (ruling A3): "not applied" for this
+/// attempt, which wrote nothing; a change with an attempt on record is unknown (B1).
+fn missing_in_apply(change: &Change, state: SealState, lost_at: Option<&str>) -> Option<ApplyOutcome> {
+    if state == SealState::Lost && change.attempt.is_none() {
+        return Some(ApplyOutcome::NotApplied(crate::marker::APPLY_LOST.into()));
+    }
+    verdict(None, change, "", state, lost_at, &[]).map(|judged| match judged {
+        Judged::Applied => ApplyOutcome::Unknown(format!("Unknown. {}", cannot_decide(&lost_no_row()))),
+        Judged::NotApplied(why) => ApplyOutcome::NotApplied(why),
+        Judged::Settling(why) | Judged::CouldNotAsk(why) => ApplyOutcome::Unknown(why),
+        Judged::Unknown(why) => ApplyOutcome::Unknown(format!("Unknown. {}", cannot_decide(&why))),
+    })
+}
+
+/// What apply and recovery need for the seal (ruling P2-2): the secret, what the configuration
+/// remembers, and where to note the state they saw under their lock (the Database page's).
+pub struct Seal<'a> {
+    pub secret: &'a str,
+    pub config_sealed: bool,
+    pub lost_at: Option<&'a str>,
+    pub on_state: &'a (dyn Fn(SealState) + Sync),
 }
 
 /// Why the outcome is unknown when the marker row could not be read (design section 22.8).
@@ -153,12 +487,16 @@ struct Prepared {
     transaction_id: String,
     transaction_time: String,
     read_back: Vec<Vec<Cell>>,
+    /// The marker row carries the seal.
+    marker_sealed: bool,
 }
 
 enum Before {
     Prepared(Prepared),
-    /// The marker row was there already: an earlier attempt applied this change.
-    AlreadyApplied(ApplyOutcome),
+    /// Decided from chopmark.applied before anything was written: a marker row there already
+    /// (applied by an earlier attempt only where it is proof), or the seal column lost. The
+    /// outcome's words are passed on as they are.
+    Decided(ApplyOutcome),
 }
 
 /// The database this connection reaches, against the one the change was reviewed on.
@@ -193,7 +531,7 @@ pub struct Reach<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed: &TableShape, approver: &str, limits: &Limits, reach: &Reach<'_>, key: &str) -> Result<Before, Stop> {
+async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed: &TableShape, approver: &str, limits: &Limits, reach: &Reach<'_>, seal: &Seal<'_>, key: &str) -> Result<Before, Stop> {
     let label = table_label(&change.table.schema, &change.table.name);
     conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     set_local_timeouts(conn, limits.lock_timeout_ms, limits.statement_timeout_ms).await?;
@@ -211,11 +549,14 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed
     // (design section 23.17, T4). When they are not as init made them, their rows are not
     // read: an attempt that went as far as COMMIT before may have applied the change, so
     // its outcome is unknown until recovery can read them; otherwise nothing was written.
-    let marker = crate::marker::lock_and_check(conn, "ROW EXCLUSIVE").await?;
-    if !marker.is_empty() {
-        let why = crate::marker::sentence(&marker);
+    let checked = crate::marker::lock_and_check(conn, "ROW EXCLUSIVE").await?;
+    if !checked.differences.is_empty() {
+        let why = crate::marker::sentence(&checked.differences);
         return Err(if change.attempt.is_some() { Stop::Unknown(format!("Chopmark cannot read whether an earlier attempt applied this change: {why}")) } else { Stop::NotApplied(why) });
     }
+    // The installation's seal, as seen under this lock (rulings P2-2, A3).
+    let state = crate::marker::seal_state(checked.seal_column, seal.config_sealed);
+    (seal.on_state)(state);
     now.installation_id = read_installation_id(conn).await?;
     if let Some(difference) = identity_difference(&change.database, &now) {
         return Err(Stop::NotApplied(format!(
@@ -225,22 +566,28 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed
     }
 
     // 0a. The marker row, before any check that can end the change as stale or not
-    // applied (design section 22.8): a marker that is there means an earlier attempt
-    // applied this change, whatever the table is like now. An error while reading it
-    // leaves the outcome unknown, for recovery to decide. With no marker table (or no
-    // schema) there is no marker: asked with to_regclass, which never errs on a missing
-    // name, so the transaction stays usable and the marker table check below ends the
-    // change as not applied, as before.
+    // applied (design section 22.8): a marker that is there decides the change, whatever
+    // the table is like now (applied by an earlier attempt where it is proof, unknown
+    // otherwise; ruling P2-2). An error while reading it leaves the outcome unknown, for
+    // recovery to decide. With no marker table (or no schema) there is no marker: asked
+    // with to_regclass, which never errs on a missing name, so the transaction stays usable
+    // and the marker table check below ends the change as not applied, as before.
     let exists = match conn.query("SELECT pg_catalog.to_regclass('chopmark.applied') IS NOT NULL", &[]).await {
         Ok(result) => result.rows.first().and_then(|r| r[0].as_deref()) == Some("t"),
         Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
     };
-    let found = if exists { read_marker(conn, &change.id).await } else { Ok(None) };
+    let found = if exists { read_marker(conn, &change.id, checked.seal_column).await } else { Ok(None) };
     match found {
-        Ok(None) => {}
-        Ok(Some(marker)) => {
+        Ok(None) => {
+            // With the seal column lost, an approval applies nothing (ruling A3, B1).
+            if let Some(outcome) = missing_in_apply(change, state, seal.lost_at) {
+                let _ = conn.execute("ROLLBACK").await;
+                return Ok(Before::Decided(outcome));
+            }
+        }
+        Ok(Some(row)) => {
             let _ = conn.execute("ROLLBACK").await;
-            return Ok(Before::AlreadyApplied(outcome_of_marker(change, marker)));
+            return Ok(Before::Decided(outcome_of_marker(change, row, seal.secret, state, seal.lost_at)));
         }
         Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
     }
@@ -315,29 +662,51 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed
     // transaction ends, must be as init made it (design section 18, finding 2): an
     // unlogged one would lose the marker in a crash that keeps the change.
     conn.execute("LOCK TABLE chopmark.applied IN ROW EXCLUSIVE MODE").await?;
-    let marker = crate::marker::check(conn).await?;
-    if !marker.is_empty() {
-        return Err(Stop::NotApplied(crate::marker::sentence(&marker)));
+    let checked = crate::marker::check(conn).await?;
+    if !checked.differences.is_empty() {
+        return Err(Stop::NotApplied(crate::marker::sentence(&checked.differences)));
+    }
+    let state = crate::marker::seal_state(checked.seal_column, seal.config_sealed);
+    if state == SealState::Lost {
+        // Not reached while the table stays locked since the first check, which found the
+        // column; said all the same rather than written without a seal.
+        let _ = conn.execute("ROLLBACK").await;
+        return Ok(Before::Decided(ApplyOutcome::NotApplied(crate::marker::APPLY_LOST.into())));
     }
 
-    // 4. The marker row. Present already: an earlier attempt applied this change.
-    let inserted = conn
-        .query(
+    // 4. The marker row, sealed where the table has the seal column (ruling P2-2): the seal is
+    // a parameter, never in the statement's text. Present already: another attempt's row,
+    // judged as at step 0a.
+    let marker_sealed = checked.seal_column;
+    let inserted = if marker_sealed {
+        let mac = crate::engine::marker_seal(seal.secret, &change.id, &change.digest);
+        conn.query(
+            "INSERT INTO chopmark.applied (change_id, digest, approver, mac) VALUES ($1, $2, $3, $4) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
+            &[Some(&change.id), Some(&change.digest), Some(approver), Some(&mac)],
+        )
+        .await?
+    } else {
+        conn.query(
             "INSERT INTO chopmark.applied (change_id, digest, approver) VALUES ($1, $2, $3) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
             &[Some(&change.id), Some(&change.digest), Some(approver)],
         )
-        .await?;
+        .await?
+    };
     let Some(marker_row) = inserted.rows.first() else {
-        // The marker was committed while this transaction waited for the change's lock.
-        let marker = match read_marker(conn, &change.id).await {
-            Ok(Some(marker)) => marker,
+        // A marker row was committed while this transaction waited for the change's lock.
+        let row = match read_marker(conn, &change.id, checked.seal_column).await {
+            Ok(Some(row)) => row,
             Ok(None) => return Err(Stop::Unknown("the marker row for this change was there and then was not".into())),
             Err(e) => return Err(Stop::Unknown(marker_unreadable(&e))),
         };
         let _ = conn.execute("ROLLBACK").await;
-        return Ok(Before::AlreadyApplied(outcome_of_marker(change, marker)));
+        return Ok(Before::Decided(outcome_of_marker(change, row, seal.secret, state, seal.lost_at)));
     };
-    let transaction_id = marker_row[0].clone().unwrap_or_default();
+    // The transaction's id goes on the attempt's record before COMMIT is sent (ruling E1):
+    // without one, nothing is committed.
+    let Some(transaction_id) = marker_row[0].clone().filter(|id| !id.is_empty()) else {
+        return Err(Stop::NotApplied("the marker row did not return its transaction id".into()));
+    };
     let transaction_time = marker_row[1].clone().unwrap_or_default();
 
     let read_back = match action {
@@ -348,7 +717,7 @@ async fn prepare(conn: &mut Conn, info_now: &ConnInfo, change: &Change, reviewed
         }
         Action::Delete => write_delete(conn, change, reviewed, &info, limits).await?,
     };
-    Ok(Before::Prepared(Prepared { transaction_id, transaction_time, read_back }))
+    Ok(Before::Prepared(Prepared { transaction_id, transaction_time, read_back, marker_sealed }))
 }
 
 /// The code that ran must be the code that was reviewed (design section 19, item 3): a
@@ -651,6 +1020,7 @@ pub async fn apply_change(
     change: &Change,
     approver: &str,
     reach: &Reach<'_>,
+    seal: &Seal<'_>,
     key: &str,
     save_attempt: impl FnOnce(Attempt) -> Result<(), String>,
 ) -> ApplyOutcome {
@@ -670,9 +1040,9 @@ pub async fn apply_change(
     // A reply that never comes counts as lost: before COMMIT that is "not applied", after it "unknown".
     conn.set_reply_timeout(Some(reply_deadline(limits.statement_timeout_ms.max(limits.lock_timeout_ms))));
     conn.set_catalog_budget(limits.catalog_max_bytes);
-    let prepared = match prepare(&mut conn, writer, change, &reviewed, approver, limits, reach, key).await {
+    let prepared = match prepare(&mut conn, writer, change, &reviewed, approver, limits, reach, seal, key).await {
         Ok(Before::Prepared(p)) => p,
-        Ok(Before::AlreadyApplied(outcome)) => {
+        Ok(Before::Decided(outcome)) => {
             conn.close().await;
             return outcome;
         }
@@ -702,8 +1072,10 @@ pub async fn apply_change(
         }
     };
 
-    // 8. Commit. Save what recovery will need first.
+    // 8. Commit. Save what recovery will need first: the transaction's id among it, so that no
+    // COMMIT is sent for a transaction whose id is not on the record (ruling E1).
     let attempt = Attempt {
+        marker_sealed: prepared.marker_sealed,
         started_at,
         transaction_id: Some(prepared.transaction_id.clone()),
         transaction_time: Some(prepared.transaction_time.clone()),
@@ -747,14 +1119,14 @@ pub async fn apply_change(
 
 /// Decides the outcome of a change whose COMMIT reply was lost, under the same
 /// database lock `key` its apply took (lock_key).
-pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change, key: &str) -> RecoveryOutcome {
+pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change, seal: &Seal<'_>, key: &str) -> RecoveryOutcome {
     let mut conn = match Conn::connect(writer, "recovery", Duration::from_secs(5)).await {
         Ok(c) => c,
         Err(e) => return RecoveryOutcome::Unknown(format!("Recovery could not connect: {e}")),
     };
     conn.set_reply_timeout(Some(reply_deadline(limits.statement_timeout_ms.max(limits.recovery_lock_timeout_ms))));
     conn.set_catalog_budget(limits.catalog_max_bytes);
-    let outcome = recover_in(&mut conn, writer, limits, change, key).await;
+    let outcome = recover_in(&mut conn, writer, limits, change, seal, key).await;
     if conn.transaction_status() != b'I' {
         let _ = conn.execute("ROLLBACK").await;
     }
@@ -765,7 +1137,7 @@ pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change,
     }
 }
 
-async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change: &Change, key: &str) -> Result<RecoveryOutcome, PgError> {
+async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change: &Change, seal: &Seal<'_>, key: &str) -> Result<RecoveryOutcome, PgError> {
     conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     set_local_timeouts(conn, limits.recovery_lock_timeout_ms, limits.statement_timeout_ms).await?;
     // The marker table, locked against ALTER TABLE until this transaction ends, must be
@@ -773,16 +1145,19 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
     // Checked from the catalogs before either marker table is read (design section 22.11).
     // Both marker tables are locked and checked before either is read (design section
     // 23.17, T4).
-    let marker = match crate::marker::lock_and_check(conn, "ACCESS SHARE").await {
-        Ok(marker) => marker,
+    let checked = match crate::marker::lock_and_check(conn, "ACCESS SHARE").await {
+        Ok(checked) => checked,
         Err(e) if e.code() == Some("55P03") => {
             return Ok(RecoveryOutcome::Unknown("Recovery cannot decide yet: chopmark.applied is locked by another session. Chopmark will try again.".into()));
         }
         Err(e) => return Err(e),
     };
-    if !marker.is_empty() {
-        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&marker))));
+    if !checked.differences.is_empty() {
+        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&checked.differences))));
     }
+    // The installation's seal, as seen under this lock (rulings P2-2, A3).
+    let state = crate::marker::seal_state(checked.seal_column, seal.config_sealed);
+    (seal.on_state)(state);
     // Another database's marker table says nothing about this change.
     if let Some(why) = other_database(conn, writer, change).await? {
         return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why}. Chopmark will try again.")));
@@ -794,12 +1169,36 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
         return Err(e);
     }
     // A new statement takes a new snapshot, after the lock was granted.
-    let marker = read_marker(conn, &change.id).await?;
-    conn.execute("ROLLBACK").await?;
-    Ok(match marker {
-        Some(m) if m.digest == change.digest => RecoveryOutcome::Applied { transaction_id: m.transaction_id, transaction_time: m.transaction_time, note: String::new() },
-        Some(_) => RecoveryOutcome::Unknown("chopmark.applied holds a different digest for this change id.".into()),
-        None => RecoveryOutcome::NotApplied("The transaction ended without committing (no marker row). Nothing was written.".into()),
+    let marker = read_marker(conn, &change.id, checked.seal_column).await?;
+    // The second witness (ruling E1): what Postgres says of the attempt's transaction, asked in
+    // every round, right after the marker row. The lock above was granted, so the transaction
+    // that took it has ended. Only the server's NULL is "not available"; an id it has not given
+    // out yet (22023) is its own case; any other error means Chopmark could not ask, and the
+    // round takes no verdict (ruling G1).
+    let xid = change.attempt.as_ref().and_then(|a| a.transaction_id.clone()).filter(|id| !id.is_empty());
+    let status = match conn.query(STATUS_SQL, &[xid.as_deref()]).await {
+        Ok(result) => match result.rows.first() {
+            Some(r) => tx_status(r.first().and_then(|c| c.as_deref())),
+            None => TxStatus::CouldNotAsk,
+        },
+        Err(e) => tx_status_after_error(e.code()),
+    };
+    let rolled_back = conn.execute("ROLLBACK").await;
+    // With no verdict to take, a ROLLBACK that fails (the connection gone) changes nothing.
+    if !(xid.is_some() && status == TxStatus::CouldNotAsk) {
+        rolled_back?;
+    }
+    let attempts: Vec<(String, TxStatus)> = xid.map(|id| (id, status)).into_iter().collect();
+    let judged = verdict(marker.as_ref(), change, seal.secret, state, seal.lost_at, &attempts);
+    Ok(match (judged, marker) {
+        (Some(Judged::Applied), Some(m)) => RecoveryOutcome::Applied { transaction_id: m.transaction_id, transaction_time: m.transaction_time, note: String::new() },
+        (Some(Judged::Applied), None) => RecoveryOutcome::Unknown(cannot_decide(&lost_no_row())),
+        (Some(Judged::NotApplied(why)), _) => RecoveryOutcome::NotApplied(why),
+        (Some(Judged::Settling(why)), _) => RecoveryOutcome::Unknown(why),
+        (Some(Judged::CouldNotAsk(why)), _) => RecoveryOutcome::NoVerdict(why),
+        (Some(Judged::Unknown(why)), _) => RecoveryOutcome::Unknown(cannot_decide(&why)),
+        // No row, and no reason to doubt its absence: release 0.3.0's rule and words.
+        (None, _) => RecoveryOutcome::NotApplied("The transaction ended without committing (no marker row). Nothing was written.".into()),
     })
 }
 

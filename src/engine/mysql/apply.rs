@@ -955,7 +955,7 @@ pub async fn apply(engine: &MySqlEngine, change: &Change, approver: &str, save_a
     // 9. The attempt, then COMMIT. Its future is never dropped: the client's own reply
     // deadline bounds it and gives Unknown. COMMIT is not sent once the time limit has passed
     // (`Conn::commit`); its reply is waited for by the reply deadline alone.
-    let attempt = Attempt { started_at, transaction_id: Some(String::new()), transaction_time: Some(prepared.transaction_time.clone()), read_back: Some(prepared.read_back.clone()) };
+    let attempt = Attempt { marker_sealed: false, started_at, transaction_id: Some(String::new()), transaction_time: Some(prepared.transaction_time.clone()), read_back: Some(prepared.read_back.clone()) };
     if let Err(e) = save_attempt(attempt) {
         let stop = Stop::NotApplied(format!("Chopmark could not save its record before committing ({e})"));
         return end_before_commit(engine, change, conn, key, stop, true, true).await;
@@ -1134,7 +1134,7 @@ async fn past_time_limit(engine: &MySqlEngine, change: &Change, key: &CancelKey,
     }
     let why = time_limit_why(&said, cut);
     let (read, _) = recover_now(engine, change, true).await;
-    if !matches!(read, RecoveryOutcome::Unknown(_) | RecoveryOutcome::Later) {
+    if !matches!(read, RecoveryOutcome::Unknown(_) | RecoveryOutcome::Later | RecoveryOutcome::NoVerdict(_)) {
         // A verdict needs the change's lock, which that session held until it ended.
         engine.forget_left_session(&change.id);
     }
@@ -1156,7 +1156,7 @@ async fn past_time_limit(engine: &MySqlEngine, change: &Change, key: &CancelKey,
             },
             applied_rows: change.attempt.as_ref().and_then(|a| a.read_back.clone()),
         },
-        RecoveryOutcome::Unknown(r) => ApplyOutcome::Unknown(format!("{why}. {ended} Whether the change was written is not known yet: {r}")),
+        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => ApplyOutcome::Unknown(format!("{why}. {ended} Whether the change was written is not known yet: {r}")),
         RecoveryOutcome::Later => ApplyOutcome::Unknown(format!("{why}. {ended} Whether the change was written is not known yet; recovery will read it.")),
     }
 }
@@ -1274,7 +1274,7 @@ async fn end_before_commit(engine: &MySqlEngine, change: &Change, mut conn: Conn
                 TxOutcome::Committed(_) => "a ROLLBACK that answered as a COMMIT".into(),
             });
             let (read, _) = recover_now(engine, change, true).await;
-            if !matches!(read, RecoveryOutcome::Unknown(_) | RecoveryOutcome::Later) {
+            if !matches!(read, RecoveryOutcome::Unknown(_) | RecoveryOutcome::Later | RecoveryOutcome::NoVerdict(_)) {
                 // A verdict needs the change's lock, which that session held until it ended.
                 engine.forget_left_session(&change.id);
             }
@@ -1302,7 +1302,8 @@ async fn end_before_commit(engine: &MySqlEngine, change: &Change, mut conn: Conn
             },
             applied_rows: change.attempt.as_ref().and_then(|a| a.read_back.clone()),
         },
-        RecoveryOutcome::Unknown(r) => ApplyOutcome::Unknown(format!("{}. Whether the change was written is not known yet: {r}", capitalise(why.trim_end_matches('.')))),
+        // NoVerdict is Postgres's only; MySQL's recovery never gives it.
+        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => ApplyOutcome::Unknown(format!("{}. Whether the change was written is not known yet: {r}", capitalise(why.trim_end_matches('.')))),
         RecoveryOutcome::Later => ApplyOutcome::Unknown(format!("{}. Whether the change was written is not known yet; recovery will read it.", capitalise(why.trim_end_matches('.')))),
     }
 }

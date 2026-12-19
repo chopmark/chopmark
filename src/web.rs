@@ -563,8 +563,15 @@ impl Web {
                 self.health().await;
             }
             // Drawing a page can take a while for a large change: off the runtime's threads (G2).
+            // The Inbox draws its first change's page: when that one is heavy, it waits its turn
+            // as the change's own page does (rulings A4 and E5).
             return match csrf {
-                Some(csrf) => crate::util::off_runtime(|| self.inbox(&req, &csrf, &root, None, Asked::from_query(&query(&req)), None, String::new())),
+                Some(csrf) => {
+                    let asked = Asked::from_query(&query(&req));
+                    let heavy = !asked.list_only && self.heavy(self.inbox_first().as_deref());
+                    let draw = || self.inbox(&req, &csrf, &root, None, asked, None, String::new());
+                    if heavy { crate::util::page_heavy(draw).await } else { crate::util::off_runtime(draw) }
+                }
                 None => self.locked_page(&req, "/"),
             };
         }
@@ -575,8 +582,14 @@ impl Web {
             if csrf.is_some() {
                 self.health().await;
             }
+            // History draws its first change's page too (ruling E5).
             return match csrf {
-                Some(csrf) => crate::util::off_runtime(|| self.history(&req, &csrf, &root, &query(&req), None)),
+                Some(csrf) => {
+                    let q = query(&req);
+                    let heavy = self.heavy(self.history_first(&q).as_deref());
+                    let draw = || self.history(&req, &csrf, &root, &q, None);
+                    if heavy { crate::util::page_heavy(draw).await } else { crate::util::off_runtime(draw) }
+                }
                 None => self.locked_page(&req, "/"),
             };
         }
@@ -633,6 +646,7 @@ impl Web {
         }
         if let Some(id) = rest.strip_suffix(".json") {
             return match csrf {
+                Some(_) if self.heavy(Some(id)) => crate::util::page_heavy(|| self.change_json(id)).await,
                 Some(_) => crate::util::off_runtime(|| self.change_json(id)),
                 None => text(403, UNLOCK_FIRST),
             };
@@ -640,13 +654,16 @@ impl Web {
         match csrf {
             Some(csrf) => {
                 let q = query(&req);
-                crate::util::off_runtime(|| {
+                let draw = || {
                     if q.get("in").is_some_and(|v| v == "history") {
                         self.history(&req, &csrf, &root, &q, Some(rest))
                     } else {
                         self.inbox(&req, &csrf, &root, Some(rest), Asked::from_query(&q), None, String::new())
                     }
-                })
+                };
+                // A heavy page (its record HEAVY_PAGE_RECORD bytes or more) waits its turn: at most
+                // HEAVY_PAGE_RENDERS are drawn at once, and the others wait, with no error (ruling A4).
+                if self.heavy(Some(rest)) { crate::util::page_heavy(draw).await } else { crate::util::off_runtime(draw) }
             }
             None => self.locked_page(&req, &format!("/changes/{rest}")),
         }
@@ -714,6 +731,27 @@ impl Web {
     /// `root` leads from the page's address back to the session's root. An error and a kept
     /// message come from a decision that did not go through.
     #[allow(clippy::too_many_arguments)]
+    /// Whether the change a page draws is heavy (rulings A4 and E5): its record on disk is
+    /// HEAVY_PAGE_RECORD bytes or more.
+    fn heavy(&self, id: Option<&str>) -> bool {
+        id.filter(|id| is_change_id(id)).and_then(|id| self.service.store.summary(id)).is_some_and(|s| s.bytes >= crate::util::HEAVY_PAGE_RECORD)
+    }
+
+    /// The change the Inbox draws when none is chosen: the first of its list (needs a look,
+    /// then waiting).
+    fn inbox_first(&self) -> Option<String> {
+        let (waiting, attention, _) = self.service.store.inbox(now_ms()).ok()?;
+        attention.first().or(waiting.first()).map(|c| c.id.clone())
+    }
+
+    /// The change History draws when none is chosen: the first of the page asked for.
+    fn history_first(&self, query: &HashMap<String, String>) -> Option<String> {
+        let listing = history_listing(query.get("status").map(String::as_str));
+        let page = query.get("page").and_then(|p| p.parse::<usize>().ok()).filter(|p| *p >= 1 && *p <= 100_000).unwrap_or(1);
+        let (_, items) = self.service.store.history(listing, page, HISTORY_PAGE, now_ms()).ok()?;
+        items.first().map(|c| c.id.clone())
+    }
+
     fn inbox(&self, req: &Request<Incoming>, csrf: &str, root: &str, selected: Option<&str>, asked: Asked, error: Option<BarError>, message: String) -> Response<Body> {
         let sid = self.session_id(req);
         match self.inbox_html(sid.as_deref(), csrf, root, selected, asked, error, message) {
@@ -935,6 +973,7 @@ impl Web {
             },
             writer_role: &service.config.roles.writer,
             reader_role: &service.config.roles.reader,
+            marker_note: service.marker_note(),
             max_rows: service.limits.max_rows,
             max_pending: service.limits.max_pending_changes,
             commands: &self.commands,

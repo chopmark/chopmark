@@ -57,6 +57,11 @@ pub enum RecoveryOutcome {
     /// other engine gives it.
     #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
     Later,
+    /// No verdict this round, and nothing is recorded: the engine could not ask the database
+    /// what it needs (Postgres, ruling G1: the status question failed). The sentence is shown for
+    /// the change while it lasts. No other engine gives it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    NoVerdict(String),
 }
 
 /// What a change is made of in this engine.
@@ -221,6 +226,18 @@ pub struct StartReport {
     pub objects: Vec<ListedObject>,
     /// What everyone may reach (Postgres: PUBLIC), as serve prints it.
     pub reach_lines: Vec<Line>,
+    /// One sentence serve prints before its ready line when the marker table lacks the seal
+    /// column (Postgres, ruling P2-2): a table release 0.3.0 made, or a sealed installation's
+    /// table that lost it. None otherwise, and for every other engine.
+    pub marker_note: Option<&'static str>,
+}
+
+/// The seal of a change's marker row (ruling P2-2, one function for every engine): the
+/// lowercase hex of HMAC-SHA256, keyed with the configuration's lock_secret, of
+/// "chopmark marker\n" + change id + "\n" + digest. Whoever does not hold the secret cannot
+/// make it, though they know the change id and digest. Compare it with `util::same_secret`.
+pub fn marker_seal(secret: &str, change_id: &str, digest: &str) -> String {
+    crate::util::hex(&crate::util::keyed_hash(secret.as_bytes(), format!("chopmark marker\n{change_id}\n{digest}").as_bytes()))
 }
 
 /// What `read` returns: the tool's answer exactly as it is sent, and how many rows it holds.
@@ -344,6 +361,18 @@ impl AnyEngine {
             AnyEngine::MySql(e) => e.family(),
             #[cfg(test)]
             AnyEngine::Test(e) => e.family(),
+        }
+    }
+
+    /// What the Database page says of the marker table's seal column, as the engine last saw
+    /// it (Postgres, ruling P2-2), and when it last looked (ms since 1970): the sentence serve
+    /// printed at start, or None.
+    pub fn marker_note(&self) -> Option<(&'static str, i64)> {
+        match self {
+            #[cfg(feature = "postgres")]
+            AnyEngine::Postgres(e) => e.marker_note(),
+            #[allow(unreachable_patterns)]
+            _ => None,
         }
     }
 

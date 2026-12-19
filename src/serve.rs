@@ -96,13 +96,17 @@ fn engine_not_built_in(config: &crate::config::Config) -> Option<String> {
 /// Serve's panic hook (rulings B7 and C3): each panic's message, and where it happened, filtered
 /// as call_tool's line is (`util::for_the_log`: no control character, no character that does not
 /// show or that turns the text around it, at most 500 characters), handed to `write` as one line.
-/// It does not call the hook it replaces, which would write the message as it is.
+/// The line names the thread that panicked, filtered the same way (ruling P1A-22), which tells
+/// serve's runtime threads from the threads of heavy work. It does not call the hook it
+/// replaces, which would write the message as it is.
 pub fn panic_hook(write: fn(&str)) -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static> {
     Box::new(move |info| {
         let payload = info.payload();
         let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_string());
         let place = info.location().map(|l| format!(" (at {}:{})", crate::util::for_the_log(l.file()), l.line())).unwrap_or_default();
-        write(&format!("chopmark: a panic: {}{place}", crate::util::for_the_log(&said)));
+        let thread = std::thread::current();
+        let name = crate::util::for_the_log(thread.name().unwrap_or("<unnamed>"));
+        write(&format!("chopmark: a panic in thread '{name}': {}{place}", crate::util::for_the_log(&said)));
     })
 }
 
@@ -113,7 +117,8 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
         return Err(why.into());
     }
     // From here on, a panic's message reaches serve's log only filtered (ruling B7).
-    std::panic::set_hook(panic_hook(|line| eprintln!("{line}")));
+    // A log line that cannot be written is dropped: it never ends serve (ruling P1A-17).
+    std::panic::set_hook(panic_hook(crate::util::log_line));
     // An install of an engine this build was made without is refused before any file is
     // touched, serve.lock included (audit R1-1); engine ids are matched exactly (R1-7).
     if let Some(why) = engine_not_built_in(&load_config(dir)?.0) {
@@ -184,6 +189,12 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // than they were given. Its refusal is printed as it is.
     let engine = AnyEngine::open(&config, &limits).map_err(refused)?;
     let report = engine.check_at_start(&config).await?;
+    // What the marker table lacks, said once, before the ready line (ruling P2-2): a table
+    // release 0.3.0 made, or a sealed installation's table that lost its seal column.
+    if let Some(said) = report.marker_note {
+        note.extend(wrap(said, 0, 0));
+        note.push(Line::blank());
+    }
 
     let base_url = format!("http://localhost:{port}");
     let label = config.database.label.clone();

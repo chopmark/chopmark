@@ -31,3 +31,8 @@ pub mod sql;
 mod engine;
 #[cfg(feature = "postgres")]
 pub use engine::PostgresEngine;
+
+#[cfg(all(test, feature = "postgres"))]
+mod seal_tests;
+#[cfg(all(test, feature = "postgres"))]
+mod witness_tests;

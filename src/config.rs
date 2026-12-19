@@ -250,6 +250,17 @@ pub struct Config {
     /// configuration an earlier build wrote has none, and serve refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    /// This installation's chopmark.applied has the seal column (Postgres, ruling A3): set by
+    /// every init that adds or finds it. From then on a marker table without the column is
+    /// not taken for one release 0.3.0 made: the column is gone. Written last, only when
+    /// true, so a configuration never sealed is written as 0.3.0 wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker_sealed: bool,
+    /// When init last found this sealed installation's marker table without the seal column
+    /// and put the column back (ruling B1): a missing marker row for an attempt made before
+    /// then proves nothing. ISO time in UTC; written after `markerSealed`, only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_lost_at: Option<String>,
 }
 
 /// What a configuration written by an earlier build holds that this release does not

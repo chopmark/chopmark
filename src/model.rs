@@ -380,6 +380,13 @@ pub struct Execution {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attempt {
+    /// The marker row this attempt wrote carries Chopmark's seal (Postgres, ruling P2-2):
+    /// recovery judges the change by the rule the attempt was made under, not by the
+    /// program's version. Written first, and only when true, so an attempt made without the
+    /// seal keeps release 0.3.0's bytes. MySQL's marker rows are always sealed and it does
+    /// not use this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker_sealed: bool,
     pub started_at: String,
     pub transaction_id: Option<String>,
     pub transaction_time: Option<String>,

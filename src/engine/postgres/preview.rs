@@ -310,7 +310,7 @@ async fn preview_in(
     }
     // The marker tables are checked from the catalogs before chopmark.installation is read
     // (design section 23.17, T4).
-    let marker = crate::marker::lock_and_check(conn, "ACCESS SHARE").await?;
+    let marker = crate::marker::lock_and_check(conn, "ACCESS SHARE").await?.differences;
     if !marker.is_empty() {
         return Err(refuse(format!("Chopmark will not read its marker tables: {}. Nothing was proposed.", crate::marker::sentence(&marker))));
     }

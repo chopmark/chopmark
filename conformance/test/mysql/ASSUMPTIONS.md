@@ -1536,3 +1536,109 @@ round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). 
   of the pages' table (`page::unseen_characters`) and the control characters; the test feeds twenty of
   them (text direction, zero-width, the byte order mark, the soft hyphen, separators, a blank symbol, a
   private-use character) and requires none in the logged line and the visible words kept.
+
+## Fourteenth round (0.4.0, the second Postgres round: `P2-rulings-postgres-0.4.0.md`; written by T12 before the build)
+
+- **A-R14-1. The value limit's words and place.** "The same refusal words" is read as one sentence for
+  both engines, from one shared function: MySQL's sentence without "on MySQL" (no MySQL test pins those
+  two words). The count is taken from the agent's arguments before anything parses them, as on MySQL,
+  and again in the preview for a change made from a record. "Before any work on the list" is tested as no
+  statement naming the table reaching the server.
+- **A-R14-2. The widest table and the measurements.** 1,599 text columns and the key (Postgres's 1,600),
+  names of one to three characters, 2,100 rows. The measurements behind every bound are in
+  `engines/T12/ev/p21-fix8.jsonl` and `p21b-fix8.jsonl`. Proof (b) uses 200 rows, not MySQL's 500: on this
+  table 500 rows of whole-row images are over the 4 MiB image budget (250 is about the most).
+- **A-R14-3. serve's memory.** Read as the resident size of the serve process (`ps`), sampled every 250 ms
+  and around each probe round. "Stays bounded" is tested as: four refusals of the largest change grow
+  serve by less than 256 MiB; no phase takes it over 1.5 GiB; four rounds of page loads at the limit end
+  within 128 MiB of the first. A peak between samples can be missed; the bounds leave room for that.
+- **A-R14-4. The seal.** HMAC-SHA256 under lockSecret of "chopmark marker\n" + change id + "\n" + digest,
+  lowercase hex, in a nullable text column `mac` added last; one function for both engines (MySQL's message
+  loses the word "mysql": unreleased, and no test computes it from outside). The seal is a bind parameter,
+  so the writer role, which sees its own sessions' statement text, does not see it there; a server log with
+  parameters still shows it (a stated limit for NOTES).
+- **A-R14-5. The rule for a change with no attempt.** The ruling's truth rule speaks of changes whose
+  attempt was made with sealing on. A change with no attempt on record is judged by the table as it is now:
+  with the column, MySQL's rows (R3-2, R3-3) are ported; without it, the released rule. So a copy of the
+  records from before the attempt, beside a sealed row, is unknown (marker-first's first case changes
+  accordingly), and a row Chopmark did not seal, found by the apply, is "not applied" for this attempt,
+  with MySQL's words for what this attempt knows.
+- **A-R14-6. What cannot hold on Postgres.** MySQL's "not applied" from a record with no attempt when the
+  rows hold their before values needs the rows as a second witness, which Postgres's recovery does not
+  read: those states are unknown on Postgres. MySQL's "this Chopmark process has not tried to apply this
+  change before" needs a record of what this process proposed, which the Postgres engine does not keep.
+- **A-R14-7. Recovery's "applied" words stay 0.3.0's** ("recovery took the change lock and found the marker
+  row"): true of a sealed row too, and they keep every page of the suite as it is.
+- **A-R14-8. The sentence of an unsealed table** is one sentence, printed where serve's note about the
+  configuration goes (after the title, before Database), and shown on the Database page. Its claim is
+  about the rows Chopmark writes now; a change with a sealed attempt is still judged by the sealed rule.
+- **A-R14-9. "Exactly two shapes"** is tested on the catalog's own description: `mac text` (nullable, no
+  default, default collation) or no `mac`; any other column named `mac`, or a seal column under another
+  name, is a difference with the existing words.
+- **A-R14-10. P2-3's statement and words.** The count runs in every init that committed new passwords for
+  existing roles. The default operator of the suite cannot end the sessions on Postgres 16 (measured), so
+  PG-P23-01 grants it pg_signal_backend and PG-P23-03 uses it as it is. Exit status 0 in both: init's work is
+  done; the words say what is left. "No longer" is the test's mark of a claim that the old passwords no
+  longer give access.
+- **A-R14-11. P1A-17 in a second process.** Standard error belongs to the process; the test runs one test
+  of the same binary as a child whose standard error is a closed pipe. A panic inside the panic hook
+  aborts the process, which the parent sees as a signal.
+- **A-R14-12. The proof's new kinds.** The statement and record edits are applied to the baseline before
+  the comparison, so anything else still differs; the seal is normalised only where it is right for its
+  own statement, before 64-digit values are numbered. marker-first.test.ts is named as changed by P2-2
+  instead of being left out, because it was not written after the baseline and its other two cases still
+  prove what they proved.
+
+### Fourteenth round, Addendum 1 of the P2 rulings (A1 to A5; written by T12 before the build)
+
+- **A-R14-13. The configuration's field.** `"markerSealed": true`, the configuration's last field, only
+  when true; set by every Postgres init that adds or finds the column. A 0.3.0 configuration has none and
+  reads as not sealed. 0.3.0 itself reads a configuration with the field and starts (measured); it refuses
+  the column.
+- **A-R14-14. One verdict for the apply and recovery.** With A2 no row is proof for a record with no
+  attempt, so the apply's "not applied" of section 2 for such a row is gone; the apply and recovery give the
+  same sentence, and the status stays unknown round after round.
+- **A-R14-15. "Does not carry Chopmark's seal".** Two accepted sentences said "that Chopmark did not seal".
+  Once A3 lets a seal be taken away (the column dropped and added back, a cell emptied by the table's owner),
+  that is not true of every such row; MySQL's words are. The tests pin the new words.
+- **A-R14-16. The column lost.** serve starts and says so; the apply reads the change's marker row first: a
+  row gives LOST_ROW (unknown), none gives APPLY_LOST ("not applied", "This attempt wrote nothing"). A
+  missing row with the column lost keeps 0.3.0's rule; the ruling names only changes with a row.
+- **A-R14-17. REF-9.** The capture records 0.3.0's refusal instead of throwing; the item is what 0.3.0
+  printed (standard error only, no port or path in it).
+- **A-R14-18. The page's cost.** Heavy is read from the change's record size on disk (256 KiB), which tracks
+  the cells a page draws (whole-row images); at most two heavy renders at once; turns are seen from outside
+  as answers that do not all come together (the first before half the time of the last). A unit test of the
+  permit itself counts at most two at once.
+
+### Fourteenth round, Addendum 4 of the P2 rulings (E1 to E8; written by T12 before the build)
+
+- **A-R14-19. The status function.** `pg_catalog.pg_xact_status(xid8)`, in Postgres 13 and later (12 and
+  earlier had `txid_status(bigint)`). NULL (too old), an error (an id in the future) or any other answer is
+  "not available". It is asked in recovery only, right after the marker read, with the attempt's
+  `transactionId`, or NULL when the record holds none. An error must not end the round.
+- **A-R14-20. The record field.** The existing `attempt.transactionId`, saved before COMMIT. Nothing new.
+- **A-R14-21. B1 and the status (Addendum 5, F1).** Rolled back and no row is "not applied" in every seal
+  state, also with the column lost or put back. With the column lost, or after a repair for an attempt
+  made before the loss, a missing row stays unknown only where the status is committed or not available.
+  In progress settles. Rolled back with a row, the column lost, keeps LOST_ROW.
+- **A-R14-22. The two kinds.** "Cannot decide" is every unknown that is not settling: the reason begins
+  "Unknown. Chopmark cannot decide this from the database: ", as MySQL's does, and the page and the agent
+  take MySQL's words. Settling keeps today's words.
+- **A-R14-23. Live faults.** The in-progress case names an open transaction of the test's own session in
+  the record (the server cannot be made to keep Chopmark's own transaction open across a lost COMMIT);
+  "not available" uses an id the server has not given out yet (too old cannot be made in a test's time).
+  The record that cannot be saved is made so by the changes folder losing its write bit while the apply is
+  held at its first lock of the marker table.
+
+### Fourteenth round, Addendum 6 of the P2 rulings (G1 to G5; written by T12 before the build)
+
+- **A-R14-24. Whose row.** The marker read takes `xmin::pg_catalog.text` in the same statement; the row is
+  the attempt's own when xmin equals the attempt's xid8 modulo 2^32 (the status question checks the epoch).
+  An UPDATE writes a new row version, so a changed row is always another transaction's.
+- **A-R14-25. Could not ask.** Any error from the status statement, or a lost connection, ends the round
+  with no verdict and nothing saved; the status tool and the page show the sentence from recovery's last
+  round; the kind is still settling. SQLSTATE 22023 alone is "not given out yet".
+- **A-R14-26. Live faults.** The refused status question is made by revoking EXECUTE on
+  `pg_xact_status(xid8)` from PUBLIC (granted back after). The crash case raises `wal_writer_delay` so the
+  attempt's work is lost in the crash, and checks that the id is "in the future" before it goes on.

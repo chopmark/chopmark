@@ -12,10 +12,14 @@
 //     advisory lock key 0.3.0's apply took (read from the server's statement log);
 //   - History lists the applied one, and its page shows the receipt.
 // REF-9: the build under test makes the install and one pending change; 0.3.0 serves the
-//   folder, and the change is approved there and applies.
+//   folder, and the change is approved there and applies. Since ruling P2-A1 (second Postgres
+//   round of 0.4.0) a build whose init adds the seal column is refused by 0.3.0: then the case
+//   records what 0.3.0 printed and its later checks as failed, and the proof's list of expected
+//   differences ("downgrade") says that is the expected result.
 //
 //   node tools/capture-upgrade.mjs --binary <path> --earlier <0.3.0 binary> --out <file.json.gz> [--raw <dir>]
 
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -176,6 +180,17 @@ async function ref9(h, binary, earlier) {
     await running.agent.close().catch(() => {});
     await running.server.stop();
     running = null;
+    // Ruling P2-A1 (second Postgres round of 0.4.0): once the build has made the installation,
+    // release 0.3.0 refuses it. When 0.3.0's serve ends before its ready line, the item is what
+    // it printed, the five later checks are recorded failed, and nothing more is run.
+    const refused = await refusedByEarlier(earlier, inst);
+    if (refused !== null) {
+      items.push({ name: '0.3.0 serve: the ready lines', value: refused });
+      for (const name of ['0.3.0 loads the configuration and starts', '0.3.0 loads the record as pending', '0.3.0 takes the approval', '0.3.0 applies the change', 'its row changed']) {
+        check(name, false, '0.3.0 did not start');
+      }
+      return { checks, items, known: knownOf(inst) };
+    }
     running = await serve(h, earlier, inst);
     items.push({ name: '0.3.0 serve: the ready lines', value: running.server.output() });
     check('0.3.0 loads the configuration and starts', /Review page:/.test(running.server.output()));
@@ -201,6 +216,42 @@ async function ref9(h, binary, earlier) {
     await inst.proxy.stop();
     inst.cluster.stop();
   }
+}
+
+/**
+ * Starts `earlier`'s serve on the install once, on its own, and waits until it prints its ready
+ * line or ends. Ended first: what it printed (standard output, then standard error, each read
+ * whole). Started: it is stopped at once, and null is returned.
+ */
+async function refusedByEarlier(earlier, inst) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('CHOPMARK_')) env[k] = v;
+  return await new Promise((resolve, reject) => {
+    const child = spawn(earlier, ['serve', '--dir', inst.dir, '--port', String(inst.port)], { cwd: inst.project, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let started = false;
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+      if (!started && /Review page: \S+\n/.test(stdout)) {
+        started = true;
+        child.kill('SIGTERM');
+      }
+    });
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    // 'close', not 'exit': every byte of both pipes has been read by then.
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (started) resolve(null);
+      else if (code === null) reject(new Error(`0.3.0's serve neither started nor ended within 30 s:\n${stdout}${stderr}`));
+      else resolve(stdout + stderr);
+    });
+  });
 }
 
 function knownOf(inst) {

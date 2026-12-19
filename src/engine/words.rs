@@ -161,16 +161,35 @@ const TOOLS: &str = r#"[
  {"name":"propose_undo","title":"Propose to undo an applied change","description":"Proposes a new change that takes back an applied change: an update's asked cells are set back, an insert's rows are deleted, a delete's rows are inserted again whole. Offered only while the rows still hold exactly what that change wrote. The undo is itself reviewed and approved by a person.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"change_id":{"type":"string"},"reason":{"type":"string","description":"One sentence: why undo it."}},"required":["change_id","reason"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
 ]"#;
 
-/// The start of the reason of an unknown change once recovery has read its marker row and its
-/// rows three rounds in a row and they did not decide it (MySQL, rulings R3-5 and R4-8): the
-/// page and the agent then no longer say that it will settle by itself.
+/// The start of the reason of an unknown change that Chopmark cannot decide from the database:
+/// on MySQL once recovery has read its marker row and its rows three rounds in a row and they did
+/// not decide it (rulings R3-5 and R4-8); on Postgres where what it read in chopmark.applied, with
+/// the status Postgres gives for the attempt's transaction, does not decide it (ruling E2 of the
+/// second Postgres round). The page and the agent then no longer say that it will settle by itself.
 pub const CANNOT_DECIDE: &str = "Chopmark cannot decide this from the database";
 
-/// Whether a change's reason says recovery cannot decide it (see CANNOT_DECIDE). Only a MySQL
-/// record can (review R6b-19): no other engine writes the phrase, and a Postgres record whose
-/// reason quotes it (inside a database's error text, say) keeps Postgres's words.
+/// Whether a change's reason says Chopmark cannot decide it from the database (see
+/// CANNOT_DECIDE). A MySQL record says so once recovery has read the same thing several rounds in
+/// a row; a Postgres record says so where what it read cannot be decided (ruling E2 of the second
+/// Postgres round), only in the form its engine writes (`postgres_cannot_decide`). No other
+/// engine writes the phrase (review R6b-19).
 pub fn cannot_decide(engine_id: Option<&str>, reason: Option<&str>) -> bool {
-    engine_id == Some(crate::engine::MYSQL) && reason.is_some_and(|r| r.contains(CANNOT_DECIDE))
+    match engine_id {
+        Some(crate::engine::MYSQL) => reason.is_some_and(|r| r.contains(CANNOT_DECIDE)),
+        None | Some(crate::engine::POSTGRESQL) => reason.is_some_and(postgres_cannot_decide),
+        Some(_) => false,
+    }
+}
+
+/// A Postgres reason says that Chopmark cannot decide only in the form its apply and recovery
+/// write it: "Unknown. ", the phrase and ": " at its start, then a sentence of what Chopmark read
+/// in chopmark.applied or of what Postgres reported of (or could not be asked about) the
+/// attempt's transaction. A reason that
+/// quotes the phrase anywhere else (inside a database's error text, say) keeps Postgres's other
+/// words (review R6b-19).
+fn postgres_cannot_decide(reason: &str) -> bool {
+    let rest = reason.strip_prefix("Unknown. ").and_then(|r| r.strip_prefix(CANNOT_DECIDE)).and_then(|r| r.strip_prefix(": "));
+    rest.is_some_and(|r| r.starts_with("chopmark.applied ") || r.starts_with("Postgres "))
 }
 
 /// How a MySQL apply whose COMMIT outcome it could not know begins its sentence (ruling E8): no
@@ -215,7 +234,21 @@ pub const THIS_ATTEMPT: &str = "This attempt wrote nothing, and Chopmark left th
 /// most likely not written: whether it was written before is not known (ruling E7). The page
 /// then does not say that nothing was written or that the database is unchanged.
 pub fn not_applied_this_attempt(engine_id: Option<&str>, status: crate::model::Status, reason: Option<&str>) -> bool {
-    engine_id == Some(crate::engine::MYSQL) && status == crate::model::Status::NotApplied && reason.is_some_and(|r| r.contains(THIS_ATTEMPT) && !r.contains(AS_SEEN))
+    (engine_id == Some(crate::engine::MYSQL) && status == crate::model::Status::NotApplied && reason.is_some_and(|r| r.contains(THIS_ATTEMPT) && !r.contains(AS_SEEN)))
+        || not_applied_seal_lost(engine_id, status, reason)
+}
+
+/// How a Postgres approval begins its reason when it applied nothing because the sealed
+/// installation's chopmark.applied lost the seal column (rulings A3 and B1 of the second Postgres
+/// round; `marker::APPLY_LOST`).
+pub const SEAL_LOST_APPLY: &str = "Chopmark applies no change while chopmark.applied lacks the column for Chopmark's seal";
+
+/// Whether a Postgres change is "not applied" because its approval met a lost seal column: this
+/// attempt wrote nothing, and since a missing marker row proves nothing there (ruling B1), whether
+/// the change was written before is not known. The page then does not say that nothing was written
+/// or that the database is unchanged.
+pub fn not_applied_seal_lost(engine_id: Option<&str>, status: crate::model::Status, reason: Option<&str>) -> bool {
+    engine_id.unwrap_or(crate::engine::POSTGRESQL) == crate::engine::POSTGRESQL && status == crate::model::Status::NotApplied && reason.is_some_and(|r| r.starts_with(SEAL_LOST_APPLY))
 }
 
 /// What the Inbox notes of a MySQL "not applied" that rests on what Chopmark read (audit M7-12),

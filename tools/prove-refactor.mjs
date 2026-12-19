@@ -21,10 +21,13 @@
 //
 // Release 0.4.0's rulings: tests/fixtures/proof-expected-0.4.0.json, always read, lists the
 // changes listed capture items must carry, as exact text: init's paragraph (ruling P1-3, with
-// B1) and the words at connect (rulings B6 and C1); AFTER_BASELINE below lists the test files the
-// suite run leaves out because the baseline has nothing to compare them with. The tool's own
+// B1) and the words at connect (rulings B6 and C1); the edits of the statements, records and
+// configurations the second Postgres round makes (P2-2, P2-3, A3), the test file whose
+// expectations it changed, and REF-9's expected result after A1; AFTER_BASELINE below lists the
+// test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -45,7 +48,14 @@ const PASSPHRASE = 'tests approve with this passphrase';
  * line says so; the ordinary suite run checks them. A file goes here only when a ruling adds
  * it, never to hide a difference.
  */
-const AFTER_BASELINE = [{ file: 'init-closing.test.ts', ruling: 'P1-3' }];
+const AFTER_BASELINE = [
+  { file: 'init-closing.test.ts', ruling: 'P1-3' },
+  { file: 'value-limit.test.ts', ruling: 'P2-1' },
+  { file: 'sealed-marker.test.ts', ruling: 'P2-2' },
+  { file: 'seal-upgrade.test.ts', ruling: 'P2-2' },
+  { file: 'replace-sessions.test.ts', ruling: 'P2-3' },
+  { file: 'two-witnesses.test.ts', ruling: 'P2-E1' },
+];
 
 function arg(name) {
   const i = process.argv.indexOf(name);
@@ -224,6 +234,459 @@ const named = (listed) => listed.map((r) => `${r.kind} of ruling ${r.ruling}`).j
 /** How an intended finding is named: the plan step, or the rulings of the listed changes. */
 const intent = (f) => (f.ruling ? `ruling ${f.ruling}` : `plan ${f.expected}`);
 
+// ---- the statements, records and configurations the rulings change (REF-1, REF-3) ----------
+//
+// The list's "statements", "records" and "configs" are edits made to the baseline's clusters
+// before they are compared, so that any other difference still shows. A session, round or
+// record that an edit changed and that the candidate holds unchanged is a difference that names
+// the ruling. "changedFiles" names test files whose expectations a ruling changed: their
+// clusters are not compared, and the reason is said.
+
+const STATEMENTS = EXPECTED_0_4_0.statements ?? [];
+const RECORDS = EXPECTED_0_4_0.records ?? [];
+const CONFIGS = EXPECTED_0_4_0.configs ?? [];
+const CHANGED_FILES = EXPECTED_0_4_0.changedFiles ?? [];
+const DOWNGRADE = EXPECTED_0_4_0.downgrade ?? [];
+
+/** Where one event of a round starts: a new line that begins with a level (DETAIL lines belong to the event before). */
+const ROUND_EVENT = /\n(?=(?:LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): )/;
+
+/**
+ * One event with a "statement" entry's edit: its statement text `old` becomes `new`, and
+ * `addParameter` is added to its parameters. An event the server logged as an error names its
+ * statement on a "STATEMENT: " line (no parameters are logged there): with `errors`, that text is
+ * edited too. Either form of such a line is taken (editedSession, roundForms): a statement that
+ * failed ran nothing.
+ */
+function editStatement(event, entry, errors = true) {
+  if (!event.startsWith('LOG: ')) {
+    if (!errors) return event;
+    const line = `\nSTATEMENT: ${entry.old}`;
+    const at = event.indexOf(line);
+    const end = at + line.length;
+    if (at >= 0 && (end === event.length || event[end] === '\n')) return `${event.slice(0, at)}\nSTATEMENT: ${entry.new}${event.slice(end)}`;
+    return event;
+  }
+  for (const prefix of ['LOG: execute <unnamed>: ', 'LOG: statement: ']) {
+    const head = prefix + entry.old;
+    if (event !== head && !event.startsWith(`${head}\n`)) continue;
+    let rest = event.slice(head.length);
+    if (entry.addParameter) {
+      if (rest.startsWith('\nDETAIL: parameters: ')) {
+        const newline = rest.indexOf('\n', 1);
+        const end = newline < 0 ? rest.length : newline;
+        rest = `${rest.slice(0, end)}, ${entry.addParameter}${rest.slice(end)}`;
+      } else rest = `\nDETAIL: parameters: ${entry.addParameter}${rest}`;
+    }
+    return prefix + entry.new + rest;
+  }
+  return event;
+}
+
+/** The names of the roles an "ALTER ROLE" event gives a password to, in the session's order. */
+function rolesGivenPasswords(events, prefix) {
+  const names = [];
+  for (const e of events) {
+    if (!e.startsWith(prefix)) continue;
+    const m = /^"((?:[^"]|"")+)"/.exec(e.slice(prefix.length));
+    if (m) names.push(m[1].replaceAll('""', '"'));
+  }
+  return names;
+}
+
+/** Whether a session is one the list names as an init whose COMMIT never returned (Addendum 3, D-4). */
+const commitNotReturned = (entry, file, who) => (entry.commitNotReturned ?? []).some((n) => n.file === file && n.who === who);
+
+/**
+ * A list of events (a session's) with one statement entry made. `file`: the test file the session
+ * is of. An "after-in-rounds" entry is for loop rounds only (`roundVariants`).
+ */
+function editEvents(events, entry, who, file, errors = true) {
+  if (entry.kind === 'statement') return events.map((e) => editStatement(e, entry, errors));
+  if (entry.kind === 'after') return events.flatMap((e) => (e === entry.after ? [e, entry.insert] : [e]));
+  if (entry.kind === 'count-sessions') {
+    // Only an init that gave an existing role a new password, and only once that committed and
+    // its COMMIT returned to init.
+    if (who === undefined || !who.startsWith(entry.sessions) || commitNotReturned(entry, file, who)) return events;
+    const roles = rolesGivenPasswords(events, entry.roles);
+    const last = events.lastIndexOf(entry.afterLast);
+    if (roles.length === 0 || last < 0) return events;
+    const insert = entry.insert.replaceAll('{reader}', roles[0]).replaceAll('{writer}', roles[1] ?? roles[0]);
+    return [...events.slice(0, last + 1), insert, ...events.slice(last + 1)];
+  }
+  if (entry.kind === 'after-in-rounds') return events;
+  throw new Error(`tests/fixtures/proof-expected-0.4.0.json: a statement entry of an unknown kind, ${entry.kind}`);
+}
+
+/** At most this many forms of one round are tried (an "after-in-rounds" entry gives one of its inserts after each place). */
+const MOST_FORMS = 64;
+
+/**
+ * The forms a round's events may take under one statement entry: one for most kinds; for an
+ * "after-in-rounds" entry of this loop (Addendum 4, E1), right after each event that begins with
+ * its "after", one of its "insert" events, in every combination.
+ */
+function roundForms(events, entry, who) {
+  if (entry.kind === 'count-sessions') return [events];
+  if (entry.kind === 'statement') {
+    const [a, b] = [editEvents(events, entry, who, '', true), editEvents(events, entry, who, '', false)];
+    return a.join('\n') === b.join('\n') ? [a] : [a, b];
+  }
+  if (entry.kind !== 'after-in-rounds') return [editEvents(events, entry, who)];
+  if (!who.startsWith(entry.loops)) return [events];
+  let forms = [[]];
+  for (const e of events) {
+    forms = forms.flatMap((f) => (e.startsWith(entry.after) ? entry.insert.map((x) => [...f, e, x]) : [[...f, e]]));
+    if (forms.length > MOST_FORMS) forms = forms.slice(0, MOST_FORMS);
+  }
+  return forms;
+}
+
+/**
+ * A session's events with the statement entries made; `skip`: the index of an entry left out;
+ * `held`: the other side's sessions. A failed statement's line may carry either text: the form
+ * `held` holds is taken, else the edited one.
+ */
+function editedSession(session, skip = -1, file = '', held = []) {
+  const forms = [true, false].map((errors) => {
+    let events = session.events;
+    STATEMENTS.forEach((entry, i) => {
+      if (i !== skip) events = editEvents(events, entry, session.who, file, errors);
+    });
+    return events;
+  });
+  return forms.find((f) => countSessions(held, session.who, f) > 0) ?? forms[0];
+}
+
+/**
+ * A loop round's text with the statement entries made; `skip`: an entry left out; `who`: the
+ * loop's name; `held`: the other side's rounds of that loop. Where an entry allows several forms,
+ * the one `held` holds is taken, else the first.
+ */
+function editedRound(round, skip = -1, who = '', held = []) {
+  let forms = [round.split(ROUND_EVENT)];
+  STATEMENTS.forEach((entry, i) => {
+    if (i !== skip) forms = forms.flatMap((events) => roundForms(events, entry, who)).slice(0, MOST_FORMS);
+  });
+  const texts = forms.map((events) => events.join('\n'));
+  return texts.find((t) => held.includes(t)) ?? texts[0];
+}
+
+const isRecord = (path) => /(^|\/)changes\/[^/]+\.json$/.test(path);
+const isConfig = (path) => /(^|\/)config\.json$/.test(path);
+
+/**
+ * A record's text with the record entries made: each `old` replaced only where it occurs exactly
+ * once; a "rolled-back" entry (Addendum 4, E1), in a record that holds an attempt, replaces every
+ * `old` by `new` with {xid} the attempt's transaction id as the record gives it (after `xidFrom`).
+ */
+function editedRecord(text, skip = -1) {
+  let out = text;
+  RECORDS.forEach((entry, i) => {
+    if (i === skip) return;
+    if (entry.kind === 'rolled-back') {
+      if (!out.includes('"attempt": {')) return;
+      const at = out.indexOf(entry.xidFrom);
+      const xid = at < 0 ? undefined : /^(\d+)"/.exec(out.slice(at + entry.xidFrom.length))?.[1];
+      if (xid !== undefined) out = out.split(entry.old).join(entry.new.replaceAll('{xid}', xid));
+      return;
+    }
+    if (entry.kind !== undefined) throw new Error(`tests/fixtures/proof-expected-0.4.0.json: a record entry of an unknown kind, ${entry.kind}`);
+    const at = onlyOnce(out, entry.old);
+    if (at >= 0) out = out.slice(0, at) + entry.new + out.slice(at + entry.old.length);
+  });
+  return out;
+}
+
+/** A configuration's text with a configs entry's field added at its end (pretty, or on one line), or undefined. */
+function withConfigField(text, entry) {
+  const [prettyOld, prettyNew] = entry.pretty;
+  const [compactOld, compactNew] = entry.compact;
+  if (text.endsWith(prettyOld)) return text.slice(0, -prettyOld.length) + prettyNew;
+  const bare = prettyOld.replace(/\n$/, '');
+  if (bare !== prettyOld && text.endsWith(bare)) return text.slice(0, -bare.length) + prettyNew.replace(/\n$/, '');
+  if (text.endsWith(compactOld)) return text.slice(0, -compactOld.length) + compactNew;
+  return undefined;
+}
+
+/** The text a captured session is named by in a changedFiles entry's "gone" list: the sha256 of its events, one per line. */
+const sessionSha = (s) => createHash('sha256').update(s.events.join('\n')).digest('hex');
+
+/**
+ * A changed file's clusters (Addendum 4, E6), on one side, without what its changed cases touch:
+ * stored paths under `storedUnder`; sessions and loops of a database in `newOn`; on the baseline's
+ * side, the sessions and stored paths `gone` names. Everything else is compared as in any file.
+ */
+function withoutParts(clusters, parts, side) {
+  const out = {};
+  const newOn = (who) => (parts.newOn ?? []).some((db) => who.endsWith(` on ${db}`) || who.includes(` on ${db} over TLS`));
+  // A folder's own line in the list of file modes has no slash at its end.
+  const under = (path) => (parts.storedUnder ?? []).some((prefix) => path.startsWith(prefix) || `${path}/` === prefix);
+  for (const [name, c] of Object.entries(clusters)) {
+    let sessions = c.sessions.filter((x) => !newOn(x.who));
+    let stored = Object.fromEntries(Object.entries(c.stored).filter(([path]) => !under(path)));
+    if (side === 'base') {
+      for (const g of parts.gone?.sessions ?? []) {
+        const at = sessions.findIndex((x) => x.who === g.who && sessionSha(x) === g.sha256);
+        if (at >= 0) sessions = [...sessions.slice(0, at), ...sessions.slice(at + 1)];
+      }
+      for (const path of parts.gone?.stored ?? []) delete stored[path];
+    }
+    const loops = Object.fromEntries(Object.entries(c.loops).filter(([who]) => !newOn(who)));
+    let modes = c.modes ?? '';
+    if (typeof modes === 'string' && modes) {
+      // The file kinds and modes, without what is under storedUnder. Where the parts take stored
+      // files out ("gone"), each distinct line is compared once: every record is listed there as
+      // <a record>.json, so a record taken out cannot be told from another; the records
+      // themselves are compared as files.
+      const lines = modes.split('\n').filter((l) => !under(l.split(' ').slice(2).join(' ')));
+      modes = (parts.gone?.stored?.length ? [...new Set(lines)] : lines).join('\n');
+    }
+    out[name] = { ...c, sessions, loops, stored, modes };
+  }
+  return out;
+}
+
+/**
+ * A changed file's cluster with its numbered names written in one order of their own (Addendum 4,
+ * E6: taking parts out of a capture moves the numbers of what is left, <hex64-6> for <hex64-4>, and
+ * an installation's names #2 for none). Each family of names (<hex64-N>, <uuid-N>; <name> and
+ * <name#N> where some <name#N> appears) is numbered again by first appearance, in the stored files
+ * by path, then the sessions, the loops and the logins refused. The renaming is one to one within a
+ * family, so every equality and every difference between names stays as it was.
+ */
+function renumbered(cluster) {
+  const blank = (t) => t.replace(/<([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*)(?:-\d+|#\d+)>/g, '<$1>');
+  const texts = [
+    ...Object.keys(cluster.stored).sort().map((p) => cluster.stored[p]),
+    ...[...cluster.sessions].sort((a, b) => (a.who + blank(a.events.join('\n'))).localeCompare(b.who + blank(b.events.join('\n')))).map((s) => s.events.join('\n')),
+    ...Object.keys(cluster.loops).sort().flatMap((k) => [...cluster.loops[k]].sort((a, b) => blank(a).localeCompare(blank(b)))),
+    ...(cluster.refused ?? []),
+    cluster.modes ?? '',
+  ];
+  const TOKEN = /<([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*)(?:-(\d+)|#(\d+))?>/g;
+  const hashed = new Set();
+  for (const t of texts) for (const m of t.matchAll(TOKEN)) if (m[3] !== undefined) hashed.add(m[1]);
+  const maps = new Map();
+  const canon = (m, name, dash, hash) => {
+    const family = dash !== undefined ? `${name}-` : hashed.has(name) ? `${name}#` : null;
+    if (!family) return m;
+    const now = dash ?? hash ?? '1';
+    const map = maps.get(family) ?? new Map();
+    maps.set(family, map);
+    if (!map.has(now)) map.set(now, String(map.size + 1));
+    const n = map.get(now);
+    return dash !== undefined ? `<${name}-${n}>` : n === '1' ? `<${name}>` : `<${name}#${n}>`;
+  };
+  for (const t of texts) for (const m of t.matchAll(TOKEN)) canon(m[0], m[1], m[2], m[3]);
+  const apply = (t) => t.replace(TOKEN, (m, name, dash, hash) => canon(m, name, dash, hash));
+  return {
+    ...cluster,
+    stored: Object.fromEntries(Object.entries(cluster.stored).map(([p, t]) => [apply(p), apply(t)])),
+    sessions: cluster.sessions.map((s) => ({ who: s.who, events: s.events.map(apply) })),
+    loops: Object.fromEntries(Object.entries(cluster.loops).map(([k, rounds]) => [k, rounds.map(apply)])),
+    refused: (cluster.refused ?? []).map(apply),
+    modes: apply(cluster.modes ?? ''),
+  };
+}
+
+/** Whether a changed file's parts take something out of a capture, so that numbers can move. */
+const takesOut = (parts) => Boolean(parts.newOn?.length || parts.gone?.sessions?.length || parts.gone?.stored?.length);
+
+/** A changed file's clusters, numbered again where its parts took something out (both sides, before any edit). */
+const numberedAgain = (clusters, parts) => (takesOut(parts) ? Object.fromEntries(Object.entries(clusters).map(([name, c]) => [name, renumbered(c)])) : clusters);
+
+/** A changedFiles entry's parts, said for a person. */
+function partsSaid(parts) {
+  const said = [];
+  if (parts.storedUnder?.length) said.push(`files under ${parts.storedUnder.join(', ')} are not compared`);
+  if (parts.extraRounds?.length) said.push(`rounds of ${parts.extraRounds.map((p) => `"${p}…"`).join(', ')} loops may be added`);
+  if (parts.newOn?.length) said.push(`sessions on database ${parts.newOn.join(', ')} are new`);
+  if (parts.gone?.sessions?.length || parts.gone?.stored?.length) said.push(`${parts.gone.sessions?.length ?? 0} baseline sessions and ${parts.gone.stored?.length ?? 0} stored files are gone`);
+  return said.join('; ');
+}
+
+/**
+ * Whether a configuration of this file must carry a configs entry's field (Addendum 4, E6): every
+ * config.json the build writes in the pretty form, in the suite's and the scenario's clusters (the
+ * records run's configurations, which releases wrote, are compared unchanged or with the field).
+ */
+const configRequired = (file, text, entry) => file !== 'capture-records.mjs' && text.endsWith(entry.pretty[0]);
+
+/**
+ * The baseline's clusters with every edit of the list made, the candidate's clusters, what is
+ * expected and what is missing. `recordsRun`: the records run's cluster, whose records releases
+ * wrote, gets the statement edits only. A file of changedFiles is compared apart from the parts
+ * its changed cases name (Addendum 4, E6).
+ */
+function editClusters(base, cand) {
+  const findings = [];
+  const touched = { statements: new Set(), records: new Set(), configs: new Set() };
+  const out = { files: {} };
+  const candOut = { files: {} };
+  for (const [file, clusters] of Object.entries(cand.files)) {
+    const changed = CHANGED_FILES.find((f) => f.file === file);
+    candOut.files[file] = changed ? numberedAgain(withoutParts(clusters, changed.parts ?? {}, 'cand'), changed.parts ?? {}) : clusters;
+  }
+  for (const [file, all] of Object.entries(base.files)) {
+    const changed = CHANGED_FILES.find((f) => f.file === file);
+    let clusters = all;
+    if (changed) {
+      const parts = changed.parts ?? {};
+      clusters = numberedAgain(withoutParts(all, parts, 'base'), parts);
+      for (const aspect of ['cluster', 'stored']) {
+        findings.push({ file, aspect, notComparable: true, what: `ruling ${changed.ruling} changed ${changed.cases?.length ?? 0} of its cases (${(changed.cases ?? []).join('; ')}); compared apart from what they touch: ${partsSaid(parts)}`, reason: changed.why });
+      }
+    }
+    out.files[file] = {};
+    for (const [name, c] of Object.entries(clusters)) {
+      const theirs = candOut.files[file]?.[name];
+      const where = { file, cluster: name };
+      const sessions = c.sessions.map((s) => {
+        const held = theirs?.sessions ?? [];
+        const events = editedSession(s, -1, file, held);
+        if (events.join('\n\u0000\n') !== s.events.join('\n\u0000\n')) {
+          STATEMENTS.forEach((entry, i) => {
+            if (editedSession(s, i, file, held).join('\n\u0000\n') !== events.join('\n\u0000\n')) touched.statements.add(i);
+          });
+          if (theirs) missingSession(s, events, theirs, where, findings, file);
+        }
+        return { who: s.who, events };
+      });
+      const loops = Object.fromEntries(
+        Object.entries(c.loops).map(([who, rounds]) => [
+          who,
+          rounds.map((r) => {
+            const held = theirs?.loops[who] ?? [];
+            const edited = editedRound(r, -1, who, held);
+            if (edited !== r) {
+              STATEMENTS.forEach((entry, i) => {
+                if (editedRound(r, i, who, held) !== edited) touched.statements.add(i);
+              });
+              if (theirs) missingRound(who, r, edited, theirs, where, findings);
+            }
+            return edited;
+          }),
+        ]),
+      );
+      // A changed case may add rounds to these loops; every baseline round must still be there.
+      if (changed && theirs) {
+        for (const prefix of changed.parts?.extraRounds ?? []) {
+          for (const [who, rounds] of Object.entries(theirs.loops)) {
+            if (who.startsWith(prefix)) theirs.loops[who] = rounds.filter((r) => (loops[who] ?? []).includes(r));
+          }
+        }
+        theirs.loops = Object.fromEntries(Object.entries(theirs.loops).filter(([who, rounds]) => rounds.length > 0 || who in loops));
+      }
+      const stored = {};
+      for (const [path, text] of Object.entries(c.stored)) {
+        let edited = text;
+        if (isRecord(path) && file !== 'capture-records.mjs') {
+          edited = editedRecord(text);
+          if (edited !== text) {
+            RECORDS.forEach((entry, i) => {
+              if (editedRecord(text, i) !== edited) touched.records.add(i);
+            });
+            const now = theirs?.stored[path];
+            if (now !== undefined && now !== edited) {
+              const kept = RECORDS.filter((_, i) => editedRecord(text, i) === now);
+              if (now === text || kept.length) {
+                const which = now === text ? RECORDS.filter((_, i) => editedRecord(text, i) !== edited) : kept;
+                findings.push({ ...where, aspect: 'stored', path, what: `${path}: the new records of ${which.map((e) => `ruling ${e.ruling} (${e.name})`).join(' and ')} are missing` });
+              }
+            }
+          }
+        }
+        if (isConfig(path)) {
+          const now = theirs?.stored[path];
+          for (const entry of CONFIGS) {
+            const want = withConfigField(text, entry);
+            if (want !== undefined && now === want) {
+              edited = want;
+              touched.configs.add(entry);
+            } else if (configRequired(file, text, entry) && now === text) {
+              findings.push({ ...where, aspect: 'stored', path, what: `${path}: the configuration's field ${entry.field ?? ''} = ${JSON.stringify(entry.value ?? null)} of ruling ${entry.ruling} (${entry.name}) is missing` });
+            }
+          }
+        }
+        stored[path] = edited;
+      }
+      out.files[file][name] = { ...c, sessions, loops, stored };
+    }
+  }
+  for (const i of touched.statements) {
+    const e = STATEMENTS[i];
+    findings.push({ aspect: 'sessions', expected: e.ruling, ruling: e.ruling, what: `the statements of ruling ${e.ruling}, as it intends: ${e.name}` });
+  }
+  for (const i of touched.records) {
+    const e = RECORDS[i];
+    findings.push({ aspect: 'stored', expected: e.ruling, ruling: e.ruling, what: `the change records of ruling ${e.ruling}, as it intends: ${e.name}` });
+  }
+  for (const e of touched.configs) findings.push({ aspect: 'stored', expected: e.ruling, ruling: e.ruling, what: `the configurations of ruling ${e.ruling}, as it intends: ${e.name}` });
+  return { base: out, cand: candOut, findings };
+}
+
+/** How many of `list` equal `events` (a session's), by whole text. */
+function countSessions(list, who, events) {
+  const key = events.join('\n\u0000\n');
+  return list.filter((s) => s.who === who && s.events.join('\n\u0000\n') === key).length;
+}
+
+/**
+ * A baseline session the edits changed, whose edited form the candidate does not hold: when the
+ * candidate holds it with one entry's edit left out, or with none made, that names the ruling.
+ */
+function missingSession(orig, edited, theirs, where, findings, file = '') {
+  if (countSessions(theirs.sessions, orig.who, edited) > 0) return;
+  const left = STATEMENTS.filter((_, i) => {
+    const without = editedSession(orig, i, file, theirs.sessions);
+    return without.join('\n\u0000\n') !== edited.join('\n\u0000\n') && countSessions(theirs.sessions, orig.who, without) > 0;
+  });
+  const none = countSessions(theirs.sessions, orig.who, orig.events) > 0 ? STATEMENTS.filter((_, i) => editedSession(orig, i, file, theirs.sessions).join('\n\u0000\n') !== edited.join('\n\u0000\n')) : [];
+  const which = left.length ? left : none;
+  if (which.length) {
+    findings.push({ ...where, aspect: 'sessions', who: orig.who, what: `a "${orig.who}" session: the new statements of ${which.map((e) => `ruling ${e.ruling} (${e.name})`).join(' and ')} are missing` });
+  }
+}
+
+/** As missingSession, for a loop round. */
+function missingRound(who, orig, edited, theirs, where, findings) {
+  const held = theirs.loops[who] ?? [];
+  if (held.includes(edited)) return;
+  const left = STATEMENTS.filter((_, i) => editedRound(orig, i, who, held) !== edited && held.includes(editedRound(orig, i, who, held)));
+  const none = held.includes(orig) ? STATEMENTS.filter((_, i) => editedRound(orig, i, who, held) !== edited) : [];
+  const which = left.length ? left : none;
+  if (which.length) {
+    findings.push({ ...where, aspect: 'loops', who, what: `a "${who}" round: the new statements of ${which.map((e) => `ruling ${e.ruling} (${e.name})`).join(' and ')} are missing` });
+  }
+}
+
+/**
+ * REF-9 under a "downgrade" entry (ruling P2-A1): release 0.3.0 refuses the installation the build
+ * made. Its item is exactly the refusal, the checks it names fail and the others pass, and the
+ * items it names are not captured. Returns the findings, and the items and checks left for the
+ * ordinary comparison.
+ */
+function downgraded(c, base, cand) {
+  const entry = DOWNGRADE.find((d) => d.case === c);
+  if (!entry) return { findings: failedChecks(cand.checks.map((x) => ({ ...x, id: c })), [c]), baseItems: base.items, candItems: cand.items };
+  const findings = [];
+  const said = `ruling ${entry.ruling} (${entry.name})`;
+  const item = cand.items[entry.item];
+  if (item === entry.text) findings.push({ what: `${entry.item}: release 0.3.0's refusal, as ${said} intends`, expected: entry.ruling, ruling: entry.ruling, diff: lineDiff(base.items[entry.item] ?? '', item) });
+  else if (item === base.items[entry.item]) findings.push({ what: `${entry.item}: release 0.3.0 started as before; ${said} expects its refusal`, diff: lineDiff(entry.text, item ?? '', { max: 20 }) });
+  else findings.push({ what: `${entry.item} is not release 0.3.0's refusal that ${said} expects`, diff: lineDiff(entry.text, item ?? '', { max: 20 }) });
+  for (const check of cand.checks) {
+    const named = entry.failingChecks.includes(check.name);
+    if (named && check.ok) findings.push({ what: `check passed that ${said} expects to fail: ${check.name}` });
+    else if (!named && !check.ok) findings.push({ what: `check failed: ${check.name}`, diff: check.detail ? `    ${check.detail}` : '' });
+  }
+  for (const name of entry.failingChecks) if (!cand.checks.some((x) => x.name === name)) findings.push({ what: `check not made that ${said} expects to fail: ${name}` });
+  for (const name of entry.missingItems) if (name in cand.items) findings.push({ what: `${name}: captured, though ${said} expects 0.3.0 to run nothing more` });
+  const drop = (items) => Object.fromEntries(Object.entries(items).filter(([k]) => k !== entry.item && !entry.missingItems.includes(k)));
+  return { findings, baseItems: drop(base.items), candItems: drop(cand.items) };
+}
+
 function compareItems(base, cand, filter, label, expected = [], c = '') {
   const findings = [];
   const keys = [...new Set([...Object.keys(base), ...Object.keys(cand)])].filter(filter);
@@ -313,8 +776,11 @@ function compareAll(baselineDir, work, cases, expected = []) {
       const partial = only.length > 0;
       const baseSuite = partial ? { ...bSuite, files: Object.fromEntries(Object.entries(bSuite.files).filter(([f]) => only.some((o) => f.includes(o)))) } : bSuite;
       // The records run's cluster counts only when this run made it (REF-2 or REF-8 asked).
-      const { differences: unexpected, notComparable, expected: intended } = compareSuite(clusters(baseSuite, bSc, cRec ? bRec : null), clusters(cSuite, cSc, cRec), NOT_COMPARABLE, expected);
-      const differences = [...unexpected, ...intended];
+      // The baseline with the list's edits made (rulings P2-2, P2-3, P2-A3): any other difference still shows.
+      const edits = editClusters(clusters(baseSuite, bSc, cRec ? bRec : null), clusters(cSuite, cSc, cRec));
+      const compared = compareSuite(edits.base, edits.cand, NOT_COMPARABLE, expected);
+      const differences = [...compared.differences, ...compared.expected, ...edits.findings.filter((f) => !f.notComparable)];
+      const notComparable = [...compared.notComparable, ...edits.findings.filter((f) => f.notComparable)];
       const ref1 = (f) => ['sessions', 'loops', 'refused', 'file', 'cluster', 'capture'].includes(f.aspect);
       const results = [];
       const bm = bSuite.meta;
@@ -339,7 +805,11 @@ function compareAll(baselineDir, work, cases, expected = []) {
   for (const c of ['REF-5', 'REF-9']) {
     if (!cases.includes(c)) continue;
     if (!bUp || !cUp) missing(c, 'the upgrade case was not captured, in the baseline or in this run');
-    else set(c, [...failedChecks(cUp[c].checks.map((x) => ({ ...x, id: c })), [c]), ...compareItems(bUp[c].items, cUp[c].items, () => true, '', expected, c)]);
+    else {
+      // REF-9 under ruling P2-A1: release 0.3.0's refusal is the expected result (downgraded).
+      const d = downgraded(c, bUp[c], cUp[c]);
+      set(c, [...d.findings, ...compareItems(d.baseItems, d.candItems, () => true, '', expected, c)]);
+    }
   }
   if (cases.includes('REF-2') || cases.includes('REF-8c') || cases.includes('REF-8b')) {
     if (!bRec || !cRec) for (const c of ['REF-2', 'REF-8c', 'REF-8b']) cases.includes(c) && missing(c, 'the records case was not captured, in the baseline or in this run');

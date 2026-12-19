@@ -348,6 +348,9 @@ pub struct DatabaseView<'a> {
     pub tables: Result<&'a Described, &'a str>,
     pub writer_role: &'a str,
     pub reader_role: &'a str,
+    /// What the marker table lacks, as Chopmark last saw it (Postgres, ruling P2-2), and when it
+    /// looked (ms since 1970), or None.
+    pub marker_note: Option<(&'a str, i64)>,
     pub max_rows: u64,
     pub max_pending: u64,
     pub commands: &'a Commands,
@@ -555,8 +558,14 @@ pub fn database_page(d: &DatabaseView) -> String {
             text_markup(why)
         ),
     };
+    // The seal column of the marker table, when it lacks one (ruling P2-2): one sentence.
+    // It is as Chopmark saw it when last checked (audit P2A-10): the time says when.
+    let seal = d
+        .marker_note
+        .map(|(said, at)| format!("<p class=\"cfg\">{}<span>{} This is as Chopmark saw it when last checked, at {}.</span></p>", icon::WARN_SM, esc(said), esc(&crate::app::full_time_ms(at))))
+        .unwrap_or_default();
     let body = format!(
-        "<div class=\"d-meta\">{meta}</div><div class=\"p-title\"><h2><span class=\"v\">{name}</span></h2></div><p class=\"p-sub\">The database Chopmark guards. Your agent reads through Chopmark and can only propose changes. Each change is written when you approve it here, as the writer role below.</p>{facts}<section class=\"sec\" aria-labelledby=\"tblH\">{tables}<p class=\"cfg\">{file}<span>Set when you ran <span class=\"mono\">{init}</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">{change}</span>.</span></p></section><section class=\"sec\" aria-labelledby=\"ruleH\"><div class=\"sec-h\"><h3 id=\"ruleH\">Safety rules</h3><span class=\"sub\">the same for every table</span></div><div class=\"facts\">{r1}{r2}{r3}{r4}</div></section>",
+        "<div class=\"d-meta\">{meta}</div><div class=\"p-title\"><h2><span class=\"v\">{name}</span></h2></div><p class=\"p-sub\">The database Chopmark guards. Your agent reads through Chopmark and can only propose changes. Each change is written when you approve it here, as the writer role below.</p>{facts}{seal}<section class=\"sec\" aria-labelledby=\"tblH\">{tables}<p class=\"cfg\">{file}<span>Set when you ran <span class=\"mono\">{init}</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">{change}</span>.</span></p></section><section class=\"sec\" aria-labelledby=\"ruleH\"><div class=\"sec-h\"><h3 id=\"ruleH\">Safety rules</h3><span class=\"sub\">the same for every table</span></div><div class=\"facts\">{r1}{r2}{r3}{r4}</div></section>",
         name = text_markup(&db.database),
         file = icon::FILE_SM,
         init = text_markup(&d.commands.init),
@@ -690,6 +699,7 @@ mod tests {
             tables: Ok(&describe),
             writer_role: "chopmark_writer",
             reader_role: "chopmark_reader",
+            marker_note: None,
             max_rows: 500,
             max_pending: 50,
             commands: &cmds,
@@ -770,6 +780,7 @@ mod tests {
             tables: Ok(&describe),
             writer_role: "chopmark_writer",
             reader_role: "chopmark_reader",
+            marker_note: None,
             max_rows: 500,
             max_pending: 50,
             commands: &cmds,
@@ -991,6 +1002,8 @@ mod tests {
             limits: None,
             lock_secret: None,
             operator: None,
+            marker_sealed: false,
+            marker_lost_at: None,
         };
         let program = crate::term::Program { command: "npx chopmark".into(), name: "npx chopmark".into() };
         let dir = std::path::Path::new("/p/.chopmark");

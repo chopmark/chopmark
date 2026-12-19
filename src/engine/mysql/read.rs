@@ -301,7 +301,10 @@ pub async fn read(engine: &MySqlEngine, work: Work<'_>, request: &serde_json::Va
         Err(said) => {
             // What was open is dropped with the read: its connection is ended by the guard, and
             // its permit comes back when MySQL no longer lists its thread.
-            eprintln!("chopmark: the read tool stopped on an internal error (a panic): {}", crate::util::for_the_log(&said));
+            // A log line that cannot be written is dropped; it never ends serve (ruling P1A-17).
+            // The reply is the MCP layer's own words for a panic, so the call is recorded as an
+            // internal error there, as any tool's panic is (ruling P1A-18).
+            crate::util::log_line(&format!("chopmark: the read tool stopped on an internal error (a panic): {}", crate::util::for_the_log(&said)));
             Err(Refusal(INTERNAL_ERROR.into()))
         }
     }
@@ -313,6 +316,10 @@ async fn read_checked(engine: &MySqlEngine, work: Work<'_>, request: &serde_json
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
         _ => return Err(Refusal("Give one SELECT statement.".into())),
     };
+    // Unit tests only (ruling P2-4, P1A-18; seam S2 of RULINGS-T12.md): a read whose text holds
+    // this mark panics here, before anything connects, so that a test can make MySQL's read panic.
+    #[cfg(test)]
+    assert!(!sql.contains(crate::engine::fake::PANICS_WHEN_READ), "a scripted fault in the read");
     // (a) The check, before anything connects, against Chopmark's last look at the tables.
     let shapes = engine.read_shapes.lock().expect("shapes").clone();
     let plan = match planned(engine, sql, &shapes) {
@@ -627,6 +634,42 @@ mod tests {
             INTERNAL_ERROR,
             "This read call stopped on an internal error in Chopmark. The detail is in the log of chopmark serve. If this call was proposing a change, the person's review page shows whether it was recorded."
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p1a_18_a_panic_in_mysqls_read_is_recorded_as_an_internal_error_and_the_agent_page_shows_failed() {
+        // Ruling P2-4 (P1A-18): a panic in MySQL's read is that call's internal error for the Agent
+        // page too: the ring records InternalError (shown "Failed · an internal error in Chopmark"),
+        // not a refusal (shown "Refused"). The reply is C2's, with "read". The read is made to panic
+        // by seam S2 (cfg(test) only), before anything connects; the MySQL engine is the real one.
+        let _hook_turn = crate::engine::fake::PANIC_HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-p1a18-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        config.version = 2;
+        config.engine = Some(crate::engine::MYSQL.into());
+        config.reader_url = "mysql://chopmark_reader:p@/app?socket=/nonexistent/mysqld.sock&socket-peer-uid=74".into();
+        config.writer_url = "mysql://chopmark_writer:p@/app?socket=/nonexistent/mysqld.sock&socket-peer-uid=74".into();
+        config.roles.host = Some("localhost".into());
+        let limits = crate::config::Limits::default();
+        let engine = crate::engine::AnyEngine::open(&config, &limits).expect("the MySQL engine opens without connecting");
+        let service = std::sync::Arc::new(crate::service::ChangeService::new(config, limits, &dir, "http://localhost:7420".into(), engine).unwrap());
+        let headers = crate::mcp::Headers { accept: Some("application/json, text/event-stream".into()), content_type: Some("application/json".into()), ..Default::default() };
+        let body = serde_json::to_vec(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "read", "arguments": { "sql": format!("SELECT a FROM t WHERE b = '{}'", crate::engine::fake::PANICS_WHEN_READ) } } })).unwrap();
+        let s = service.clone();
+        let answered = tokio::spawn(async move { crate::mcp::handle_post(&s, &headers, &body).await }).await;
+        std::panic::set_hook(hook);
+        let answered = answered.expect("the call's task ends with an answer, not a panic");
+        let result = answered.body.expect("a body")["result"].clone();
+        assert_eq!(result["isError"], serde_json::json!(true), "{result}");
+        assert_eq!(result["content"][0]["text"], serde_json::json!(INTERNAL_ERROR), "the reply is C2's, with read");
+        let snapshot = service.agent.snapshot();
+        let read = snapshot.calls.iter().find(|c| c.tool == crate::agent::Tool::Read).expect("the read is in the ring");
+        assert!(!read.ok);
+        assert!(matches!(read.target, crate::agent::Target::InternalError), "the ring records the read that panicked as {:?}, which the Agent page shows as a refusal", read.target);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

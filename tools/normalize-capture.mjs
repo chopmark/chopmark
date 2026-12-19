@@ -141,8 +141,17 @@ export class KnownValues {
     const entries = [...this.values.entries()].sort((a, b) => b[0].length - a[0].length);
     for (const [value, name] of entries) {
       const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      // Digits are replaced only where they are not part of a longer number.
-      const pattern = /^\d+$/.test(value) ? new RegExp(`(?<![0-9])${escaped}(?![0-9])`, 'g') : new RegExp(escaped, 'g');
+      // Digits are replaced only where they are not part of a longer number; a port only where a
+      // port stands, after a host and a colon or after the word "port" (Addendum 3 of the second
+      // Postgres round), and in the name of the review app's session cookie, which Chopmark makes
+      // from its port (chopmark_session_<port>); never digits inside another value.
+      const digits = /^\d+$/.test(value);
+      const port = digits && /(^|-)port(#\d+)?$/.test(name);
+      const pattern = port
+        ? new RegExp(`(?:(?<=[A-Za-z0-9.\\]-]:)|(?<=[Pp]ort(?:"?\\s*[:=]\\s*"?|\\s+))|(?<=chopmark_session_))${escaped}(?![0-9])`, 'g')
+        : digits
+          ? new RegExp(`(?<![0-9])${escaped}(?![0-9])`, 'g')
+          : new RegExp(escaped, 'g');
       text = text.replace(pattern, `<${name}>`);
     }
     return text;

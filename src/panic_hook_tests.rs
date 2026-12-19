@@ -104,3 +104,29 @@ fn c3_hidden_and_text_direction_characters_are_not_logged() {
     assert!(crate::page::unseen_characters(line).is_empty(), "the logged line holds characters that do not show: {:?}", crate::page::unseen_characters(line));
     assert!(line.contains("visible-1") && line.contains("visible-2"), "the visible text is kept: {line:?}");
 }
+
+#[test]
+fn p1a_22_the_hooks_line_keeps_the_name_of_the_thread_that_panicked() {
+    // Ruling P2-4 (P1A-22): the hook's line keeps the thread name, which tells serve's runtime
+    // threads from the threads of heavy work; filtered as the message is (a thread name is the
+    // program's own, but the filter is one rule for every part of the line).
+    let _turn = crate::engine::fake::PANIC_HOOK_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(crate::serve::panic_hook(capture));
+    for name in ["chopmark-p1a22-worker", "chopmark-p1a22-\u{1b}[2Jcleared"] {
+        let joined = std::thread::Builder::new().name(name.to_string()).spawn(move || panic!("{MARK} p1a22 in {}", name.len())).unwrap().join();
+        assert!(joined.is_err(), "the thread panicked");
+    }
+    let _ = std::panic::take_hook();
+    std::panic::set_hook(before);
+    let written: Vec<String> = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|l| l.contains(" p1a22 ")).cloned().collect();
+    assert_eq!(written.len(), 2, "one line for each panic: {written:?}");
+    assert!(written.iter().any(|l| l.contains("chopmark-p1a22-worker")), "the thread's name is not in the line: {written:?}");
+    let other = written.iter().find(|l| !l.contains("chopmark-p1a22-worker")).unwrap();
+    assert!(other.contains("chopmark-p1a22-") && other.contains("cleared"), "the second thread's name is not in the line: {other:?}");
+    for line in &written {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        assert!(!line.chars().any(char::is_control), "the line holds a control character: {line:?}");
+    }
+}

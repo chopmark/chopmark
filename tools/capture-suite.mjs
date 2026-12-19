@@ -202,7 +202,7 @@ export function normalizeCluster(dir, window, options = {}) {
       const purpose = session.application.slice('chopmark '.length);
       const who = `${purpose} as ${session.user} on ${session.database}${session.ssl ? ' over TLS' : ''}`;
       const scope = { namer: new Namer(clusterNamer), known, window };
-      const events = countdowns(withoutConnectionNoise(sessionEvents(session.lines))).map((e) => runDateValues(normalizeEvent(e, scope), window));
+      const events = countdowns(withoutConnectionNoise(sessionEvents(session.lines))).map((e) => runDateValues(normalizeEvent(withPlacesNamed(e), scope), window));
       if (LOOP_PURPOSES.has(purpose)) {
         // Each round whole, in order (recovery locks before it looks); which rounds ran how
         // often is timing, so the set of distinct rounds is compared.
@@ -258,6 +258,52 @@ export function normalizeCluster(dir, window, options = {}) {
 function sessionKey(s) {
   return s.who + '\n' + s.events.join('\n\u0000\n');
 }
+
+/** The marker INSERT that carries the seal (ruling P2-2), as Postgres logs it. */
+const SEALED_INSERT = 'LOG: execute <unnamed>: INSERT INTO chopmark.applied (change_id, digest, approver, mac) VALUES ($1, $2, $3, $4) ';
+/** Recovery's question for the status of the attempt's transaction (ruling E1), as Postgres logs it. */
+const STATUS_QUERY = 'LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text';
+const PARAMETERS = '\nDETAIL: parameters: ';
+
+/** The parameter list of a logged event: [start, end] of the text after "DETAIL: parameters: ", or undefined. */
+function parameterSpan(event) {
+  const at = event.indexOf(PARAMETERS);
+  if (at < 0) return undefined;
+  const start = at + PARAMETERS.length;
+  const newline = event.indexOf('\n', start);
+  return [start, newline < 0 ? event.length : newline];
+}
+
+/**
+ * The raw event with the seal of a marker INSERT named by its place (Addendum 3, D-5): in the
+ * parameters of that INSERT, a $4 of 64 lowercase hex digits is written <seal>, before 64-digit
+ * values are numbered, so no number moves. Nothing is worked out from a configuration. The same
+ * digits anywhere else, and any other $4, are left as they are.
+ */
+export function withSealNamed(event) {
+  if (!event.startsWith(SEALED_INSERT)) return event;
+  const span = parameterSpan(event);
+  if (!span) return event;
+  const detail = event.slice(span[0], span[1]);
+  const named = detail.replace(/(^|, )\$4 = '[0-9a-f]{64}'(?=, |$)/, (_, lead) => `${lead}$4 = '<seal>'`);
+  return `${event.slice(0, span[0])}${named}${event.slice(span[1])}`;
+}
+
+/**
+ * The raw event with the transaction id recovery asks the status of named by its place (Addendum 4,
+ * E1): the $1 of that statement, when it is digits, is written <xid>; NULL stays NULL.
+ */
+export function withXidNamed(event) {
+  if (event !== STATUS_QUERY && !event.startsWith(`${STATUS_QUERY}\n`)) return event;
+  const span = parameterSpan(event);
+  if (!span) return event;
+  const detail = event.slice(span[0], span[1]);
+  const named = detail.replace(/^\$1 = '\d+'$/, () => "$1 = '<xid>'");
+  return `${event.slice(0, span[0])}${named}${event.slice(span[1])}`;
+}
+
+/** The values the proof names by their place in a statement: the seal, and the status query's transaction id. */
+export const withPlacesNamed = (event) => withXidNamed(withSealNamed(event));
 
 /** The whole run's capture, normalised: test file -> cluster -> what it holds. */
 export function normalizeSuite(raw) {

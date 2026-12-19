@@ -31,6 +31,14 @@ mod web;
 mod separate_user_tests;
 #[cfg(test)]
 mod panic_hook_tests;
+#[cfg(test)]
+mod p2_docs_tests;
+#[cfg(test)]
+mod p2_e8_tests;
+#[cfg(test)]
+mod log_line_tests;
+#[cfg(test)]
+mod p2_addendum_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).

@@ -433,9 +433,12 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     // from the catalogs only. Init's SQL would otherwise insert into a table someone else
     // made, and that table's trigger, rule or default would run as this role.
     let before = crate::marker::check_before_init(admin, &me_name).await.map_err(|e| e.to_string())?;
-    if !before.is_empty() {
-        return Err(Refusal(crate::marker::before_init_refusal(&before)));
+    if !before.differences.is_empty() {
+        return Err(Refusal(crate::marker::before_init_refusal(&before.differences)));
     }
+    // A chopmark.applied without the seal column, which the ALTER TABLE below adds (ruling
+    // P2-2): release 0.3.0's table, or, where the configuration says sealed, one that lost it (B1).
+    let applied_without_seal = before.applied_without_seal;
 
     // 2. Which tables.
     let chosen: Vec<(String, String)> = match &options.tables {
@@ -685,7 +688,16 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         })
         .collect();
     let mut database = database;
-    let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>), Refusal> = async {
+    // Ruling E4 (audit P2A-4): a sealed installation whose table lost the seal column has the
+    // loss on record before the SQL below puts the column back, so that an init that stops after
+    // its COMMIT (a login check that fails, Ctrl+C) does not forget it.
+    let lost_recorded = if applied_without_seal {
+        record_seal_loss(&options.dir)
+            .map_err(|e| Refusal(crate::term::error("Chopmark could not record that the marker table lost its seal column.", &format!("{e} Nothing was changed."))))?
+    } else {
+        None
+    };
+    let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>, bool), Refusal> = async {
         let sql = |e: PgError| Refusal(crate::term::error("The SQL failed and was rolled back.", &e.to_string()));
         admin.execute("BEGIN").await.map_err(sql)?;
         for s in &statements {
@@ -693,7 +705,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
         // The marker tables, which CREATE TABLE IF NOT EXISTS keeps as they were when
         // they exist already, must be as init makes them (design section 18, finding 2).
-        let marker = crate::marker::check(admin).await.map_err(sql)?;
+        let checked = crate::marker::check(admin).await.map_err(sql)?;
+        let marker = checked.differences;
         if !marker.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
             return Err(Refusal(crate::marker::init_refusal(&marker)));
@@ -701,7 +714,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
         if !access.problems.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
-            return Ok((access, None));
+            return Ok((access, None, false));
         }
         database.installation_id = read_installation_id(admin).await.map_err(sql)?;
         let plan = crate::replace::plan(&options.dir, &database)
@@ -713,10 +726,11 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             })
             .map_err(|e| format!("{e} Nothing was changed: the SQL was rolled back."))?;
         admin.execute("COMMIT").await.map_err(sql)?;
-        Ok((access, plan))
+        // The table has the seal column now (ruling A3): the configuration will say so.
+        Ok((access, plan, checked.seal_column))
     }
     .await;
-    let (access, plan) = match ran {
+    let (access, plan, sealed) = match ran {
         Ok(x) => x,
         Err(e) => {
             if admin.transaction_status() != b'I' {
@@ -736,32 +750,61 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
     // The roles must be able to log in, with the connection strings built at the start,
     // before init says it is done (design section 23.16, S8).
-    for (role, role_info) in [(&roles.reader, &reader_info), (&roles.writer, &writer_info)] {
-        match Conn::connect(role_info, "init check", Duration::from_secs(10)).await {
-            Ok(mut c) => {
-                // The writer reads the identity that serve, apply and recovery will compare.
-                if role == &roles.writer {
-                    c.set_catalog_budget(limits.catalog_max_bytes);
-                    let seen = read_identity(&mut c, role_info).await.map_err(|e| e.to_string());
-                    c.close().await;
-                    let (seen, _, _) = seen?;
-                    if seen.system_identifier.is_none() {
-                        return Err(format!(
-                            "The role {role} cannot read the server's system identifier, which Chopmark needs to tell this server from another. Give it EXECUTE on pg_catalog.pg_control_system(), then run init again with --replace."
-                        )
-                        .into());
+    // The backends of these login checks opened with the new passwords: never counted as
+    // sessions left open with the old ones (audit P2A-11).
+    let mut own_checks: Vec<i32> = Vec::new();
+    let logged_in: Result<(), Refusal> = 'checks: {
+        for (role, role_info) in [(&roles.reader, &reader_info), (&roles.writer, &writer_info)] {
+            match Conn::connect(role_info, "init check", Duration::from_secs(10)).await {
+                Ok(mut c) => {
+                    own_checks.extend(c.backend_pid());
+                    // The writer reads the identity that serve, apply and recovery will compare.
+                    if role == &roles.writer {
+                        c.set_catalog_budget(limits.catalog_max_bytes);
+                        let seen = read_identity(&mut c, role_info).await.map_err(|e| e.to_string());
+                        // Gone from pg_stat_activity before the roles' other sessions are counted below.
+                        c.close_and_wait(Duration::from_secs(2)).await;
+                        let seen = match seen {
+                            Ok((seen, _, _)) => seen,
+                            Err(e) => break 'checks Err(e.into()),
+                        };
+                        if seen.system_identifier.is_none() {
+                            break 'checks Err(format!(
+                                "The role {role} cannot read the server's system identifier, which Chopmark needs to tell this server from another. Give it EXECUTE on pg_catalog.pg_control_system(), then run init again with --replace."
+                            )
+                            .into());
+                        }
+                        if database.system_identifier.is_none() {
+                            database.system_identifier = seen.system_identifier;
+                        }
+                    } else {
+                        // Gone from pg_stat_activity before the roles' other sessions are counted below.
+                        c.close_and_wait(Duration::from_secs(2)).await;
                     }
-                    if database.system_identifier.is_none() {
-                        database.system_identifier = seen.system_identifier;
-                    }
-                } else {
-                    c.close().await;
                 }
+                Err(e) => break 'checks Err(Refusal(login_failure(role, &e.to_string(), roles, role_info, options, &settings_list))),
             }
-            Err(e) => return Err(Refusal(login_failure(role, &e.to_string(), roles, role_info, options, &settings_list))),
         }
+        Ok(())
+    };
+    // The sessions the roles still have open with their old passwords (ruling P2-3): after an
+    // init that gave an existing role a new password, once that has committed, whether or not
+    // the login checks passed: the new passwords are in force either way.
+    let sessions = if statements.iter().any(|s| s.run.starts_with("ALTER ROLE ")) { end_old_sessions(admin, roles, &me_name, &own_checks).await } else { SessionsLeft::None };
+    let session_lines: Vec<Line> = match &sessions {
+        SessionsLeft::None => Vec::new(),
+        SessionsLeft::Ended(n) => vec![Line::done(format!("Ended {} the roles still had open with their old passwords.", crate::term::count(*n, "session", "sessions")))],
+        SessionsLeft::Open(lines) => lines.clone(),
+    };
+    if let Err(refused) = logged_in {
+        if !session_lines.is_empty() {
+            out.lines(&[vec![Line::blank()], session_lines].concat());
+        }
+        return Err(refused);
     }
-    out.lines(&[Line::blank(), Line::done("Roles, grants and the schema \"chopmark\" are in place."), Line::done("Both roles can log in.")]);
+    let mut done = vec![Line::blank(), Line::done("Roles, grants and the schema \"chopmark\" are in place."), Line::done("Both roles can log in.")];
+    done.extend(session_lines);
+    out.lines(&done);
     out.lines(&public_lines(&access));
 
     let token = random_token();
@@ -769,10 +812,15 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     // directory was set up for the same database, so that a change whose outcome is still
     // unknown is recovered under the key its apply took; otherwise a new one.
     let old: Option<Config> = std::fs::read_to_string(config_path(&options.dir)).ok().and_then(|t| serde_json::from_str(&t).ok());
-    let lock_secret = old
-        .filter(|old| crate::catalog::identity_difference(&old.database, &database).is_none())
-        .and_then(|old| old.lock_secret)
-        .unwrap_or_else(random_token);
+    let same = old.filter(|old| crate::catalog::identity_difference(&old.database, &database).is_none());
+    let lock_secret = same.as_ref().and_then(|old| old.lock_secret.clone()).unwrap_or_else(random_token);
+    // Ruling B1: a sealed installation whose table had lost the seal column, which the SQL above
+    // put back, remembers when; an earlier such time is kept.
+    let marker_lost_at = match &same {
+        Some(old) if old.marker_sealed && applied_without_seal => lost_recorded.or_else(|| Some(now_iso())),
+        Some(old) => old.marker_lost_at.clone(),
+        None => None,
+    };
     let config = Config {
         version: 1,
         engine: None,
@@ -790,6 +838,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         limits: Some(serde_json::to_value(limits).map_err(|e| e.to_string())?),
         lock_secret: Some(lock_secret),
         operator: Some(me_name.clone()),
+        // Ruling A3: init added or found the seal column.
+        marker_sealed: sealed,
+        marker_lost_at,
     };
     // The last two steps on the data directory: the records of another database are
     // moved aside and the new configuration saved, together (replace.rs).
@@ -862,6 +913,165 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     lines.extend(separate_user_lines());
     out.lines(&lines);
     Ok(0)
+}
+
+/// What is left of the roles' sessions opened with their old passwords, after init asked them to end.
+enum SessionsLeft {
+    /// There were none: nothing is said.
+    None,
+    /// This many were ended, and none is left.
+    Ended(usize),
+    /// Some are still open, or whether any are could not be read: what init says instead.
+    Open(Vec<Line>),
+}
+
+/// Ruling E4: writes `markerLostAt` (now) into the configuration already in `dir` when it says
+/// the installation is sealed, before init's SQL changes the marker table. Returns the time
+/// written, or None where there is no such configuration (a new installation, or one never
+/// sealed: release 0.3.0's table).
+fn record_seal_loss(dir: &Path) -> Result<Option<String>, String> {
+    let Ok(text) = std::fs::read_to_string(config_path(dir)) else { return Ok(None) };
+    let Ok(mut old) = serde_json::from_str::<Config>(&text) else { return Ok(None) };
+    if !old.marker_sealed {
+        return Ok(None);
+    }
+    let at = now_iso();
+    old.marker_lost_at = Some(at.clone());
+    save_config(dir, &old)?;
+    Ok(Some(at))
+}
+
+/// The other sessions of the two roles, by role, as pg_stat_activity lists them now (the ruled
+/// statement of P2-3).
+async fn sessions_of_roles(admin: &mut Conn, roles: &Roles) -> Result<Vec<(String, usize)>, PgError> {
+    let result = admin
+        .query(
+            "SELECT a.usename::pg_catalog.text, pg_catalog.count(*)::pg_catalog.text FROM pg_catalog.pg_stat_activity a WHERE a.usename IN ($1, $2) AND a.pid <> pg_catalog.pg_backend_pid() GROUP BY 1 ORDER BY 1",
+            &[Some(&roles.reader), Some(&roles.writer)],
+        )
+        .await?;
+    Ok(by_role(&result.rows))
+}
+
+/// The same, without the backends of init's own login checks (`own`, audit P2A-11): those opened
+/// with the new passwords, and may not have left pg_stat_activity yet.
+async fn others_of_roles(admin: &mut Conn, roles: &Roles, own: &str) -> Result<Vec<(String, usize)>, PgError> {
+    let result = admin
+        .query(
+            "SELECT a.usename::pg_catalog.text, pg_catalog.count(*)::pg_catalog.text FROM pg_catalog.pg_stat_activity a WHERE a.usename IN ($1, $2) AND a.pid <> pg_catalog.pg_backend_pid() AND a.pid <> ALL ($3::pg_catalog.int4[]) GROUP BY 1 ORDER BY 1",
+            &[Some(&roles.reader), Some(&roles.writer), Some(own)],
+        )
+        .await?;
+    Ok(by_role(&result.rows))
+}
+
+fn by_role(rows: &[Vec<crate::pg::Cell>]) -> Vec<(String, usize)> {
+    rows.iter().map(|r| (r[0].clone().unwrap_or_default(), r.get(1).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0))).collect()
+}
+
+/// How long init waits for the sessions it asked to end to leave pg_stat_activity (ruling C1).
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// After init gave the roles new passwords, and they committed (ruling P2-3): a session opened
+/// with an old password goes on working until it ends. init ends every other session of the two
+/// roles and checks that none is left. When it may not, or one is still there, it says so: how
+/// many of which role, the statement that ends them and who can run it. It never says the old
+/// passwords no longer give access while such a session is open. `own`: the backends of init's
+/// own login checks, which are neither ended nor counted (audit P2A-11).
+///
+/// Ruling C1: `pg_terminate_backend` with a timeout is Postgres 14's; Postgres 13 has only the
+/// one-argument form, which asks a backend to end and does not wait. So init asks with that form
+/// and then reads pg_stat_activity until the sessions are gone or END_WAIT has passed.
+async fn end_old_sessions(admin: &mut Conn, roles: &Roles, me: &str, own: &[i32]) -> SessionsLeft {
+    let the_statement = || {
+        let literal = |r: &str| format!("'{}'", r.replace('\'', "''"));
+        format!(
+            "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename IN ({}, {});",
+            literal(&roles.reader),
+            literal(&roles.writer)
+        )
+    };
+    let unread = |e: &PgError| {
+        let mut lines = wrap(
+            &format!(
+                "! Chopmark could not read whether Chopmark's roles still have sessions open with their old passwords ({e}). A superuser, or a role with the privileges of pg_signal_backend, can end any that are with:"
+            ),
+            0,
+            2,
+        );
+        lines.push(Line::command(4, the_statement()));
+        SessionsLeft::Open(lines)
+    };
+    let open = match sessions_of_roles(admin, roles).await {
+        Ok(open) => open,
+        Err(e) => return unread(&e),
+    };
+    if open.iter().all(|(_, n)| *n == 0) {
+        return SessionsLeft::None;
+    }
+    // Something is listed: without init's own login checks, which may not have left yet.
+    let own = format!("{{{}}}", own.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","));
+    let open = match others_of_roles(admin, roles, &own).await {
+        Ok(open) => open,
+        Err(e) => return unread(&e),
+    };
+    if open.iter().all(|(_, n)| *n == 0) {
+        return SessionsLeft::None;
+    }
+    // Each is asked to end (the one-argument form, ruling C1).
+    let asked = admin
+        .query(
+            "SELECT pg_catalog.pg_terminate_backend(a.pid)::pg_catalog.text FROM pg_catalog.pg_stat_activity a WHERE a.usename IN ($1, $2) AND a.pid <> pg_catalog.pg_backend_pid() AND a.pid <> ALL ($3::pg_catalog.int4[])",
+            &[Some(&roles.reader), Some(&roles.writer), Some(&own)],
+        )
+        .await;
+    enum Asked {
+        Yes(usize),
+        Denied,
+        Failed(String),
+    }
+    let asked = match &asked {
+        Ok(result) => Asked::Yes(result.rows.iter().filter(|r| r.first().cloned().flatten().as_deref() == Some("true")).count()),
+        Err(e) if e.code() == Some("42501") => Asked::Denied,
+        Err(e) => Asked::Failed(e.to_string()),
+    };
+    // Then waited for, by reading pg_stat_activity, until none is left or END_WAIT has passed.
+    let started = std::time::Instant::now();
+    let left = loop {
+        let left = match others_of_roles(admin, roles, &own).await {
+            Ok(left) => left,
+            Err(e) => return unread(&e),
+        };
+        let none = left.iter().all(|(_, n)| *n == 0);
+        if none || !matches!(asked, Asked::Yes(n) if n > 0) || started.elapsed() >= END_WAIT {
+            break left;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let total: usize = left.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return match asked {
+            Asked::Yes(ended) if ended > 0 => SessionsLeft::Ended(ended),
+            _ => SessionsLeft::None,
+        };
+    }
+    let by_role = left.iter().filter(|(_, n)| *n > 0).map(|(role, n)| format!("{role}: {n}")).collect::<Vec<_>>().join(", ");
+    let why = match &asked {
+        Asked::Denied => format!("{} may not end them", crate::sql::shown_name(me)),
+        Asked::Failed(e) => format!("the statement that asks them to end failed ({e})"),
+        Asked::Yes(_) => "they were still open after Chopmark asked them to end".to_string(),
+    };
+    let mut lines = wrap(
+        &format!(
+            "! {} of Chopmark's roles {} still open with their old passwords ({by_role}), and {why}. A superuser, or a role with the privileges of pg_signal_backend, can end them with:",
+            crate::term::count(total, "session", "sessions"),
+            if total == 1 { "is" } else { "are" }
+        ),
+        0,
+        2,
+    );
+    lines.push(Line::command(4, the_statement()));
+    SessionsLeft::Open(lines)
 }
 
 /// What the lead before the SQL says: where and as whom it runs, the roles (made now,
@@ -1164,6 +1374,9 @@ async fn build_statements(
         &mut out,
         "CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY,\n      digest     pg_catalog.text NOT NULL,\n      applied_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),\n      approver   pg_catalog.text NOT NULL,\n      xact_id    pg_catalog.xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id()\n  )".into(),
     );
+    // The seal column (ruling P2-2), last, nullable, with no default: added to a table release
+    // 0.3.0 made, whose rows stay as they are; a table that has it is left as it is.
+    plain(&mut out, "ALTER TABLE chopmark.applied ADD COLUMN IF NOT EXISTS mac pg_catalog.text".into());
     plain(&mut out, "COMMENT ON TABLE chopmark.applied IS 'One row per change Chopmark applied, written in the same transaction as the change.'".into());
     plain(
         &mut out,

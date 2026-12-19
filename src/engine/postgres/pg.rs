@@ -1885,10 +1885,42 @@ impl Conn {
         self.stream = None;
     }
 
+    /// As `close`, then waits, at most `limit`, until the server has closed the socket. A
+    /// backend leaves pg_stat_activity before it closes its socket, so once this returns
+    /// within the limit, this session is no longer listed there (init counts the roles' other
+    /// sessions right after its own login checks, ruling P2-3).
+    pub async fn close_and_wait(mut self, limit: Duration) {
+        if self.stream.is_none() {
+            return;
+        }
+        if self.in_flight {
+            self.stream = None;
+            return;
+        }
+        frontend::terminate(&mut self.wbuf);
+        let _ = tokio::time::timeout(limit, async {
+            self.flush().await?;
+            // Ends when the server closes its end (read_more then gives an error).
+            loop {
+                self.rbuf.clear();
+                self.read_more().await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), PgError>(())
+        })
+        .await;
+        self.stream = None;
+    }
+
     /// False once the conversation was lost or ended (the socket is gone), and while a call
     /// that was stopped before its reply was read leaves the conversation in an unknown place.
     pub fn is_open(&self) -> bool {
         self.stream.is_some() && !self.in_flight
+    }
+
+    /// The process id of this connection's backend, when the server sent one at login.
+    pub fn backend_pid(&self) -> Option<i32> {
+        self.cancel.map(|(process_id, _)| process_id)
     }
 
     /// What cancels this connection's statement, when the server sent a key at login.
@@ -2019,7 +2051,10 @@ mod tests {
             Ok(results) => panic!("the next call read another call's reply: {:?}", results.iter().map(|r| (&r.fields, &r.rows, &r.tag)).collect::<Vec<_>>()),
         }
         assert!(!conn.is_open());
-        assert!(matches!(conn.commit().await, CommitReply::Unknown(_) | CommitReply::NotSent(_)), "COMMIT sent on a connection whose call was dropped");
+        // Ruling P2-4 (P1A-22): only Unknown, as the newer test requires (ruling B9): a COMMIT asked
+        // for on a connection out of step was not sent, but whether the transaction it would end
+        // committed is not known to the caller.
+        assert!(matches!(conn.commit().await, CommitReply::Unknown(_)), "COMMIT on a connection whose call was dropped is not Unknown");
     }
 
     #[tokio::test]

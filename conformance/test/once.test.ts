@@ -5,6 +5,11 @@
 // a second application, in any other transaction, would show. (Until design
 // section 21 a trigger counted the updates; a table with one can no longer be
 // changed.)
+//
+// Ruling P2-2, Addendum 1 (A2) and Addendum 3 (D-2): a second copy of one installation, whose own
+// record holds no attempt, finds the first copy's sealed marker row and ends "unknown", where 0.3.0
+// said "applied" (learned from "marker from an earlier attempt"). The truth rules assume one record
+// served by one process; the row is still written exactly once.
 
 import assert from 'node:assert/strict';
 import { cpSync } from 'node:fs';
@@ -92,7 +97,11 @@ test('twice: two approvals of one change sent at the same moment apply it exactl
   assert.equal(await markers(id), 1);
 });
 
-test('twice: two Chopmark processes applying the same change concurrently (copied data directory) apply it exactly once', async () => {
+/** Rulings A2 and D-1: a sealed row beside a record with no attempt (RULINGS-T12.md, SEALED_NO_ATTEMPT). */
+const SEALED_NO_ATTEMPT =
+  "chopmark.applied holds a row for this change that carries Chopmark's seal, but this record shows no attempt to apply it (another copy of Chopmark, or this one before its records were restored from a copy, may have written it). Chopmark left that row as it is. A person must look: rows that hold the after values do not prove that this change wrote them, and rows that hold other values do not prove that it did not.";
+
+test('twice: two Chopmark processes applying the same change concurrently (copied data directory) write it exactly once; the copy, whose record holds no attempt, ends unknown', async () => {
   const id = await propose('3', 'tres');
   // A second process with its own copy of the data directory: both believe the change is pending.
   const copyDir = join(s.projectDir, 'copy-of-chopmark');
@@ -122,12 +131,12 @@ test('twice: two Chopmark processes applying the same change concurrently (copie
     const one = await s.browser.changeJson(id);
     const two = await browser2.changeJson(id);
     assert.equal(one.status, 'applied');
-    assert.equal(two.status, 'applied');
-    assert.deepEqual(
-      [one.receipt.execution.learned_from, two.receipt.execution.learned_from].sort(),
-      ['commit reply', 'marker from an earlier attempt'],
-    );
-    assert.equal(one.receipt.execution.transaction_id, two.receipt.execution.transaction_id);
+    assert.equal(one.receipt.execution.learned_from, 'commit reply');
+    // Ruling A2 (Addendum 3, D-2): the copy's record holds no attempt, so the sealed row the first
+    // process wrote is not its proof: unknown, saying what was seen, never "applied".
+    assert.equal(two.status, 'unknown', JSON.stringify(two).slice(0, 300));
+    assert.ok(two.status_reason.replace(/\s+/g, ' ').includes(SEALED_NO_ATTEMPT), two.status_reason);
+    assert.doesNotMatch(two.status_reason.replace(/chopmark\.applied/g, ''), /\bapplied\b|Nothing was written/i, two.status_reason);
     assert.deepEqual(await written('3', id), ['tres', true]);
     assert.equal(await markers(id), 1);
   } finally {

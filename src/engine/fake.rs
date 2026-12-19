@@ -28,6 +28,11 @@ pub struct FakeEngine {
     /// The engine id the adapter reports; None: TEST. Ruling P1-1's tests give Postgres's, so
     /// that the core and the MCP layer take the install for a Postgres one.
     pub reports: Option<&'static str>,
+    /// recover panics for the change with this id (ruling E8, P2A-9: a panic in one change's
+    /// recovery round does not end recovery); None: it never panics.
+    pub recover_panics_for: Option<String>,
+    /// recover settles every other change as applied (ruling E8's test); false: unknown, as before.
+    pub recover_applies: bool,
 }
 
 /// Unit tests only: held by each test that changes the process's panic hook (MySQL's R4-2 test,
@@ -46,7 +51,11 @@ impl Engine for FakeEngine {
     }
 
     fn id(&self) -> &'static str {
-        self.reports.unwrap_or(TEST)
+        // A recovery script (ruling E8's seam) is for the records `store::tests::sample` makes,
+        // which are Postgres's: the adapter then reports Postgres's id, so that recovery reaches
+        // its `recover` rather than stopping at "another kind of database".
+        let scripted = self.recover_panics_for.is_some() || self.recover_applies;
+        self.reports.unwrap_or(if scripted { super::POSTGRESQL } else { TEST })
     }
 
     fn family(&self) -> Family {
@@ -95,14 +104,20 @@ impl Engine for FakeEngine {
     async fn apply(&self, _change: &Change, _approver: &str, save_attempt: &mut (dyn FnMut(Attempt) -> Result<(), String> + Send)) -> ApplyOutcome {
         self.applies.fetch_add(1, Ordering::SeqCst);
         if self.saves_attempt
-            && let Err(e) = save_attempt(Attempt { started_at: crate::util::now_iso(), transaction_id: Some("1".into()), transaction_time: Some(String::new()), read_back: Some(Vec::new()) })
+            && let Err(e) = save_attempt(Attempt { marker_sealed: false, started_at: crate::util::now_iso(), transaction_id: Some("1".into()), transaction_time: Some(String::new()), read_back: Some(Vec::new()) })
         {
             return ApplyOutcome::NotApplied(e);
         }
         self.outcome.lock().unwrap().take().unwrap_or_else(|| ApplyOutcome::NotApplied("No outcome was scripted.".into()))
     }
 
-    async fn recover(&self, _change: &Change) -> RecoveryOutcome {
+    async fn recover(&self, change: &Change) -> RecoveryOutcome {
+        if self.recover_panics_for.as_deref() == Some(change.id.as_str()) {
+            panic!("a scripted fault in recovery");
+        }
+        if self.recover_applies {
+            return RecoveryOutcome::Applied { transaction_id: "1".into(), transaction_time: "2026-12-19 00:00:00+00".into(), note: String::new() };
+        }
         RecoveryOutcome::Unknown("The test adapter does not recover.".into())
     }
 

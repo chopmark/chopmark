@@ -1165,6 +1165,17 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 text_markup(view.status_reason.as_deref().unwrap_or(""))
             ),
         ),
+        // Rulings A3 and B1 (Postgres): an approval that met a lost seal column wrote nothing, and
+        // no row there proves whether the change was written before.
+        Status::NotApplied if crate::engine::words::not_applied_seal_lost(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => banner(
+            "warn",
+            icon::WARN,
+            "Not applied.".into(),
+            format!(
+                "<pre class=\"msgbox reason-code\">{}</pre><p>This attempt wrote nothing to {db}. chopmark.applied has lost the column for Chopmark's seal, so Chopmark cannot tell from it whether the change was written before. Run chopmark init --replace (with the same --dir) to add the column again, and look at the rows before you ask the agent to propose the change again.</p>",
+                text_markup(view.status_reason.as_deref().unwrap_or(""))
+            ),
+        ),
         // Ruling E7: an apply that wrote nothing beside a row that is not its proof, of a record
         // read from disk: whether the change was written before is not known.
         Status::NotApplied if crate::engine::words::not_applied_this_attempt(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => banner(
@@ -1185,6 +1196,23 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 text_markup(view.status_reason.as_deref().unwrap_or(""))
             ),
         ),
+        // Postgres (ruling E2 of the second Postgres round): what Chopmark read cannot decide it, and
+        // nothing here says that it will settle by itself.
+        Status::Unknown
+            if view.engine.as_deref() != Some(crate::engine::MYSQL) && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) =>
+        {
+            banner(
+                "warn",
+                icon::WARN,
+                format!("{}.", crate::engine::words::CANNOT_DECIDE),
+                format!(
+                    "<p>Not known whether {} written. What Chopmark read in {db} does not show it either way. A person must look; what Chopmark found is below.</p><p class=\"b-sm\">Do not ask the agent to propose it again, or the change may be made twice. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"b-sm\">{}</p>",
+                    if view.counts.rows == 1 { "the row was".to_string() } else { format!("the {} were", plural(view.counts.rows, "row", "rows")) },
+                    cx.href(&view.change_id, &[]),
+                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                ),
+            )
+        }
         Status::Unknown if crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) => banner(
             "warn",
             icon::WARN,
@@ -1226,6 +1254,40 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 ),
             )
         }
+    }
+}
+
+/// What a Postgres history entry "unknown" says happened, read from its note (the apply's
+/// outcome, or why the change became unknown).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PgUnknown {
+    /// What Chopmark read cannot decide the change (ruling E2).
+    CannotDecide,
+    /// The apply read chopmark.applied and sent no COMMIT: a marker table it could not read, or
+    /// a row that went away.
+    NoCommit,
+    /// Chopmark stopped while it was applying the change.
+    Stopped,
+    /// COMMIT was sent and no reply came that Chopmark could trust.
+    ReplyLost,
+    /// Anything else: release 0.3.0's words.
+    Other,
+}
+
+fn pg_unknown_entry(note: Option<&str>) -> PgUnknown {
+    let Some(note) = note else { return PgUnknown::Other };
+    if crate::engine::words::cannot_decide(None, Some(note)) {
+        PgUnknown::CannotDecide
+    } else if note.starts_with("Chopmark could not read chopmark.applied")
+        || note.starts_with("The marker row for this change was there and then was not")
+    {
+        PgUnknown::NoCommit
+    } else if note.starts_with("Chopmark stopped while applying this change") {
+        PgUnknown::Stopped
+    } else if note.starts_with("The reply to COMMIT was lost") {
+        PgUnknown::ReplyLost
+    } else {
+        PgUnknown::Other
     }
 }
 
@@ -1646,6 +1708,8 @@ fn timeline(view: &ChangeView, cx: &DetailContext) -> String {
     let locked = crate::store::was_locked(view.status, view.status_reason.as_deref());
     // (when, the dot's class, its icon, the sentence)
     let mut items: Vec<(Option<&str>, &str, &str, String)> = Vec::new();
+    // A Postgres change that Chopmark cannot decide from the database (ruling E2).
+    let now_cannot_decide = view.status == Status::Unknown && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref());
     for (i, e) in h.iter().enumerate() {
         let prev = i.checked_sub(1).map(|j| h[j].status);
         let next = h.get(i + 1).map(|x| x.status);
@@ -1668,7 +1732,15 @@ fn timeline(view: &ChangeView, cx: &DetailContext) -> String {
                 // Said with its outcome, as one event.
                 Some(Status::Applied | Status::Stale | Status::NotApplied) => {}
                 Some(Status::Unknown) if view.engine.as_deref() == Some(crate::engine::MYSQL) => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark began writing it".into())),
-                Some(Status::Unknown) => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark sent the commit".into())),
+                // Postgres: "sent the commit" only where the apply's outcome does not say that it
+                // sent none (ruling E2: the timeline records only what happened).
+                Some(Status::Unknown) => match pg_unknown_entry(h.get(i + 1).and_then(|x| x.note.as_deref())) {
+                    PgUnknown::NoCommit => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark read chopmark.applied first and sent no commit".into())),
+                    // Ruling G5: a verdict from chopmark.applied, where nothing may have been written.
+                    PgUnknown::CannotDecide => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark began the attempt".into())),
+                    PgUnknown::Stopped => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark began writing it".into())),
+                    PgUnknown::ReplyLost | PgUnknown::Other => items.push((at, "", icon::SEND_SM, "<b>You</b> approved. Chopmark sent the commit".into())),
+                },
                 _ => items.push((at, "", icon::SHIELD_SM, "<b>You</b> approved. Chopmark is writing it".into())),
             },
             Status::Applied => {
@@ -1706,7 +1778,19 @@ fn timeline(view: &ChangeView, cx: &DetailContext) -> String {
                 items.push((at, "warn", icon::WARN_SM, words));
             }
             Status::Unknown if view.engine.as_deref() == Some(crate::engine::MYSQL) => items.push((at, "warn", icon::WARN_SM, format!("Chopmark did not learn whether it was written; it reads {db} to find out"))),
-            Status::Unknown => items.push((at, "warn", icon::WARN_SM, format!("{db} did not answer after the commit was sent"))),
+            Status::Unknown => {
+                let words = match pg_unknown_entry(e.note.as_deref()) {
+                    PgUnknown::CannotDecide => format!("Chopmark cannot decide from what {db} holds whether it was written"),
+                    PgUnknown::NoCommit => format!("Chopmark could not tell from chopmark.applied in {db} whether it was written"),
+                    PgUnknown::Stopped => "Chopmark stopped while writing it".to_string(),
+                    // Release 0.3.0's words, but not beside a state Chopmark cannot decide, where
+                    // they would read as if recovery were still waiting for an answer (ruling E2).
+                    PgUnknown::ReplyLost if now_cannot_decide => "Chopmark got no reply it could trust to the commit".to_string(),
+                    PgUnknown::Other if now_cannot_decide => "Chopmark did not learn whether it was written".to_string(),
+                    PgUnknown::ReplyLost | PgUnknown::Other => format!("{db} did not answer after the commit was sent"),
+                };
+                items.push((at, "warn", icon::WARN_SM, words))
+            }
         }
     }
     // What holds now.

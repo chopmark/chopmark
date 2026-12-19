@@ -214,9 +214,10 @@ fn mac(secret: &str, message: &str) -> String {
     hex(&keyed_hash(secret.as_bytes(), message.as_bytes()))
 }
 
-/// The seal of a change's marker row: HMAC-SHA256 under the secret of its id and digest.
+/// The seal of a change's marker row: HMAC-SHA256 under the secret of its id and digest, made
+/// by the one function every engine uses (ruling P2-2).
 pub fn seal(secret: &str, change_id: &str, digest: &str) -> String {
-    mac(secret, &format!("chopmark mysql marker\n{change_id}\n{digest}"))
+    crate::engine::marker_seal(secret, change_id, digest)
 }
 
 /// The key of H4's turn for this installation (ruling J2): HMAC-SHA256 under the secret, so an
@@ -956,7 +957,7 @@ mod tests {
             filled: crate::model::OrderedMap::default(),
         }];
         if attempted {
-            c.attempt = Some(crate::model::Attempt { started_at: String::new(), transaction_id: Some(String::new()), transaction_time: None, read_back: Some(vec![cells(to)]) });
+            c.attempt = Some(crate::model::Attempt { marker_sealed: false, started_at: String::new(), transaction_id: Some(String::new()), transaction_time: None, read_back: Some(vec![cells(to)]) });
         }
         c
     }
