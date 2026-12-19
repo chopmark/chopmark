@@ -167,7 +167,8 @@ test('crash while applying: Chopmark is killed inside the apply transaction; aft
     // Hold the target row so the apply stops inside its transaction, holding the change lock.
     await s.db.query('BEGIN');
     await s.db.query('SELECT * FROM counters WHERE id = 7 FOR UPDATE');
-    const page = await s.browser.open(id);
+    // The approve form is in the decision bar's approve mode (design section 26.7).
+    const page = await s.browser.open(id, '?decide=approve');
     const approval = s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE }).catch(() => null);
     await waitFor('the apply to wait on the row lock', async () => {
       const r = await watcher.query("SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND application_name = 'chopmark apply'");

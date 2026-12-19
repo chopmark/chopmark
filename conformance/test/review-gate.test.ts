@@ -43,7 +43,7 @@ test('before the passphrase is given, the index, the change page and the change 
   const index = await locked.get('/');
   assert.equal(index.status, 200);
   assert.match(index.text, /<form [^>]*action="\/unlock"/);
-  assert.match(index.text, /<input [^>]*type="password" id="passphrase" name="passphrase"/);
+  assert.match(index.text, /<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus>/);
   assertShowsNothing(index.text, 'the index');
   const pageView = await locked.get(`/changes/${proposal.change_id}`);
   assert.match(pageView.text, /action="\/unlock"/);
@@ -77,7 +77,8 @@ test('unlocking needs the session\'s anti-forgery token, an allowed Origin and n
   const wrong = await browser.post('/unlock', { ...form, passphrase: 'not the passphrase at all' });
   assert.equal(wrong.status, 401);
   // Design section 24.13, S11: the page already shows nothing, so the words do not say it.
-  assert.match(wrong.text, /<p class="err" id="unlock-err" role="alert">That passphrase is not right\.<\/p>/);
+  // They say the real count: four tries in the window, this the first wrong one (design section 26.3).
+  assert.match(wrong.text, /<p class="u-err" id="unlock-err" tabindex="-1" data-say="Wrong passphrase\. 3 tries left\.">Wrong passphrase\. 3 tries left\.<\/p>/);
   assertShowsNothing(wrong.text, 'the wrong-passphrase page');
   assertShowsNothing((await browser.get(`/changes/${proposal.change_id}`)).text, 'the change page after a wrong passphrase', true);
   assert.equal((await browser.get(`/changes/${proposal.change_id}.json`)).status, 403);
@@ -112,8 +113,9 @@ test('the correct passphrase unlocks this browser only: it returns to the page a
   assert.equal(old.status, 403);
   // Another browser is still locked.
   assertShowsNothing((await new Browser(s.port).get('/')).text, 'another browser');
-  // This one sees the change, and approving still asks for the passphrase.
-  const opened = await browser.open(proposal.change_id);
+  // This one sees the change, and approving still asks for the passphrase. The approve form
+  // is in the decision bar's approve mode (design section 26.7).
+  const opened = await browser.open(proposal.change_id, '?decide=approve');
   assert.ok(opened.html.includes('Rotate the gate-test-reason value.'));
   assert.equal(opened.digest, proposal.digest);
   assert.equal((await browser.post(browser.path(`/changes/${proposal.change_id}/approve`), { csrf: opened.csrf, digest: opened.digest, passphrase: 'wrong' })).status, 401);
@@ -127,12 +129,18 @@ test('finding 6: an unlocked session\'s cookie, replayed by another program with
     reason: 'Rotate the gate-test-reason value once more.',
     operations: [{ key: { id: '1' }, set: { value: 'secret-cell-after-again' } }],
   });
-  const words = ['gate-test-reason', 'secret-cell-before', 'secret-cell-after', fresh.digest];
+  // The Database and Agent pages name the tables and the agent (design section 26.13).
+  const words = ['gate-test-reason', 'secret-cell-before', 'secret-cell-after', fresh.digest, 'public.secrets', 'chopmark-tests'];
   const segment = s.browser.prefix.replace(/^\/s\//, '');
   const cookie = s.browser.cookie();
   const guess = 'A'.repeat(43);
-  for (const path of ['/', `/changes/${fresh.change_id}`, `/changes/${fresh.change_id}.json`, `/s/${guess}/`, `/s/${guess}/changes/${fresh.change_id}`, `/s/${guess}/changes/${fresh.change_id}.json`]) {
+  // The read routes of slices 2 and 3 too (fix round 1, audit M10): History, the Setup pages,
+  // the health and the live Inbox's list.
+  const later = ['/history', '/database', '/agent', '/health', '/?pane=list'];
+  for (const path of ['/', `/changes/${fresh.change_id}`, `/changes/${fresh.change_id}.json`, `/s/${guess}/`, `/s/${guess}/changes/${fresh.change_id}`, `/s/${guess}/changes/${fresh.change_id}.json`, ...later.map((p) => `/s/${guess}${p}`)]) {
     const r = await rawRequest(s.port, 'GET', path, { Host: `localhost:${s.port}`, Cookie: cookie });
+    if (path.endsWith('/health') || path.endsWith('.json')) assert.equal(r.status, 403, `GET ${path} with only the cookie`);
+    else assert.match(r.text, /action="\/unlock"/, `GET ${path} with only the cookie is answered with Unlock`);
     for (const word of words) assert.ok(!r.text.includes(word), `GET ${path} with only the cookie shows ${word}`);
     if (segment) {
       assert.ok(!r.text.includes(segment), `GET ${path} with only the cookie reveals the private path`);
@@ -144,6 +152,18 @@ test('finding 6: an unlocked session\'s cookie, replayed by another program with
   await other.get('/');
   const borrowed = await other.get(`${s.browser.prefix}/changes/${fresh.change_id}`);
   for (const word of words) assert.ok(!borrowed.text.includes(word), `the private path with another session's cookie shows ${word}`);
+  // Another unlocked session's cookie under this session's path, on the later routes (audit M10).
+  const unlockedOther = await Browser.unlocked(s.port, PASSPHRASE);
+  for (const p of later) {
+    const r = await rawRequest(s.port, 'GET', `${s.browser.prefix}${p}`, { Host: `localhost:${s.port}`, Cookie: unlockedOther.cookie() });
+    if (p === '/health') assert.equal(r.status, 403, p);
+    else assert.match(r.text, /action="\/unlock"/, `${p} under another session's path is answered with Unlock`);
+    for (const word of [...words, segment]) assert.ok(!r.text.includes(word), `${p} under another session's path shows ${word}`);
+  }
+  // The same routes for the session whose path it is: the check above is not passing because
+  // the routes show nothing to anyone.
+  for (const p of later) assert.equal((await s.browser.get(s.browser.path(p))).status, 200, p);
+  assert.ok((await s.browser.get(s.browser.path('/database'))).text.includes('public.secrets'));
   // The browser that unlocked, with its private path, sees the change.
   assert.ok(segment.length > 0, 'unlocking gave no private path: the cookie alone is the only key');
   const page = await s.browser.open(fresh.change_id);
@@ -161,7 +181,12 @@ test('finding 6: the private path never leaves the review page: a referrer holds
   assert.doesNotMatch(index.text, /(href|action|src)="https?:/, 'the page links to another origin');
   const missing = await s.browser.get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000'));
   assert.equal(missing.status, 404);
-  assert.ok(!missing.text.includes(segment), 'the not-found page repeats the private path');
+  // An unknown change under the private path is answered in the app's shell, and only to the
+  // session whose path it is: its links are root-relative and name the segment, as the address
+  // bar does (design section 26.14). Asked by any other browser, the answer never names it.
+  assert.ok(missing.text.includes(`href="${s.browser.prefix}/"`), 'the shell\'s links are root-relative');
+  const stranger = await new Browser(s.port).get(s.browser.path('/changes/00000000-0000-4000-8000-000000000000'));
+  assert.ok(!stranger.text.includes(segment), 'another browser is told the private path');
   const garbage = await s.browser.get(s.browser.path('/nothing-here'));
   assert.ok(!garbage.text.includes(segment), 'the error page repeats the private path');
   assert.ok(!s.server.output().includes(segment), 'the server printed the private path');
@@ -230,7 +255,7 @@ test('a form post with Origin: null is still refused on unlock, approve and reje
     reason: 'A change to approve from a page with Origin: null.',
     operations: [{ key: { id: '1' }, set: { holder: 'Origin null' } }],
   });
-  const opened = await browser.open(fresh.change_id);
+  const opened = await browser.open(fresh.change_id, '?decide=approve');
   assert.equal(opened.digest, fresh.digest);
   const decision = { csrf: opened.csrf, digest: opened.digest, passphrase: PASSPHRASE };
   for (const action of ['approve', 'reject']) {
@@ -255,6 +280,7 @@ test('unlocking is rate-limited with approving: once too many wrong passphrases 
   const limited = await browser.post('/unlock', { csrf, next: '/', passphrase: PASSPHRASE });
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers['retry-after']) > 0);
-  assert.match(limited.text, /Too many wrong passphrases/);
+  assert.match(limited.text, /<p class="u-err" id="unlock-err" tabindex="-1" data-wait="\d+" data-say="Too many tries\. Wait [^"]+\.">Too many tries\. Wait (?:\d+ s|\d+ min|\d+ min \d+ s)\.<\/p>/);
+  assert.equal(/data-wait="(\d+)"/.exec(limited.text)![1], String(limited.headers['retry-after']), 'the wait the page says is Retry-After');
   assertShowsNothing(limited.text, 'the rate-limited page');
 });

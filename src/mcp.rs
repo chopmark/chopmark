@@ -118,6 +118,17 @@ pub async fn handle_post(service: &ChangeService, headers: &Headers, body: &[u8]
     let (Some(Value::String(method)), Some("2.0")) = (message.get("method"), message.get("jsonrpc").and_then(Value::as_str)) else {
         return reply(400, rpc_error(Value::Null, -32600, "Invalid Request", None));
     };
+    // The agent was heard from: the token was right (web.rs checks it first). The name its
+    // client gives, on `initialize` or in a request's own _meta, is kept for the review app to
+    // show; it decides nothing (design section 26.13).
+    let named = message.get("params").and_then(Value::as_object).and_then(|p| client_name(method, p));
+    let meta_era = message.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("io.modelcontextprotocol/protocolVersion")).is_some();
+    if method == "initialize" && !meta_era {
+        service.agent.connected(named);
+    } else {
+        service.agent.heard(named);
+    }
+    let agent = named.and_then(crate::agent::kept_name).or_else(|| service.agent.name());
     let Some(id) = message.get("id").cloned() else {
         // A notification: accepted, never answered.
         return Reply { status: 202, body: None, allow_post: false };
@@ -134,7 +145,16 @@ pub async fn handle_post(service: &ChangeService, headers: &Headers, body: &[u8]
     let meta_version = params.get("_meta").and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"));
     let header_version = headers.protocol_version.as_deref();
     let modern = meta_version.is_some() || header_version.is_some_and(is_after_legacy);
-    if modern { modern_request(service, headers, method, id, params).await } else { legacy_request(service, headers, method, id, params).await }
+    if modern { modern_request(service, headers, method, id, params, agent).await } else { legacy_request(service, headers, method, id, params, agent).await }
+}
+
+/// The name a client gives itself: `params.clientInfo.name` on `initialize` (2025 revisions),
+/// or `params._meta["io.modelcontextprotocol/clientInfo"].name` on any request (2026-07-28).
+/// Text the agent chose: shown escaped and with tokens, never used for a decision.
+fn client_name<'a>(method: &str, params: &'a Map<String, Value>) -> Option<&'a str> {
+    let meta = params.get("_meta").and_then(|m| m.get("io.modelcontextprotocol/clientInfo")).and_then(|c| c.get("name")).and_then(Value::as_str);
+    let initialize = if method == "initialize" { params.get("clientInfo").and_then(|c| c.get("name")).and_then(Value::as_str) } else { None };
+    meta.or(initialize)
 }
 
 /// A protocol version written as a date after the last legacy revision, such as 2026-07-28.
@@ -147,7 +167,7 @@ pub fn method_not_allowed() -> Reply {
     Reply { status: 405, body: Some(rpc_error(Value::Null, -32600, "Method not allowed: send JSON-RPC messages with POST", None)), allow_post: true }
 }
 
-async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str, id: Value, params: &Map<String, Value>) -> Reply {
+async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str, id: Value, params: &Map<String, Value>, agent: Option<String>) -> Reply {
     if let Some(v) = &headers.protocol_version
         && !LEGACY_VERSIONS.contains(&v.as_str())
     {
@@ -161,7 +181,7 @@ async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str
         }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
-        "tools/call" => match call_tool(service, params).await {
+        "tools/call" => match call_tool(service, params, agent).await {
             Ok(r) => r,
             Err(e) => return reply(200, rpc_error(id, -32602, &e, None)),
         },
@@ -170,7 +190,7 @@ async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str
     reply(200, rpc_result(id, result))
 }
 
-async fn modern_request(service: &ChangeService, headers: &Headers, method: &str, id: Value, params: &Map<String, Value>) -> Reply {
+async fn modern_request(service: &ChangeService, headers: &Headers, method: &str, id: Value, params: &Map<String, Value>, agent: Option<String>) -> Reply {
     let mismatch = |id: Value, why: String| reply(400, rpc_error(id, -32020, &format!("Header mismatch: {why}"), None));
     let meta = params.get("_meta").and_then(Value::as_object);
     let Some(version) = meta.and_then(|m| m.get("io.modelcontextprotocol/protocolVersion")).and_then(Value::as_str) else {
@@ -207,7 +227,7 @@ async fn modern_request(service: &ChangeService, headers: &Headers, method: &str
         }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools(), "ttlMs": 0, "cacheScope": "private" }),
-        "tools/call" => match call_tool(service, params).await {
+        "tools/call" => match call_tool(service, params, agent).await {
             Ok(r) => r,
             Err(e) => return reply(200, rpc_error(id, -32602, &e, None)),
         },
@@ -216,6 +236,17 @@ async fn modern_request(service: &ChangeService, headers: &Headers, method: &str
     result["resultType"] = json!("complete");
     result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": server_info() });
     reply(200, rpc_result(id, result))
+}
+
+/// A tool's answer as text, and what the ring keeps of it: nothing for a refusal.
+fn answered<T>(outcome: Result<T, crate::preview::Refusal>, target: impl FnOnce(&T) -> crate::agent::Target, text: fn(&T) -> String) -> (Result<String, crate::preview::Refusal>, crate::agent::Target) {
+    match outcome {
+        Ok(v) => {
+            let t = target(&v);
+            (Ok(text(&v)), t)
+        }
+        Err(refusal) => (Err(refusal), crate::agent::Target::Nothing),
+    }
 }
 
 fn text_result(text: String, is_error: bool) -> Value {
@@ -227,7 +258,9 @@ fn text_result(text: String, is_error: bool) -> Value {
 }
 
 /// Runs a tool. A refusal is a tool result with isError; an unknown tool is a protocol error.
-async fn call_tool(service: &ChangeService, params: &Map<String, Value>) -> Result<Value, String> {
+/// Each call to one of the five tools goes into the agent's ring (design section 26.13): the
+/// tool, the time, answered or refused, and what it touched, never a value or a reason.
+async fn call_tool(service: &ChangeService, params: &Map<String, Value>, agent: Option<String>) -> Result<Value, String> {
     let name = params.get("name").and_then(Value::as_str).ok_or("Invalid params: name the tool")?;
     let empty = Value::Object(Map::new());
     let args = match params.get("arguments") {
@@ -238,14 +271,16 @@ async fn call_tool(service: &ChangeService, params: &Map<String, Value>) -> Resu
     fn pretty<T: serde::Serialize>(v: &T) -> String {
         serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("Chopmark could not encode its answer: {e}"))
     }
-    let outcome = match name {
-        "describe" => service.describe().await.map(|v| pretty(&v)),
-        "read" => service.read(args.get("sql")).await.map(|v| pretty(&v)),
-        "propose" => service.propose(args).await.map(|v| pretty(&v)),
-        "status" => service.status(args.get("change_id")).map(|v| pretty(&v)),
-        "propose_undo" => service.propose_undo(args.get("change_id"), args.get("reason")).await.map(|v| pretty(&v)),
-        other => return Err(format!("Tool {other} not found")),
+    use crate::agent::{Target, Tool};
+    let Some(tool) = Tool::named(name) else { return Err(format!("Tool {name} not found")) };
+    let (outcome, target) = match tool {
+        Tool::Describe => answered(service.describe().await, |d| Target::Tables(d.tables.len()), pretty),
+        Tool::Read => answered(service.read(args.get("sql")).await, |r| Target::Rows(r.row_count), pretty),
+        Tool::Propose => answered(service.propose(args, agent).await, crate::agent::proposed, pretty),
+        Tool::Status => answered(service.status(args.get("change_id")), |v| Target::Status { change: v.change_id.clone(), status: v.status }, pretty),
+        Tool::ProposeUndo => answered(service.propose_undo(args.get("change_id"), args.get("reason"), agent).await, crate::agent::proposed, pretty),
     };
+    service.agent.record(crate::agent::Call { at_ms: crate::util::now_ms(), tool, ok: outcome.is_ok(), target });
     Ok(match outcome {
         Ok(text) => text_result(text, false),
         Err(refusal) => text_result(refusal.0, true),

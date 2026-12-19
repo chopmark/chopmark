@@ -17,7 +17,7 @@ use crate::apply::{ApplyOutcome, Reach, RecoveryOutcome, apply_change, lock_key,
 use crate::catalog::{compatibility, read_table, table_label};
 use crate::config::{Config, Limits};
 use crate::model::{Action, Attempt, Authorisation, Change, Execution, HistoryEntry, Operation, OrderedMap, Recovery, Status, can_transition, change_digest, key_text};
-use crate::pg::{Cell, Conn, ConnInfo};
+use crate::pg::{CancelGuard, Cell, Conn, ConnInfo};
 use crate::preview::{PreviewContext, PreviewInput, PreviewOptions, Refusal, parse_input, parse_reason, preview_change};
 use crate::privileges::{Access, Expected};
 use crate::read::{ReadResult, run_read};
@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 /// The most characters a person's message to the agent may hold (design section 24).
 pub const MESSAGE_MAX_CHARS: usize = 500;
+/// The row estimate gives up after this long, connecting included (design section 26.14, D4).
+pub const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A person's message to the agent as it is kept: every run of line breaks (and of the
 /// other characters that end a line) is one space, and white space at either end is
@@ -98,6 +100,9 @@ pub struct ChangeService {
     /// When insert previews took sequence numbers in the last hour, and how many (design
     /// section 23, A3: maxSequenceValuesPerHour).
     sequence_window: Mutex<std::collections::VecDeque<(Instant, u64)>>,
+    /// The agent as the review app shows it: its name, when it was last heard from, and its
+    /// last calls. In memory only; never used for a decision (design section 26.13).
+    pub agent: crate::agent::AgentLog,
 }
 
 /// The window of maxSequenceValuesPerHour.
@@ -181,10 +186,10 @@ pub async fn save_with_retries(mut save: impl FnMut() -> Result<(), String>, pau
 }
 
 #[derive(Serialize)]
-struct DescribeColumn {
+pub(crate) struct DescribeColumn {
     /// As Chopmark shows it, quoted unless it is a plain lower-case identifier; propose
     /// takes it as shown (design section 23.16, S5).
-    name: String,
+    pub(crate) name: String,
     /// The characters of the name that do not show, as U+XXXX.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unseen: Vec<String>,
@@ -193,9 +198,9 @@ struct DescribeColumn {
     nullable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     primary_key: Option<bool>,
-    changeable: bool,
+    pub(crate) changeable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
+    pub(crate) note: Option<String>,
     /// What an insert does with the column, when there is something to say (design section 23).
     #[serde(rename = "insert", skip_serializing_if = "Option::is_none")]
     on_insert: Option<String>,
@@ -203,22 +208,32 @@ struct DescribeColumn {
 
 /// Whether the writer can take one action on a table, and why not (design section 23, D2).
 #[derive(Serialize)]
-struct DescribeAction {
-    possible: bool,
+pub(crate) struct DescribeAction {
+    pub(crate) possible: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    reasons: Vec<String>,
+    pub(crate) reasons: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct DescribeActions {
-    update: DescribeAction,
-    insert: DescribeAction,
-    delete: DescribeAction,
+pub(crate) struct DescribeActions {
+    pub(crate) update: DescribeAction,
+    pub(crate) insert: DescribeAction,
+    pub(crate) delete: DescribeAction,
+}
+
+impl DescribeActions {
+    pub(crate) fn of(&self, action: Action) -> &DescribeAction {
+        match action {
+            Action::Update => &self.update,
+            Action::Insert => &self.insert,
+            Action::Delete => &self.delete,
+        }
+    }
 }
 
 #[derive(Serialize)]
-struct DescribeTable {
-    table: String,
+pub(crate) struct DescribeTable {
+    pub(crate) table: String,
     /// The characters of the schema or table name that do not show, as U+XXXX.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unseen: Vec<String>,
@@ -226,11 +241,14 @@ struct DescribeTable {
     /// says it for each action.
     supported: bool,
     reasons: Vec<String>,
-    actions: DescribeActions,
+    pub(crate) actions: DescribeActions,
     primary_key: Vec<String>,
-    columns: Vec<DescribeColumn>,
+    pub(crate) columns: Vec<DescribeColumn>,
     /// The extensions whose code runs when a row is updated, treated as built in (design section 19).
     extensions: Vec<String>,
+    /// Whether the table was found; for the Database page, never sent to the agent.
+    #[serde(skip)]
+    pub(crate) found: bool,
 }
 
 #[derive(Serialize)]
@@ -244,7 +262,7 @@ struct DescribeLimits {
 #[derive(Serialize)]
 pub struct Describe {
     database: String,
-    tables: Vec<DescribeTable>,
+    pub(crate) tables: Vec<DescribeTable>,
     limits: DescribeLimits,
     how_to_change: &'static str,
     granted_to_everyone: GrantedToEveryone,
@@ -317,6 +335,7 @@ impl ChangeService {
             creating: Mutex::new(()),
             unsaved: Mutex::new(HashMap::new()),
             sequence_window: Mutex::new(std::collections::VecDeque::new()),
+            agent: crate::agent::AgentLog::new(crate::util::now_ms()),
         })
     }
 
@@ -362,6 +381,70 @@ impl ChangeService {
         change_view(change, self.review_url(&change.id))
     }
 
+    /// About how many rows a table holds, as Postgres estimates it (`pg_class.reltuples`),
+    /// read by the reader role on a connection of its own (design sections 26.12 and 26.14).
+    /// The connection counts against the agent's limit of database work: it takes one of the
+    /// agent's permits, and is skipped when none is free. The whole read, connecting
+    /// included, has a hard limit of ESTIMATE_TIMEOUT, whatever the role's connection string
+    /// says. None when it cannot be read in time or Postgres has no estimate. It reads the
+    /// catalog only and decides nothing.
+    async fn rows_estimate(&self, schema: &str, name: &str) -> Option<i64> {
+        let _permit = self.agent_work.clone().try_acquire_owned().ok()?;
+        let read = async {
+            let mut conn = Conn::connect(&self.reader, "estimate", ESTIMATE_TIMEOUT).await.ok()?;
+            conn.set_reply_timeout(Some(ESTIMATE_TIMEOUT));
+            let result = conn
+                .query("SELECT c.reltuples::bigint::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2", &[Some(schema), Some(name)])
+                .await
+                .ok();
+            conn.close().await;
+            let n: i64 = result?.rows.first()?.first()?.as_ref()?.parse().ok()?;
+            (n >= 0).then_some(n)
+        };
+        tokio::time::timeout(ESTIMATE_TIMEOUT, read).await.ok().flatten()
+    }
+
+    /// Whether the database answers: a new connection as the reader role, `SELECT 1`, within
+    /// `timeout` (design section 26.12). The time it took, or why not. Read only; the web
+    /// layer bounds how often it runs.
+    pub async fn ping(&self, timeout: Duration) -> Result<Duration, String> {
+        let started = Instant::now();
+        let work = async {
+            let mut conn = Conn::connect(&self.reader, "health", timeout).await.map_err(|e| e.to_string())?;
+            conn.set_reply_timeout(Some(timeout));
+            let r = conn.simple("SELECT 1").await.map_err(|e| e.to_string());
+            conn.close().await;
+            r.map(|_| ())
+        };
+        match tokio::time::timeout(timeout, work).await {
+            Ok(Ok(())) => Ok(started.elapsed()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("no answer".into()),
+        }
+    }
+
+    /// Takes a change that was not applied out of the Inbox; History keeps it (design section
+    /// 26.12). It writes nothing to the database and changes no status: it marks the record.
+    pub async fn dismiss(&self, id: &str) -> Result<Change, Decision> {
+        // An id with no record leaves nothing behind: no per-change lock is made for it
+        // (design section 26.14, A4). Only a stale or not applied change can be dismissed, and
+        // neither status changes again, so reading it first decides nothing.
+        if self.store.get(id).map_err(Decision::Failed)?.is_none() {
+            return Err(Decision::NotFound);
+        }
+        let lock = self.lock_for(id);
+        let _guard = lock.lock().await;
+        let Some(mut change) = self.store.get(id).map_err(Decision::Failed)? else { return Err(Decision::NotFound) };
+        if !matches!(change.status, Status::Stale | Status::NotApplied) {
+            return Err(Decision::Conflict(format!("This change is {}. Only a change that was not applied can be dismissed.", change.status.as_str())));
+        }
+        if change.dismissed_at.is_none() {
+            change.dismissed_at = Some(now_iso());
+            self.store.save(&change).map_err(Decision::Failed)?;
+        }
+        Ok(change)
+    }
+
     /// One step for a change at a time within this process.
     fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().expect("lock map");
@@ -392,16 +475,55 @@ impl ChangeService {
 
     pub async fn describe(&self) -> Result<Describe, Refusal> {
         let _permit = self.agent_permit()?;
+        self.describe_tables(false).await
+    }
+
+    /// What describe gives the agent, for the review app's Database page (design section
+    /// 26.13): the same catalog reads, as the reader role, without taking one of the agent's
+    /// permits. The web layer runs it for an unlocked session only, at most once in 30
+    /// seconds, never two at once. The page stops waiting after a few seconds by dropping
+    /// this read; its statement is then cancelled in the database (fix round 1, audit A10).
+    pub async fn describe_for_page(&self) -> Result<Describe, Refusal> {
+        self.describe_tables(true).await
+    }
+
+    /// The catalog reads of describe. With `cancel_when_dropped`, a read that is dropped while
+    /// a statement runs sends Postgres a cancel request for it, as a dropped agent read does
+    /// (design section 22.4); every way out of the reads closes the connection first, so a
+    /// read that ends has nothing left to cancel.
+    async fn describe_tables(&self, cancel_when_dropped: bool) -> Result<Describe, Refusal> {
         let mut conn =
             Conn::connect(&self.reader, "describe", Duration::from_secs(10)).await.map_err(|e| Refusal(format!("Could not read the catalogs: {e}")))?;
         conn.set_catalog_budget(self.limits.catalog_max_bytes);
+        let guard = cancel_when_dropped.then(|| CancelGuard::new(conn.cancel_key(), None));
+        let tables = self.describe_in(&mut conn).await;
+        conn.close().await;
+        if let Some(guard) = guard {
+            guard.done();
+        }
+        let tables = tables?;
+        Ok(Describe {
+            database: self.config.database.label.clone(),
+            tables,
+            limits: DescribeLimits {
+                rows_per_change: self.limits.max_rows,
+                read_rows: self.limits.read_max_rows,
+                read_bytes: self.limits.read_max_bytes,
+                read_timeout_ms: self.limits.read_timeout_ms,
+            },
+            how_to_change: HOW_TO_CHANGE,
+            granted_to_everyone: self.granted.lock().expect("granted").clone(),
+        })
+    }
+
+    /// Each chosen table as describe gives it, read on `conn`.
+    async fn describe_in(&self, conn: &mut Conn) -> Result<Vec<DescribeTable>, Refusal> {
         let mut tables = Vec::new();
         let mut zone: Option<(String, bool)> = None;
         for settings in &self.config.tables {
-            let info = match read_table(&mut conn, &settings.schema, &settings.name).await {
+            let info = match read_table(conn, &settings.schema, &settings.name).await {
                 Ok(i) => i,
                 Err(e) => {
-                    conn.close().await;
                     return Err(Refusal(format!("Could not read the catalogs: {e}")));
                 }
             };
@@ -423,10 +545,9 @@ impl ChangeService {
                 && insert_possible
                 && info.as_ref().is_some_and(|i| i.columns.iter().any(crate::defaults::time_without_zone))
             {
-                match crate::catalog::ordinary_time_zone(&mut conn).await {
+                match crate::catalog::ordinary_time_zone(conn).await {
                     Ok(z) => zone = Some(z),
                     Err(e) => {
-                        conn.close().await;
                         return Err(Refusal(format!("Could not read the catalogs: {e}")));
                     }
                 }
@@ -474,21 +595,10 @@ impl ChangeService {
                 primary_key: info.as_ref().map(|i| i.primary_key.iter().map(|p| crate::sql::shown_name(p.as_str())).collect()).unwrap_or_default(),
                 columns,
                 extensions: info.as_ref().map(crate::catalog::extension_places).unwrap_or_default(),
+                found: info.is_some(),
             });
         }
-        conn.close().await;
-        Ok(Describe {
-            database: self.config.database.label.clone(),
-            tables,
-            limits: DescribeLimits {
-                rows_per_change: self.limits.max_rows,
-                read_rows: self.limits.read_max_rows,
-                read_bytes: self.limits.read_max_bytes,
-                read_timeout_ms: self.limits.read_timeout_ms,
-            },
-            how_to_change: HOW_TO_CHANGE,
-            granted_to_everyone: self.granted.lock().expect("granted").clone(),
-        })
+        Ok(tables)
     }
 
     /// One read. What the roles can reach is asked again first when the last
@@ -547,7 +657,9 @@ impl ChangeService {
         Ok(change)
     }
 
-    pub async fn propose(&self, args: &Value) -> Result<ProposalResult, Refusal> {
+    /// `agent_name`: the name the agent's client gave itself, kept on the record for the
+    /// review app to show (design section 26.13). Outside the digest; never used for a decision.
+    pub async fn propose(&self, args: &Value, agent_name: Option<String>) -> Result<ProposalResult, Refusal> {
         let input = parse_input(args.get("table"), args.get("reason"), args.get("operations"), &self.limits)?;
         self.room_for_one_more()?;
         let permit = self.agent_permit()?;
@@ -560,11 +672,14 @@ impl ChangeService {
             Some(permit),
         )
         .await?;
+        let mut content = content;
+        content.table_rows_estimate = self.rows_estimate(&content.table.schema, &content.table.name).await;
+        content.agent_name = agent_name;
         let change = self.create(content)?;
         Ok(proposal_result(&change, self.view(&change)))
     }
 
-    pub async fn propose_undo(&self, id: Option<&Value>, reason: Option<&Value>) -> Result<ProposalResult, Refusal> {
+    pub async fn propose_undo(&self, id: Option<&Value>, reason: Option<&Value>, agent_name: Option<String>) -> Result<ProposalResult, Refusal> {
         let Some(Value::String(id)) = id else { return Err(Refusal("Give the change id.".into())) };
         // The same checks as propose (design section 17, finding 4).
         let text = parse_reason(reason)?;
@@ -649,6 +764,9 @@ impl ChangeService {
             Some(permit),
         )
         .await?;
+        let mut content = content;
+        content.table_rows_estimate = self.rows_estimate(&content.table.schema, &content.table.name).await;
+        content.agent_name = agent_name;
         let change = self.create(content)?;
         Ok(proposal_result(&change, self.view(&change)))
     }
@@ -878,6 +996,50 @@ fn prune_locks(locks: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>, removed
     }
 }
 
+/// One table as describe would give it, for the review app's tests: its shown name, each
+/// action's reasons (empty when possible), its columns (shown name, changeable, note), and
+/// whether it was found.
+#[cfg(test)]
+pub(crate) type SampleTable<'a> = (&'a str, [Vec<&'a str>; 3], Vec<(&'a str, bool, Option<&'a str>)>, bool);
+
+/// A describe answer made of sample tables, for the review app's tests.
+#[cfg(test)]
+pub(crate) fn describe_sample(tables: Vec<SampleTable>) -> Describe {
+    let action = |reasons: &Vec<&str>| DescribeAction { possible: reasons.is_empty(), reasons: reasons.iter().map(|r| r.to_string()).collect() };
+    Describe {
+        database: "app on h:1".into(),
+        tables: tables
+            .into_iter()
+            .map(|(table, [u, i, d], columns, found)| DescribeTable {
+                table: table.into(),
+                unseen: Vec::new(),
+                supported: u.is_empty(),
+                reasons: u.iter().map(|r| r.to_string()).collect(),
+                actions: DescribeActions { update: action(&u), insert: action(&i), delete: action(&d) },
+                primary_key: vec!["id".into()],
+                columns: columns
+                    .into_iter()
+                    .map(|(name, changeable, note)| DescribeColumn {
+                        name: name.into(),
+                        unseen: Vec::new(),
+                        type_name: "text".into(),
+                        nullable: true,
+                        primary_key: None,
+                        changeable,
+                        note: note.map(str::to_string),
+                        on_insert: None,
+                    })
+                    .collect(),
+                extensions: Vec::new(),
+                found,
+            })
+            .collect(),
+        limits: DescribeLimits { rows_per_change: 500, read_rows: 1000, read_bytes: 1, read_timeout_ms: 1 },
+        how_to_change: HOW_TO_CHANGE,
+        granted_to_everyone: GrantedToEveryone::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +1126,132 @@ mod tests {
         drop(held);
         prune_locks(&mut locks, &["b".into()]);
         assert_eq!(locks.keys().collect::<Vec<_>>(), ["c"]);
+    }
+
+    /// A service over an empty data directory whose reader connects to `reader_url`.
+    fn service_for(reader_url: &str) -> ChangeService {
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "database": { "label": "app on 127.0.0.1:1", "host": "127.0.0.1", "port": "1", "database": "app", "databaseOid": "1", "systemIdentifier": "1", "serverVersion": "16", "installationId": "00000000-0000-4000-8000-000000000000" },
+            "readerUrl": reader_url,
+            "writerUrl": reader_url,
+            "roles": { "reader": "r", "writer": "w" },
+            "tables": [],
+            "port": 7420,
+            "tokenSha256": "00",
+            "passphrase": { "algorithm": "scrypt", "N": 1024, "r": 8, "p": 1, "keyLength": 32, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+            "approverLabel": "tests",
+            "retentionDays": 30,
+            "lockSecret": "secret",
+            "operator": "op"
+        }))
+        .unwrap();
+        ChangeService::new(config, Limits::default(), &dir, "http://localhost:7420".into(), GrantedToEveryone::from_access(&Access::default())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dismissing_an_id_with_no_record_leaves_no_lock_behind() {
+        // Design section 26.14, A4 and D9: a well-formed id that is not there is refused before
+        // the map of per-change locks is touched.
+        let service = service_for("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        for _ in 0..50 {
+            assert!(matches!(service.dismiss(&crate::util::uuid_v4()).await, Err(Decision::NotFound)));
+        }
+        assert_eq!(service.locks.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_decision_whose_digest_is_not_the_changes_is_refused_and_changes_nothing() {
+        // Audit E4: the digest ties a decision to the version of the change the page showed.
+        // Another change's digest, an empty one and a made-up one are each refused, for
+        // approve and for reject, before anything is applied or recorded.
+        let service = service_for("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        let mut a = crate::store::tests::sample("00000000-0000-4000-8000-0000000000a1", Status::Pending, "2026-12-18T00:00:00.000Z");
+        a.digest = "a".repeat(64);
+        let mut b = crate::store::tests::sample("00000000-0000-4000-8000-0000000000b2", Status::Pending, "2026-12-18T00:00:00.000Z");
+        b.digest = "b".repeat(64);
+        service.store.save(&a).unwrap();
+        service.store.save(&b).unwrap();
+        let different = "This page showed a different version of the change. Reload it and review again.";
+        for digest in [b.digest.as_str(), "", "x", &"a".repeat(63), &format!("{} ", a.digest), &a.digest.to_uppercase()] {
+            match service.approve(&a.id, digest).await {
+                Err(Decision::Conflict(m)) => assert_eq!(m, different, "approve with {digest:?}"),
+                other => panic!("approve with {digest:?}: {:?}", other.map(|c| c.status)),
+            }
+            match service.reject(&a.id, digest, Some("no".into())).await {
+                Err(Decision::Conflict(m)) => assert_eq!(m, different, "reject with {digest:?}"),
+                other => panic!("reject with {digest:?}: {:?}", other.map(|c| c.status)),
+            }
+        }
+        let kept = service.store.get(&a.id).unwrap().unwrap();
+        assert_eq!((kept.status, kept.authorisation.is_none(), kept.reject_message.is_none()), (Status::Pending, true, true), "nothing was recorded");
+        assert_eq!(service.store.get(&b.id).unwrap().unwrap().status, Status::Pending);
+        // The right digest is taken: a rejection needs no database.
+        assert_eq!(service.reject(&a.id, &a.digest, None).await.map(|c| c.status).ok(), Some(Status::Rejected));
+    }
+
+    #[tokio::test]
+    async fn only_a_change_that_was_not_applied_can_be_dismissed() {
+        // Audit M9: dismissing hides a change from Needs a look. An unknown outcome above all
+        // must stay there, and so must every status but stale and not applied.
+        let service = service_for("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        for (i, status) in [Status::Pending, Status::Approved, Status::Applied, Status::Rejected, Status::Unknown, Status::Stale, Status::NotApplied].into_iter().enumerate() {
+            let change = crate::store::tests::sample(&format!("00000000-0000-4000-8000-00000000000{i}"), status, "2026-12-18T00:00:00.000Z");
+            service.store.save(&change).unwrap();
+            let result = service.dismiss(&change.id).await;
+            let kept = service.store.get(&change.id).unwrap().unwrap();
+            if matches!(status, Status::Stale | Status::NotApplied) {
+                assert!(result.is_ok(), "{status:?}");
+                assert!(kept.dismissed_at.is_some(), "{status:?}: dismissed");
+            } else {
+                match result {
+                    Err(Decision::Conflict(m)) => assert_eq!(m, format!("This change is {}. Only a change that was not applied can be dismissed.", status.as_str())),
+                    other => panic!("{status:?}: {:?}", other.map(|c| c.status)),
+                }
+                assert!(kept.dismissed_at.is_none(), "{status:?}: nothing written");
+            }
+            assert_eq!(kept.status, status, "{status:?}: the status is unchanged");
+        }
+    }
+
+    /// A server that accepts connections and never answers.
+    async fn silent_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                kept.push(socket);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn the_row_estimate_gives_up_after_two_seconds_whatever_the_connection_string_says() {
+        // Design section 26.14, D4: connect_timeout=0 in the role's connection string means no
+        // bound at all for connecting; the estimate still gives up at ESTIMATE_TIMEOUT.
+        let port = silent_server().await;
+        let service = service_for(&format!("postgresql://r:p@127.0.0.1:{port}/app?sslmode=disable&connect_timeout=0"));
+        let started = Instant::now();
+        assert_eq!(service.rows_estimate("public", "t").await, None);
+        let took = started.elapsed();
+        assert!(took >= ESTIMATE_TIMEOUT - Duration::from_millis(100) && took < ESTIMATE_TIMEOUT + Duration::from_millis(800), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_row_estimate_takes_one_of_the_agents_permits_or_is_skipped() {
+        // Design section 26.14, D5: the estimate's connection counts against the agent's limit
+        // of database work; with every permit taken it is not read at all.
+        let port = silent_server().await;
+        let service = service_for(&format!("postgresql://r:p@127.0.0.1:{port}/app?sslmode=disable"));
+        let all = service.agent_work.clone().try_acquire_many_owned(service.limits.max_concurrent_database_work.clamp(1, 1024) as u32).unwrap();
+        let started = Instant::now();
+        assert_eq!(service.rows_estimate("public", "t").await, None);
+        assert!(started.elapsed() < Duration::from_millis(200), "skipped at once, not after the timeout");
+        drop(all);
     }
 }

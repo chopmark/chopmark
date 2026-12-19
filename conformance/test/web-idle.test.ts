@@ -81,7 +81,8 @@ test('web: with maxHttpConnections idle keep-alive connections open, the person 
     const person = await fresh(s.browser.path('/'), { Cookie: s.browser.cookie() });
     assert.ok('status' in person, `the review page did not answer the person (${'error' in person ? person.error : ''}) after ${person.ms} ms`);
     assert.equal(person.status, 200);
-    assert.match(person.text, /waiting for review/);
+    // The Inbox (design section 26.4): only an unlocked session is shown it.
+    assert.match(person.text, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">\d+ waiting<\/span>/);
     assert.ok(person.ms < 1000, `the person waited ${person.ms} ms`);
 
     // Every slot is taken: the connections that found none free were answered, never dropped

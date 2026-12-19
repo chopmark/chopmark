@@ -214,10 +214,21 @@ pub fn flags(view: &ChangeView) -> Vec<Flag> {
             out.push(Flag { place: Place::Column(i), kind: Kind::Mixed(mixed, Side::This) });
         }
     }
+    let keys: Vec<usize> = view.primary_key.iter().filter_map(|k| view.columns.iter().position(|c| &c.0 == k)).collect();
     for (r, row) in view.rows.iter().enumerate() {
         for cell in &row.changed {
             for kind in cell_flags(view.action, cell) {
                 out.push(Flag { place: Place::Cell { row: r, col: cell.index }, kind });
+            }
+        }
+        // An update's key that the change leaves as it is still says which row is written:
+        // characters that do not show and look-alike letters in it are flagged too, so that
+        // `admin` and `admin` with a zero-width space are told apart (design section 26.14, C6).
+        if view.action == Action::Update {
+            for cell in row.untouched.iter().filter(|c| keys.contains(&c.index)) {
+                for kind in text_kinds(&value(&cell.before), &None) {
+                    out.push(Flag { place: Place::Cell { row: r, col: cell.index }, kind });
+                }
             }
         }
     }
@@ -248,6 +259,20 @@ mod tests {
             filled: OrderedMap::default(),
         }];
         crate::view::change_view(&change, String::new())
+    }
+
+    #[test]
+    fn an_updates_key_with_hidden_characters_is_flagged_where_it_stays_the_same() {
+        // Design section 26.14, C6: the key names the row that is written.
+        let s = |v: &str| Some(v.to_string());
+        let view = update(vec![s("ad\u{200b}min"), s("free"), s("x")], vec![s("ad\u{200b}min"), s("pro"), s("x")], vec![("plan", s("pro"))]);
+        let all = flags(&view);
+        assert_eq!(all, [Flag { place: Place::Cell { row: 0, col: 0 }, kind: Kind::Unseen(vec!['\u{200b}'], Side::This) }]);
+        assert_eq!(count(&view).flags, 1, "the Inbox counts it too");
+        let mixed = update(vec![s("p\u{0430}ypal"), s("free"), s("x")], vec![s("p\u{0430}ypal"), s("pro"), s("x")], vec![("plan", s("pro"))]);
+        assert_eq!(flags(&mixed), [Flag { place: Place::Cell { row: 0, col: 0 }, kind: Kind::Mixed(vec!['\u{0430}'], Side::This) }]);
+        let plain = update(vec![s("admin"), s("free"), s("x")], vec![s("admin"), s("pro"), s("x")], vec![("plan", s("pro"))]);
+        assert!(flags(&plain).is_empty(), "a plain key is not flagged");
     }
 
     #[test]

@@ -216,6 +216,7 @@ pub fn ms_from_pg_time(text: &str) -> Option<i64> {
 
 /// `2026-12-17 11:28:05 +05:30`: a moment in this machine's local time, in whole seconds,
 /// with its offset from UTC.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn local_full(ms: i64) -> String {
     let offset = local_offset_seconds(ms);
     let t = local_time_with_offset(ms, offset);

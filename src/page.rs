@@ -1,17 +1,13 @@
-// The review app's pages (design section 24): the shell every page shares, Unlock, the
-// Inbox and History; the change sheet is in sheet.rs. Plain HTML and CSS, no script, no
-// external assets: the one stylesheet is in style.rs, the typefaces are served from this
-// origin. Every value placed in the markup goes through `esc`, which escapes & < > " and
-// '. Database values are never trusted.
+// What every page of the review app writes values with (design sections 24.3 and 26): the
+// escaping, the token for what cannot be seen, the notes on a value, names, statuses and
+// times. The pages themselves are in app.rs (the shell, Unlock, the lists) and detail.rs (a
+// change and its decision bar). Every value placed in the markup goes through `esc`, which
+// escapes & < > " and ', or through `text_markup`. Database values are never trusted.
 
-use crate::catalog::DatabaseIdentity;
 use crate::flags::Side;
 use crate::model::{Action, Status};
 use crate::pg::Cell;
-use crate::store::{ATTENTION_SHOWN, ChangeSummary, Listing};
 use crate::util::{LocalTime, local_time, ms_from_iso};
-
-pub use crate::style::css_hash;
 
 pub fn esc(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -38,27 +34,21 @@ pub fn code_point(c: char) -> String {
     format!("U+{:04X}", c as u32)
 }
 
-/// Code points named in a sentence, each the same dashed token as inside a value
-/// (design section 24.4, revision 2, R14).
-pub fn code_point_tokens(chars: &[char]) -> String {
-    chars.iter().map(|c| format!("<span class=\"tok\">{}</span>", code_point(*c))).collect::<Vec<_>>().join(", ")
-}
 
-/// The same list in brackets, "(U+200B, U+202E)", that never comes loose from them: each
-/// token is kept on one line with the bracket or the comma beside it (design section 24.15,
-/// S11). A line may still break between two tokens, so a long list fits a phone.
-pub fn bracketed_tokens(chars: &[char]) -> String {
+/// The code points of `chars` as chips, joined as a sentence lists them ("U+200B and U+202E"),
+/// with no bracket or comma around a chip (design section 26.14, craft S6). `end` (a full stop)
+/// stays on one line with the last chip, so it never starts a line of its own.
+pub fn listed_tokens(chars: &[char], end: &str) -> String {
     let n = chars.len();
     chars
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let open = if i == 0 { "(" } else { "" };
-            let close = if i + 1 == n { ")" } else { "," };
-            format!("<span class=\"nw\">{open}<span class=\"tok\">{}</span>{close}</span>", code_point(*c))
+            let chip = format!("<span class=\"tok\">{}</span>", code_point(*c));
+            let joint = if i + 2 == n { " and " } else if i + 1 < n { ", " } else { "" };
+            if i + 1 == n && !end.is_empty() { format!("<span class=\"nw\">{chip}{end}</span>") } else { format!("{chip}{joint}") }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect()
 }
 
 /// The label of a run of `n` white space characters `c`, as its token shows it.
@@ -105,7 +95,7 @@ fn mixed_positions(chars: &[char]) -> Vec<bool> {
 }
 
 /// The name of the alphabet of a Cyrillic or Greek letter.
-fn script(c: char) -> &'static str {
+pub fn script(c: char) -> &'static str {
     if in_table(crate::unicode_tables::CYRILLIC, c) { "Cyrillic" } else { "Greek" }
 }
 
@@ -187,9 +177,21 @@ pub fn text_markup(text: &str) -> String {
     text_markup_to(text, usize::MAX)
 }
 
+/// The first `limit` characters of a text that is meant to be one line (the agent's name,
+/// design section 26.13), marked as `text_markup` marks them, with a line break shown as its
+/// token too.
+pub fn line_markup_to(text: &str, limit: usize) -> String {
+    markup_to(text, limit, false)
+}
+
 /// The first `limit` characters of `text`, marked as `text_markup` marks them in the whole
 /// text (white space at the cut is not the end of the value).
 fn text_markup_to(text: &str, limit: usize) -> String {
+    markup_to(text, limit, true)
+}
+
+/// `lines`: a line break stays a line break; otherwise it is a token like any control character.
+fn markup_to(text: &str, limit: usize, lines: bool) -> String {
     let marks = Marks::of(text);
     let chars = &marks.chars;
     let n = chars.len().min(limit);
@@ -217,7 +219,7 @@ fn text_markup_to(text: &str, limit: usize) -> String {
             i = j;
             continue;
         }
-        if c != '\n' && in_table(crate::unicode_tables::UNSEEN, c) {
+        if (c != '\n' || !lines) && in_table(crate::unicode_tables::UNSEEN, c) {
             out.push_str(&token(&code_point(c), "a character that does not show", &c.to_string()));
         } else if mixed[i] {
             out.push_str(&glyph_token(c));
@@ -229,7 +231,7 @@ fn text_markup_to(text: &str, limit: usize) -> String {
     out
 }
 
-/// "This text holds a character that does not show (U+200B)." for the text, the text
+/// "This text holds a character that does not show: U+200B." for the text, the text
 /// before, or both (design sections 22.7 and 24.12).
 pub fn unseen_words(chars: &[char], side: Side) -> String {
     let what = if chars.len() == 1 { "a character that does not show" } else { "characters that do not show" };
@@ -238,7 +240,7 @@ pub fn unseen_words(chars: &[char], side: Side) -> String {
         Side::Before => "The text before holds",
         Side::Both => "Before and after hold",
     };
-    format!("{who} {what} {}.", bracketed_tokens(chars))
+    format!("{who} {what}: {}", listed_tokens(chars, "."))
 }
 
 /// Joins words as a sentence lists them: "a", "a and b", "a, b and c".
@@ -275,7 +277,7 @@ fn mixed_words_of(texts: &[&str], chars: &[char]) -> Vec<String> {
     out
 }
 
-/// "`pаypal` mixes Latin and Cyrillic letters: the `а` is Cyrillic (U+0430)." for the
+/// "`pаypal` mixes Latin and Cyrillic letters: the `а` is the Cyrillic letter U+0430." for the
 /// words of `texts` that hold the letters `chars` (design section 24.13, S2): the words as
 /// the page draws them, each letter in its dashed mark, its alphabet and its code point.
 pub fn mixed_words(texts: &[&str], chars: &[char], side: Side) -> String {
@@ -291,9 +293,15 @@ pub fn mixed_words(texts: &[&str], chars: &[char], side: Side) -> String {
     if scripts.len() > 1 {
         scripts = vec!["Cyrillic", "Greek"];
     }
-    let letters: Vec<String> = chars.iter().map(|c| format!("the {} is {} {}", glyph_token(*c), script(*c), bracketed_tokens(&[*c]))).collect();
+    // "the а is the Cyrillic letter U+0430": no bracket or comma around a chip (craft S6).
+    let n = chars.len();
+    let letters: Vec<String> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("the {} is the {} letter {}", glyph_token(*c), script(*c), listed_tokens(&[*c], if i + 1 == n { "." } else { "" })))
+        .collect();
     let verb = if words.len() == 1 { "mixes" } else { "mix" };
-    let what = format!("{verb} Latin and {} letters: {}.", scripts.join(" and "), letters.join(", "));
+    let what = format!("{verb} Latin and {} letters: {}", scripts.join(" and "), listed(&letters));
     let words = if shown.is_empty() { "A word".to_string() } else { listed(&shown) };
     match side {
         Side::This => format!("{words} {what}"),
@@ -378,6 +386,7 @@ pub fn value_markup(value: &Cell, class: &str, whole: bool) -> String {
 }
 
 /// A cell's value with the notes that name what does not show; folded when long.
+#[cfg(test)]
 pub fn cell_markup(value: &Cell) -> String {
     let mut out = value_markup(value, "", false);
     if let Some(t) = value {
@@ -437,6 +446,25 @@ pub fn edge_space_note(where_: &str) -> String {
     format!("<span class=\"note flag\" data-space=\"edge\">Before and after differ only in white space {where_}: the change adds or removes spaces, tabs or line breaks there.</span>")
 }
 
+/// The same markup with a place to break the line after each "." and "_" of its text, so a
+/// long name wraps at its parts rather than mid-word (craft S9 and S13). `<wbr>` adds no
+/// character: the element's text is still exactly the name. Tags are left as they are; a token
+/// holds no "." or "_" in its attributes.
+pub fn with_breaks(markup: &str) -> String {
+    let mut out = String::with_capacity(markup.len() + 16);
+    let mut in_tag = false;
+    for c in markup.chars() {
+        out.push(c);
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            '.' | '_' if !in_tag => out.push_str("<wbr>"),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A name, already as Chopmark shows it, in one element that keeps its spaces as they
 /// are, as a value's does (design section 23.17, T7), with the token in place for what
 /// does not show.
@@ -444,39 +472,37 @@ pub fn shown_markup(shown: &str) -> String {
     format!("<span class=\"name\">{}</span>", text_markup(shown))
 }
 
-/// A table's name as shown. Where it sits in a sentence or a line, the stylesheet keeps
-/// it from breaking at its dot (design section 24.2).
-pub fn table_markup(shown: &str) -> String {
-    shown_markup(shown)
-}
-
-/// A schema, table or column name as the page shows it (design section 23.16, S5): quoted
-/// unless it is a plain lower-case identifier, and flagged, as a value is, when it holds
-/// characters that do not show or a word that mixes alphabets.
-pub fn name_markup(name: &str) -> String {
-    let mut out = shown_markup(&crate::sql::shown_name(name));
-    out.push_str(&name_notes(name));
-    out
-}
-
-/// The notes on a name that holds characters that do not show, or a mixed word.
-pub fn name_notes(name: &str) -> String {
-    let mut out = String::new();
-    let hidden = name_unseen(name);
-    if !hidden.is_empty() {
-        let codes: Vec<String> = hidden.iter().map(|c| code_point(*c)).collect();
-        out.push_str(&format!(
-            "<span class=\"note flag\" data-unseen=\"{}\">This name holds characters that do not show: {}.</span>",
-            codes.join(" "),
-            code_point_tokens(&hidden)
-        ));
-    }
-    let mixed = mixed_alphabet_letters(name);
-    if !mixed.is_empty() {
-        out.push_str(&format!("<span class=\"note flag\" data-mixed=\"{}\">In this name, {}</span>", codes(&mixed), mixed_words(&[name], &mixed, Side::This)));
+/// Text that goes where no token can be drawn (design section 26.14): a page's title, an
+/// `aria-label` or `title`, the live region, a text the Copy buttons put on the clipboard, a
+/// command to paste into a terminal. Each control character (a line break and a tab
+/// included), each character that does not show, each character that changes the direction
+/// of text and each look-alike letter inside a Latin word is written as a text token,
+/// `<U+202E>`, as the terminal output writes it (`term::visible`). Everything else is kept.
+/// The result is plain text: it is escaped where it is placed. Applying it twice is the same
+/// as once.
+pub fn plain_tokens(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mixed = mixed_positions(&chars);
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        if crate::term::needs_token(*c) {
+            out.push_str(&crate::term::visible(&c.to_string()));
+        } else if in_table(crate::unicode_tables::UNSEEN, *c) || mixed[i] {
+            out.push_str(&format!("<U+{:04X}>", *c as u32));
+        } else {
+            out.push(*c);
+        }
     }
     out
 }
+
+/// Whether `plain_tokens` would change a text.
+pub fn needs_plain_tokens(text: &str) -> bool {
+    plain_tokens(text) != text
+}
+
+
+
 
 /// The characters of a name that do not show (design section 23.16, S5): those a value is
 /// flagged for, and a space or other white space at either end of the name.
@@ -558,27 +584,8 @@ pub fn status_word(status: Status) -> &'static str {
     }
 }
 
-/// The glyph beside the word in a badge, hidden from screen readers.
-fn glyph(status: Status) -> &'static str {
-    match status {
-        Status::Applied => "\u{2713}",
-        Status::Unknown => "?",
-        Status::NotApplied => "\u{00d7}",
-        _ => "",
-    }
-}
 
-pub fn status_class(status: Status) -> String {
-    status.as_str().replacen(' ', "-", 1)
-}
 
-/// A badge: one geometry, a shape of its own per status, the word as text and the glyph,
-/// where the status has one, hidden from screen readers (design section 24.2).
-pub fn badge(status: Status) -> String {
-    let g = glyph(status);
-    let g = if g.is_empty() { String::new() } else { format!("<span class=\"g\" aria-hidden=\"true\">{g}</span>") };
-    format!("<span class=\"badge badge-{}\">{g}{}</span>", status_class(status), status_word(status))
-}
 
 /// "Update 40 rows", "Insert 1 row"; an undo says so first.
 pub fn action_words(action: Action, kind: &str, rows: usize) -> String {
@@ -600,21 +607,7 @@ fn local(iso: &str) -> Option<LocalTime> {
     ms_from_iso(iso).map(local_time)
 }
 
-/// "14:02:11" in local time, with the date before it when it is not today.
-pub fn clock(iso: &str, now_ms: i64) -> String {
-    match ms_from_iso(iso) {
-        Some(ms) => clock_ms(ms, now_ms),
-        None => esc(iso),
-    }
-}
 
-/// The same for a moment in milliseconds.
-pub fn clock_ms(ms: i64, now_ms: i64) -> String {
-    let t = local_time(ms);
-    let today = local_time(now_ms);
-    let hms = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-    if t.days == today.days { hms } else { format!("{} {} {hms}", t.day, &MONTHS[(t.month - 1) as usize][..3]) }
-}
 
 /// "14:02" in local time.
 pub fn hour_minute(iso: &str) -> String {
@@ -624,33 +617,20 @@ pub fn hour_minute(iso: &str) -> String {
     }
 }
 
-/// "4 minutes ago", "1 hour 35 minutes ago", "3 days ago".
+/// "just now", "4 min ago", "2 h ago", "3 d ago": the list's own short form, with "ago"
+/// (design section 26.14, craft S15).
 pub fn ago(iso: &str, now_ms: i64) -> String {
     let Some(then) = ms_from_iso(iso) else { return String::new() };
     let s = (now_ms - then).max(0) / 1000;
-    let unit = |n: i64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     if s < 60 {
         "just now".into()
     } else if s < 3600 {
-        format!("{} ago", unit(s / 60, "minute"))
+        format!("{} min ago", s / 60)
     } else if s < 86_400 {
-        let (h, m) = (s / 3600, (s % 3600) / 60);
-        if m == 0 { format!("{} ago", unit(h, "hour")) } else { format!("{} {} ago", unit(h, "hour"), unit(m, "minute")) }
+        format!("{} h ago", s / 3600)
     } else {
-        format!("{} ago", unit(s / 86_400, "day"))
+        format!("{} d ago", s / 86_400)
     }
-}
-
-/// "4 minutes ago · 14:02", with the date when it is not today.
-pub fn when(iso: &str, now_ms: i64) -> String {
-    let Some(t) = local(iso) else { return esc(iso) };
-    let today = local_time(now_ms);
-    let time = if t.days == today.days {
-        format!("{:02}:{:02}", t.hour, t.minute)
-    } else {
-        format!("{} {} {:02}:{:02}", t.day, &MONTHS[(t.month - 1) as usize][..3], t.hour, t.minute)
-    };
-    format!("{} · {time}", ago(iso, now_ms))
 }
 
 /// The heading of a day in History: "Today", "Yesterday", "Monday 14 December".
@@ -663,393 +643,26 @@ pub fn day_label(t: &LocalTime, today: &LocalTime) -> String {
     }
 }
 
-// ---- the shell ----------------------------------------------------------------
-
-const MARK: &str = "<svg class=\"mark\" viewBox=\"0 0 10 10\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M0.9 0H9.1A0.9 0.9 0 0 1 10 0.9V4H5V6H10V9.1A0.9 0.9 0 0 1 9.1 10H0.9A0.9 0.9 0 0 1 0 9.1V0.9A0.9 0.9 0 0 1 0.9 0Z\"/></svg>";
-
-/// The place a page belongs to, marked in the top bar.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Place {
-    Inbox,
-    History,
-    None,
-}
-
-/// What every page of an unlocked session shares: the way back to the session's root (a
-/// relative link, so no page spells out its private path), the anti-forgery token for
-/// Lock, the database, the number waiting, and where the page belongs.
-pub struct Shell<'a> {
-    pub root: &'a str,
-    pub csrf: &'a str,
-    pub database: &'a DatabaseIdentity,
-    pub waiting: usize,
-    pub place: Place,
-}
-
-/// `shop` on `127.0.0.1:5432`: the literals in mono, the word "on" not.
-pub fn database_markup(db: &DatabaseIdentity) -> String {
-    database_words(&db.database, &db.host, &db.port)
-}
-
-pub fn database_words(database: &str, host: &str, port: &str) -> String {
-    format!("<code>{}</code> on <code>{}:{}</code>", text_markup(database), esc(host), esc(port))
-}
-
-fn bar(shell: Option<&Shell>) -> String {
-    // Before a browser is unlocked the page says only "Chopmark": not even which database
-    // (design section 24.12).
-    let Some(shell) = shell else {
-        return format!("<header class=\"bar\"><div class=\"bar-in\"><a class=\"brand\" href=\"/\">{MARK}Chopmark</a></div></header>");
-    };
-    let current = |p: Place| if shell.place == p { " aria-current=\"page\"" } else { "" };
-    let count = if shell.waiting > 0 {
-        format!(" <span class=\"count\">{}<span class=\"vh\"> waiting</span></span>", shell.waiting)
-    } else {
-        String::new()
-    };
-    format!(
-        "<header class=\"bar\"><div class=\"bar-in\"><a class=\"brand\" href=\"{root}\">{MARK}Chopmark</a><span class=\"dbl\">{db}</span><nav class=\"nav\" aria-label=\"Places\"><a href=\"{root}\"{inbox}>Inbox{count}</a><a href=\"{root}history\"{history}>History</a></nav><form class=\"lock\" method=\"post\" action=\"{root}lock\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button class=\"btn sm\" type=\"submit\">Lock</button></form></div></header>",
-        root = esc(shell.root),
-        db = database_markup(shell.database),
-        inbox = current(Place::Inbox),
-        history = current(Place::History),
-        csrf = esc(shell.csrf),
-    )
-}
-
-/// A whole page: the bar, a skip link, one main.
-pub fn document(title: &str, shell: Option<&Shell>, main: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><meta name=\"referrer\" content=\"strict-origin\"><title>{} · Chopmark</title><style>{}</style></head><body><a class=\"skip\" href=\"#main\">Skip to the content</a>{}<main id=\"main\" tabindex=\"-1\">{main}</main></body></html>",
-        esc(title),
-        crate::style::CSS,
-        bar(shell)
-    )
-}
-
-// ---- Unlock -------------------------------------------------------------------
-
-/// The page shown before the passphrase is given: it shows no change data at all.
-pub fn unlock_page(csrf: &str, next: &str, error: Option<&str>) -> String {
-    let (err, field) = match error {
-        Some(e) => (format!("<p class=\"err\" id=\"unlock-err\" role=\"alert\">{}</p>", esc(e)), " aria-invalid=\"true\" aria-describedby=\"unlock-err\" autofocus"),
-        None => (String::new(), ""),
-    };
-    let main = format!(
-        "<div class=\"unlock\"><div class=\"unlock-in\"><div class=\"unlock-col\"><h1 class=\"h1\">Unlock this browser</h1><p class=\"lede\">Chopmark shows the changes your agent proposes. Type your passphrase to see them.</p><form method=\"post\" action=\"/unlock\">{err}<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"next\" value=\"{next}\"><label class=\"lab\" for=\"passphrase\">Passphrase</label><input class=\"field\" type=\"password\" id=\"passphrase\" name=\"passphrase\" autocomplete=\"current-password\" required{field}><button class=\"btn primary\" type=\"submit\">Unlock</button></form><p class=\"help\">You stay unlocked for 12 hours. Approving or rejecting a change asks again.</p><p class=\"help\">Anyone who has the passphrase can approve a change, a script included. Keep it from the agent.</p></div></div><div class=\"glow\" aria-hidden=\"true\"></div></div>",
-        csrf = esc(csrf),
-        next = esc(next),
-    );
-    let title = if error.is_some() { "Wrong passphrase · Unlock" } else { "Unlock" };
-    document(title, None, &main)
-}
-
-/// An address that is not there, outside an unlocked session's private path (design
-/// section 24.13, S10): the Unlock page's shell, a heading and one way back. It names no
-/// database and no private path.
-pub fn not_found_page() -> String {
-    document(
-        "Not found",
-        None,
-        "<div class=\"page\"><div class=\"head\"><h1 class=\"h1\">Not found</h1></div><p class=\"line\">There is nothing at this address.</p><p class=\"line\"><a href=\"/\">Back to Chopmark</a></p></div>",
-    )
-}
-
-// ---- Inbox --------------------------------------------------------------------
-
-/// Why a change needs attention, in one sentence (design section 24.6).
-/// What a stale change says in the Inbox and in History.
-const STALE_LINE: &str = "A row or the table changed after the agent proposed this. Nothing was written.";
-
-fn attention_sentence(c: &ChangeSummary) -> String {
-    let table = table_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name));
-    match c.status {
-        Status::Unknown => format!("Chopmark does not know if this change was saved. Open it before you approve anything that touches {table}."),
-        Status::Approved => "Approved. Chopmark is applying it now.".into(),
-        // The same sentence as History's (design section 24.15, S5).
-        Status::Stale => STALE_LINE.into(),
-        Status::NotApplied => "Not applied. Nothing was written.".into(),
-        _ => prose_markup(&c.reason),
-    }
-}
-
-/// When the change took its present status (for an unknown one, when it was approved),
-/// else when it was last updated.
-fn decided_at(c: &ChangeSummary) -> &str {
-    c.decided_at.as_deref().unwrap_or(&c.updated_at)
-}
-
-fn inbox_row(root: &str, c: &ChangeSummary, now_ms: i64, attention: bool) -> String {
-    let table = table_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name));
-    let action = c.action.unwrap_or_default();
-    let mut l1 = format!("<span class=\"act\">{}</span>{table}", action_words(action, &c.kind, c.row_count));
-    if !attention && let Some(f) = c.flags {
-        let mut parts = Vec::new();
-        if f.cannot_undo {
-            parts.push("<b>cannot be undone</b>".to_string());
-        }
-        if f.flags > 0 {
-            parts.push(format!("{} {}", f.flags, if f.flags == 1 { "flag" } else { "flags" }));
-        }
-        if !parts.is_empty() {
-            l1.push_str(&format!(" <span class=\"dot\" aria-hidden=\"true\">·</span> <span class=\"flags\">{}</span>", parts.join(" <span class=\"dot\" aria-hidden=\"true\">·</span> ")));
-        }
-    }
-    let (l2, at, said) = if attention {
-        let verb = if matches!(c.status, Status::Unknown | Status::Approved) { "approved" } else { "decided" };
-        (attention_sentence(c), decided_at(c), verb)
-    } else {
-        (prose_markup(&c.reason), c.created_at.as_str(), "")
-    };
-    let when_text = if said.is_empty() { when(at, now_ms) } else { format!("{said} {}", when(at, now_ms)) };
-    // No badge in the Waiting list: every row there is Pending, and its heading says so once.
-    // Needs attention keeps one per row, where the statuses differ (design section 24.14, D4).
-    let (class, badge) = if attention { ("irow", badge(c.status)) } else { ("irow wait", String::new()) };
-    format!(
-        "<li><a class=\"{class}\" href=\"{root}changes/{id}\">{badge}<span class=\"l1\">{l1}</span><span class=\"l2\">{l2}</span><span class=\"when meta\">{when_text}<span class=\"go\" aria-hidden=\"true\">→</span></span></a></li>",
-        root = esc(root),
-        id = esc(&c.id),
-    )
-}
-
-/// The Inbox, at the session's root (design section 24.6): what waits for review, and
-/// what needs attention (unknown, being applied, and stale or not applied in the last
-/// 24 hours).
-/// `needing` is how many need attention in all; `attention` holds the first of them, and at
-/// most ATTENTION_SHOWN are listed (design section 24.12).
-pub fn inbox_page(shell: &Shell, waiting: &[ChangeSummary], attention: &[ChangeSummary], needing: usize, now_ms: i64) -> String {
-    let attention = &attention[..attention.len().min(ATTENTION_SHOWN)];
-    let needing = needing.max(attention.len());
-    let updated = format!(
-        "<p class=\"meta\">Updated <time>{}</time> <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"{}\">Refresh</a></p>",
-        clock(&crate::util::iso_from_ms(now_ms), now_ms),
-        esc(shell.root)
-    );
-    let mut main = String::from("<div class=\"page\">");
-    if waiting.is_empty() && attention.is_empty() {
-        main.push_str(&format!(
-            "<div class=\"empty\"><h1 class=\"h1\">Nothing is waiting for review.</h1><p class=\"lede\">A change the agent proposes shows here when you refresh.</p>{updated}<p class=\"links\"><a href=\"{}history\">History</a></p></div></div>",
-            esc(shell.root)
-        ));
-        return document("Inbox, nothing waiting", Some(shell), &main);
-    }
-    // One heading when the waiting list is the only list: "Newest first" sits beside it
-    // (design section 24.13, S5). The count of what needs attention is text, not a link.
-    if attention.is_empty() {
-        main.push_str(&format!(
-            "<div class=\"head\"><div class=\"hg\"><h1 class=\"h1\">{} waiting for review</h1><span class=\"meta\">Newest first</span></div>{updated}</div><ul class=\"ilist only\" data-list=\"pending\">{}</ul></div>",
-            waiting.len(),
-            waiting.iter().map(|c| inbox_row(shell.root, c, now_ms, false)).collect::<String>()
-        ));
-        return document(&format!("Inbox, {} waiting", waiting.len()), Some(shell), &main);
-    }
-    let needs = format!(" <span class=\"dot\" aria-hidden=\"true\">·</span> {needing} {}", if needing == 1 { "needs attention" } else { "need attention" });
-    main.push_str(&format!("<div class=\"head\"><h1 class=\"h1\">{} waiting for review{needs}</h1>{updated}</div>", waiting.len()));
-    if !attention.is_empty() {
-        let more = needing - attention.len();
-        let more = if more == 0 {
-            String::new()
-        } else {
-            format!(
-                "<p class=\"line\">{more} more {}. <a href=\"{}history?status=attention\">See them in History</a></p>",
-                if more == 1 { "needs attention" } else { "need attention" },
-                esc(shell.root)
-            )
-        };
-        main.push_str(&format!(
-            "<section class=\"dsec\" aria-labelledby=\"needs-h\" id=\"needs\" tabindex=\"-1\"><div class=\"dh\"><h2 id=\"needs-h\">Needs attention</h2></div><ul class=\"ilist\">{}</ul>{more}</section>",
-            attention.iter().map(|c| inbox_row(shell.root, c, now_ms, true)).collect::<String>()
-        ));
-    }
-    main.push_str("<section class=\"dsec\" aria-labelledby=\"wait-h\"><div class=\"dh\"><h2 id=\"wait-h\">Waiting for review</h2>");
-    if waiting.is_empty() {
-        main.push_str("</div><p class=\"line\">Nothing is waiting for review.</p></section>");
-    } else {
-        main.push_str(&format!(
-            "<span class=\"meta\">Newest first</span></div><ul class=\"ilist\" data-list=\"pending\">{}</ul></section>",
-            waiting.iter().map(|c| inbox_row(shell.root, c, now_ms, false)).collect::<String>()
-        ));
-    }
-    main.push_str("</div>");
-    document(&format!("Inbox, {} waiting", waiting.len()), Some(shell), &main)
-}
-
-// ---- History ------------------------------------------------------------------
-
-/// The statuses History filters by, as they appear in its links and its query.
-pub const HISTORY_FILTERS: [Status; 6] = [Status::Pending, Status::Applied, Status::Rejected, Status::Stale, Status::NotApplied, Status::Unknown];
-
-pub const HISTORY_PAGE: usize = 50;
-
-/// What History shows of a change under its first line.
-fn history_line(c: &ChangeSummary) -> String {
-    match c.status {
-        Status::Rejected => match &c.reject_message {
-            Some(m) => format!("You rejected it: “{}”", prose_markup(m)),
-            None => "You rejected it, with no message to the agent.".into(),
-        },
-        Status::Stale => STALE_LINE.into(),
-        Status::NotApplied => "Not applied. Nothing was written.".into(),
-        Status::Unknown => "Chopmark does not know if this change was saved.".into(),
-        _ => prose_markup(&c.reason),
-    }
-}
-
-/// A row of History. `undo` is true for an undo listed under the change it undoes; an undo
-/// listed on its own says which change it undoes (design section 24.12).
-fn history_row(root: &str, c: &ChangeSummary, undo: bool, has_undo: bool) -> String {
-    let table = table_markup(&crate::catalog::table_label(&c.table.schema, &c.table.name));
-    let class = if undo { "r undo" } else if has_undo { "r has-undo" } else { "r" };
-    let short: String = c.id.chars().take(8).collect();
-    let undoes = match (&c.undo_of, undo) {
-        (Some(of), false) => format!(" <span class=\"meta\">undoes <code class=\"v\">{}</code></span>", esc(&of.chars().take(8).collect::<String>())),
-        _ => String::new(),
-    };
-    let inner = format!(
-        "<span class=\"l1\"><a class=\"stretch\" href=\"{root}changes/{id}\"><span class=\"act\">{act}</span></a>{table}{undoes}</span><span class=\"l2\">{line}</span>",
-        root = esc(root),
-        id = esc(&c.id),
-        act = action_words(c.action.unwrap_or_default(), &c.kind, c.row_count),
-        line = history_line(c)
-    );
-    let inner = if undo || has_undo { format!("<span class=\"nest\">{inner}</span>") } else { inner };
-    format!(
-        "<tr class=\"{class}\" role=\"row\"><td class=\"t\" role=\"cell\">{time}</td><td class=\"st\" role=\"cell\">{badge}</td><td class=\"c\" role=\"cell\">{inner}</td><td class=\"id\" role=\"cell\"><code>{short}</code><span class=\"go\" aria-hidden=\"true\">→</span></td></tr>",
-        time = hour_minute(&c.updated_at),
-        badge = badge(c.status),
-        short = esc(&short),
-    )
-}
-
-/// History (design section 24.7): every change, newest first, status filter links, pages
-/// of 50, day groups, an undo under the change it undoes, and the retention sentence.
-pub fn history_page(shell: &Shell, listing: Listing, page: usize, total: usize, items: &[ChangeSummary], retention_days: u64, now_ms: i64) -> String {
-    let root = esc(shell.root);
-    let filter = match listing {
-        Listing::Status(s) => Some(s),
-        _ => None,
-    };
-    let query = |listing: Listing, page: usize| {
-        let mut q = Vec::new();
-        match listing {
-            Listing::Status(s) => q.push(format!("status={}", status_class(s))),
-            Listing::Attention => q.push("status=attention".to_string()),
-            Listing::All => {}
-        }
-        if page > 1 {
-            q.push(format!("page={page}"));
-        }
-        if q.is_empty() { format!("{root}history") } else { format!("{root}history?{}", q.join("&amp;")) }
-    };
-    let mut links = format!("<a href=\"{}\"{}>All</a>", query(Listing::All, 1), if listing == Listing::All { " aria-current=\"page\"" } else { "" });
-    for s in HISTORY_FILTERS {
-        links.push_str(&format!("<a href=\"{}\"{}>{}</a>", query(Listing::Status(s), 1), if filter == Some(s) { " aria-current=\"page\"" } else { "" }, status_word(s)));
-    }
-    let pages = total.div_ceil(HISTORY_PAGE).max(1);
-    let first = (page - 1) * HISTORY_PAGE + 1;
-    let last = (first + items.len()).saturating_sub(1);
-    let prev = if page > 1 {
-        format!("<a class=\"btn sm\" href=\"{}\">Previous</a>", query(listing, page - 1))
-    } else {
-        "<span class=\"btn sm\" aria-disabled=\"true\">Previous</span>".into()
-    };
-    let next = if page < pages {
-        format!("<a class=\"btn sm\" href=\"{}\">Next</a>", query(listing, page + 1))
-    } else {
-        "<span class=\"btn sm\" aria-disabled=\"true\">Next</span>".into()
-    };
-    // Filtered to what needs attention, which no status link marks, the count says so and
-    // leads back to all (design section 24.15, S13).
-    let attention = if listing == Listing::Attention {
-        format!(" {} <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"{root}history\">Show all</a>", if total == 1 { "needs attention" } else { "need attention" })
-    } else {
-        String::new()
-    };
-    // One page: only the count, no buttons that do nothing (design section 24.13, S9).
-    let paging = if items.is_empty() {
-        String::new()
-    } else if pages == 1 && page == 1 {
-        format!("<p class=\"paging meta\">{total} {}{attention}</p>", if total == 1 { "change" } else { "changes" })
-    } else {
-        format!("<nav class=\"paging\" aria-label=\"Pages of History\"><span>{first} to {last} of {total}{attention}</span>{prev}{next}</nav>")
-    };
-    let mut main = format!(
-        "<div class=\"page\"><div class=\"head\"><h1 class=\"h1\" id=\"history-h\">History</h1></div><div class=\"toolbar\"><nav class=\"status-links\" aria-label=\"Status\">{links}</nav>{paging}</div>"
-    );
-    if items.is_empty() {
-        if listing != Listing::All || page > 1 {
-            main.push_str(&format!("<div class=\"nomatch\"><p class=\"h1\">Nothing matches.</p><p class=\"sub\"><a href=\"{root}history\">Clear the filters</a></p></div>"));
-        } else {
-            main.push_str("<div class=\"nomatch\"><p class=\"h1\">No change has been proposed yet.</p></div>");
-        }
-    } else {
-        // An undo is listed under the change it undoes when that change is on the page and is
-        // not itself listed under another; every other entry has its own row. So every entry
-        // is shown exactly once, an undo of an undo included (design section 24.12).
-        let by_id: std::collections::HashMap<&str, &ChangeSummary> = items.iter().map(|c| (c.id.as_str(), c)).collect();
-        let on_page = |id: Option<&str>| id.is_some_and(|o| by_id.contains_key(o));
-        let nested = |c: &ChangeSummary| on_page(c.undo_of.as_deref()) && !on_page(by_id[c.undo_of.as_deref().unwrap()].undo_of.as_deref());
-        let mut children: std::collections::HashMap<&str, Vec<&ChangeSummary>> = std::collections::HashMap::new();
-        for c in items.iter().filter(|c| nested(c)) {
-            children.entry(c.undo_of.as_deref().unwrap()).or_default().push(c);
-        }
-        let today = local_time(now_ms);
-        let mut body = String::new();
-        let mut day: Option<i64> = None;
-        for c in items {
-            if nested(c) {
-                continue;
-            }
-            let t = ms_from_iso(&c.updated_at).map(local_time).unwrap_or(today);
-            if day != Some(t.days) {
-                if day.is_some() {
-                    body.push_str("</tbody>");
-                }
-                body.push_str(&format!("<tbody><tr class=\"day\" role=\"row\"><th scope=\"rowgroup\" colspan=\"4\" role=\"rowheader\">{}</th></tr>", day_label(&t, &today)));
-                day = Some(t.days);
-            }
-            let undos = children.get(c.id.as_str()).cloned().unwrap_or_default();
-            body.push_str(&history_row(shell.root, c, false, !undos.is_empty()));
-            for u in undos {
-                body.push_str(&history_row(shell.root, u, true, false));
-            }
-        }
-        body.push_str("</tbody>");
-        main.push_str(&format!(
-            "<table class=\"tbl ht\" aria-labelledby=\"history-h\" role=\"table\"><thead><tr role=\"row\"><th scope=\"col\" role=\"columnheader\">Updated</th><th scope=\"col\" role=\"columnheader\">Status</th><th scope=\"col\" role=\"columnheader\">Change</th><th scope=\"col\" class=\"num\" role=\"columnheader\">Id</th></tr></thead>{body}</table>"
-        ));
-    }
-    main.push_str(&format!(
-        "<p class=\"keep meta\">Decided changes are kept for {retention_days} {}.</p></div>",
-        if retention_days == 1 { "day" } else { "days" }
-    ));
-    let mut title = String::from("History");
-    match listing {
-        Listing::Status(s) => title.push_str(&format!(", {}", status_word(s))),
-        Listing::Attention => title.push_str(", needs attention"),
-        Listing::All => {}
-    }
-    if page > 1 {
-        title.push_str(&format!(", page {page}"));
-    }
-    document(&title, Some(shell), &main)
-}
-
-// ---- other pages --------------------------------------------------------------
-
-pub fn message_page(shell: &Shell, title: &str, message: &str) -> String {
-    let main = format!(
-        "<div class=\"page\"><div class=\"head\"><h1 class=\"h1\">{}</h1></div><p class=\"line\">{}</p><p class=\"line\"><a href=\"{}\">Back to the Inbox</a></p></div>",
-        esc(title),
-        esc(message),
-        esc(shell.root)
-    );
-    document(title, Some(shell), &main)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_where_no_token_can_be_drawn_writes_text_tokens_as_the_terminal_does() {
+        // Design section 26.14: control, hidden, direction-changing and look-alike characters.
+        assert_eq!(plain_tokens("a\u{202E}b"), "a<U+202E>b");
+        assert_eq!(plain_tokens("acme\u{E0049}\u{1b}[201~\necho"), "acme<U+E0049><U+001B>[201~<U+000A>echo");
+        assert_eq!(plain_tokens("z\u{200B}w\tq\r"), "z<U+200B>w<U+0009>q<U+000D>");
+        assert_eq!(plain_tokens("p\u{0430}ypal"), "p<U+0430>ypal", "a Cyrillic letter in a Latin word");
+        assert_eq!(plain_tokens("Москва"), "Москва", "a word wholly in one alphabet is kept");
+        assert_eq!(plain_tokens("public.customers 東京 😀"), "public.customers 東京 😀");
+        for t in ["a\u{202E}b", "x\u{2066}y\u{2069}", "n\u{00A0}b"] {
+            assert_eq!(plain_tokens(&plain_tokens(t)), plain_tokens(t), "twice is once");
+            assert!(needs_plain_tokens(t));
+        }
+        // The same token as the terminal writes for what both cover.
+        assert_eq!(plain_tokens("\u{1b}\u{202E}\u{2028}"), crate::term::visible("\u{1b}\u{202E}\u{2028}"));
+    }
 
     #[test]
     fn escapes_every_special_character() {
@@ -1121,7 +734,9 @@ mod tests {
         assert_eq!(name_unseen("accounts "), vec![' ']);
         assert_eq!(name_unseen("role\u{200b}"), vec!['\u{200b}']);
         assert!(name_unseen("accounts").is_empty());
-        assert!(name_markup("accounts ").starts_with("<span class=\"name\">&quot;accounts &quot;</span><span class=\"note flag\" data-unseen=\"U+0020\">"));
+        // The name as shown keeps its quotes and its space; its flag is in the flagged values
+        // (detail.rs, design section 26.6).
+        assert_eq!(shown_markup(&crate::sql::shown_name("accounts ")), "<span class=\"name\">&quot;accounts &quot;</span>");
     }
 
     #[test]
@@ -1132,14 +747,16 @@ mod tests {
         assert_eq!(unseen_characters("\u{202e}gnp.exe\u{a0}\u{202e}\r"), vec!['\u{202e}', '\u{a0}', '\r']);
         assert_eq!(
             cell_markup(&Some("pro\u{200b}".into())),
-            "<code data-text=\"\">pro<span class=\"tok\" data-u=\"U+200B\" title=\"a character that does not show\"><span class=\"vh\">\u{200b}</span></span></code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds a character that does not show <span class=\"nw\">(<span class=\"tok\">U+200B</span>)</span>.</span>"
+            "<code data-text=\"\">pro<span class=\"tok\" data-u=\"U+200B\" title=\"a character that does not show\"><span class=\"vh\">\u{200b}</span></span></code><span class=\"note flag\" data-unseen=\"U+200B\">This text holds a character that does not show: <span class=\"nw\"><span class=\"tok\">U+200B</span>.</span></span>"
         );
-        // A list in brackets never comes loose from them, and may still break between tokens
-        // (design section 24.15, S11).
+        // The chips are listed as a sentence lists words, with no bracket or comma around a
+        // chip, and the full stop never comes loose from the last one (design section 26.14,
+        // craft S6); a line may still break between chips, so a long list fits a phone.
         assert_eq!(
             unseen_words(&['\u{200b}', '\u{202e}', '\u{2060}'], Side::This),
-            "This text holds characters that do not show <span class=\"nw\">(<span class=\"tok\">U+200B</span>,</span> <span class=\"nw\"><span class=\"tok\">U+202E</span>,</span> <span class=\"nw\"><span class=\"tok\">U+2060</span>)</span>."
+            "This text holds characters that do not show: <span class=\"tok\">U+200B</span>, <span class=\"tok\">U+202E</span> and <span class=\"nw\"><span class=\"tok\">U+2060</span>.</span>"
         );
+        assert!(!unseen_words(&['\u{200b}', '\u{202e}'], Side::Both).contains('('), "no bracket around a chip");
     }
 
     #[test]
@@ -1182,15 +799,16 @@ mod tests {
         // code point (design section 24.13, S2).
         let glyph = "<span class=\"tokg\" title=\"a Cyrillic letter inside a Latin word\">\u{430}</span>";
         assert!(cell_markup(&Some("p\u{430}ypal".into())).ends_with(&format!(
-            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is Cyrillic <span class=\"nw\">(<span class=\"tok\">U+0430</span>)</span>.</span>"
+            "<span class=\"note flag\" data-mixed=\"U+0430\"><code>p{glyph}ypal</code> mixes Latin and Cyrillic letters: the {glyph} is the Cyrillic letter <span class=\"nw\"><span class=\"tok\">U+0430</span>.</span></span>"
         )));
         let both = mixed_words(&["p\u{430}ypal and \u{391}dmin"], &['\u{430}', '\u{391}'], Side::Before);
         assert!(both.starts_with("The value before holds <code>p"), "{both}");
         assert!(both.contains("dmin</code>, which mix Latin and Cyrillic and Greek letters: the "), "{both}");
-        assert!(both.ends_with("is Greek <span class=\"nw\">(<span class=\"tok\">U+0391</span>)</span>."), "{both}");
+        assert!(both.contains("is the Cyrillic letter <span class=\"tok\">U+0430</span> and the "), "{both}");
+        assert!(both.ends_with("is the Greek letter <span class=\"nw\"><span class=\"tok\">U+0391</span>.</span>"), "{both}");
         let many = mixed_words(&["p\u{430}y b\u{430}y c\u{430}y d\u{430}y e\u{430}y"], &['\u{430}'], Side::This);
         assert!(many.contains("</code> and 2 more words mix Latin and Cyrillic letters"), "{many}");
-        assert!(name_markup("p\u{430}y").contains("data-mixed=\"U+0430\">In this name, <code>p"));
+        assert!(mixed_words(&["p\u{430}y"], &['\u{430}'], Side::This).starts_with("<code>p<span class=\"tokg\""));
     }
 
     #[test]
@@ -1224,155 +842,12 @@ mod tests {
     }
 
     #[test]
-    fn the_unlock_page_shows_no_change_data_and_has_no_script() {
-        let html = unlock_page("tok\"en", "/changes/x", Some("That passphrase is not right."));
-        assert_eq!(html.matches("class=\"mark\"").count(), 1, "one mark, in the bar (design section 24.13, S15)");
-        assert!(html.contains("action=\"/unlock\""));
-        assert!(html.contains("value=\"tok&quot;en\""));
-        assert!(!html.to_ascii_lowercase().contains("<script"));
-        assert!(!html.contains("name=\"digest\""));
-        assert!(html.contains("<title>Wrong passphrase · Unlock · Chopmark</title>"));
-        assert_eq!(html.matches("<h1").count(), 1);
-        assert_eq!(html.matches("<main").count(), 1);
-    }
-
-    #[test]
-    fn an_address_that_is_not_there_has_the_unlock_shell_and_names_nothing_private() {
-        // Design section 24.13, S10.
-        let html = not_found_page();
-        assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">"));
-        assert!(html.contains("<title>Not found · Chopmark</title>"));
-        assert!(html.contains("<h1 class=\"h1\">Not found</h1>"));
-        assert!(html.contains("<a class=\"brand\" href=\"/\">"));
-        assert_eq!(html.matches("<a ").count(), 3, "the skip link, the brand and one way back");
-        assert!(html.contains("<a href=\"/\">Back to Chopmark</a>"));
-        for private in ["class=\"dbl\"", "class=\"nav\"", "/s/", "Lock"] {
-            assert!(!html.contains(private), "{private}");
-        }
-    }
-
-    #[test]
-    fn the_inbox_has_one_heading_when_it_has_one_list_and_history_one_count_on_one_page() {
-        // Design section 24.13, S5 and S9.
-        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
-        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 2, place: Place::Inbox };
-        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
-        let waiting = vec![summary("00000000-0000-4000-8000-000000000002", None, Status::Pending, "2026-12-16T10:00:00.000Z")];
-        let html = inbox_page(&shell, &waiting, &[], 0, now);
-        assert!(html.contains("<div class=\"hg\"><h1 class=\"h1\">1 waiting for review</h1><span class=\"meta\">Newest first</span></div>"), "{html}");
-        assert!(!html.contains("<h2"), "no second heading that says the same");
-        let attention = vec![summary("00000000-0000-4000-8000-000000000003", None, Status::Stale, "2026-12-16T10:00:00.000Z")];
-        let html = inbox_page(&shell, &waiting, &attention, 1, now);
-        assert!(html.contains("<h1 class=\"h1\">1 waiting for review <span class=\"dot\" aria-hidden=\"true\">·</span> 1 needs attention</h1>"), "{html}");
-        let html = history_page(&shell, Listing::All, 1, 1, &waiting, 30, now);
-        assert!(html.contains("<p class=\"paging meta\">1 change</p>"));
-        assert!(!html.contains("Previous") && !html.contains("Next"));
-        assert!(html.contains("<table class=\"tbl ht\" aria-labelledby=\"history-h\" role=\"table\">"));
-        assert!(html.contains("<td class=\"id\" role=\"cell\"><code>00000000</code>"));
-        assert!(html.contains("<td class=\"st\" role=\"cell\"><span class=\"badge badge-pending\">Pending</span></td>"), "no empty glyph");
-    }
-
-    #[test]
-    fn the_waiting_list_has_no_badge_and_needs_attention_and_history_have_one_per_row() {
-        // Design section 24.14, D4: every row of the Waiting list is Pending and its heading says
-        // so once; the statuses differ in Needs attention and History.
-        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
-        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 3, place: Place::Inbox };
-        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
-        let waiting: Vec<ChangeSummary> = (2..5).map(|i| summary(&format!("00000000-0000-4000-8000-00000000000{i}"), None, Status::Pending, "2026-12-16T10:00:00.000Z")).collect();
-        let attention = vec![
-            summary("00000000-0000-4000-8000-000000000006", None, Status::Stale, "2026-12-16T10:00:00.000Z"),
-            summary("00000000-0000-4000-8000-000000000007", None, Status::Unknown, "2026-12-16T10:00:00.000Z"),
-        ];
-        for attention in [&attention[..0], &attention[..]] {
-            let html = inbox_page(&shell, &waiting, attention, attention.len(), now);
-            let list = &html[html.find("data-list=\"pending\"").unwrap()..];
-            let list = &list[..list.find("</ul>").unwrap()];
-            assert_eq!(list.matches("<a class=\"irow wait\"").count(), 3, "{list}");
-            assert!(!list.contains("class=\"badge"), "no badge in the Waiting list: {list}");
-            if !attention.is_empty() {
-                let needs = &html[html.find("id=\"needs\"").unwrap()..];
-                let needs = &needs[..needs.find("</section>").unwrap()];
-                assert_eq!(needs.matches("<a class=\"irow\" ").count(), 2);
-                assert_eq!(needs.matches("<span class=\"badge ").count(), 2, "one badge per row in Needs attention: {needs}");
-                assert!(needs.contains("<span class=\"badge badge-stale\">Stale</span>") && needs.contains(">?</span>Unknown</span>"));
-            }
-        }
-        let all: Vec<ChangeSummary> = waiting.iter().chain(attention.iter()).cloned().collect();
-        let html = history_page(&shell, Listing::All, 1, all.len(), &all, 30, now);
-        assert_eq!(html.matches("<tr class=\"r\" role=\"row\">").count(), 5);
-        assert_eq!(html.matches("<td class=\"st\" role=\"cell\"><span class=\"badge ").count(), 5, "one badge per row in History");
-    }
-
-    #[test]
     fn a_carriage_return_is_written_as_a_character_reference() {
         // Design section 24.12: a literal CR would be read as a line feed by the parser.
         assert_eq!(esc("a\rb"), "a&#13;b");
         assert!(text_markup("a\rb").contains("<span class=\"vh\">&#13;</span>"));
         assert!(!cell_markup(&Some("x\r\ny".into())).contains('\r'));
-        assert!(!name_markup("odd\rname").contains('\r'));
-    }
-
-    #[test]
-    fn a_stale_change_says_one_sentence_and_history_filtered_to_attention_says_so() {
-        // Design section 24.15, S5 and S13.
-        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
-        let now = ms_from_iso("2026-12-16T12:00:00.000Z").unwrap();
-        let stale = vec![summary("00000000-0000-4000-8000-000000000006", None, Status::Stale, "2026-12-16T10:00:00.000Z")];
-        let said = "A row or the table changed after the agent proposed this. Nothing was written.";
-        let inbox = inbox_page(&Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox }, &[], &stale, 1, now);
-        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::History };
-        let history = history_page(&shell, Listing::All, 1, 1, &stale, 30, now);
-        for html in [&inbox, &history] {
-            assert_eq!(html.matches(said).count(), 1, "{html}");
-            assert!(!html.contains("Stale: not applied"));
-        }
-        // Filtered to what needs attention: the count says so and leads back to all.
-        let attention = history_page(&shell, Listing::Attention, 1, 1, &stale, 30, now);
-        assert!(attention.contains("<p class=\"paging meta\">1 change needs attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></p>"), "{attention}");
-        let two: Vec<ChangeSummary> = (6..8).map(|i| summary(&format!("00000000-0000-4000-8000-00000000000{i}"), None, Status::Stale, "2026-12-16T10:00:00.000Z")).collect();
-        assert!(history_page(&shell, Listing::Attention, 1, 2, &two, 30, now).contains(">2 changes need attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></p>"));
-        assert!(history_page(&shell, Listing::Attention, 1, 60, &two, 30, now).contains("<span>1 to 2 of 60 need attention <span class=\"dot\" aria-hidden=\"true\">·</span> <a href=\"./history\">Show all</a></span>"));
-        assert!(!history.contains("need attention") && !history.contains("Show all"), "not on the unfiltered list");
-    }
-
-    fn summary(id: &str, undo_of: Option<&str>, status: Status, at: &str) -> ChangeSummary {
-        let mut change = crate::store::tests::sample(id, status, at);
-        change.kind = if undo_of.is_some() { "undo" } else { "change" }.into();
-        change.undo_of = undo_of.map(str::to_string);
-        change.reason = format!("Reason of {id}.");
-        ChangeSummary::of(&change, 0)
-    }
-
-    #[test]
-    fn history_shows_every_change_once_and_an_undo_of_an_undo_as_its_own_row() {
-        // Design section 24.12: A, B an undo of A, C an undo of B, all on one page.
-        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
-        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::History };
-        let a = "aaaaaaaa-0000-4000-8000-000000000001";
-        let b = "bbbbbbbb-0000-4000-8000-000000000002";
-        let c = "cccccccc-0000-4000-8000-000000000003";
-        let items = vec![
-            summary(c, Some(b), Status::Pending, "2026-12-16T10:03:00.000Z"),
-            summary(b, Some(a), Status::Applied, "2026-12-16T10:02:00.000Z"),
-            summary(a, None, Status::Applied, "2026-12-16T10:01:00.000Z"),
-        ];
-        let html = history_page(&shell, Listing::All, 1, 3, &items, 30, ms_from_iso("2026-12-16T12:00:00.000Z").unwrap());
-        for id in [a, b, c] {
-            assert_eq!(html.matches(&format!("href=\"./changes/{id}\"")).count(), 1, "{id} once: {html}");
-        }
-        assert!(html.contains("undoes <code class=\"v\">bbbbbbbb</code>"), "{html}");
-    }
-
-    #[test]
-    fn needs_attention_shows_at_most_50_and_says_how_many_more() {
-        let db = crate::store::tests::sample("00000000-0000-4000-8000-000000000001", Status::Pending, "2026-12-12T00:00:00.000Z").database;
-        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox };
-        let attention: Vec<ChangeSummary> = (0..60).map(|i| summary(&format!("00000000-0000-4000-8000-{i:012}"), None, Status::Stale, "2026-12-16T10:00:00.000Z")).collect();
-        let html = inbox_page(&shell, &[], &attention, attention.len(), ms_from_iso("2026-12-16T12:00:00.000Z").unwrap());
-        assert_eq!(html.matches("<a class=\"irow\"").count(), 50);
-        assert!(html.contains("10 more need attention."), "{html}");
-        assert!(html.contains("<a href=\"./history?status=attention\">See them in History</a>"));
+        assert!(!shown_markup("odd\rname").contains('\r'));
     }
 
     #[test]
@@ -1384,9 +859,9 @@ mod tests {
         assert_eq!(day_label(&t, &today), "Monday 14 December");
         assert_eq!(day_label(&today, &today), "Today");
         let now = ms_from_iso("2026-12-16T14:06:00.000Z").unwrap();
-        assert_eq!(ago("2026-12-16T14:02:00.000Z", now), "4 minutes ago");
-        assert_eq!(ago("2026-12-16T12:31:00.000Z", now), "1 hour 35 minutes ago");
+        assert_eq!(ago("2026-12-16T14:02:00.000Z", now), "4 min ago");
+        assert_eq!(ago("2026-12-16T12:31:00.000Z", now), "1 h ago");
         assert_eq!(ago("2026-12-16T14:05:30.000Z", now), "just now");
-        assert_eq!(ago("2026-12-13T14:06:00.000Z", now), "3 days ago");
+        assert_eq!(ago("2026-12-13T14:06:00.000Z", now), "3 d ago");
     }
 }

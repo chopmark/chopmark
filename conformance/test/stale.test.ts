@@ -100,7 +100,8 @@ test('while an apply runs, the table is locked against ALTER TABLE, so its colum
   try {
     await s.db.query('BEGIN');
     await s.db.query('SELECT * FROM shape_locked WHERE id = 1 FOR UPDATE');
-    const page = await s.browser.open(proposal.change_id);
+    // The approve form is in the decision bar's approve mode (design section 26.7).
+    const page = await s.browser.open(proposal.change_id, '?decide=approve');
     const approval = s.browser.post(s.browser.path(`/changes/${proposal.change_id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE });
     await waitFor('the apply to wait on the row lock', async () => {
       const r = await watcher.query("SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND application_name = 'chopmark apply'");

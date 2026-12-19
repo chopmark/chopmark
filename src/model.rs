@@ -417,6 +417,23 @@ pub struct Change {
     /// the review.
     #[serde(rename = "staleRows", default, skip_serializing_if = "Option::is_none")]
     pub stale_rows: Option<StaleRows>,
+    /// When the person dismissed this change from the Inbox: a change that was not applied
+    /// (design section 26.12). It stays in History. Absent in earlier records. Not covered by
+    /// the digest: it is written after the decision, and only on the page.
+    #[serde(rename = "dismissedAt", default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<String>,
+    /// About how many rows the table held when the change was proposed: Postgres's own
+    /// estimate (`pg_class.reltuples`), read by the reader role after the preview (design
+    /// section 26.12). Absent when it could not be read, when Postgres has none, and in
+    /// earlier records. Not covered by the digest: it is not part of what is reviewed.
+    #[serde(rename = "tableRowsEstimate", default, skip_serializing_if = "Option::is_none")]
+    pub table_rows_estimate: Option<i64>,
+    /// The name the agent's MCP client gave itself when it connected (design section 26.13).
+    /// Text chosen by the agent: shown escaped, with tokens, cut to 40 characters, and never
+    /// used for a decision. Absent when none was given and in earlier records. Not covered
+    /// by the digest.
+    #[serde(rename = "agentName", default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
 }
 
 /// How many changed cells of each stale row the record keeps (design section 24.13, M3).
@@ -860,6 +877,9 @@ mod tests {
         assert!(serde_json::to_string(&one).unwrap().contains("\"staleRow\":{\"row\":1,"));
         // The digest list names neither.
         assert!(!DIGESTED.contains(&"staleRow") && !DIGESTED.contains(&"staleRows"));
+        for later in ["dismissedAt", "tableRowsEstimate", "agentName"] {
+            assert!(!DIGESTED.contains(&later), "{later} is not reviewed, so not digested");
+        }
     }
 
     #[test]

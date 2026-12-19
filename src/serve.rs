@@ -99,7 +99,9 @@ fn ready_lines(
     out
 }
 
-pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
+/// `program`: how the person started Chopmark, for the commands the review app's Setup
+/// pages give (design section 26.13).
+pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program) -> Result<(), Refusal> {
     if let Some(why) = platform_refusal(cfg!(unix)) {
         return Err(why.into());
     }
@@ -144,6 +146,10 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
     }
     let init_port = config.port;
     let port = port.unwrap_or(config.port);
+    // The init commands the Database and Agent pages give: with the program's name as the
+    // person typed it, this data directory, and the port this serve listens on.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf());
+    let commands = crate::init::setup_commands(program, dir, &cwd, &config, port);
 
     // Both roles must log in, and the database must be the one init saw. A role's
     // connection string an earlier build wrote can ask for what this release refuses
@@ -243,7 +249,11 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
         })
     })?;
     let connections = limits_connections(&service);
-    serve_http(Arc::new(Web::new(service.clone(), port)), listeners, connections);
+    serve_http(Arc::new(Web::new(service.clone(), port, commands)), listeners, connections);
+    // The handlers for Ctrl+C and SIGTERM are in place before the ready lines are printed, so
+    // a stop sent as soon as "Review page:" is read is always answered with "Stopping." and
+    // never ends the process by the signal's default action.
+    let stop = stop_signals();
 
     out.lines(&ready_lines(note, &label, &version, &summary, public_lines(&access), (interrupted, removed, retention_days), &base_url, (port, init_port)));
 
@@ -265,7 +275,7 @@ pub async fn serve(dir: &Path, port: Option<u16>) -> Result<(), Refusal> {
         }
     });
 
-    wait_for_stop().await;
+    stop.await;
     // After a blank line, so that on a terminal it is not on the line Ctrl+C echoed.
     out.lines(&[Line::blank(), Line::plain("Stopping.")]);
     Ok(())
@@ -276,19 +286,29 @@ fn limits_connections(service: &ChangeService) -> usize {
     service.limits.max_http_connections.clamp(1, 65_536) as usize
 }
 
+/// Installs the handlers for Ctrl+C and SIGTERM now, and returns what waits for either. The
+/// handlers are registered when this is called, not when the result is first awaited.
 #[cfg(unix)]
-async fn wait_for_stop() {
+fn stop_signals() -> impl std::future::Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("a SIGINT handler");
     let mut term = signal(SignalKind::terminate()).expect("a SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
+        }
     }
 }
 
+/// Elsewhere only Ctrl+C, and its handler is registered when the result is first awaited, not
+/// when this is called (serve refuses to start there, so this never runs today; audit D11).
 #[cfg(not(unix))]
-async fn wait_for_stop() {
-    let _ = tokio::signal::ctrl_c().await;
+fn stop_signals() -> impl std::future::Future<Output = ()> {
+    let ctrl_c = tokio::signal::ctrl_c();
+    async move {
+        let _ = ctrl_c.await;
+    }
 }
 
 /// Holds an exclusive lock on `<dir>/serve.lock` for as long as the returned file is open.

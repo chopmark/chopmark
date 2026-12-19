@@ -1,11 +1,14 @@
 // chopmark: review and approve an agent's exact Postgres row changes.
 
+mod agent;
+mod app;
 mod apply;
 mod canonical;
 mod catalog;
 mod cli;
 mod config;
 mod defaults;
+mod detail;
 mod flags;
 mod init;
 mod marker;
@@ -22,7 +25,7 @@ mod replace;
 mod rows;
 mod serve;
 mod service;
-mod sheet;
+mod setup;
 mod sql;
 mod store;
 mod style;
@@ -146,7 +149,7 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
-            serve::serve(&dir, chosen).await?;
+            serve::serve(&dir, chosen, program).await?;
             Ok(0)
         }
         other => Err(UsageError(format!("Unknown command {}.", preview::json_string(other))).into()),

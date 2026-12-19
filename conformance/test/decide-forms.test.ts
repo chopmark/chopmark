@@ -1,6 +1,6 @@
-// Design section 24 (the review app), items 8 and 9 of slice 1: the Decide block shows
-// one form at a time, chosen by a link (?decide=approve or ?decide=reject); a delete
-// preselects neither; the server refuses an approve that carries a message; a reject
+// Design sections 24 and 26.7 (the review app): the decision bar shows one form at a time,
+// chosen by a link (?decide=approve or ?decide=reject); with no mode it shows two links and
+// no form, for every change; the server refuses an approve that carries a message; a reject
 // keeps the passphrase and may carry a message to the agent, which is stored with the
 // change, shown on the page and in History, checked for characters that do not show,
 // and returned by the status tool with a plain next step.
@@ -43,65 +43,108 @@ function decideForm(html: string): { open: string; body: string } | undefined {
   return forms(html).find((f) => /action="[^"]*\/(approve|reject)"/.test(f.open));
 }
 
-test('decide: approve is the preselected mode; it holds one passphrase field and one button, "Approve: update 1 row", and no message field', async () => {
+/** The decision bar: the region named "Decision" (design section 26.7). */
+function bar(html: string): string {
+  // It names the change it is for, as the pane does (design section 26.14).
+  const at = html.indexOf('<div id="decide" class="decide-wrap" role="region" aria-label="Decision" data-id="');
+  assert.ok(at >= 0, 'no decision bar');
+  return html.slice(at);
+}
+
+/**
+ * The text of the message field as a browser reads it: the parser drops one line feed right
+ * after the start tag, then the entities are decoded.
+ */
+function textareaValue(html: string): string {
+  const m = /<textarea id="message" name="message"[^>]*>([\s\S]*?)<\/textarea>/.exec(html);
+  assert.ok(m, 'no message field');
+  return decodeHtml(m[1]!.replace(/^\n/, ''));
+}
+
+test('decide: with no mode the bar holds two links, Reject then Approve, and no form; approve mode holds one passphrase field and one button, "Write 1 row", and no message field', async () => {
   const id = await propose('1');
-  const page = await s.browser.open(id);
+  // No mode: the bar offers both choices as links and holds no form and no field (design
+  // section 26.7), so a page never posts a decision the person did not open.
+  const idle = await s.browser.open(id);
+  assert.equal(idle.status, 200);
+  assert.equal(decideForm(idle.html), undefined, 'no decide form with no mode');
+  assert.equal(count(idle.html, /type="password"/), 0, 'no passphrase field with no mode');
+  const idleBar = bar(idle.html);
+  assert.ok(idleBar.startsWith(`<div id="decide" class="decide-wrap" role="region" aria-label="Decision" data-id="${id}"><div class="decide" data-mode="idle">`), idleBar.slice(0, 160));
+  assert.match(idleBar, /One transaction, exactly as shown\. Asks for your passphrase\./);
+  const reject = idleBar.indexOf(`<a class="btn lg" href="${s.browser.prefix}/changes/${id}?decide=reject" data-act="reject"`);
+  const approveLink = idleBar.indexOf(`<a class="btn lg primary" href="${s.browser.prefix}/changes/${id}?decide=approve" data-act="approve"`);
+  assert.ok(reject >= 0 && approveLink >= 0, 'both choices are links');
+  assert.ok(reject < approveLink, 'Reject, then Approve');
+  assert.match(idleBar.slice(approveLink), /^<a [^>]*>Approve 1 row </);
+  const page = await s.browser.open(id, '?decide=approve');
   assert.equal(page.status, 200);
   const form = decideForm(page.html);
   assert.ok(form, 'no decide form');
-  assert.match(form.open, /method="post" action="\.\.\/changes\/[0-9a-f-]+\/approve"/);
+  assert.ok(form.open.startsWith(`<form class="decide enter" data-mode="approve" method="post" action="${s.browser.prefix}/changes/${id}/approve"`), form.open);
+  // The form names its change, as the pane does (design section 26.14): the script's guard compares the two.
+  assert.ok(form.open.endsWith(` data-id="${id}">`) && page.html.includes(`<section class="detail-pane" id="detail" aria-labelledby="dTitle" data-id="${id}" `), form.open);
   assert.equal(count(form.body, /<button\b/), 1, 'one button in the form');
-  assert.match(form.body, /<button class="btn primary approve" type="submit"><span>Approve: update 1 row<\/span><\/button>/);
+  assert.match(form.body, /<button type="submit" class="btn lg primary">Write 1 row <kbd aria-hidden="true">↵<\/kbd><\/button>/);
   assert.doesNotMatch(page.html, /Approve and apply/);
   assert.doesNotMatch(page.html, /formaction=/);
   assert.doesNotMatch(form.body, /name="message"/);
+  assert.match(form.body, /<input type="hidden" name="csrf" value="[^"]+"><input type="hidden" name="digest" value="[0-9a-f]{64}">/);
   assert.equal(count(page.html, /type="password"/), 1, 'one passphrase field on the page');
-  // The switch: two tabs made of links, Approve then Reject, landing on the Decide
-  // heading, which takes focus (revision 2, R2 and A7).
-  assert.match(page.html, /<nav class="tabs" aria-label="Approve or reject"><a href="\.\.\/changes\/[0-9a-f-]+\?decide=approve#decide-h" aria-current="true">Approve<\/a><a href="\.\.\/changes\/[0-9a-f-]+\?decide=reject#decide-h">Reject<\/a><\/nav>/);
-  assert.match(page.html, /<section class="decide" id="decide" aria-labelledby="decide-h"><div class="sh"><h2 id="decide-h" tabindex="-1">/);
-  assert.match(form.open, /role="group" aria-labelledby="decide-h"/);
+  // The field is named by its label, inside the region named "Decision"; Cancel goes back to
+  // the bar with no mode (a link, so it works without the script).
+  assert.match(form.body, /<label class="one" for="passphrase">Passphrase to write 1 row<\/label>/);
+  assert.match(form.body, /<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus>/);
+  assert.match(form.body, new RegExp(`<a class="btn lg ghost dk-cancel" href="${s.browser.prefix}/changes/${id}" data-act="cancel"`));
+  assert.ok(bar(page.html).indexOf('<form class="decide enter"') > 0, 'the form is in the decision bar');
 });
 
-test('decide: reject mode has the message field (a field that wraps, at most 500 characters, autocomplete off), the passphrase, and one button "Reject"', async () => {
+test('decide: reject mode has the message field (a field that wraps, at most 500 characters, autocomplete off), the passphrase, and one button "Reject change"', async () => {
   const id = await propose('2');
   const page = await s.browser.open(id, '?decide=reject');
   const form = decideForm(page.html);
   assert.ok(form, 'no decide form');
-  assert.match(form.open, /method="post" action="\.\.\/changes\/[0-9a-f-]+\/reject"/);
-  // A field the person can reread whole before signing it (design section 24.13, M4 and F1), with
-  // its limit said in its label (design section 24.15, S4).
-  assert.match(form.body, /<label class="lab" for="message">Message to the agent <span class="opt">\(optional, up to 500 characters\)<\/span><\/label><textarea class="field msg" id="message" name="message" rows="3" maxlength="500" autocomplete="off">\n<\/textarea>/);
-  assert.doesNotMatch(page.html, /message-hint|Up to 500 characters\./);
+  assert.ok(form.open.startsWith(`<form class="decide reject" data-mode="reject" method="post" action="${s.browser.prefix}/changes/${id}/reject"`), form.open);
+  assert.ok(form.open.endsWith(` data-id="${id}">`), form.open);
+  // A field the person can reread whole before signing it (design section 24.13, M4 and F1),
+  // with its limit said under it and given to the field.
+  assert.match(form.body, /<label for="message">Message for the agent <span>optional<\/span><\/label><textarea id="message" name="message" rows="3" maxlength="500" autocomplete="off" [^>]*aria-describedby="rejNote"[^>]*>\n<\/textarea><p id="rejNote">Agent <span class="mono an">chopmark-tests<\/span> sees this the next time it checks the change\. The message waits with the change until then\. Nothing is written\. Up to 500 characters\.<\/p>/);
+  assert.equal(textareaValue(form.body), '', 'the field starts empty');
   assert.equal(count(form.body, /<button\b/), 1);
-  assert.match(form.body, /<button class="btn primary" type="submit"><span>Reject<\/span><\/button>/);
+  // The mock's × and its keycap, the keycap shown only with the script (craft S2).
+  assert.match(form.body, /<button type="submit" class="btn lg danger"[^>]*><svg [^>]*>[\s\S]*?<\/svg>Reject change <kbd class="k1 mod" aria-hidden="true">Ctrl ↵<\/kbd><\/button>/);
   assert.match(form.body, /name="digest"/);
+  assert.match(form.body, /<label class="one" for="passphrase">Passphrase to reject<\/label>/);
   assert.equal(count(page.html, /type="password"/), 1);
-  assert.match(page.html, /Rejecting writes nothing to the database\. The agent sees that you rejected it, and your message\./);
-  assert.doesNotMatch(page.html, /Approve: update/);
+  assert.doesNotMatch(page.html, /Write 1 row|Approve 1 row/);
 });
 
-test('decide: on a delete neither tab is selected and no form shows until one is picked; the tabs stay Approve then Reject', async () => {
+test('decide: on a delete, too, no form shows until one is picked; the bar stays Reject then Approve, and Approve is the red "Delete 1 row"', async () => {
   const del = await s.agent.call('propose', { table: 'public.customers', reason: 'Remove row 9.', operations: [{ delete: { id: '9' } }] });
   const page = await s.browser.open(del.change_id);
   assert.equal(count(page.html, /type="password"/), 0, 'no passphrase field before a choice');
   assert.equal(decideForm(page.html), undefined, 'no decide form before a choice');
-  assert.match(page.html, /<h2 id="decide-h" tabindex="-1">(?:<span class="sn" aria-hidden="true">\d<\/span>)?Decide: this deletes 1 row<\/h2>/);
-  // Both tabs read as choices while neither is chosen (design section 24.13, S6), and one line
-  // under them says what they are for (design section 24.15, D3).
-  assert.match(page.html, /<nav class="tabs choose" aria-label="Approve or reject"><a href="\.\.\/changes\/[0-9a-f-]+\?decide=approve#decide-h">Approve<\/a><a href="\.\.\/changes\/[0-9a-f-]+\?decide=reject#decide-h">Reject<\/a><\/nav><p class="d-sent">Choose one to see its form\.<\/p><\/section>/);
-  // Until the person's own undo exists, the agent is the one who can propose it (design section 24.12).
-  assert.match(page.html, /<div class="dband"><p>This row will be gone\. The agent can propose an undo afterwards\.<\/p>/);
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="delete">Delete 1 row from <span class="mono"><span class="name">public\.<wbr>customers<\/span><\/span><\/h2>/);
+  // Both choices are links, Reject then Approve; the delete's is the red one (design section 26.7).
+  const idleBar = bar(page.html);
+  const reject = idleBar.indexOf(`<a class="btn lg" href="${s.browser.prefix}/changes/${del.change_id}?decide=reject" data-act="reject"`);
+  const approveLink = idleBar.indexOf(`<a class="btn lg destroy" href="${s.browser.prefix}/changes/${del.change_id}?decide=approve" data-act="approve"`);
+  assert.ok(reject >= 0 && approveLink > reject, 'Reject, then the red Delete');
+  assert.match(idleBar.slice(approveLink), /^<a [^>]*>Delete 1 row </);
+  // Until the person's own undo exists, the agent is the one who can propose it (design section 24.12);
+  // the fact says how the rows come back and when they cannot (design section 26.14).
+  assert.match(page.html, /<div class="fact"><div class="fact-l">If you need them back<\/div><div class="fact-v plain">Undo puts them back as shown: your agent proposes it from the receipt, and you approve it\. Not once their keys are used again, or after \d+ days?\.<\/div><\/div>/);
   const approve = await s.browser.open(del.change_id, '?decide=approve');
-  assert.match(approve.html, /<button class="btn primary approve" type="submit"><span>Approve: delete 1 row from <span class="name">public\.customers<\/span><\/span><\/button>/);
+  const form = decideForm(approve.html)!;
+  assert.match(form.body, /<label class="one" for="passphrase">Passphrase to delete 1 row<\/label>/);
+  assert.match(form.body, /<button type="submit" class="btn lg destroy">Delete 1 row <kbd aria-hidden="true">↵<\/kbd><\/button>/);
   assert.equal(count(approve.html, /type="password"/), 1);
-  assert.doesNotMatch(approve.html, /Choose one/, 'only while neither tab is chosen');
   await s.browser.decide(del.change_id, 'reject', PASSPHRASE);
 });
 
 test('decide: the server refuses an approve that carries a message, and nothing is approved', async () => {
   const id = await propose('3');
-  const page = await s.browser.open(id);
+  const page = await s.browser.open(id, '?decide=approve');
   const refused = await s.browser.post(s.browser.path(`/changes/${id}/approve`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE, message: 'hello' });
   assert.equal(refused.status, 400);
   assert.match(refused.text, /An approval carries no message to the agent/);
@@ -111,24 +154,29 @@ test('decide: the server refuses an approve that carries a message, and nothing 
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'pending');
 });
 
-test('decide: a wrong passphrase in reject mode comes back to reject mode, with the message kept and the error under the field; nothing is rejected', async () => {
+test('decide: a wrong passphrase in reject mode comes back to reject mode, with the message kept and the error in the label\'s place; nothing is rejected', async () => {
   const id = await propose('4');
   const wrong = await s.browser.decide(id, 'reject', 'not the passphrase', { message: 'Keep <b>this</b> & that' });
   assert.equal(wrong.status, 401);
   const form = decideForm(wrong.text);
   assert.ok(form, 'no decide form');
   assert.match(form.open, /\/reject"/);
-  assert.match(form.body, /autocomplete="off">\nKeep &lt;b&gt;this&lt;\/b&gt; &amp; that<\/textarea>/);
-  const err = form.body.indexOf('<p class="pp-err" id="decide-err" role="alert"><span class="fw">Not rejected</span>That passphrase is not right. The change was not rejected.</p>');
+  assert.match(form.body, /autocomplete="off"[^>]*>\nKeep &lt;b&gt;this&lt;\/b&gt; &amp; that<\/textarea>/);
+  assert.equal(textareaValue(form.body), 'Keep <b>this</b> & that', 'the message is kept, escaped');
+  // The error takes the label's place, right before the field (design section 26.7); the label
+  // stays for a screen reader. The real count: four tries in the window, one used.
+  const err = form.body.indexOf('<label class="one vh" for="passphrase">Passphrase to reject</label><span class="one perr" id="decide-err" tabindex="-1">Wrong passphrase. 3 tries left.</span>');
   assert.ok(err >= 0, 'no error in the form');
-  assert.ok(err > form.body.indexOf('type="password"'), 'the error is under the field (revision 2, R2)');
-  assert.match(form.body, /type="password" id="passphrase" name="passphrase" autocomplete="current-password" required aria-invalid="true" aria-describedby="decide-err" autofocus>/);
+  assert.ok(err < form.body.indexOf('type="password"'), "the error is in the label's place, before the field");
+  assert.match(form.body, /<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus aria-invalid="true" aria-describedby="decide-err">/);
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'pending');
-  // In approve mode, the error says nothing was approved.
+  // In approve mode the bar comes back in approve mode, with the next count. That nothing was
+  // approved is the status, read below.
   const wrongApprove = await s.browser.decide(id, 'approve', 'not the passphrase either');
   assert.equal(wrongApprove.status, 401);
-  assert.match(decideForm(wrongApprove.text)!.body, /That passphrase is not right\. Nothing was approved\./);
+  assert.match(decideForm(wrongApprove.text)!.body, /<span class="one perr" id="decide-err" tabindex="-1">Wrong passphrase\. 2 tries left\.<\/span>/);
   assert.match(decideForm(wrongApprove.text)!.open, /\/approve"/);
+  assert.equal((await s.agent.call('status', { change_id: id })).status, 'pending');
   // The good passphrase still works (two wrong ones are under the limit of four).
   assert.equal((await s.browser.decide(id, 'reject', PASSPHRASE)).status, 303);
 });
@@ -144,15 +192,21 @@ test('reject: the message is stored with the change, line breaks collapsed, show
   const record = changeFiles(s.dataDir).find((c) => c.id === id);
   assert.equal(record.rejectMessage, 'Not this one. The plan stays free until March.');
   const page = await s.browser.open(id);
-  // The badge and the time say it was rejected; the band says what that did and quotes the
-  // message on a line of its own (design section 24.13, M6).
+  // The chip says it was rejected; the banner says when and what that did, and quotes the
+  // message in a box of its own (design sections 24.13, M6, and 26.6).
   assert.doesNotMatch(page.html, /You rejected this change\./);
-  assert.match(page.html, /<div class="band"><p class="lead">Nothing was written\.<\/p><p>Your message to the agent:<\/p><p class="quote" data-message="true">“<span class="v">Not this one\. The plan stays free until March\.<\/span>”<\/p><\/div>/);
-  assert.match(page.html, /<span class="badge badge-rejected">Rejected<\/span><span>Rejected at \d\d:\d\d:\d\d\.<\/span>/);
+  assert.match(page.html, /<div class="d-meta" data-status="rejected"><span class="chip bad"><svg [^>]*>[\s\S]*?<\/svg>Rejected<\/span>/);
+  assert.match(page.html, /<section class="banner bad" aria-labelledby="bnH"><svg [^>]*>[\s\S]*?<\/svg><div><h3 id="bnH">Rejected at \d\d:\d\d\. Nothing was written\.<\/h3><p class="msg-l">Your message to the agent:<\/p><div class="msgbox" data-message="true"><span><span class="v">Not this one\. The plan stays free until March\.<\/span><\/span><\/div>/);
   assert.equal(count(page.html, /type="password"/), 0, 'a decided change has no passphrase field');
   const history = await s.browser.get(s.browser.path('/history'));
   assert.equal(history.status, 200);
-  assert.match(history.text, /You rejected it: “<span class="v">Not this one\. The plan stays free until March\.<\/span>”/);
+  // History's list says the rejection carried a message; the record beside it quotes it.
+  const item = new RegExp(`<a class="item" id="opt-${id}" href="${s.browser.prefix}/changes/${id}\\?in=history"[^>]*>[\\s\\S]*?</a>`).exec(history.text);
+  assert.ok(item, 'the change is in History');
+  assert.match(item[0], /Rejected<\/span><span class="i-note">with a message<\/span>/);
+  const inHistory = await s.browser.get(s.browser.path(`/changes/${id}?in=history`));
+  assert.equal(inHistory.status, 200);
+  assert.match(inHistory.text, /<div class="msgbox" data-message="true"><span><span class="v">Not this one\. The plan stays free until March\.<\/span><\/span><\/div>/);
   assert.equal((await rowsAsText(s.db, 'customers'))[4]!.plan, 'free');
 });
 
@@ -165,7 +219,7 @@ test('reject: without a message, status says there is none; a pending change has
   const status = await s.agent.call('status', { change_id: id });
   assert.equal(status.person_message, null);
   assert.ok(!('rejectMessage' in changeFiles(s.dataDir).find((c) => c.id === id)), 'no message, no field');
-  assert.match((await s.browser.open(id)).html, /You sent the agent no message\./);
+  assert.match((await s.browser.open(id)).html, /<p data-message="true">You sent no message\.<\/p>/);
 });
 
 test('reject: a message is checked for characters that do not show, as a cell is; a message over 500 characters is refused and nothing is rejected', async () => {
@@ -192,8 +246,9 @@ test('reject: line breaks from the field, CR LF or LF, each run one space, befor
   const long = `${'c'.repeat(300)}\n${'d'.repeat(201)}`;
   const refused = await s.browser.decide(other, 'reject', PASSPHRASE, { message: long });
   assert.equal(refused.status, 400);
-  assert.match(refused.text, /The message is longer than 500 characters\. Shorten it\. Nothing was rejected\./);
-  assert.ok(refused.text.includes(`autocomplete="off">\n${'c'.repeat(300)}\n${'d'.repeat(201)}</textarea>`), 'the message is kept as typed');
+  assert.match(refused.text, /<p class="perr" id="message-err">The message is longer than 500 characters\. Shorten it\. Nothing was rejected\.<\/p>/);
+  assert.match(refused.text, /<textarea id="message" name="message" [^>]*aria-invalid="true" aria-describedby="rejNote message-err"/);
+  assert.equal(textareaValue(refused.text), `${'c'.repeat(300)}\n${'d'.repeat(201)}`, 'the message is kept as typed');
   assert.equal((await s.agent.call('status', { change_id: other })).status, 'pending');
   await s.browser.decide(other, 'reject', PASSPHRASE);
 });
@@ -223,7 +278,13 @@ test('decide: too many wrong passphrases come back to the same mode with the mes
   assert.equal(last!.status, 429);
   const form = decideForm(last!.text)!;
   assert.match(form.open, /\/reject"/);
-  assert.match(form.body, />\nkept text<\/textarea>/);
-  assert.match(form.body, /<p class="pp-err" id="decide-err" role="alert"><span class="fw">Not rejected<\/span>Too many wrong passphrases\. Try again in \d+ seconds\.<\/p>/);
+  assert.equal(textareaValue(form.body), 'kept text');
+  // The wait, in the label's place, as Retry-After says it; the field and the button are off.
+  const wait = Number(last!.headers['retry-after']);
+  assert.ok(wait > 0, 'Retry-After');
+  const said = wait < 60 ? `${wait} s` : wait % 60 === 0 ? `${wait / 60} min` : `${Math.floor(wait / 60)} min ${wait % 60} s`;
+  assert.ok(form.body.includes(`<span class="one perr" id="decide-err" tabindex="-1" data-wait="${wait}">Too many tries. Wait ${said}.</span>`), 'the wait in the label\'s place');
+  assert.match(form.body, /<input id="passphrase" name="passphrase" type="password" [^>]*aria-invalid="true" aria-describedby="decide-err" disabled>/);
+  assert.match(form.body, /<button type="submit" class="btn lg danger"[^>]* disabled><svg [^>]*>[\s\S]*?<\/svg>Reject change <kbd class="k1 mod" aria-hidden="true">Ctrl ↵<\/kbd><\/button>/);
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'pending');
 });

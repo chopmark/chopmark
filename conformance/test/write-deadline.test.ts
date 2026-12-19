@@ -9,8 +9,10 @@ import { after, before, test } from 'node:test';
 import { Browser, sleep, startServer } from './helpers/chopmark.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
-// 50 rows that each hold 400 kB the change does not touch: the cards view shows them all
-// (folded), so the page is about 20 MB, more than the sockets on this machine buffer.
+// 50 rows that each hold 400 kB the change does not touch: the rows table shows them all
+// (folded, each whole value in its disclosure), so the page is about 20 MB, more than the
+// sockets on this machine buffer. (The cards view this asked for is gone, design section 26.1;
+// the table holds the same values.)
 const SCHEMA = `
 CREATE TABLE big (id integer PRIMARY KEY, flag text, payload text);
 INSERT INTO big SELECT g, 'x', repeat('y', 400000) FROM generate_series(1, 50) g;
@@ -73,8 +75,9 @@ test('a response nobody reads closes its connection after 10 seconds without pro
   const operations = [];
   for (let id = 1; id <= 50; id++) operations.push({ key: { id: String(id) }, set: { flag: 'z' } });
   const proposal = await s.agent.call('propose', { table: 'public.big', reason: 'Flag every row.', operations });
-  const whole = await s.browser.get(s.browser.path(`/changes/${proposal.change_id}?view=cards`));
+  const whole = await s.browser.get(s.browser.path(`/changes/${proposal.change_id}`));
   assert.equal(whole.status, 200);
+  assert.ok(whole.text.length > 10_000_000, `the page is large (${whole.text.length})`);
   // Two slots: one general, one kept for the person (design section 19).
   await s.agent.close();
   await s.server.stop();
@@ -83,7 +86,7 @@ test('a response nobody reads closes its connection after 10 seconds without pro
   // Close the connections the unlocking kept open, so that only the two below hold slots.
   for (const sockets of Object.values(globalAgent.freeSockets)) for (const socket of sockets ?? []) socket.destroy();
   await sleep(1000);
-  const path = s.browser.path(`/changes/${proposal.change_id}?view=cards`);
+  const path = s.browser.path(`/changes/${proposal.change_id}`);
   const asked = Date.now();
   const general = await stall(path);
   await sleep(500);

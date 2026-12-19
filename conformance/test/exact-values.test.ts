@@ -64,26 +64,38 @@ after(async () => {
   await s?.stop();
 });
 
-/** Reads the cell texts the page shows for a row's untouched and changed cells. */
-function pageCells(html: string): Map<string, { before?: string | null; after?: string | null; value?: string | null }> {
+/**
+ * Reads the cell texts the page shows for one row of the rows table (design section 26.6):
+ * the key in the row's header, each cell the change leaves as it is, and each changed cell's
+ * before and after.
+ */
+function pageCells(html: string, row = 0): { key: string | null; cells: Map<string, { before?: string | null; after?: string | null; value?: string | null }> } {
   const out = new Map<string, { before?: string | null; after?: string | null; value?: string | null }>();
-  // Design section 24: a cell starts with its visually hidden side word; the token for what
-  // cannot be seen holds the characters themselves, so the code element's text is the value.
-  const cell = (markup: string): string | null => {
-    markup = markup.replace(/^<span class="side">[A-Za-z]+<\/span>/, '');
-    if (/^<code class="null" data-null="true"><\/code>/.test(markup)) return null;
-    if (/^<code class="empty" data-text=""><\/code>/.test(markup)) return '';
-    const m = /^<code data-text="">([\s\S]*?)<\/code>/.exec(markup);
+  // The token for what cannot be seen holds the characters themselves, so the code element's
+  // text is the value; null and empty text are code elements of their own.
+  const code = (markup: string): string | null => {
+    if (/^<code class="null(?: [ab])?" data-null="true"><\/code>/.test(markup)) return null;
+    if (/^<code class="empty(?: [ab])?" data-text=""><\/code>/.test(markup)) return '';
+    const m = /^<code data-text=""(?: class="[ab]")?>([\s\S]*?)<\/code>/.exec(markup);
     assert.ok(m, `unexpected cell markup: ${markup.slice(0, 120)}`);
     return decodeHtml(m[1]!.replace(/<[^>]*>/g, ''));
   };
-  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="unchanged" role="row">[\s\S]*?<td class="value" data-label="Value" role="cell">([\s\S]*?)<\/td><\/tr>/g)) {
-    out.set(decodeHtml(m[1]!), { value: cell(m[2]!) });
+  const tr = new RegExp(`<tr class="[^"]*" id="row-${row}">([\\s\\S]*?)</tr>`).exec(html);
+  assert.ok(tr, `no row ${row} in the rows table`);
+  const key = /<th scope="row" class="k[^"]*" data-col="[^"]*"[^>]*>(?:<svg [\s\S]*?<\/svg>)?(<code[\s\S]*?<\/code>)/.exec(tr[1]!);
+  for (const m of tr[1]!.matchAll(/<td class="([^"]*)" data-col="([^"]*)" data-kind="([^"]*)"[^>]*>([\s\S]*?)<\/td>/g)) {
+    // The phone's label for the cell comes first, hidden from a screen reader.
+    const inner = m[4]!.replace(/^<span class="cn" aria-hidden="true"><span class="name">[\s\S]*?<\/span><\/span>/, '');
+    if (m[3] === 'unchanged') {
+      out.set(decodeHtml(m[2]!), { value: code(inner.replace(/^<span class="cv-b">/, '')) });
+    } else {
+      const before = /<span class="del">(<code[\s\S]*?<\/code>)<\/span>/.exec(inner)?.[1];
+      const after = /<span class="ins">(<code[\s\S]*?<\/code>)<\/span>/.exec(inner)?.[1];
+      assert.ok(before && after, `a changed cell without its two values: ${inner.slice(0, 160)}`);
+      out.set(decodeHtml(m[2]!), { before: code(before), after: code(after) });
+    }
   }
-  for (const m of html.matchAll(/<tr data-col="([^"]*)" data-kind="(asked|asked-differs|database)" role="row">[\s\S]*?<td class="before" data-label="Before" role="cell">([\s\S]*?)<\/td>\s*<td class="after[^"]*" data-label="After"[^>]*>([\s\S]*?)<\/td>/g)) {
-    out.set(decodeHtml(m[1]!), { before: cell(m[3]!), after: cell(m[4]!) });
-  }
-  return out;
+  return { key: key ? code(key[1]!) : null, cells: out };
 }
 
 test('exact values: read returns every awkward value as the text Postgres sends, null distinct from empty text', async () => {
@@ -130,14 +142,18 @@ test('exact values: the preview, the page data and the page show every cell as P
     assert.equal(untouched[column], text, `page data for ${column}`);
   }
 
-  // The page itself: the same texts, escaped, folded away under "untouched". The key is
-  // in the row's heading and not listed again (design section 24.13, S15). The cells are
-  // read from the cards view (the table is the default since design section 24.14, D5).
-  const page = await s.browser.open(proposal.change_id, '?view=cards');
-  assert.match(page.html, /<details class="ut"><summary class="disc" id="ut-0"><span class="dbox" aria-hidden="true"><\/span><span>18 untouched cells of row <span class="v">1<\/span><\/span><\/summary>/);
-  assert.match(page.html, /<h3 class="card-h" id="row-0-h">Row <span class="name">id<\/span> = <code data-text="">1<\/code><\/h3>/);
-  const cells = pageCells(page.html);
+  // The page itself: the same texts, escaped, in the one table, the cells the change leaves
+  // as they are in grey, which "Changed columns only" hides (design section 26.6). The key is
+  // in the row's header and not listed again (design section 24.13, S15).
+  const page = await s.browser.open(proposal.change_id);
+  const { key, cells } = pageCells(page.html);
+  assert.equal(key, '1', 'the key heads the row');
   assert.equal(cells.get('id'), undefined, 'the key is not an untouched cell');
+  assert.equal([...cells.values()].filter((c) => 'value' in c).length, 18, '18 untouched cells of row 1');
+  // Over 8 columns, "Changed columns only" is on at first (design section 26.14): the untouched
+  // cells are still in the page, each value exact, and the stylesheet hides their columns.
+  assert.match(page.html, /data-act="only" aria-pressed="true" data-on="[^"]+" data-off="[^"]+\?cols=all"><span class="sw"><\/span>Changed columns only<\/a>/);
+  assert.match(page.html, /<p class="colnote cols" id="colsLine"><svg/);
   for (const [column, text] of Object.entries(row1)) {
     if (column === 'note' || column === 'id') continue;
     assert.equal(cells.get(column)?.value, text, `page shows ${column}`);
@@ -172,9 +188,9 @@ test('asked value stored differently: 1.005 into numeric(10,2) shows both texts,
     asked: '1.005',
   });
   assert.equal(proposal.counts.stored_differently, 1);
-  const page = await s.browser.open(proposal.change_id, '?view=cards');
+  const page = await s.browser.open(proposal.change_id);
   assert.match(page.html, /Asked for <code data-text="">1\.005<\/code>\. The database stores <code data-text="">1\.01<\/code>\./);
-  assert.deepEqual(pageCells(page.html).get('price'), { before: '2.50', after: '1.01' });
+  assert.deepEqual(pageCells(page.html).cells.get('price'), { before: '2.50', after: '1.01' });
 
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
   assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'applied');

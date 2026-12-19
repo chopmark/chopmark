@@ -37,11 +37,19 @@ pub struct ChangeSummary {
     pub decided_at: Option<String>,
     /// The person's message on a reject (design section 24.5); absent in earlier records.
     pub reject_message: Option<String>,
+    /// The person dismissed it from the Inbox (design section 26.12).
+    pub dismissed: bool,
+    /// It was not applied because its rows were locked by another session.
+    pub locked: bool,
+    /// The agent's name, as the record keeps it.
+    pub agent_name: Option<String>,
     /// For a change waiting for review: what the Inbox says of its flags.
     pub flags: Option<FlagCount>,
     /// Absent in a record release 0.2 wrote: an update.
     pub action: Option<Action>,
     pub row_count: usize,
+    /// The transaction an applied change was written in, for History's list (craft S16).
+    pub transaction_id: Option<String>,
     /// The bytes of the record on disk.
     pub bytes: u64,
 }
@@ -66,9 +74,13 @@ impl ChangeSummary {
             updated_at: change.updated_at.clone(),
             decided_at: decided_at(change.status, &change.history),
             reject_message: change.reject_message.clone(),
+            dismissed: change.dismissed_at.is_some(),
+            locked: was_locked(change.status, change.status_reason.as_deref()),
+            agent_name: change.agent_name.clone(),
             flags: flags_of(change),
             action: change.action,
             row_count: change.rows.len(),
+            transaction_id: change.execution.as_ref().map(|e| e.transaction_id.clone()),
             bytes,
         }
     }
@@ -93,10 +105,25 @@ struct Record {
     history: Vec<HistoryEntry>,
     #[serde(default)]
     reject_message: Option<String>,
+    #[serde(rename = "dismissedAt", default)]
+    dismissed_at: Option<String>,
+    #[serde(rename = "statusReason", default)]
+    status_reason: Option<String>,
+    #[serde(rename = "agentName", default)]
+    agent_name: Option<String>,
     #[serde(default)]
     action: Option<Action>,
     #[serde(rename = "rows", deserialize_with = "count_items")]
     row_count: usize,
+    #[serde(default)]
+    execution: Option<ExecutionId>,
+}
+
+/// The one field of a receipt's execution the index keeps.
+#[derive(Deserialize)]
+struct ExecutionId {
+    #[serde(rename = "transactionId")]
+    transaction_id: String,
 }
 
 /// The flags of a change waiting for review, for the Inbox.
@@ -126,12 +153,33 @@ fn count_items<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
 /// What History lists: every change, one status, or what needs attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
+    /// Every change, pending ones included.
+    #[allow(dead_code)]
     All,
     Status(Status),
     /// As the Inbox's Needs attention: unknown and approved changes, and changes that went
     /// stale or were not applied in the last 24 hours.
     Attention,
+    /// Every change of any of these statuses, most recently updated first (History's filters,
+    /// design section 26.5).
+    Any(&'static [Status]),
 }
+
+/// Whether a change was not applied because another session held a lock on its rows: apply's
+/// own sentence for SQLSTATE 55P03 (`apply.rs`), read, never written here.
+pub fn was_locked(status: Status, reason: Option<&str>) -> bool {
+    // Only a reason that begins with apply's own sentence: the rest of a reason can quote the
+    // database's error, and so values the agent chose (design section 26.14, D2).
+    status == Status::NotApplied && reason.is_some_and(|r| r.starts_with(LOCKED_REASON))
+}
+
+/// How apply's reason for a change stopped by a row lock begins (apply.rs).
+pub const LOCKED_REASON: &str = "The rows or this change were locked by another session (";
+
+/// What History lists by default: every change the person has decided.
+pub const DECIDED: &[Status] = &[Status::Approved, Status::Applied, Status::Rejected, Status::Stale, Status::NotApplied, Status::Unknown];
+/// History's "Not applied": a change that went stale and one that was not applied.
+pub const UNWRITTEN: &[Status] = &[Status::Stale, Status::NotApplied];
 
 /// A key that sorts records by when they were last updated (then by id).
 type Order = (String, String);
@@ -182,9 +230,26 @@ impl Index {
             candidates.extend(self.newest(status).take(wanted));
         }
         for status in [Status::Stale, Status::NotApplied] {
-            let recent_ones: Vec<&Order> = self.newest(status).take_while(recent).collect();
+            // A change the person dismissed has left the Inbox; History keeps it.
+            let shown = |o: &&Order| !self.entries.get(&o.1).is_some_and(|e| e.dismissed);
+            let recent_ones: Vec<&Order> = self.newest(status).take_while(recent).filter(shown).collect();
             total += recent_ones.len();
             candidates.extend(recent_ones.into_iter().take(wanted));
+        }
+        candidates.sort_by(|a, b| b.cmp(a));
+        (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
+    }
+
+    /// The changes of any of `statuses`, most recently updated first, and how many there are:
+    /// the first `take` after `skip`, merged from the sorted sets, so the work is bounded by
+    /// what is asked for.
+    fn any(&self, statuses: &[Status], skip: usize, take: usize) -> (usize, Vec<String>) {
+        let wanted = skip.saturating_add(take);
+        let mut candidates: Vec<&Order> = Vec::new();
+        let mut total = 0;
+        for status in statuses {
+            total += self.by_status.get(status).map_or(0, |s| s.len());
+            candidates.extend(self.newest(*status).take(wanted));
         }
         candidates.sort_by(|a, b| b.cmp(a));
         (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
@@ -236,9 +301,13 @@ impl ChangeStore {
                 created_at: record.created_at,
                 updated_at: record.updated_at,
                 reject_message: record.reject_message,
+                dismissed: record.dismissed_at.is_some(),
+                locked: was_locked(record.status, record.status_reason.as_deref()),
+                agent_name: record.agent_name,
                 flags,
                 action: record.action,
                 row_count: record.row_count,
+                transaction_id: record.execution.map(|e| e.transaction_id),
                 bytes: text.len() as u64,
             });
         }
@@ -306,11 +375,22 @@ impl ChangeStore {
         Ok((index.summaries(waiting), index.summaries(attention), total))
     }
 
-    /// The changes waiting for review, newest first, as ids: for "Waiting 2 of 3" on a
-    /// change's page.
-    pub fn waiting_ids(&self) -> Vec<String> {
-        self.ids(Status::Pending)
+    /// One change's summary from the index, without reading its record.
+    pub fn summary(&self, id: &str) -> Option<ChangeSummary> {
+        self.index.lock().expect("index").entries.get(id).cloned()
     }
+
+    /// How many records the data directory holds, of any status, from the index.
+    pub fn total(&self) -> usize {
+        self.index.lock().expect("index").entries.len()
+    }
+
+    /// How many changes were proposed at or after `since_ms`, from the index (design section
+    /// 26.13: the Agent page's "Changes proposed today").
+    pub fn proposed_since(&self, since_ms: i64) -> usize {
+        self.index.lock().expect("index").entries.values().filter(|e| ms_from_iso(&e.created_at).is_some_and(|at| at >= since_ms)).count()
+    }
+
 
     /// One page of History (design sections 24.7 and 24.12), most recently updated first,
     /// and how many there are in all. From the index alone, without sorting.
@@ -321,6 +401,7 @@ impl ChangeStore {
             Listing::All => (index.all.len(), index.all.iter().rev().skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
             Listing::Status(s) => (index.by_status.get(&s).map_or(0, |set| set.len()), index.newest(s).skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
             Listing::Attention => index.attention(now_ms, skip, per_page),
+            Listing::Any(statuses) => index.any(statuses, skip, per_page),
         };
         Ok((total, index.summaries(ids)))
     }
@@ -436,11 +517,26 @@ pub mod tests {
             reject_message: None,
             stale_row: None,
             stale_rows: None,
+            dismissed_at: None,
+            table_rows_estimate: None,
+            agent_name: None,
         }
     }
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())))
+    }
+
+    #[test]
+    fn rows_locked_is_read_only_from_the_start_of_applys_own_sentence() {
+        // Design section 26.14, D2: the rest of a reason can quote a value the agent chose.
+        let own = format!("{LOCKED_REASON}canceling statement due to lock timeout). Nothing was written.");
+        assert!(was_locked(Status::NotApplied, Some(&own)));
+        let quoted = "The database refused the change: duplicate key value violates unique constraint \"refs_label_key\" Key (label)=(Q locked by another session) already exists. (SQLSTATE 23505). Nothing was written.";
+        assert!(!was_locked(Status::NotApplied, Some(quoted)));
+        assert!(!was_locked(Status::NotApplied, Some(&format!("x {own}"))));
+        assert!(!was_locked(Status::Stale, Some(&own)));
+        assert!(include_str!("apply.rs").contains(&format!("format!(\"{LOCKED_REASON}{{e}}). Nothing was written.\")")), "apply's sentence and this check stay the same");
     }
 
     #[test]
@@ -508,4 +604,61 @@ pub mod tests {
         assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the Inbox and History read whole records");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_listing_of_several_statuses_merges_them_newest_first_and_counts_them_all() {
+        // Design section 26.5: History's "All" and "Not applied" filters.
+        let dir = std::env::temp_dir().join(format!("chopmark-any-{}", crate::util::random_token()));
+        let store = ChangeStore::new(&dir).unwrap();
+        let at = |m: u32| format!("2026-12-16T10:{m:02}:00.000Z");
+        for (i, status) in [Status::Pending, Status::Stale, Status::Applied, Status::NotApplied, Status::Stale, Status::Rejected].into_iter().enumerate() {
+            let mut c = sample(&format!("00000000-0000-4000-8000-{:012}", i + 1), status, &at(i as u32));
+            c.updated_at = at(i as u32);
+            store.save(&c).unwrap();
+        }
+        let (n, items) = store.history(Listing::Any(UNWRITTEN), 1, 2, crate::util::now_ms()).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(items.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["00000000-0000-4000-8000-000000000005", "00000000-0000-4000-8000-000000000004"]);
+        let (n, items) = store.history(Listing::Any(UNWRITTEN), 2, 2, crate::util::now_ms()).unwrap();
+        assert_eq!((n, items.len()), (3, 1));
+        let (n, items) = store.history(Listing::Any(DECIDED), 1, 50, crate::util::now_ms()).unwrap();
+        assert_eq!(n, 5, "every change but the pending one");
+        assert!(items.iter().all(|c| c.status != Status::Pending));
+        assert_eq!(store.summary("00000000-0000-4000-8000-000000000003").map(|c| c.status), Some(Status::Applied));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn a_record_without_the_later_fields_loads_and_a_dismissed_change_leaves_needs_a_look() {
+        // Records of earlier builds have no dismissedAt, tableRowsEstimate or agentName.
+        let dir = std::env::temp_dir().join(format!("chopmark-later-{}", crate::util::random_token()));
+        let store = ChangeStore::new(&dir).unwrap();
+        let now = crate::util::now_ms();
+        let at = crate::util::iso_from_ms(now - 60_000);
+        let mut c = sample("00000000-0000-4000-8000-000000000071", Status::Stale, &at);
+        c.updated_at = at.clone();
+        let mut json: serde_json::Value = serde_json::from_str(&record_text(&c).unwrap()).unwrap();
+        for later in ["dismissedAt", "tableRowsEstimate", "agentName"] {
+            assert!(json.get(later).is_none(), "{later} is not written when absent");
+        }
+        json["format"] = serde_json::json!(1);
+        let digest = crate::model::change_digest(&c);
+        std::fs::write(changes_dir(&dir).join(format!("{}.json", c.id)), serde_json::to_string(&json).unwrap()).unwrap();
+        let store2 = ChangeStore::new(&dir).unwrap();
+        let loaded = store2.get(&c.id).unwrap().unwrap();
+        assert_eq!((loaded.dismissed_at.clone(), loaded.table_rows_estimate, loaded.agent_name.clone()), (None, None, None));
+        assert_eq!(store2.inbox(now).unwrap().2, 1, "needs a look");
+        let mut dismissed = loaded;
+        dismissed.dismissed_at = Some(crate::util::now_iso());
+        dismissed.table_rows_estimate = Some(10);
+        dismissed.agent_name = Some("claude-code".into());
+        assert_eq!(crate::model::change_digest(&dismissed), digest, "the later fields are not digested");
+        store2.save(&dismissed).unwrap();
+        assert_eq!(store2.inbox(now).unwrap().2, 0, "a dismissed change has left the Inbox");
+        assert_eq!(store2.history(Listing::Any(UNWRITTEN), 1, 50, now).unwrap().0, 1, "History keeps it");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

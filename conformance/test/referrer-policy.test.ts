@@ -49,6 +49,7 @@ test('every kind of response carries Referrer-Policy: strict-origin, and every p
     ['an unknown path', await s.browser.get(s.browser.path('/nothing-here')), false],
     ['a refused post', await s.browser.post(s.browser.path('/lock'), { csrf: csrfOf(page.html) }, { Origin: 'null' }), false],
     ['a typeface', await rawRequest(s.port, 'GET', fonts[0]!, host), false],
+    ['the script', await rawRequest(s.port, 'GET', /<script src="(\/app-[0-9a-f]{12}\.js)"/.exec(locked.text)![1]!, host), false],
     ['a wrong Host', await rawRequest(s.port, 'GET', '/', { Host: 'evil.example' }), false],
     ['the agent endpoint without a token', await rawRequest(s.port, 'POST', '/mcp', { ...host, 'Content-Type': 'application/json' }, '{}'), false],
   ];
@@ -87,7 +88,8 @@ test('a post with Origin: null is still refused on unlock, approve, reject and L
   const lock = await s.browser.post(s.browser.path('/lock'), { csrf: csrfOf(inbox.text) }, nul);
   assert.equal(lock.status, 403);
   assert.equal((await s.browser.get(s.browser.path('/'))).status, 200);
-  assert.match((await s.browser.get(s.browser.path('/'))).text, /class="dbl"/, 'the browser is still unlocked');
+  // Still unlocked: the Inbox, in the shell that names the database (design section 26.1).
+  assert.match((await s.browser.get(s.browser.path('/'))).text, /<a class="ws" href="\/s\/[A-Za-z0-9_-]{43}\/database"/, 'the browser is still unlocked');
   // The same posts with the page's own origin go through: that is what strict-origin gives a browser.
   const page = await s.browser.open(id, '?decide=reject');
   assert.equal((await s.browser.post(s.browser.path(`/changes/${id}/reject`), { csrf: page.csrf, digest: page.digest, passphrase: PASSPHRASE })).status, 303);

@@ -47,6 +47,13 @@ after(async () => {
   await s?.stop();
 });
 
+/** The detail pane, which must be on the page. */
+function pane(html: string): string {
+  const at = html.indexOf('<section class="detail-pane"');
+  assert.ok(at >= 0, 'no detail pane');
+  return html.slice(at);
+}
+
 async function approve(id: string): Promise<any> {
   assert.equal((await s.browser.decide(id, 'approve', PASSPHRASE)).status, 303);
   return s.agent.call('status', { change_id: id });
@@ -77,15 +84,24 @@ test('insert: the previewed row is the row stored, sequence number, defaults and
   // Nothing was written by the preview, though the sequence moved on.
   assert.equal((await rowsAsText(s.db, 'notes')).length, 0);
   // The review page states the action first, shows a new row, and names the count on the button.
-  // Design section 24: the sentence is the h1; the cards view keeps one row per column.
-  const page = await s.browser.open(proposal.change_id, '?view=cards');
-  assert.match(page.html, /<h1 class="sentence action" data-action="insert" id="sentence" tabindex="-1">This change inserts 1 row into <span class="name">public\.notes<\/span>\.<\/h1>/);
-  assert.match(page.html, /<h3 class="card-h" id="row-0-h">New row: <span class="name">id<\/span> = <code data-text="">\d+<\/code><\/h3>/);
-  assert.match(page.html, /<tr data-col="created_at" data-kind="database" role="row">[\s\S]*?data-filled="time">Not asked: the database set it when the change was proposed\. Approving stores this same text, not the time of approval\./);
-  assert.match(page.html, /data-filled="sequence"/);
+  // Design section 26.6: the title is the pane's h2, Chopmark's summary follows; the new row is
+  // marked and headed by its key, which the sequence gave.
+  const page = await s.browser.open(proposal.change_id);
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="insert">Insert 1 row into <span class="mono"><span class="name">public\.<wbr>notes<\/span><\/span><\/h2><p class="d-sub">Adds 1 new row\. Nothing else changes\.<\/p>/);
+  assert.match(page.html, /<tr class="r-ins" id="row-0"><td class="g"><span aria-hidden="true">\+<\/span><span class="vh">new row 1<\/span><\/td><th scope="row" class="k r" data-col="id" id="c-0-0" tabindex="-1"><svg [^>]*>[\s\S]*?<\/svg><code data-text="">\d+<\/code> <span class="pv">from sequence<\/span><\/th>/);
+  // The time the database set is flagged in its cell and listed with the flagged values.
+  assert.match(page.html, /<td class="flag" data-col="created_at" data-kind="database" id="c-0-8" tabindex="-1">/);
+  assert.match(page.html, /<div class="flag-row" data-flag="time">[\s\S]*?data-filled="time">Not asked: the database set it when the change was proposed\. Approving stores this same text, not the time of approval\.<\/span>[\s\S]*?href="#c-0-8" data-act="show">/);
+  // What the database fills is said in the column's header and in the facts.
+  assert.match(page.html, /<th scope="col" class="k r" id="h-0" tabindex="-1" data-col="id" title="id"><span class="th-n"><svg [^>]*>[\s\S]*?<\/svg><span class="name">id<\/span><\/span><span class="ty">integer · from sequence<\/span><\/th>/);
+  assert.match(page.html, /<div class="fact-l">Filled in by the database<\/div><div class="fact-v chips"><span class="chip col still"><span class="ct"><span class="name">id<\/span><\/span><span class="n">from sequence<\/span><\/span>/);
   assert.match(page.html, /data-sequence="true"/);
-  assert.match(page.html, /<button class="btn primary approve" type="submit"><span>Approve: insert 1 row<\/span><\/button>/);
-  assert.doesNotMatch(page.html, /<td class="before"/);
+  assert.match(page.html, /data-act="approve" data-keys="A">Approve 1 row </);
+  assert.match((await s.browser.open(proposal.change_id, '?decide=approve')).html, /<button type="submit" class="btn lg primary">Write 1 row <kbd aria-hidden="true">↵<\/kbd><\/button>/);
+  // A new row has no before side (the stylesheet, which names those classes, aside). The pane
+  // must be found and hold the new row, or the check proves nothing (fix round 1, audit E18).
+  assert.match(pane(page.html), /<tr class="r-ins" id="row-0">/);
+  assert.doesNotMatch(pane(page.html), /class="del"|dv-old|lv-old/);
   // Approved a moment later, the stored row is byte for byte the reviewed one.
   await new Promise((r) => setTimeout(r, 30));
   const status = await approve(proposal.change_id);
@@ -182,4 +198,24 @@ test('insert: one action per change; a mix is refused before anything runs', asy
   assert.equal(said, 'Every operation of one change must be the same action: operation 1 is an update and operation 2 is an insert. Propose them as separate changes.');
   const both = await s.agent.refusal('propose', { table: 'public.plain', reason: 'Both.', operations: [{ insert: { id: '61' }, delete: { id: '1' } }] });
   assert.match(both, /Operation 1 mixes the forms of an update, an insert and a delete/);
+});
+
+test('update: a column the database changes (a generated one) is flagged in its cell and listed with the flagged values, never shown as an ordinary change (fix round 1, audit E2)', async () => {
+  await s.db.query("INSERT INTO notes (id, body) VALUES (900, 'abc')");
+  const proposal = await s.agent.call('propose', { table: 'public.notes', reason: 'A longer body.', operations: [{ key: { id: '900' }, set: { body: 'abcdefgh' } }] });
+  const page = await s.browser.open(proposal.change_id);
+  // body_length is the tenth column; it goes from 3 to 8, which nobody asked for.
+  const cell = /<td class="c-chg flag[^"]*" data-col="body_length" data-kind="database" id="c-0-9" tabindex="-1">([\s\S]*?)<\/td>/.exec(page.html)?.[1];
+  assert.ok(cell, 'the cell is marked as changed by the database and flagged');
+  assert.match(cell, /<code data-text="" class="b">3<\/code>[\s\S]*<code data-text="" class="a">8<\/code>/);
+  const row = /<div class="flag-row" data-flag="database">([\s\S]*?)<\/div>/.exec(page.html)?.[1];
+  assert.ok(row, 'listed with the flagged values');
+  assert.match(row, /<span class="f-where">Row 1 · [\s\S]*?<span class="name">body_length<\/span>[\s\S]*?<\/span><span class="f-what"><b>Changed by the database\.<\/b> <span class="note flag" data-database="true">Not asked: changed by the database\.<\/span><\/span><a class="f-go link hit" href="#c-0-9"/);
+  assert.match(page.html, /<dt>Changed by the database<\/dt><dd>1<\/dd>/);
+  assert.doesNotMatch(page.html, /No hidden characters or look-alike letters/);
+  // "Changed columns only", on by default for this wide table, never hides it.
+  const header = /<th scope="col"[^>]*data-col="body_length"[^>]*>/.exec(page.html)?.[0];
+  assert.ok(header && !/\bqc\b/.test(header), header);
+  assert.equal((await s.agent.call('status', { change_id: proposal.change_id })).status, 'pending');
+  assert.equal((await s.browser.decide(proposal.change_id, 'reject', PASSPHRASE)).status, 303);
 });

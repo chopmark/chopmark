@@ -47,9 +47,10 @@ test('the preview, the page and the receipt show booleans and char(n) in the one
   const untouched = Object.fromEntries(data.rows[0].untouched.map((c: { column: string; before: string }) => [c.column, c.before]));
   assert.deepEqual([untouched.flag, untouched.code, untouched.flags], ['t', 'ab   ', '{t,f}']);
   const page = await s.browser.open(first.change_id);
-  // Design section 24: the side word first; char(n)'s padding is the token, holding the spaces.
-  assert.match(page.html, /<tr data-col="flag" data-kind="unchanged" role="row">[\s\S]*?<td class="value" data-label="Value" role="cell"><span class="side">Value<\/span><code data-text="">t<\/code><\/td><\/tr>/);
-  assert.match(page.html, /<tr data-col="code" data-kind="unchanged" role="row">[\s\S]*?<td class="value" data-label="Value" role="cell"><span class="side">Value<\/span><code data-text="">ab<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td><\/tr>/);
+  // Design section 26.6: a cell the change leaves as it is, in grey, after the phone's label;
+  // char(n)'s padding is the token, holding the spaces.
+  assert.match(page.html, /<td class="u(?: lbl)?(?: qc)?" data-col="flag" data-kind="unchanged"><span class="cn" aria-hidden="true"><span class="name">flag<\/span><\/span><code data-text="">t<\/code><\/td>/);
+  assert.match(page.html, /<td class="u(?: lbl)?(?: qc)?" data-col="code" data-kind="unchanged"><span class="cn" aria-hidden="true"><span class="name">code<\/span><\/span><code data-text="">ab<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td>/);
 
   // Asked texts that Postgres stores in its own form are shown as asked-differs, with both texts.
   const proposal = await s.agent.call('propose', {

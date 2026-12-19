@@ -485,3 +485,52 @@ pub fn proposal_result(change: &Change, view: ChangeView) -> ProposalResult {
         rows: view.rows.into_iter().map(|r| ProposalRow { key: r.key, cells: r.changed }).collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ChangeColumn, OrderedMap, RowImages};
+
+    /// A one-row change of `action` on (id, v): an update sets v to null, an insert adds a
+    /// row, a delete removes one.
+    fn one_row(action: Action) -> Change {
+        let mut change = crate::store::tests::sample("00000000-0000-4000-8000-000000000031", Status::Pending, "2026-12-18T00:00:00.000Z");
+        change.columns = ["id", "v"].iter().map(|n| ChangeColumn { name: n.to_string(), type_name: "text".into() }).collect();
+        change.primary_key = vec!["id".into()];
+        change.action = Some(action);
+        let s = |v: &str| Some(v.to_string());
+        let (before, after, asked) = match action {
+            Action::Update => (vec![s("1"), s("x")], vec![s("1"), None], OrderedMap(vec![("v".into(), None)])),
+            Action::Insert => (vec![], vec![s("1"), s("x")], OrderedMap(vec![("id".into(), s("1")), ("v".into(), s("x"))])),
+            Action::Delete => (vec![s("1"), s("x")], vec![], OrderedMap::default()),
+        };
+        change.rows = vec![RowImages { key: OrderedMap(vec![("id".into(), "1".into())]), after_key: OrderedMap(vec![("id".into(), "1".into())]), asked, before, after, filled: OrderedMap::default() }];
+        change
+    }
+
+    #[test]
+    fn a_deleted_row_has_a_before_side_only_and_a_new_row_an_after_side_only() {
+        // Design section 23, D8, and audit E, section 4: what the page and the agent's status
+        // read for each action. A side that does not exist is absent; a null is present and null.
+        let cells = |action: Action| -> Vec<serde_json::Value> {
+            let json = serde_json::to_value(change_view(&one_row(action), "u".into())).unwrap();
+            json["rows"][0]["changed"].as_array().expect("changed cells").clone()
+        };
+        let deleted = cells(Action::Delete);
+        assert_eq!(deleted.len(), 2);
+        for cell in &deleted {
+            assert!(cell.get("before").is_some() && cell.get("after").is_none(), "{cell}");
+            assert_eq!(cell["kind"], "deleted");
+        }
+        assert_eq!(deleted[1]["before"], "x");
+        let inserted = cells(Action::Insert);
+        assert_eq!(inserted.len(), 2);
+        for cell in &inserted {
+            assert!(cell.get("before").is_none() && cell.get("after").is_some(), "{cell}");
+        }
+        let updated = cells(Action::Update);
+        assert_eq!(updated.len(), 1, "only the changed cell");
+        assert_eq!(updated[0]["before"], "x");
+        assert!(updated[0].get("after").is_some_and(|a| a.is_null()), "a null after is present and null: {}", updated[0]);
+    }
+}
