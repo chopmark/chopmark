@@ -133,12 +133,36 @@ function compareSessions(base, cand, where, rules, report, expected = []) {
   compareSets(sets(base), sets(cand), { ...where, aspect: 'sessions' }, report, (who) => weak({ who }));
 }
 
+/** The line a round ends with when its client went away with a transaction open (a test stopping the server). */
+const CUT_END = 'LOG: unexpected EOF on client connection with an open transaction';
+/** The start of an event in a round's text (DETAIL, HINT, CONTEXT and STATEMENT lines belong to the event before). */
+const EVENT_HEAD = /^(LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): /;
+
+/**
+ * Whether `round` is a loop round cut short: it ends with CUT_END, and its events before that line
+ * are a strict beginning, event by event, of a whole round in `others` (the same loop of the same
+ * cluster, on the other side). Such a round is the start of a round the other side holds whole.
+ */
+export function isCutBeginningOf(round, others) {
+  if (!round.endsWith(`\n${CUT_END}`)) return false;
+  const head = round.slice(0, -(CUT_END.length + 1));
+  if (head === '') return false;
+  for (const other of others) {
+    if (other === CUT_END || other.endsWith(`\n${CUT_END}`)) continue;
+    if (other.length > head.length + 1 && other.startsWith(`${head}\n`) && EVENT_HEAD.test(other.slice(head.length + 1))) return true;
+  }
+  return false;
+}
+
 function compareSets(a, b, where, report, ruleOf) {
+  const loops = where.aspect === 'loops';
   for (const who of [...new Set([...a.keys(), ...b.keys()])].sort()) {
     const xs = a.get(who) ?? new Set();
     const ys = b.get(who) ?? new Set();
-    const missing = [...xs].filter((e) => !ys.has(e));
-    const extra = [...ys].filter((e) => !xs.has(e));
+    // A loop round cut short by a test stopping the server is not a difference when it is the
+    // beginning of a round the other side holds whole (tools/README-refactor-proof.md).
+    const missing = [...xs].filter((e) => !ys.has(e) && !(loops && isCutBeginningOf(e, ys)));
+    const extra = [...ys].filter((e) => !xs.has(e) && !(loops && isCutBeginningOf(e, xs)));
     if (missing.length === 0 && extra.length === 0) continue;
     const rule = ruleOf?.(who);
     const note = rule ? ` (compared as the set of distinct statements: ${rule.reason})` : '';
