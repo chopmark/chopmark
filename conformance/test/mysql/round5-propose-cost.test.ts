@@ -44,7 +44,7 @@
 //                proposals at once, then four status calls, then four page loads: others within 2 s in each;
 //   MY-R5-F3-09  the other tools' large inputs measured cheap on fix4 stay so (guards).
 //
-// Assumptions: A-R9-P1 to A-R9-P8 (ASSUMPTIONS.md, "Ninth round").
+// Assumptions: A-R9-P1 to A-R9-P8 (ASSUMPTIONS.md, "Ninth round"); A-R12-17, the HTTP client ("Twelfth round").
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -82,18 +82,28 @@ function assertValueLimit(text: string, what: string): void {
 }
 
 let s: MysqlScenario;
-const keepAlive = new http.Agent({ keepAlive: true, maxSockets: 64 });
+
+// Every HTTP request of this file opens a loopback connection of its own (A-R12-17). Serve closes a
+// kept-alive connection after 10 s idle, without a word; a case that builds megabytes of bodies
+// synchronously can keep the event loop busy past that moment, and a pooled client then hands out the
+// dead socket and its request is reset before serve sees it (engines/X2: 58 of 58 reused sockets idle
+// for 10 s or more were reset, none of 62 new ones). No case here means connection reuse: each measures
+// how long a request, or a probe, takes to be answered. `post` sends with no agent; the shared Browser
+// helper (health, page loads, rejects) uses node's global agent, which keeps connections alive since
+// node 19, so this file's process gets a global agent that does not.
+const pooled = http.globalAgent;
+http.globalAgent = new http.Agent({ keepAlive: false });
 
 before(async () => {
   s = await startMysqlScenario({ schema: SCHEMA, tables: ['app.u', 'app.d3', 'app.w2'], serveEnv: { CHOPMARK_LIMIT_PRIVILEGE_CHECK_INTERVAL_MS: '3600000' } });
 });
 
 after(async () => {
-  keepAlive.destroy();
   await s?.stop();
+  http.globalAgent = pooled;
 });
 
-/** One POST to /mcp as the agent's client sends it (stateless), with how long it took. */
+/** One POST to /mcp as the agent's client sends it (stateless), on a connection of its own, with how long it took. */
 function post(body: string): Promise<{ status: number; text: string; ms: number }> {
   const t0 = Date.now();
   return new Promise((resolve) => {
@@ -103,7 +113,7 @@ function post(body: string): Promise<{ status: number; text: string; ms: number 
         port: s.port,
         method: 'POST',
         path: '/mcp',
-        agent: keepAlive,
+        agent: false,
         headers: { Host: `localhost:${s.port}`, Authorization: `Bearer ${s.token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
       },
       (res) => {
@@ -138,6 +148,8 @@ interface Probed {
   /** How long each of the requests took, ms, in the order sent. */
   took: number[];
   answers: { isError: boolean; text: string }[];
+  /** Each request's HTTP status (-1: no answer, as a reset or a broken pipe) and body, in the order sent. */
+  replies: { status: number; text: string }[];
   /** Probe answers that were not the usual ones (a read past its time limit, a health check that failed), as seen. */
   odd: string[];
 }
@@ -188,10 +200,22 @@ async function whileRunning(requests: (() => Promise<{ status: number; text: str
     if (done < requests.length) await sleep(250);
   } while (done < requests.length && Date.now() - started < 240_000);
   const results = await within(240_000, 'the requests to end', Promise.all(running));
-  return { worst, rounds, took: results.map((r) => r.ms), answers: results.map(answer), odd };
+  return { worst, rounds, took: results.map((r) => r.ms), answers: results.map(answer), replies: results.map((r) => ({ status: r.status, text: r.text })), odd };
 }
 
+/**
+ * Every request was answered by serve: an HTTP status from 200 to 499 by default (a refusal of the
+ * input is an answer), never -1 (a reset or a broken pipe: the request never reached serve) nor a 5xx.
+ * So a request that did not reach serve cannot pass for a cheap one (A-R12-17).
+ */
+function assertReached(p: Probed, what: string, ok: (status: number) => boolean = (n) => n >= 200 && n < 500): void {
+  const bad = p.replies.flatMap((r, i) => (ok(r.status) ? [] : [`request ${i + 1}: HTTP ${r.status} ${r.text.slice(0, 160)}`]));
+  assert.deepEqual(bad, [], `${what}: not every request was answered by serve`);
+}
+
+/** The requests were answered by serve (assertReached), and the probes within `boundMs`, as usual. */
 function assertAnswered(p: Probed, boundMs: number, what: string): void {
+  assertReached(p, what);
   for (const [probe, ms] of Object.entries(p.worst)) {
     assert.ok(ms <= boundMs, `${what}: the ${probe === 'health' ? "review page's health" : probe} took ${ms} ms to answer while they ran (bound ${boundMs} ms); the requests took ${p.took.join(', ')} ms${p.odd.length ? `; also: ${p.odd.slice(0, 3).join(' | ')}` : ''}`);
   }
@@ -389,6 +413,7 @@ test('MY-R5-F3-08 (G2, proof a): with that change pending, four loads of its rev
   t.diagnostic(`probes, slowest: ${JSON.stringify(p.worst)} over ${p.rounds} rounds; the four page loads took ${p.took.join(', ')} ms`);
   await reject(aChanges);
   aChanges = [];
+  assertReached(p, 'four loads of the page of a change of 20,000 values', (n) => n === 200);
   assertAnswered(p, 2000, 'four loads of the page of a change of 20,000 values');
 });
 
@@ -409,6 +434,8 @@ test('MY-R5-F3-12 (G2, proof b): 500 rows setting one column each on the 1,017-c
     t.diagnostic(`pages: probes, slowest: ${JSON.stringify(pages.worst)}; the four took ${pages.took.join(', ')} ms`);
     assertAnswered(proposed, 2000, 'four proposals of 500 rows');
     assertAnswered(statusCalls, 2000, 'four status calls of a change of 500 rows');
+    for (const a of statusCalls.answers) assert.match(a.text, /pending/, a.text.slice(0, 200));
+    assertReached(pages, 'four loads of the page of a change of 500 rows', (n) => n === 200);
     assertAnswered(pages, 2000, 'four loads of the page of a change of 500 rows');
   } finally {
     await reject(ids);
@@ -433,13 +460,17 @@ test('MY-R5-F3-09 (F3): the other tools\' large inputs (measured cheap on fix4) 
   for (const [what, body] of inputs) {
     assert.ok(Buffer.byteLength(body) <= BODY_LIMIT, `${what}: inside the body limit`);
     const p = await whileRunning([0, 1, 2, 3].map(() => () => post(body)));
-    t.diagnostic(`${what}: took ${p.took.join(', ')} ms; probes ${JSON.stringify(p.worst)}`);
+    t.diagnostic(`${what}: took ${p.took.join(', ')} ms, HTTP ${p.replies.map((r) => r.status).join(', ')}; probes ${JSON.stringify(p.worst)}; first answer: ${p.answers[0]!.text.slice(0, 100)}`);
+    // Each of the four was answered by serve (a refusal is an answer): a reset is not "cheap".
+    assertReached(p, `four of: ${what}`);
     for (const ms of p.took) assert.ok(ms <= 2000, `${what}: took ${p.took.join(', ')} ms`);
     assertAnswered(p, 2000, `four of: ${what}`);
   }
   // describe over a 1,017-column table, four at once.
   const p = await whileRunning([0, 1, 2, 3].map(() => () => post(tool('describe', {}))));
-  t.diagnostic(`describe with the wide table: took ${p.took.join(', ')} ms`);
+  t.diagnostic(`describe with the wide table: took ${p.took.join(', ')} ms, HTTP ${p.replies.map((r) => r.status).join(', ')}`);
+  assertReached(p, 'four describe calls');
+  for (const a of p.answers) assert.ok(!a.isError, `describe answers with the tables: ${a.text.slice(0, 200)}`);
   for (const ms of p.took) assert.ok(ms <= 2000, `describe took ${p.took.join(', ')} ms`);
   assertAnswered(p, 2000, 'four describe calls');
 });

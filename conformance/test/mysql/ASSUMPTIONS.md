@@ -1426,3 +1426,18 @@ round6-audit.test.ts (K1, K5, M8-6) and round6-audit-rows.test.ts (K2, K3, K4). 
   locks, by itself; a new proxy mode would be needed. M8-8 needs a COMMIT whose write fails partway
   (the audit reasoned it, and the sentence's bracket already says so). M8-9 is a bound on a set inside
   the process, not seen from outside.
+- **A-R12-17. round5-propose-cost.test.ts, its HTTP client** (a test fix, not a product defect;
+  diagnosis in `engines/X2/`). Every request of the file opens a loopback connection of its own: `post`
+  sends with no agent (it had the folder's only keep-alive agent), and the file's process replaces
+  node's global agent, which keeps connections alive since node 19 and serves the shared Browser helper
+  (health, page loads, rejects), with one that does not. Why: serve closes a kept-alive connection after
+  10 s idle without a word; MY-R5-F3-09 builds about 25 MB of bodies synchronously before its first
+  requests, a pooled socket can pass 10 s idle meanwhile, and the client then hands out the dead socket
+  and the request is reset before serve sees it (X2: every reused socket idle 10 s or more was reset,
+  58 of 58; no new one, 0 of 62). No case means connection reuse: each times a request or a probe, and a
+  new loopback connection costs well under a millisecond. Every request sent while the probes run must
+  also be answered by serve (an HTTP status from 200 to 499, a refusal being an answer; 200 for a page
+  load), so a reset or a 5xx among the large requests is a fault, not a fast answer; the four status
+  calls of MY-R5-F3-12 must say pending, as MY-R5-F3-07's do, and describe's answers carry the tables.
+  The agent's MCP client (`s.agent`, F3-03 and F3-04) is left as it is: undici closes an idle socket
+  itself after 4 s, and no case blocks the event loop near those calls.

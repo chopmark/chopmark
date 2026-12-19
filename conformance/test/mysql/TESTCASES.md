@@ -1913,6 +1913,11 @@ fragment of the other's, so each can be run alone by its full name.
 Not tested, with the reason (A-R12-16): M8-7 (the proxy cannot lose a reply while MySQL keeps the
 session), M8-8 (a COMMIT whose write fails partway), M8-9 (a bound inside the process).
 
+A test fix in round5-propose-cost.test.ts (A-R12-17; MY-R5-F3-09 once failed with "ping at 0.0 s: HTTP
+-1 Error: read ECONNRESET", diagnosed in `engines/X2/`): every request opens its own loopback connection
+(no keep-alive pool, the global agent included), and every request sent while the probes run must be
+answered by serve, so a reset can no longer fail a probe nor pass for a fast answer.
+
 ### Runs (twelfth round)
 
 19 December 2026, on `engines/B3/bin/chopmark-fix5c` (the build the audit attacked), each file alone,
