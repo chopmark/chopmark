@@ -22,8 +22,12 @@
 //     section 17, finding 1); functions
 //     that run with their owner's rights, functions in languages that are not
 //     sandboxed, and functions from extensions; large objects (all of them
-//     when lo_compat_privileges is on); and, on Postgres 15 and later,
-//     settings anyone may change.
+//     when lo_compat_privileges is on); on Postgres 15 and later,
+//     settings anyone may change; and, on every version, each schema in
+//     which everyone may create objects (ruling P3-A3): Chopmark's roles can
+//     create objects there too. Chopmark does not change the person's schema
+//     grants; it names the schema, the two roles and the statement that
+//     removes the grant.
 //
 // init runs this inside its transaction, after its own grants, and rolls back
 // on any problem; serve runs it at every start, before each propose and each
@@ -71,8 +75,20 @@ pub struct Problem {
     pub fix: Option<String>,
 }
 
+/// A schema in which everyone may create objects, and the statement that takes that from everyone
+/// (ruling P3-A3).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CreateSchema {
+    /// As Chopmark shows a name: as it is when Postgres would not quote it, otherwise quoted.
+    pub schema: String,
+    pub statement: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Access {
+    /// Chopmark's two roles, as the check was asked of them.
+    pub reader: String,
+    pub writer: String,
     pub problems: Vec<Problem>,
     /// Relations and columns the roles can reach because everyone can.
     pub public_tables: Vec<PublicTable>,
@@ -88,6 +104,8 @@ pub struct Access {
     pub large_objects: Option<LargeObjects>,
     /// Settings everyone may change (Postgres 15 and later).
     pub settings: Vec<String>,
+    /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3).
+    pub create_schemas: Vec<CreateSchema>,
 }
 
 pub const PUBLIC_NOTE: &str = "These are granted to everyone (PUBLIC) in this database, so Chopmark's roles have them too, and Chopmark cannot revoke them. read can reach these tables and large objects, and can call these functions: one that runs with its owner's rights can read what its owner can, and one written in a language that is not sandboxed can do anything the server can. Revoke them from PUBLIC in the database if the agent must not reach them.";
@@ -339,6 +357,10 @@ SELECT 'public large objects', NULL, pg_catalog.count(*)::pg_catalog.text, ((pg_
  WHERE pg_catalog.current_setting('lo_compat_privileges') = 'on'
     OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(m.lomacl) y WHERE y.grantee = 0)
 HAVING pg_catalog.count(*) > 0
+UNION ALL
+SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), NULL, NULL, NULL
+  FROM pg_catalog.pg_namespace n
+ WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')
 @parameters
 ORDER BY 1, 2, 3, 4, 5, 6";
 
@@ -385,7 +407,7 @@ type ColumnGrants = (Vec<String>, BTreeSet<String>, bool);
 pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables: &[TableSettings]) -> Access {
     let chosen: Vec<(String, String)> = tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     let chosen = &chosen[..];
-    let mut access = Access::default();
+    let mut access = Access { reader: roles.0.to_string(), writer: roles.1.to_string(), ..Access::default() };
     let mut owned: Vec<Problem> = Vec::new();
     // Column grants to a role, gathered per table: (role, schema, table, relkind) -> columns and privileges held beyond the allowed.
     let mut columns: BTreeMap<(String, String, String, String), ColumnGrants> = BTreeMap::new();
@@ -568,6 +590,8 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.large_objects = Some(LargeObjects { count, first });
             }
             "public setting" => access.settings.push(format!("{} ({})", cell(2), cell(6))),
+            // The name as Postgres would write it in SQL tells whether it needs quotes there.
+            "public create" => access.create_schemas.push(create_schema(&cell(2), cell(3) == cell(2))),
             "descendant" => {
                 let entry = children.entry((cell(2), cell(3))).or_default();
                 entry.0.insert(role.clone());
@@ -687,7 +711,7 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
     if !access.settings.is_empty() {
         groups.push(("Settings anyone may change".into(), access.settings.clone()));
     }
-    if groups.is_empty() {
+    if groups.is_empty() && access.create_schemas.is_empty() {
         return Vec::new();
     }
     let mut out = vec![Line::blank(), Line::heading("Grants to everyone")];
@@ -700,7 +724,33 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
         out.push(Line::plain(format!("  {title}")));
         out.extend(items.into_iter().map(|i| Line::plain(format!("    {i}"))));
     }
+    // Ruling P3-A3: each schema everyone may create objects in, with the statement that takes
+    // that from everyone. Chopmark does not run it: the schema's grants are the person's.
+    if !access.create_schemas.is_empty() {
+        out.extend(crate::term::wrap(&create_note(&access.reader, &access.writer), 2, 2));
+        for found in &access.create_schemas {
+            out.push(Line::plain(format!("    {}", found.schema)));
+            out.push(Line::command(6, found.statement.clone()));
+        }
+    }
     out
+}
+
+/// What init, serve and describe say of the schemas everyone may create objects in (ruling
+/// P3-A3): who can then create there, that Chopmark leaves the grant alone, and who can remove it.
+pub fn create_note(reader: &str, writer: &str) -> String {
+    format!(
+        "Everyone (PUBLIC) may create objects in these schemas, so {reader} and {writer} can create objects there too. Chopmark does not change a schema's grants; the schema's owner can take that from everyone with the statement given for it:"
+    )
+}
+
+/// A schema everyone may create objects in, with the statement that takes that from everyone
+/// (ruling P3-A3). `plain`: Postgres would write the name without quotes (its quote_ident gives
+/// it back as it is), and so does Chopmark; any other name is quoted as the rest of this file
+/// quotes names, a name with a character the terminal shows as a token Unicode-escaped.
+pub fn create_schema(name: &str, plain: bool) -> CreateSchema {
+    let written = if plain { name.to_string() } else { quote_visible(&ident(name.to_string())) };
+    CreateSchema { schema: if plain { name.to_string() } else { quoted(name) }, statement: format!("REVOKE CREATE ON SCHEMA {written} FROM PUBLIC;") }
 }
 
 #[cfg(test)]
@@ -962,6 +1012,61 @@ mod tests {
         assert!(query_for(15).contains("pg_parameter_acl"));
         assert!(!query_for(14).contains("pg_parameter_acl"));
         assert!(!query_for(16).contains("@parameters"));
+    }
+
+    #[test]
+    fn a_schema_everyone_may_create_in_is_reported_with_the_statement_that_removes_it_and_not_refused() {
+        // Ruling P3-A3: on every version, reported, not refused; Chopmark changes no schema grant.
+        // Each row: the name, and the name as Postgres's quote_ident writes it.
+        let rows = vec![
+            row(&[Some("public create"), None, Some("public"), Some("public"), None, None, None]),
+            row(&[Some("public create"), None, Some("Odd \"name\""), Some("\"Odd \"\"name\"\"\""), None, None, None]),
+            row(&[Some("public create"), None, Some("user"), Some("\"user\""), None, None, None]),
+            row(&[Some("public create"), None, Some("bad\u{1b}[2J"), Some("\"bad\u{1b}[2J\""), None, None, None]),
+        ];
+        let access = classify(&rows, ("chopmark_reader", "chopmark_writer"), "op", &[]);
+        assert!(access.problems.is_empty(), "{:?}", access.problems);
+        let statements: Vec<&str> = access.create_schemas.iter().map(|c| c.statement.as_str()).collect();
+        assert_eq!(
+            statements,
+            [
+                "REVOKE CREATE ON SCHEMA public FROM PUBLIC;",
+                "REVOKE CREATE ON SCHEMA \"Odd \"\"name\"\"\" FROM PUBLIC;",
+                // A keyword is quoted, as Postgres says it must be.
+                "REVOKE CREATE ON SCHEMA \"user\" FROM PUBLIC;",
+                // A character the terminal would act on is never in the statement shown.
+                "REVOKE CREATE ON SCHEMA U&\"bad\\001B[2J\" FROM PUBLIC;",
+            ]
+        );
+        assert_eq!(access.create_schemas[0].schema, "public");
+        assert_eq!(access.create_schemas[1].schema, "\"Odd \"\"name\"\"\"");
+        let text = crate::term::render(&public_lines(&access), crate::term::Style::PLAIN);
+        assert!(text.starts_with("\nGrants to everyone\n"), "{text}");
+        // One paragraph: the schema, both roles, that they can create, and the statement.
+        let section = text.trim_start_matches('\n');
+        assert!(!section.contains("\n\n"), "{text}");
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            joined.contains(
+                "Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create objects there too. Chopmark does not change a schema's grants; the schema's owner can take that from everyone with the statement given for it:"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\n    public\n      REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        // Asked of every version, from the schema's own access list.
+        for major in [14, 15, 16, 18] {
+            let query = query_for(major);
+            assert!(query.contains("SELECT 'public create'") && query.contains("x.grantee = 0 AND x.privilege_type = 'CREATE'"), "{major}");
+        }
+        // describe gives the same facts, the roles named.
+        let described = serde_json::to_string(&crate::engine::postgres::describe::GrantedToEveryone::from_access(&access)).unwrap();
+        assert!(described.contains("\"schemas_anyone_may_create_in\":{\"note\":\"Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create"), "{described}");
+        assert!(described.contains("{\"schema\":\"public\",\"statement\":\"REVOKE CREATE ON SCHEMA public FROM PUBLIC;\"}"), "{described}");
+        let none = serde_json::to_string(&crate::engine::postgres::describe::GrantedToEveryone::from_access(&classify(&[], ("r", "w"), "op", &[]))).unwrap();
+        assert!(!none.contains("schemas_anyone_may_create_in"), "absent when there is none: {none}");
+        // Nothing to say: no section.
+        assert!(public_lines(&classify(&[], ("r", "w"), "op", &[])).is_empty());
     }
 
     #[test]

@@ -151,7 +151,9 @@ pub async fn run_init(options: InitOptions, io: &Io) -> i32 {
 
 /// What stops init, as an error: the first line, each problem on its own lines, what
 /// that means, then how to fix it: each problem's own fix with its SQL alone on a line,
-/// and the way that fixes them all.
+/// and the way that fixes them all. `otherwise` is that way as a sentence of its own; after
+/// numbered fixes it is said as the alternative ("Or connect ..."), and alone under "To fix"
+/// it never starts with "Or" (ruling P3-2).
 pub(crate) fn stops(first: &str, problems: &[(String, Option<(String, String)>)], after: &str, otherwise: &str) -> Vec<Line> {
     let mut out = crate::term::error(first, "");
     for (text, _) in problems {
@@ -161,11 +163,22 @@ pub(crate) fn stops(first: &str, problems: &[(String, Option<(String, String)>)]
     let steps: Vec<(String, Vec<String>)> = problems.iter().filter_map(|(_, fix)| fix.clone()).map(|(text, sql)| (text, vec![sql])).collect();
     if steps.is_empty() {
         out.extend([Line::blank(), Line::heading("To fix")]);
+        out.extend(wrap(otherwise, 2, 2));
     } else {
         out.extend(crate::term::fix(&steps));
+        out.extend(wrap(&alternative(otherwise), 2, 2));
     }
-    out.extend(wrap(otherwise, 2, 2));
     out
+}
+
+/// A sentence said as the alternative to the fixes before it: "Connect as ..." becomes
+/// "Or connect as ...".
+pub(crate) fn alternative(sentence: &str) -> String {
+    let mut chars = sentence.chars();
+    match chars.next() {
+        Some(first) => format!("Or {}{}", first.to_lowercase(), chars.as_str()),
+        None => String::new(),
+    }
 }
 
 /// "No update", "No insert or delete", or "Not supported" when the reason stops all three.

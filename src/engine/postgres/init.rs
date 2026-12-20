@@ -106,6 +106,62 @@ async fn one_row(conn: &mut Conn, sql: &str, params: &[Option<&str>]) -> Result<
     result.rows.into_iter().next().ok_or_else(|| "A catalog query returned no row.".to_string())
 }
 
+/// The oldest major version of Postgres Chopmark sets up (ruling P3-A1). Postgres 13 lacks
+/// catalog columns that Chopmark's reads of a table ask for (pg_statistic_ext.stxexprs,
+/// pg_range.rngmultitypid), so init could never finish there.
+pub(crate) const MIN_MAJOR: u32 = 14;
+
+/// The refusal of a server older than MIN_MAJOR: the version found, as the server gives it
+/// without the packager's note ("13.22 (Homebrew)" is 13.22), what is needed, and that nothing
+/// was changed. None for a version new enough, or one not known (major 0).
+fn too_old(version: &str, major: u32) -> Option<Refusal> {
+    if major == 0 || major >= MIN_MAJOR {
+        return None;
+    }
+    let found = version.split_whitespace().next().map(str::to_string).unwrap_or_else(|| major.to_string());
+    Some(Refusal(crate::term::error(&format!("Postgres {found} is too old: Chopmark needs Postgres {MIN_MAJOR} or later."), "Nothing was changed.")))
+}
+
+/// The role init connects as, as far as changing a role that exists already goes.
+#[derive(Clone, Copy, Debug)]
+struct Changer {
+    superuser: bool,
+    createrole: bool,
+}
+
+/// One of Chopmark's two roles that exists already: what decides who may change it.
+#[derive(Clone, Copy, Debug)]
+struct ExistingRole {
+    superuser: bool,
+    replication: bool,
+    /// Whether the operator holds ADMIN OPTION on it (asked only of Postgres 16 and later).
+    admin_option: bool,
+}
+
+/// Why the operator `me` may not change the existing role `role`, by the rule the server will
+/// apply (ruling P3-2), or None when it may. A superuser may change any role. From Postgres 16
+/// on (`admin_rule`), another role needs ADMIN OPTION on it. Before 16, a role with CREATEROLE
+/// may change any role that is neither a superuser nor a replication role, with no membership
+/// at all; the sentence gives that reason, never ADMIN OPTION (ruling P3-A4).
+fn cannot_change(role: &str, me: &str, admin_rule: bool, changer: Changer, found: ExistingRole) -> Option<String> {
+    if changer.superuser {
+        return None;
+    }
+    if admin_rule {
+        return (!found.admin_option).then(|| format!("The role {role} already exists and {me} cannot change it (no ADMIN OPTION)."));
+    }
+    let why = if found.superuser {
+        "it is a superuser, and only a superuser may change one".to_string()
+    } else if found.replication {
+        "it is a replication role, and only a superuser may change one".to_string()
+    } else if !changer.createrole {
+        format!("that needs CREATEROLE, which {me} does not have")
+    } else {
+        return None;
+    };
+    Some(format!("The role {role} already exists and {me} cannot change it: {why}."))
+}
+
 /// An answer to the question of tables that does not name tables of the list: the
 /// error's first line and detail, and the short line said before the question is asked again.
 struct Wrong {
@@ -281,13 +337,20 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
 
 async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, roles: &Roles, limits: &Limits, io: &Io) -> Result<i32, Refusal> {
     let out = Printer::out();
+    // Ruling P3-A1: a server older than the minimum is refused before any catalog is read, from
+    // the version it reported at login. The version read with the identity below is the backstop
+    // for a server that reported none.
+    let reported = admin.parameter("server_version").unwrap_or("").to_string();
+    if let Some(refused) = too_old(&reported, admin.server_major()) {
+        return Err(refused);
+    }
     let (database, version_num, standby) = read_identity(admin, info).await.map_err(|e| e.to_string())?;
+    if let Some(refused) = too_old(&database.server_version, version_num / 10000) {
+        return Err(refused);
+    }
     // A standby cannot take init's SQL, and is never the judge of a change (design section 22.6).
     if standby {
         return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&database.label)).into());
-    }
-    if version_num < 130000 {
-        return Err(format!("Postgres {} is too old; Chopmark needs 13 or later.", database.server_version).into());
     }
     if !DATABASE_HEADING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         out.lines(&[Line::blank(), Line::heading("Database")]);
@@ -319,7 +382,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
     let existing = admin
         .query(
-            "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2",
+            "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls), rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2 ORDER BY 1",
             &[Some(&roles.reader), Some(&roles.writer)],
         )
         .await
@@ -347,13 +410,26 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             ));
         }
     }
-    for role in &existing_roles {
+    // Whether this operator may change each role that exists, asked as the server will decide it
+    // (ruling P3-2): from Postgres 16 on, ADMIN OPTION on the role; before 16, CREATEROLE, for a
+    // role that is neither a superuser nor a replication role. Chopmark never makes the operator a
+    // member of the roles (ruling P3-A5).
+    let admin_rule = version_num >= 160000;
+    let changer = Changer { superuser, createrole: t(&me[2]) };
+    for row in &existing.rows {
         if superuser {
-            continue;
+            break;
         }
-        let ok = one_row(admin, "SELECT pg_catalog.pg_has_role(CURRENT_USER, $1, 'USAGE WITH ADMIN OPTION')", &[Some(role)]).await?;
-        if !t(&ok[0]) {
-            problems.push((format!("The role {role} already exists and {me_name} cannot change it (no ADMIN OPTION)."), None));
+        let role = row[0].clone().unwrap_or_default();
+        let admin_option = if admin_rule {
+            let ok = one_row(admin, "SELECT pg_catalog.pg_has_role(CURRENT_USER, $1, 'USAGE WITH ADMIN OPTION')", &[Some(&role)]).await?;
+            t(&ok[0])
+        } else {
+            false
+        };
+        let found = ExistingRole { superuser: t(&row[2]), replication: t(&row[3]), admin_option };
+        if let Some(why) = cannot_change(&role, &me_name, admin_rule, changer, found) {
+            problems.push((why, None));
         }
     }
     let schema = one_row(
@@ -414,7 +490,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             &format!("{me_name} cannot set Chopmark up in {}.", database.database),
             &problems,
             "Nothing was changed.",
-            "Or connect as a user who can do all of this: the database owner usually can, with CREATEROLE.",
+            "Connect as a user who can do all of this: the database owner usually can, with CREATEROLE.",
         )));
     }
     // An existing schema is a fact, not an ability: said after the abilities.
@@ -1684,6 +1760,89 @@ To fix
         let sent: Vec<&str> = statements.iter().map(|s| s.run.as_str()).collect();
         assert_eq!(shown, sent);
         assert!(text.contains("\n  3 statements as owner on shop. No column or row of your tables changes.\n"), "{text}");
+    }
+
+    #[test]
+    fn a_server_older_than_14_is_refused_naming_the_version_found_and_the_minimum() {
+        // Ruling P3-A1.
+        let said = |version: &str, major: u32| too_old(version, major).map(|Refusal(lines)| crate::term::render(&lines, Style::PLAIN));
+        assert_eq!(
+            said("13.22 (Homebrew)", 13).unwrap(),
+            "chopmark: Postgres 13.22 is too old: Chopmark needs Postgres 14 or later.\n  Nothing was changed.\n"
+        );
+        assert!(said("12.1 (Ubuntu 12.1-1.pgdg22.04+1)", 12).unwrap().starts_with("chopmark: Postgres 12.1 is too old: "));
+        // A version without its text names the major number.
+        assert!(said("", 13).unwrap().starts_with("chopmark: Postgres 13 is too old: "));
+        for (version, major) in [("14.25 (Ubuntu 14.25-1.pgdg26.04+1)", 14), ("15.10", 15), ("16.4", 16), ("18.1", 18)] {
+            assert!(said(version, major).is_none(), "{version}");
+        }
+        // Not known: init goes on, and the version read with the identity decides.
+        assert!(said("", 0).is_none());
+        assert_eq!(MIN_MAJOR, 14);
+    }
+
+    #[test]
+    fn who_may_change_an_existing_role_is_the_servers_own_rule_on_each_version() {
+        // Ruling P3-2, with A4: from 16 on, ADMIN OPTION; before 16, CREATEROLE for a role that is
+        // neither a superuser nor a replication role, and the reason never names ADMIN OPTION.
+        let op = |superuser, createrole| Changer { superuser, createrole };
+        let role = |superuser, replication, admin_option| ExistingRole { superuser, replication, admin_option };
+        let plain = role(false, false, false);
+        // A superuser may change any role, on every version.
+        for admin_rule in [false, true] {
+            assert_eq!(cannot_change("r", "boss", admin_rule, op(true, false), role(true, true, false)), None);
+        }
+        // From Postgres 16 on: ADMIN OPTION decides, as before.
+        assert_eq!(cannot_change("r", "own", true, op(false, true), role(false, false, true)), None);
+        assert_eq!(
+            cannot_change("chopmark_reader", "own", true, op(false, true), plain).as_deref(),
+            Some("The role chopmark_reader already exists and own cannot change it (no ADMIN OPTION).")
+        );
+        // Before 16: CREATEROLE is enough for a plain role, with no membership at all.
+        assert_eq!(cannot_change("r", "own", false, op(false, true), plain), None);
+        assert_eq!(
+            cannot_change("np_reader", "plain_op", false, op(false, false), plain).as_deref(),
+            Some("The role np_reader already exists and plain_op cannot change it: that needs CREATEROLE, which plain_op does not have.")
+        );
+        assert_eq!(
+            cannot_change("sup_reader", "own", false, op(false, true), role(true, false, false)).as_deref(),
+            Some("The role sup_reader already exists and own cannot change it: it is a superuser, and only a superuser may change one.")
+        );
+        assert_eq!(
+            cannot_change("repl_reader", "own", false, op(false, true), role(false, true, false)).as_deref(),
+            Some("The role repl_reader already exists and own cannot change it: it is a replication role, and only a superuser may change one.")
+        );
+        // The role's own attribute is the reason given, even when the operator also lacks CREATEROLE.
+        assert!(cannot_change("s", "plain_op", false, op(false, false), role(true, false, false)).unwrap().contains("it is a superuser"));
+        // Before 16 no sentence mentions ADMIN OPTION, whatever the ADMIN OPTION would say.
+        for changer in [op(false, false), op(false, true)] {
+            for found in [plain, role(true, false, false), role(false, true, false), role(false, false, true)] {
+                if let Some(why) = cannot_change("x", "o", false, changer, found) {
+                    assert!(!why.contains("ADMIN OPTION"), "{why}");
+                    assert!(why.contains("CREATEROLE") || why.contains("superuser"), "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_paragraph_under_to_fix_never_starts_with_or() {
+        // Ruling P3-2: a refusal whose problems have no fix of their own says the way that fixes
+        // them all as a sentence of its own; after numbered fixes, it is the alternative.
+        let otherwise = "Connect as a user who can do all of this: the database owner usually can, with CREATEROLE.";
+        let alone = crate::term::render(&stops("own cannot set Chopmark up in shop.", &[("The role r already exists and own cannot change it: that needs CREATEROLE, which own does not have.".into(), None)], "Nothing was changed.", otherwise), Style::PLAIN);
+        assert!(alone.contains("\nTo fix\n  Connect as a user who can do all of this: the database owner usually can,\n  with CREATEROLE.\n"), "{alone}");
+        let with_steps = crate::term::render(
+            &stops("own cannot set Chopmark up in shop.", &[("own cannot create roles.".into(), Some(("A superuser can allow it:".into(), "ALTER ROLE \"own\" CREATEROLE;".into())))], "Nothing was changed.", otherwise),
+            Style::PLAIN,
+        );
+        assert!(with_steps.contains("\nTo fix\n  A superuser can allow it:\n    ALTER ROLE \"own\" CREATEROLE;\n"), "{with_steps}");
+        assert!(with_steps.contains("\n  Or connect as a user who can do all of this:"), "{with_steps}");
+        assert_eq!(crate::init_common::alternative("Run init as the owner."), "Or run init as the owner.");
+        for text in [&alone, &with_steps] {
+            let after = text.split("\nTo fix\n").nth(1).unwrap();
+            assert!(!after.trim_start().starts_with("Or"), "{text}");
+        }
     }
 
     #[test]

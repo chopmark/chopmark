@@ -22,6 +22,17 @@ pub struct GrantedToEveryone {
     catalog_functions_beyond_defaults: Vec<String>,
     large_objects: Option<crate::privileges::LargeObjects>,
     settings_anyone_may_change: Vec<String>,
+    /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3);
+    /// absent when there is none, so that describe answers as release 0.3.0 did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemas_anyone_may_create_in: Option<CreateInSchemas>,
+}
+
+/// The schemas everyone may create objects in: what that means, and each with its statement.
+#[derive(Serialize, Clone, Debug)]
+struct CreateInSchemas {
+    note: String,
+    schemas: Vec<crate::privileges::CreateSchema>,
 }
 
 impl GrantedToEveryone {
@@ -35,6 +46,10 @@ impl GrantedToEveryone {
             catalog_functions_beyond_defaults: access.catalog_functions.clone(),
             large_objects: access.large_objects.clone(),
             settings_anyone_may_change: access.settings.clone(),
+            schemas_anyone_may_create_in: (!access.create_schemas.is_empty()).then(|| CreateInSchemas {
+                note: crate::privileges::create_note(&access.reader, &access.writer),
+                schemas: access.create_schemas.clone(),
+            }),
         }
     }
 }

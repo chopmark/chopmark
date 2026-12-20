@@ -18,4 +18,4 @@ The plugin expects serve on its default port, 7420. If serve uses another port, 
 - `chopmark mcp` passes the agent's MCP messages to the `chopmark serve` already running on this machine, with the agent token, and passes serve's answers back. It talks only to `localhost`, `127.0.0.1` or `[::1]`. It never starts serve and sends nothing anywhere else. No telemetry.
 - The agent gets five tools: `describe`, `read`, `propose`, `status` and `propose_undo`. None of them writes to the database.
 
-Runs on macOS 11 or later and Linux with glibc 2.28 or later (x64, arm64), with Node 18 or later and Postgres 13 or later. Not Windows.
+Runs on macOS 11 or later and Linux with glibc 2.28 or later (x64, arm64), with Node 18 or later and Postgres 14 or later. Not Windows.

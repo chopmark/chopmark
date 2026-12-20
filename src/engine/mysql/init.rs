@@ -473,7 +473,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         }
     }
     if !problems.is_empty() {
-        return Err(Refusal(stops(&format!("{current} cannot set Chopmark up on this server."), &problems, "Nothing was changed.", "Or connect as an administrator who can do all of this.")));
+        return Err(Refusal(stops(&format!("{current} cannot set Chopmark up on this server."), &problems, "Nothing was changed.", "Connect as an administrator who can do all of this.")));
     }
     out.lines(&wrap(&format!("Connected as {current}; Chopmark's accounts will be at the host {host}."), 2, 2));
     // What --replace drops, shown before it is dropped (audit M4-12).

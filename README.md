@@ -8,7 +8,7 @@
 <img src="https://img.shields.io/badge/status-not_yet_reviewed_for_production-8a3f6e?style=flat-square&labelColor=18181b" alt="Status: not yet reviewed for production use">
 <img src="https://img.shields.io/badge/licence-Apache--2.0-3f3f46?style=flat-square&labelColor=18181b" alt="Licence: Apache-2.0">
 <img src="https://img.shields.io/badge/built_with-Rust-3f3f46?style=flat-square&labelColor=18181b&logo=rust&logoColor=fafafa" alt="Built with Rust">
-<img src="https://img.shields.io/badge/Postgres-13+-3f3f46?style=flat-square&labelColor=18181b&logo=postgresql&logoColor=fafafa" alt="Postgres 13 or later">
+<img src="https://img.shields.io/badge/Postgres-14+-3f3f46?style=flat-square&labelColor=18181b&logo=postgresql&logoColor=fafafa" alt="Postgres 14 or later">
 <img src="https://img.shields.io/badge/speaks-MCP-3f3f46?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Speaks MCP">
 <img src="https://img.shields.io/badge/telemetry-none-3f3f46?style=flat-square&labelColor=18181b" alt="Telemetry: none">
 </p>
@@ -29,7 +29,7 @@
 
 Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row changes (updates, inserts and deletes), but not write them. A person sees every cell, before and after, as Postgres's own text, approves on a local page, and Chopmark writes only if the rows are still as the person saw them, then reports honestly what happened.
 
-> **Status: this build is the coming release 0.4.0. It is not yet reviewed for production use.** It changes Postgres rows by update, insert and delete, one kind of change at a time, on plain tables. You approve with a passphrase; passkeys are not built. The code has had a structured automated security audit, which read the source and could not run it. The inserts and deletes of 0.3.0 came after that audit and have not been audited. The [CHANGELOG](CHANGELOG.md) lists the security fixes since 0.3.0, and the findings of the audit rounds of the MySQL engine (M2 and M4 to M8), which is not in the default build. The unit tests and the conformance suite run in CI on every push, against Postgres 16 on Linux. The suite has also run against Postgres 16, 17 and 18 on macOS. It has not yet run against Postgres 13 to 15. No person has reviewed the code for security.
+> **Status: this build is the coming release 0.4.0. It is not yet reviewed for production use.** It changes Postgres rows by update, insert and delete, one kind of change at a time, on plain tables. You approve with a passphrase; passkeys are not built. The code has had a structured automated security audit, which read the source and could not run it. The inserts and deletes of 0.3.0 came after that audit and have not been audited. The [CHANGELOG](CHANGELOG.md) lists the security fixes since 0.3.0, and the findings of the audit rounds of the MySQL engine (M2 and M4 to M8), which is not in the default build. The unit tests and the conformance suite run in CI on every push, against Postgres 16 on Linux, and the suite against Postgres 14, 15, 17 and 18 too. The suite has also run against Postgres 15, 16, 17 and 18 on macOS. Postgres 14 is the oldest version Chopmark supports; init refuses an older server. No person has reviewed the code for security.
 
 <div align="center">
 <img src="docs/assets/review-sheet.webp" width="100%" alt="An agent proposes changing one customer's plan from free to pro. The review sheet shows the database, the table, the primary key, the agent's reason, and the cell before and after. Nothing has been written.">
@@ -56,7 +56,7 @@ Chopmark is a small local server that lets a coding agent read a Postgres databa
 
 ## Install
 
-Version 0.3.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 13 or later database.
+Version 0.3.0 is on npm as `chopmark`. Needs Node 18 or later and a Postgres 14 or later database.
 
 ```sh
 npx chopmark init
@@ -144,7 +144,7 @@ env_vars = ["CHOPMARK_AGENT_TOKEN", "CHOPMARK_MCP_URL"]
 
 ## Build and run from source
 
-Needs Rust (1.89 or later), a C compiler (for the cryptography, aws-lc; no CMake or other tool on macOS and Linux), and a Postgres 13 or later database whose owner (or another user with `CREATEROLE` and grant rights on the tables) you can connect as. Chopmark serve runs on macOS and Linux; it does not run on Windows yet (see below).
+Needs Rust (1.89 or later), a C compiler (for the cryptography, aws-lc; no CMake or other tool on macOS and Linux), and a Postgres 14 or later database whose owner (or another user with `CREATEROLE` and grant rights on the tables) you can connect as. Chopmark serve runs on macOS and Linux; it does not run on Windows yet (see below).
 
 ```sh
 tools/build-release.sh                           # cargo build --release, without this machine's paths in the binary (it checks)
@@ -188,7 +188,8 @@ Known limits of this release (design section 22.10). The code has had a structur
 - A database user who can grant privileges to Chopmark's roles can stop Chopmark: it refuses to run while its roles can reach more than they should.
 - Chopmark trusts its data directory. It does not check again that the directory and its files are private after it makes them. Keep it where only you can write. Windows is not supported.
 - In the terminal, text that comes from the database (a name, a server's message) shows each control character, and each character that reorders text, as a token such as `<U+001B>`, so it cannot move the cursor, clear the screen or start a line of its own. A name that holds the text `<U+001B>` itself looks the same as one that holds the character. On the review page and in what the agent is told about a change, a name is quoted when it is not a plain lower-case identifier (`"a.b".c`, `public."accounts "`), and a name with characters that do not show is flagged on the page.
-- Before Postgres 16, a role with CREATEROLE can change any role that is not a superuser, Chopmark's included. That is Postgres's rule.
+- On Postgres 14 and 15, a role with CREATEROLE can change any role that is neither a superuser nor a replication role, Chopmark's included: set its password, or grant membership in it. That is how those versions work; 16 and later do not have this. [docs/NOTES.md](docs/NOTES.md) says how to list such roles.
+- Where everyone may create objects in a schema (on Postgres 14, the schema `public` by default), Chopmark's roles can create objects there too. init and serve report each such schema with the statement that removes it; Chopmark does not change your grants.
 - A chosen table that Chopmark cannot change (it is unsupported) cannot be locked by its writer role. When a foreign key of a table being changed points to it, the key's check can use its indexes, and an index someone adds to it, or row-level security someone switches on for it, while a change is previewed or applied is not kept out.
 - Previewing an insert takes numbers from the table's own sequence, as any rolled-back insert in Postgres does, and Postgres does not give them back: ids can have gaps. At most `maxSequenceValuesPerHour` (5000) are taken an hour.
 - A time default of an inserted row (`created_at DEFAULT now()`) holds the time of the preview, not of the approval. The review page says so on the cell. In a column without a time zone (`timestamp`, `date`, `time`) that time is in UTC; when the database's sessions start in another zone, describe, the proposal and the page warn that the application's own rows may hold local time there.

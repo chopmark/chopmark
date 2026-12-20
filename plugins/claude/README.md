@@ -22,4 +22,4 @@ When you enable the plugin, it asks for the agent token (stored in Claude Code's
 
 ## Requirements
 
-Node 18 or later. macOS 11 or later, or Linux with glibc 2.28 or later, on x64 or arm64. Not Windows. Postgres 13 or later.
+Node 18 or later. macOS 11 or later, or Linux with glibc 2.28 or later, on x64 or arm64. Not Windows. Postgres 14 or later.

@@ -562,17 +562,21 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         )
         .await?;
     // The columns each generated column reads, as Postgres recorded them when it stored the
-    // expression: pg_depend from the column's pg_attrdef row to the table's columns, never
-    // read from the expression's text (design section 22.11).
+    // expression, never read from the expression's text (design section 22.11). Postgres 15
+    // and later record them on the column's pg_attrdef row; Postgres 14 records them on the
+    // generated column itself (pg_class, with the column's number), as automatic
+    // dependencies (ruling P3-A2). Both are read, so that the answer is the same on each.
     let generated_rows = conn
         .catalog_query(
             "SELECT ga.attname, sa.attname
-               FROM pg_catalog.pg_attrdef d
-               JOIN pg_catalog.pg_attribute ga ON ga.attrelid = d.adrelid AND ga.attnum = d.adnum AND ga.attgenerated <> '' AND NOT ga.attisdropped
-               JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dp.objid = d.oid
-                AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = d.adrelid AND dp.refobjsubid > 0 AND dp.refobjsubid <> d.adnum
-               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = d.adrelid AND sa.attnum = dp.refobjsubid AND NOT sa.attisdropped
-              WHERE d.adrelid = $1::pg_catalog.oid
+               FROM pg_catalog.pg_attribute ga
+               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ga.attrelid AND sa.attnum > 0 AND sa.attnum <> ga.attnum AND NOT sa.attisdropped
+              WHERE ga.attrelid = $1::pg_catalog.oid AND ga.attnum > 0 AND ga.attgenerated <> '' AND NOT ga.attisdropped
+                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend dp
+                             WHERE dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = sa.attrelid AND dp.refobjsubid = sa.attnum
+                               AND ((dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+                                     AND dp.objid IN (SELECT d.oid FROM pg_catalog.pg_attrdef d WHERE d.adrelid = ga.attrelid AND d.adnum = ga.attnum))
+                                 OR (dp.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.objid = ga.attrelid AND dp.objsubid = ga.attnum)))
               ORDER BY ga.attnum, sa.attnum",
             &[Some(&oid)],
         )
@@ -957,6 +961,17 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
         AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)
         -- A trigger also depends on its own function, which is not part of its condition.
         AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))
+     UNION ALL
+     -- Postgres 14 records what a generated column's expression uses on the column itself
+     -- (pg_class, with the column's number), as automatic dependencies, not on its pg_attrdef
+     -- row (ruling P3-A2). A column's own type is a normal dependency, and is not taken here.
+     SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'
+                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END,
+            d.refobjid, ''::pg_catalog.text
+       FROM pg_catalog.pg_attrdef ad
+       JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum
+      WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'
+        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)
      UNION ALL
      -- Every type a stored expression names that is not built in, wherever it appears (a
      -- column's type in an index or statistics expression, a built-in function's result):
@@ -2333,6 +2348,13 @@ mod tests {
         assert!(!CODE_QUERY.contains("relkind = 'c'"));
         assert!(code_query(14).contains("(t.typsubscript::pg_catalog.oid)") && code_query(16).contains("typsubscript"));
         assert!(!code_query(13).contains("typsubscript") && !code_query(13).contains("@subscript"));
+        // Ruling P3-A2: what a generated column's expression uses is read where Postgres 15 and
+        // later record it (its pg_attrdef row, normal dependencies) and where Postgres 14 records
+        // it (the column itself in pg_class, automatic dependencies).
+        assert!(CODE_QUERY.contains("WHEN 'generated' THEN 'pg_catalog.pg_attrdef'::pg_catalog.regclass"));
+        assert!(CODE_QUERY.contains(
+            "JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum\n      WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'"
+        ));
         // The function digest (design section 19, item 4): the full definition, with
         // aggregates (which pg_get_functiondef refuses) read from pg_aggregate, the owner,
         // the access list and the row version.
