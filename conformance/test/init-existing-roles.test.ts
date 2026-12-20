@@ -14,7 +14,8 @@
 //   PG-P32-02  init with both roles already made by the operator, with no member
 //   PG-P32-03  both roles made by a superuser: before 16 the operator may change them and init goes
 //              on; from 16 on init refuses, saying the operator has no ADMIN OPTION on them
-//   PG-P32-04  an operator without CREATEROLE: refused with the true reason; before 16 never "ADMIN OPTION"
+//   PG-P32-04  an operator without CREATEROLE: refused with the true reason; before 16 never "ADMIN OPTION",
+//              and each existing role is named with that reason (ruling A4, Addendum 1)
 //   PG-P32-05  a reused role that is a superuser, or a replication role: refused, nothing changed
 //   PG-P32-06  the "To fix" paragraph of each of those refusals does not start with "Or"
 //   PG-P33-01  the operator a member of both roles: init --replace and an apply go through
@@ -184,9 +185,12 @@ test('PG-P32-04 (P3-2): an operator without CREATEROLE that is not a superuser i
     assert.match(text, noAdmin('np_writer', PLAIN));
   } else {
     assert.doesNotMatch(text, /ADMIN OPTION/, `Postgres ${PG_MAJOR} has no such rule for changing a role`);
-    // Where a role is named, the reason given is the one Postgres applies before 16.
+    // Ruling A4: each existing role is named, with its reason: the one Postgres applies before 16,
+    // that the operator lacks CREATEROLE. Every sentence that names it gives that rule.
     for (const role of ['np_reader', 'np_writer']) {
-      for (const sentence of sentencesNaming(text, role)) assert.match(sentence, /CREATEROLE|superuser/i, `the reason given for ${role}: ${sentence}`);
+      const sentences = sentencesNaming(text, role);
+      assert.ok(sentences.some((s) => /CREATEROLE/.test(s)), `no sentence names ${role} and says the operator lacks CREATEROLE:\n${text}`);
+      for (const sentence of sentences) assert.match(sentence, /CREATEROLE|superuser/i, `the reason given for ${role}: ${sentence}`);
     }
   }
   assert.equal(await rolesOf('np'), before, 'the roles were changed');

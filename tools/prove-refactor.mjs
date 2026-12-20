@@ -64,6 +64,10 @@ const AFTER_BASELINE = [
   { file: 'stdio-bridge-audit.test.ts', ruling: 'S1-H1' },
   // Who may change a role that exists before init, on each version of Postgres (P3-2 and P3-3).
   { file: 'init-existing-roles.test.ts', ruling: 'P3-2' },
+  // Addendum 1 of the P3 rulings: init refuses a server older than 14 (A1); a schema where
+  // everyone may create objects is reported (A3).
+  { file: 'init-minimum-version.test.ts', ruling: 'P3-A1' },
+  { file: 'privileges-create.test.ts', ruling: 'P3-A3' },
 ];
 
 function arg(name) {

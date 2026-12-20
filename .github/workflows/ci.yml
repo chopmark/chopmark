@@ -1,7 +1,8 @@
 # Checks every push and pull request on Linux: the unit tests, a release build,
 # the conformance suite against PostgreSQL 16, and the npm launcher test; then
-# the same release binary against PostgreSQL 13, 14, 15, 17 and 18; and that the
-# files the MCP directories read name the version in Cargo.toml.
+# the same release binary against PostgreSQL 14, 15, 17 and 18, and against 13
+# only the case that init refuses it; and that the files the MCP directories
+# read name the version in Cargo.toml.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -88,10 +89,11 @@ jobs:
           node tools/npm-test.mjs "$RUNNER_TEMP/npm"
 
   postgres:
-    # The release binary built once by the job above, against PostgreSQL 13, 14, 15,
-    # 17 and 18. It runs once that job has kept the binary, even if the suite failed
-    # there, and each version reports on its own. PostgreSQL 13, 14 and 15 have not
-    # passed yet: this job is the first to run the suite on them. Ruling P3-7: 25
+    # The release binary built once by the job above, against PostgreSQL 14, 15, 17
+    # and 18. It runs once that job has kept the binary, even if the suite failed
+    # there, and each version reports on its own. PostgreSQL 14 and 15 have not
+    # passed yet: this job is the first to run the suite on them. PostgreSQL 13 is
+    # below the minimum (ruling A1) and has its own job below. Ruling P3-7: 25
     # minutes at most, and a hang names its test (conformance/run.mjs prints each
     # test as it ends, and every minute what has run longer than a minute).
     name: Conformance (x86_64 Linux, PostgreSQL ${{ matrix.postgres }})
@@ -104,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["13", "14", "15", "17", "18"]
+        postgres: ["14", "15", "17", "18"]
     env:
       PG_VERSION: ${{ matrix.postgres }}
     steps:
@@ -138,6 +140,51 @@ jobs:
           "$CHOPMARK_TEST_PG_BIN/postgres" --version
           (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
           node conformance/run.mjs
+
+  postgres-13:
+    # Ruling A1: the minimum is PostgreSQL 14. On 13 only the case that init refuses
+    # a server older than 14 runs (conformance/test/init-minimum-version.test.ts),
+    # with the release binary built by the first job and the same install steps as
+    # the job above. On 14 and later that case is skipped by design, so this job
+    # also checks that it ran here and passed.
+    name: Conformance (x86_64 Linux, PostgreSQL 13, below the minimum)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      PG_VERSION: "13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL 13
+        # From PostgreSQL's own apt repository, as for the other versions.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_VERSION"
+
+      - name: init refuses a server older than 14
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_PG_BIN="/usr/lib/postgresql/$PG_VERSION/bin"
+          node --version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          node conformance/run.mjs init-minimum-version | tee "$RUNNER_TEMP/minimum-version.tap"
+          # The case ran and passed: one test, none skipped.
+          grep -qx '# pass 1' "$RUNNER_TEMP/minimum-version.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/minimum-version.tap"
 
   listings:
     name: Listing files name the version in Cargo.toml

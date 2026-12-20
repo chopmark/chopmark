@@ -19,17 +19,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { waitFor } from './helpers/chopmark.ts';
-import { skipBefore } from './helpers/cluster.ts';
 import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
-
-// Function bodies in the SQL-standard form (BEGIN ATOMIC) came with Postgres 14: before 14
-// the table f_atomic is not made, and its case is skipped.
-const NO_ATOMIC = skipBefore(14, 'function bodies in the SQL-standard form');
-const ATOMIC = `
-CREATE FUNCTION public.label_ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT pg_catalog.length(t) < 100; END;
-CREATE TABLE f_atomic (id integer PRIMARY KEY, v text, CONSTRAINT f_atomic_ok CHECK (public.label_ok(v)));
-INSERT INTO f_atomic VALUES (1, 'a');
-`;
 
 const keep = (name: string) => `CREATE FUNCTION public.${name}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN UPDATE public.side SET n = n + 1 WHERE id = 1; RETURN NEW; END $$;`;
 const table = (name: string, trigger: string) =>
@@ -51,7 +41,9 @@ ${keep('w_stamp')}
 ${table('r_wait', 'w_stamp')}
 ${keep('definer_keep')}
 ${table('f_definer', 'definer_keep')}
-${NO_ATOMIC ? '' : ATOMIC}
+CREATE FUNCTION public.label_ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT pg_catalog.length(t) < 100; END;
+CREATE TABLE f_atomic (id integer PRIMARY KEY, v text, CONSTRAINT f_atomic_ok CHECK (public.label_ok(v)));
+INSERT INTO f_atomic VALUES (1, 'a');
 CREATE TABLE docs (id integer PRIMARY KEY, v text);
 CREATE INDEX docs_trgm ON docs USING gin (v public.gin_trgm_ops);
 INSERT INTO docs SELECT g, 'a' FROM generate_series(1, 8) g;
@@ -66,7 +58,7 @@ before(async () => {
   s = await startScenario({
     superuserSchema: SUPERUSER,
     schema: SCHEMA,
-    tables: ['public.side', 'public.r_self', 'public.r_wait', 'public.f_definer', ...(NO_ATOMIC ? [] : ['public.f_atomic']), 'public.docs'],
+    tables: ['public.side', 'public.r_self', 'public.r_wait', 'public.f_definer', 'public.f_atomic', 'public.docs'],
     serveEnv: { CHOPMARK_LIMIT_LOCK_TIMEOUT_MS: '20000' },
   });
   superuserName = (await s.db.query('SELECT current_user AS u')).rows[0].u;
@@ -115,7 +107,7 @@ test('section 21.1: the tables whose trigger functions items 3 and 4 replaced ar
   assert.equal(await side(), before, 'a trigger ran');
 });
 
-test('section 21.1: a table whose CHECK constraint calls a user function (a body in the SQL-standard form) is refused at propose', { skip: NO_ATOMIC }, async () => {
+test('section 21.1: a table whose CHECK constraint calls a user function (a body in the SQL-standard form) is refused at propose', async () => {
   const refusal = await s.agent.refusal('propose', { table: 'public.f_atomic', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'b' } }] });
   assert.match(refusal, /check constraint f_atomic_ok runs public\.label_ok\(text\), which is not built into Postgres; what it does when a row is updated is not seen in the preview, so changing this table is not supported in this release/);
 });

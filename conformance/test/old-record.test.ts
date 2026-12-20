@@ -12,7 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
-import { createAppDatabase, freePort, skipBefore } from './helpers/cluster.ts';
+import { createAppDatabase, freePort } from './helpers/cluster.ts';
 import { PASSPHRASE, changeFiles, rowsAsText, startScenario, tokenFrom, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -92,8 +92,7 @@ test('old record: a pending update in release 0.2 form, with its 0.2 digest, is 
   assert.equal(saved.digest, record.digest);
 });
 
-// Statistics on expressions came with Postgres 14: before 14 there is no such object to make.
-test('old record: a statistics object with a user function, made after a release 0.2 review, stops the apply by the support check', { skip: skipBefore(14, 'statistics on expressions') }, async () => {
+test('old record: a statistics object with a user function, made after a release 0.2 review, stops the apply by the support check', async () => {
   // A record in release 0.2 form has no statistics in its shape, so the shape cannot
   // show the new object; the support check at apply refuses it before anything plans a
   // query on the table (design section 23.16, S1).
