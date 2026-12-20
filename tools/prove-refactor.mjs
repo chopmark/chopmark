@@ -23,7 +23,9 @@
 // changes listed capture items must carry, as exact text: init's paragraph (ruling P1-3, with
 // B1) and the words at connect (rulings B6 and C1); the edits of the statements, records and
 // configurations the second Postgres round makes (P2-2, P2-3, A3), the test file whose
-// expectations it changed, and REF-9's expected result after A1; AFTER_BASELINE below lists the
+// expectations it changed, and REF-9's expected result after A1; round P3's statements (P3-A3,
+// P3-A2, P3-2; an "inside" entry puts a part in one statement, named by its sha256) and the test
+// file whose cases run a session again (P3-B4, the part "again"); AFTER_BASELINE below lists the
 // test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
@@ -296,6 +298,40 @@ function editStatement(event, entry, errors = true) {
   return event;
 }
 
+/**
+ * The statement text each "inside" entry names, once a text with its sha256 was seen: equal texts
+ * have equal digests, so later events are compared with it instead of being hashed again.
+ */
+const INSIDE_TEXT = new WeakMap();
+
+/**
+ * One event with an "inside" entry's edit (round P3, rulings P3-A3 and P3-A2): when the whole text of
+ * its statement (after "LOG: execute <unnamed>: " or "LOG: statement: ", up to its parameters; for an
+ * error, after "STATEMENT: " to the event's end) has the entry's sha256, `old`, which occurs there
+ * exactly once, becomes `new`. Any other event is left as it is, so one statement changes, in one
+ * place, wherever it runs.
+ */
+function editInside(event, entry) {
+  if (!event.includes(entry.old)) return event;
+  let start = -1;
+  let end = event.length;
+  for (const prefix of ['LOG: execute <unnamed>: ', 'LOG: statement: ']) {
+    if (!event.startsWith(prefix)) continue;
+    start = prefix.length;
+    const params = event.indexOf('\nDETAIL: parameters: ', start);
+    if (params >= 0) end = params;
+  }
+  if (start < 0 && !event.startsWith('LOG: ') && event.includes('\nSTATEMENT: ')) start = event.indexOf('\nSTATEMENT: ') + '\nSTATEMENT: '.length;
+  if (start < 0) return event;
+  const text = event.slice(start, end);
+  const seen = INSIDE_TEXT.get(entry);
+  const named = seen !== undefined ? text === seen : createHash('sha256').update(text).digest('hex') === entry.sha256;
+  if (!named) return event;
+  if (seen === undefined) INSIDE_TEXT.set(entry, text);
+  const at = onlyOnce(text, entry.old);
+  return at < 0 ? event : event.slice(0, start) + text.slice(0, at) + entry.new + text.slice(at + entry.old.length) + event.slice(end);
+}
+
 /** The names of the roles an "ALTER ROLE" event gives a password to, in the session's order. */
 function rolesGivenPasswords(events, prefix) {
   const names = [];
@@ -312,10 +348,12 @@ const commitNotReturned = (entry, file, who) => (entry.commitNotReturned ?? []).
 
 /**
  * A list of events (a session's) with one statement entry made. `file`: the test file the session
- * is of. An "after-in-rounds" entry is for loop rounds only (`roundVariants`).
+ * is of. An "after-in-rounds" entry is for loop rounds only (`roundVariants`). An "inside" entry
+ * edits error lines too, whatever `errors` says: its statement changes wherever it runs.
  */
 function editEvents(events, entry, who, file, errors = true) {
   if (entry.kind === 'statement') return events.map((e) => editStatement(e, entry, errors));
+  if (entry.kind === 'inside') return events.map((e) => editInside(e, entry));
   if (entry.kind === 'after') return events.flatMap((e) => (e === entry.after ? [e, entry.insert] : [e]));
   if (entry.kind === 'count-sessions') {
     // Only an init that gave an existing role a new password, and only once that committed and
@@ -444,6 +482,12 @@ function withoutParts(clusters, parts, side) {
         if (at >= 0) sessions = [...sessions.slice(0, at), ...sessions.slice(at + 1)];
       }
       for (const path of parts.gone?.stored ?? []) delete stored[path];
+      // Baseline sessions the changed cases run once more (ruling P3-B4): each copied once, so the
+      // candidate must hold it one more time, exactly, with the list's edits made.
+      for (const a of parts.again?.sessions ?? []) {
+        const twin = sessions.find((x) => x.who === a.who && sessionSha(x) === a.sha256);
+        if (twin) sessions = [...sessions, { who: twin.who, events: twin.events }];
+      }
     }
     const loops = Object.fromEntries(Object.entries(c.loops).filter(([who]) => !newOn(who)));
     let modes = c.modes ?? '';
@@ -516,6 +560,8 @@ function partsSaid(parts) {
   if (parts.extraRounds?.length) said.push(`rounds of ${parts.extraRounds.map((p) => `"${p}…"`).join(', ')} loops may be added`);
   if (parts.newOn?.length) said.push(`sessions on database ${parts.newOn.join(', ')} are new`);
   if (parts.gone?.sessions?.length || parts.gone?.stored?.length) said.push(`${parts.gone.sessions?.length ?? 0} baseline sessions and ${parts.gone.stored?.length ?? 0} stored files are gone`);
+  const again = parts.again?.sessions?.length ?? 0;
+  if (again) said.push(`${again} baseline ${again === 1 ? 'session runs' : 'sessions run'} once more`);
   return said.join('; ');
 }
 
@@ -639,10 +685,20 @@ function editClusters(base, cand) {
   return { base: out, cand: candOut, findings };
 }
 
+/** A held session's whole text, made once per session and list of events (it is asked for many times). */
+const SESSION_TEXT = new WeakMap();
+function sessionKey(s) {
+  const known = SESSION_TEXT.get(s);
+  if (known && known.events === s.events) return known.key;
+  const key = s.events.join('\n\u0000\n');
+  SESSION_TEXT.set(s, { events: s.events, key });
+  return key;
+}
+
 /** How many of `list` equal `events` (a session's), by whole text. */
 function countSessions(list, who, events) {
   const key = events.join('\n\u0000\n');
-  return list.filter((s) => s.who === who && s.events.join('\n\u0000\n') === key).length;
+  return list.filter((s) => s.who === who && sessionKey(s) === key).length;
 }
 
 /**

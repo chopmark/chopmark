@@ -40,6 +40,15 @@
 //   test author before the build): `chopmark help` lists the command mcp, as three "sentences" entries of
 //   REF-7's help item, which also carries plan step R9's line. The entries are required, a wrong word
 //   fails, the plan's line is still required, and anything unnamed still fails.
+// PROOF-P3-01 to -07 (P3-rulings-postgres-13-15.md, Addendum 1 and 2): the statements round P3 changes
+//   on purpose, wherever they run: the privileges review's part on schemas where everyone may create
+//   (P3-A3) and the code query's part for generated columns on Postgres 14 (P3-A2), each an "inside"
+//   entry (one statement, named by its sha256; one place in it); the query of the columns a generated
+//   column reads (P3-A2) and init's query of the existing roles (P3-2), each a "statement" entry; and
+//   cold-review.test.ts, whose second guess runs B0's preview of public.gen_in once more (P3-B4, the
+//   part "again"). The exact change passes; one character more, the old text kept in one session, the
+//   part in another place, an extra statement, or a preview session missing, added twice, changed or in
+//   another file, fails.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -433,7 +442,8 @@ const COMMIT_NOT_RETURNED = [{ file: 'init-replace-order.test.ts', who: 'init as
 function editedSession(session: { who: string; events: string[] }, options: { count?: boolean; seal?: string } = {}): { who: string; events: string[] } {
   const events: string[] = [];
   for (const e of session.events) {
-    events.push(sealedStatements(e, options.seal));
+    // Round P3's statements too (p3Event), as a build of that round sends them.
+    events.push(p3Event(sealedStatements(e, options.seal)));
     if (e === P2_STATEMENTS.create) events.push(P2_STATEMENTS.alter);
   }
   const roles = session.events.filter((e) => e.startsWith('LOG: statement: ALTER ROLE ')).map((e) => /^LOG: statement: ALTER ROLE "((?:[^"]|"")+)"/.exec(e)![1]!.replaceAll('""', '"'));
@@ -452,7 +462,7 @@ function editedCluster(c: Cluster, records = true, file = ''): Cluster {
   return {
     ...c,
     sessions: c.sessions.map((x) => editedSession(x, { count: !(file && COMMIT_NOT_RETURNED.some((n) => n.file === file && n.who === x.who)) })),
-    loops: Object.fromEntries(Object.entries(c.loops).map(([k, rounds]) => [k, rounds.map((r) => (k.startsWith('recovery as ') ? withStatusQuery(sealedStatements(r)) : sealedStatements(r)))])),
+    loops: Object.fromEntries(Object.entries(c.loops).map(([k, rounds]) => [k, rounds.map((r) => p3Round(k.startsWith('recovery as ') ? withStatusQuery(sealedStatements(r)) : sealedStatements(r)))])),
     stored: Object.fromEntries(
       Object.entries(c.stored).map(([path, text]) => [path, records && /(^|\/)changes\/[^/]+\.json$/.test(path) && text.includes(RECORD_OLD) ? rolledBackWords(once(text, RECORD_OLD, RECORD_NEW, path)) : text]),
     ),
@@ -495,13 +505,15 @@ function oldRecordAsNow(files: Record<string, Record<string, Cluster>>): void {
 /**
  * A run kept as prove-refactor.mjs keeps one, with the suite's capture too: the baseline's suite,
  * scenario and upgrade captures with every listed change made (P1-3, B6, C1 and R9 as runWith makes
- * them; P2-2 and P2-3 in the suite's and the scenario's clusters), then `tamper` changes the suite
+ * them; P2-2 and P2-3 in the suite's and the scenario's clusters; round P3's statements there, and
+ * cold-review's second preview of public.gen_in, P3-B4), then `tamper` changes the suite
  * (or the scenario's cluster, as file "capture-scenarios.mjs") the way a case says.
  */
 function runWithSuite(tamper: (files: Record<string, Record<string, Cluster>>) => void = () => {}): string {
   const work = runWith((text, item) => withParagraph(text, item), withNewWords, withNewPropose, withSealColumn, withUnsealedSentence);
   const suite = unpack(readFileSync(join(BASELINE, 'suite.json.gz')));
   oldRecordAsNow(suite.files);
+  coldReviewAsNow(suite.files);
   for (const [file, clusters] of Object.entries(suite.files) as [string, Record<string, Cluster>][]) {
     for (const name of Object.keys(clusters)) clusters[name] = editedCluster(clusters[name]!, true, file);
   }
@@ -546,7 +558,8 @@ test('PROOF-P2-01: the list holds the entries of rulings P2-2 and P2-3, exactly'
   assert.deepEqual(serve.lines, UNSEALED_LINES);
   assert.equal(serve.after, 'Chopmark 0.3.0\n');
   assert.deepEqual(serve.items, SERVE_ITEMS);
-  const statements = list.statements ?? [];
+  // The entries of the P2 rulings (round P3 adds its own after them; PROOF-P3-01 checks those).
+  const statements = (list.statements ?? []).filter((e: { ruling: string }) => e.ruling.startsWith('P2-'));
   assert.deepEqual(
     statements.map((e: { ruling: string; kind: string }) => [e.ruling, e.kind]),
     [
@@ -568,7 +581,7 @@ test('PROOF-P2-01: the list holds the entries of rulings P2-2 and P2-3, exactly'
   assert.deepEqual([statements[3].sessions, statements[3].roles, statements[3].afterLast], ['init as ', 'LOG: statement: ALTER ROLE ', 'LOG: statement: COMMIT']);
   // Ruling P2-2's own record entry (Addendum 4 adds P2-E1's, which PROOF-E1-01 checks).
   assert.deepEqual(list.records?.filter((r: { ruling: string }) => r.ruling === 'P2-2').map((r: { ruling: string; old: string; new: string }) => [r.ruling, r.old, r.new]), [['P2-2', RECORD_OLD, RECORD_NEW]]);
-  assert.deepEqual(list.changedFiles?.map((f: { ruling: string; file: string }) => [f.ruling, f.file]), [
+  assert.deepEqual(list.changedFiles?.filter((f: { ruling: string }) => f.ruling.startsWith('P2-')).map((f: { ruling: string; file: string }) => [f.ruling, f.file]), [
     ['P2-2', 'marker-first.test.ts'],
     ['P2-2', 'once.test.ts'],
     ['P2-2', 'old-record.test.ts'],
@@ -1026,6 +1039,301 @@ test('PROOF-E6-04: the configs entry names the field and its value; a configurat
     );
     assert.equal(code, 1, `${what}: ${out}`);
     assert.match(out, /^REF-3\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+// ---- round P3: Postgres 14 and 15 (P3-rulings-postgres-13-15.md, Addendum 1 and 2) -------------------
+//
+// The statements a build of round P3 sends otherwise, on purpose, wherever they run: the privileges
+// review asks for each schema where everyone may create objects (A3); the columns a generated column
+// reads, and what its expression uses, are read where Postgres 14 records them too (A2); init reads
+// two more attributes of the roles that exist, in name order (P3-2). cold-review.test.ts makes two
+// guesses in each of two cases (B4): the second guess on public.gen_in runs B0's preview once more.
+
+/** A part a ruling puts inside one statement: right after `old`, in the one statement that starts with `start`. */
+type Inside = { ruling: string; start: string; old: string; part: string; source: string };
+
+/** Ruling P3-A3: the privileges review's part on schemas where everyone may create, after the part on large objects. */
+const A3_INSIDE: Inside = {
+  ruling: 'P3-A3',
+  start: '\nWITH RECURSIVE me AS',
+  old: 'HAVING pg_catalog.count(*) > 0\n',
+  part:
+    "UNION ALL\nSELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n",
+  source: 'src/engine/postgres/privileges.rs',
+};
+
+/** Ruling P3-A2: the code query's part for what a generated column's expression uses, as Postgres 14 records it. */
+const A2_INSIDE: Inside = {
+  ruling: 'P3-A2',
+  start: '\nWITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (',
+  old: "        AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))\n     UNION ALL\n",
+  part: [
+    "     -- Postgres 14 records what a generated column's expression uses on the column itself",
+    "     -- (pg_class, with the column's number), as automatic dependencies, not on its pg_attrdef",
+    "     -- row (ruling P3-A2). A column's own type is a normal dependency, and is not taken here.",
+    "     SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'",
+    "                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END,",
+    "            d.refobjid, ''::pg_catalog.text",
+    '       FROM pg_catalog.pg_attrdef ad',
+    "       JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum",
+    "      WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'",
+    "        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)",
+    '     UNION ALL',
+    '',
+  ].join('\n'),
+  source: 'src/engine/postgres/catalog.rs',
+};
+
+/** Rulings P3-A2 and P3-2: two statements whose whole text changes. */
+const P3_STATEMENTS = {
+  generatedOld: [
+    'SELECT ga.attname, sa.attname',
+    '               FROM pg_catalog.pg_attrdef d',
+    "               JOIN pg_catalog.pg_attribute ga ON ga.attrelid = d.adrelid AND ga.attnum = d.adnum AND ga.attgenerated <> '' AND NOT ga.attisdropped",
+    "               JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dp.objid = d.oid",
+    "                AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = d.adrelid AND dp.refobjsubid > 0 AND dp.refobjsubid <> d.adnum",
+    '               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = d.adrelid AND sa.attnum = dp.refobjsubid AND NOT sa.attisdropped',
+    '              WHERE d.adrelid = $1::pg_catalog.oid',
+    '              ORDER BY ga.attnum, sa.attnum',
+  ].join('\n'),
+  generatedNew: [
+    'SELECT ga.attname, sa.attname',
+    '               FROM pg_catalog.pg_attribute ga',
+    '               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ga.attrelid AND sa.attnum > 0 AND sa.attnum <> ga.attnum AND NOT sa.attisdropped',
+    "              WHERE ga.attrelid = $1::pg_catalog.oid AND ga.attnum > 0 AND ga.attgenerated <> '' AND NOT ga.attisdropped",
+    '                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend dp',
+    "                             WHERE dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = sa.attrelid AND dp.refobjsubid = sa.attnum",
+    "                               AND ((dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass",
+    '                                     AND dp.objid IN (SELECT d.oid FROM pg_catalog.pg_attrdef d WHERE d.adrelid = ga.attrelid AND d.adnum = ga.attnum))',
+    "                                 OR (dp.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.objid = ga.attrelid AND dp.objsubid = ga.attnum)))",
+    '              ORDER BY ga.attnum, sa.attnum',
+  ].join('\n'),
+  rolesOld: 'SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2',
+  rolesNew: 'SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls), rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2 ORDER BY 1',
+};
+
+/** Ruling P3-B4: the two cases of cold-review.test.ts that now make two guesses each. */
+const COLD_CASES = [
+  'cold review: a column read by a generated column in a key to a table not given is locked too, before anything runs',
+  'cold review: a column read by a generated column that another table references with ON UPDATE CASCADE is locked too',
+];
+
+const sha256Of = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/** One event as a build of round P3 sends it: the two statements replaced, the two parts put in. */
+function p3Event(e: string): string {
+  let out = e;
+  for (const [old, now] of [
+    [P3_STATEMENTS.generatedOld, P3_STATEMENTS.generatedNew],
+    [P3_STATEMENTS.rolesOld, P3_STATEMENTS.rolesNew],
+  ] as const) {
+    const head = `LOG: execute <unnamed>: ${old}`;
+    if (out === head || out.startsWith(`${head}\nDETAIL: `)) out = `LOG: execute <unnamed>: ${now}${out.slice(head.length)}`;
+  }
+  for (const x of [A3_INSIDE, A2_INSIDE]) if (out.startsWith(`LOG: execute <unnamed>: ${x.start}`)) out = once(out, x.old, x.old + x.part, x.ruling);
+  return out;
+}
+
+/** A loop round with round P3's statements, event by event. */
+const p3Round = (round: string) => round.split(/\n(?=(?:LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): )/).map(p3Event).join('\n');
+
+/** The previews of public.gen_in in cold-review.test.ts, with their clusters. */
+function genInPreviews(files: Record<string, Record<string, Cluster>>): { cluster: Cluster; session: { who: string; events: string[] } }[] {
+  return Object.values(files['cold-review.test.ts']!).flatMap((cluster) =>
+    cluster.sessions.filter((x) => x.who === 'preview as chopmark_writer on app' && x.events.some((e) => e.includes(`DETAIL: parameters: $1 = '"public"."gen_in"'`))).map((session) => ({ cluster, session })),
+  );
+}
+
+/** Ruling P3-B4: the capture as a build of round P3 leaves it: the second guess on public.gen_in runs B0's one preview of it again. */
+function coldReviewAsNow(files: Record<string, Record<string, Cluster>>): void {
+  const found = genInPreviews(files);
+  assert.equal(found.length, 1, "B0's run of cold-review.test.ts previews public.gen_in once");
+  found[0]!.cluster.sessions.push({ who: found[0]!.session.who, events: [...found[0]!.session.events] });
+}
+
+/** Every statement text the baseline's suite and scenario sent, as Postgres logged it. */
+function baselineStatementTexts(): Set<string> {
+  const suite = unpack(readFileSync(join(BASELINE, 'suite.json.gz')));
+  const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
+  const texts = new Set<string>();
+  const add = (e: string) => {
+    for (const prefix of ['LOG: execute <unnamed>: ', 'LOG: statement: ']) {
+      if (!e.startsWith(prefix)) continue;
+      const params = e.indexOf('\nDETAIL: parameters: ');
+      texts.add(e.slice(prefix.length, params < 0 ? e.length : params));
+    }
+  };
+  for (const c of [...Object.values(suite.files).flatMap((cl) => Object.values(cl as Record<string, Cluster>)), scenarios.cluster as Cluster]) {
+    for (const s of c.sessions) s.events.forEach(add);
+    for (const rounds of Object.values(c.loops)) for (const r of rounds) r.split(/\n(?=(?:LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): )/).forEach(add);
+  }
+  return texts;
+}
+
+/** Files whose expectations a ruling changed (changedFiles): a tamper of a statement looks elsewhere. */
+const CHANGED = ['marker-first.test.ts', 'once.test.ts', 'old-record.test.ts', 'cold-review.test.ts'];
+
+/** The first session of `who` (a prefix), in a file not in CHANGED, that holds an event with `part` and has no twin in its cluster. */
+function lonelySession(files: Record<string, Record<string, Cluster>>, who: string, part: string): { who: string; events: string[] } {
+  for (const file of Object.keys(files).sort()) {
+    if (CHANGED.includes(file)) continue;
+    for (const c of Object.values(files[file]!)) {
+      for (const s of c.sessions) {
+        if (!s.who.startsWith(who) || !s.events.some((e) => e.includes(part))) continue;
+        const text = s.events.join('\n');
+        if (c.sessions.filter((x) => x.who === s.who && x.events.join('\n') === text).length === 1) return s;
+      }
+    }
+  }
+  throw new Error(`no lone ${who} session with ${JSON.stringify(part.slice(0, 60))}`);
+}
+
+/** Every event of every session and loop round, as `edit` makes it. */
+function everyEvent(files: Record<string, Record<string, Cluster>>, edit: (event: string) => string): void {
+  for (const clusters of Object.values(files)) {
+    for (const c of Object.values(clusters)) {
+      for (const s of c.sessions) s.events = s.events.map(edit);
+      for (const k of Object.keys(c.loops)) c.loops[k] = c.loops[k]!.map((r) => r.split(/\n(?=(?:LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): )/).map(edit).join('\n'));
+    }
+  }
+}
+
+test('PROOF-P3-01: the list holds the statements of round P3 exactly; each names one statement of the baseline and one place in it, and the build sends what the source holds', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  const p3 = list.statements.filter((e: { ruling: string }) => e.ruling.startsWith('P3-'));
+  assert.deepEqual(
+    p3.map((e: { ruling: string; kind: string }) => [e.ruling, e.kind]),
+    [
+      ['P3-A3', 'inside'],
+      ['P3-A2', 'statement'],
+      ['P3-A2', 'inside'],
+      ['P3-2', 'statement'],
+    ],
+  );
+  for (const e of p3) assert.ok(typeof e.name === 'string' && e.name.length > 20, `${e.ruling}: the entry has a name`);
+  const texts = [...baselineStatementTexts()];
+  for (const [e, x] of [
+    [p3[0], A3_INSIDE],
+    [p3[2], A2_INSIDE],
+  ] as const) {
+    assert.deepEqual([e.old, e.new], [x.old, x.old + x.part], `${x.ruling}: the place and the part put right after it`);
+    const named = texts.filter((t) => t.startsWith(x.start));
+    assert.equal(named.length, 1, `${x.ruling}: the baseline sends one such statement`);
+    assert.equal(e.sha256, sha256Of(named[0]!), `${x.ruling}: the entry names that statement by the sha256 of its text`);
+    assert.equal(named[0]!.split(x.old).length - 1, 1, `${x.ruling}: the place is in that statement exactly once`);
+    assert.ok(!named[0]!.includes(x.part), `${x.ruling}: B0 sent the part already`);
+    assert.ok(readFileSync(join(ROOT, x.source), 'utf8').includes(`${x.old.trimStart()}${x.part}`), `${x.ruling}: ${x.source} does not hold the place and the part as they are sent`);
+  }
+  for (const [e, old, now, source] of [
+    [p3[1], P3_STATEMENTS.generatedOld, P3_STATEMENTS.generatedNew, 'src/engine/postgres/catalog.rs'],
+    [p3[3], P3_STATEMENTS.rolesOld, P3_STATEMENTS.rolesNew, 'src/engine/postgres/init.rs'],
+  ] as const) {
+    assert.deepEqual([e.old, e.new, e.addParameter], [old, now, undefined], `${e.ruling}: ${e.name}`);
+    assert.ok(texts.includes(old), `${e.ruling}: the baseline does not send ${JSON.stringify(old.slice(0, 40))}`);
+    assert.ok(!texts.includes(now), `${e.ruling}: the baseline sends the new text already`);
+    assert.ok(readFileSync(join(ROOT, source), 'utf8').includes(now), `${e.ruling}: ${source} does not hold the new text as it is sent`);
+  }
+  // Ruling P3-B4: cold-review.test.ts, its two cases, and the one session they run again.
+  const changed = list.changedFiles.filter((f: { ruling: string }) => f.ruling.startsWith('P3-'));
+  assert.deepEqual(changed.map((f: { ruling: string; file: string }) => [f.ruling, f.file]), [['P3-B4', 'cold-review.test.ts']]);
+  assert.deepEqual(changed[0].cases, COLD_CASES);
+  assert.deepEqual(Object.keys(changed[0].parts), ['again'], 'cold-review: the only part is the session run again');
+  const suite = unpack(readFileSync(join(BASELINE, 'suite.json.gz')));
+  const [preview] = genInPreviews(suite.files);
+  assert.equal(genInPreviews(suite.files).length, 1);
+  assert.deepEqual(changed[0].parts.again, { sessions: [{ who: preview!.session.who, sha256: sha256Of(preview!.session.events.join('\n')) }] });
+});
+
+test('PROOF-P3-02: the statements of round P3 wherever they run, and cold-review\'s second preview, pass REF-1, which names P3-2, P3-A2 and P3-A3, and says what P3-B4 changed', () => {
+  const { code, out } = prove(runWithSuite(), 'REF-1');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-1\s+expected\b.*P3-2, P3-A2, P3-A3/m, out);
+  for (const ruling of ['P3-A3', 'P3-A2', 'P3-2']) assert.match(out, new RegExp(`expected \\(ruling ${ruling}\\): the statements of ruling ${ruling}, as it intends`), out);
+  assert.match(out, /not comparable: cold-review\.test\.ts: ruling P3-B4 changed 2 of its cases .*1 baseline session runs once more/, out);
+});
+
+test('PROOF-P3-03: one session that still sends a statement of round P3 as B0 sent it fails REF-1, which names the ruling', () => {
+  for (const [ruling, who, now, old] of [
+    ['P3-A3', 'serve check as ', A3_INSIDE.old + A3_INSIDE.part, A3_INSIDE.old],
+    ['P3-A2', 'preview as ', A2_INSIDE.old + A2_INSIDE.part, A2_INSIDE.old],
+    ['P3-A2', 'apply as ', P3_STATEMENTS.generatedNew, P3_STATEMENTS.generatedOld],
+    ['P3-2', 'init as ', P3_STATEMENTS.rolesNew, P3_STATEMENTS.rolesOld],
+  ] as const) {
+    const { code, out } = prove(
+      runWithSuite((files) => {
+        const s = lonelySession(files, who, now);
+        s.events = s.events.map((e) => e.replace(now, old));
+      }),
+      'REF-1',
+    );
+    assert.equal(code, 1, `${ruling} in a ${who}session: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${ruling}: ${out}`);
+    assert.match(out, new RegExp(`the new statements of ruling ${ruling} \\(`), `${ruling}: ${out}`);
+  }
+});
+
+test('PROOF-P3-04: a part or statement of round P3 with one character more, wherever it is sent, fails REF-1', () => {
+  for (const [what, now, wrong] of [
+    ['P3-A3, a space in the part', A3_INSIDE.part, A3_INSIDE.part.replace("privilege_type = 'CREATE')", "privilege_type = 'CREATE' )")],
+    ['P3-A2, a dot in the part', A2_INSIDE.part, A2_INSIDE.part.replace('not taken here.', 'not taken here..')],
+    ['P3-A2, a space in the statement', P3_STATEMENTS.generatedNew, P3_STATEMENTS.generatedNew.replace('ORDER BY ga.attnum', 'ORDER BY  ga.attnum')],
+    ['P3-2, a space at the end', P3_STATEMENTS.rolesNew, `${P3_STATEMENTS.rolesNew} `],
+  ] as const) {
+    assert.equal(wrong.length, now.length + 1, what);
+    const { code, out } = prove(runWithSuite((files) => everyEvent(files, (e) => e.split(now).join(wrong))), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+test('PROOF-P3-05: a part of round P3 in another place of its statement, wherever it is sent, fails REF-1', () => {
+  for (const [what, x, elsewhere] of [
+    ['P3-A3, before the part on large objects', A3_INSIDE, "SELECT 'public large objects'"],
+    ['P3-A2, before the first step (the checks)', A2_INSIDE, "  SELECT 'check', c.oid, 'check constraint '"],
+  ] as const) {
+    const moved = (e: string) => (e.includes(x.old + x.part) ? once(e.replace(x.old + x.part, x.old), elsewhere, `${x.part}${elsewhere}`, what) : e);
+    const { code, out } = prove(runWithSuite((files) => everyEvent(files, moved)), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+test('PROOF-P3-06: an extra statement beside the edited one fails REF-1: the part sent again as a statement of its own', () => {
+  const { code, out } = prove(
+    runWithSuite((files) => {
+      const s = lonelySession(files, 'serve check as ', A3_INSIDE.part);
+      const at = s.events.findIndex((e) => e.includes(A3_INSIDE.part));
+      s.events.splice(at + 1, 0, `LOG: execute <unnamed>: ${A3_INSIDE.part.replace(/^UNION ALL\n/, '')}`);
+    }),
+    'REF-1',
+  );
+  assert.equal(code, 1, out);
+  assert.match(out, /^REF-1\s+different\b/m, out);
+});
+
+test('PROOF-P3-07: cold-review\'s second guess is B0\'s preview of public.gen_in once more; without it, with a third, with a statement changed, or also in another file, REF-1 fails', () => {
+  for (const [what, tamper] of [
+    ['without the second preview, as B0 ran it', (files: Record<string, Record<string, Cluster>>) => {
+      const [first] = genInPreviews(files);
+      first!.cluster.sessions.splice(first!.cluster.sessions.indexOf(first!.session), 1);
+    }],
+    ['with a third preview', (files: Record<string, Record<string, Cluster>>) => {
+      const [first] = genInPreviews(files);
+      first!.cluster.sessions.push({ who: first!.session.who, events: [...first!.session.events] });
+    }],
+    ['with one statement of the second preview changed', (files: Record<string, Record<string, Cluster>>) => {
+      const [, second] = genInPreviews(files);
+      second!.session.events = second!.session.events.map((e) => e.replace(`$1 = '"public"."gen_in"'`, `$1 = '"public"."gen_out"'`));
+    }],
+    ['with the preview in another file too', (files: Record<string, Record<string, Cluster>>) => {
+      const [first] = genInPreviews(files);
+      Object.values(files['lost-answer.test.ts']!)[0]!.sessions.push({ who: first!.session.who, events: [...first!.session.events] });
+    }],
+  ] as const) {
+    const { code, out } = prove(runWithSuite(tamper), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
   }
 });
 

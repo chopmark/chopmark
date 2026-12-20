@@ -13,7 +13,8 @@
     "\"downgrade\" (REF-9, Addendum 1, A1): once the build has made the installation, release 0.3.0 refuses it. REF-9 is expected when its item \"item\" is exactly \"text\" (what 0.3.0 printed before it stopped), the checks named in \"failingChecks\" fail and every other check passes, and the items named in \"missingItems\" are not captured. 0.3.0 starting, another word, another check failing or another item is different, and names the ruling.",
     "Addendum 4 of the P2 rulings. \"after-in-rounds\" (E1): in every round of a loop whose name starts with \"loops\", right after each event that begins with \"after\" (the marker read and its DETAIL line, whatever number the change's id has), one of the events of \"insert\" (the normaliser names the parameter of pg_xact_status <xid> by its place). \"rolled-back\" (E1): in a change record that holds an attempt, every \"old\" becomes \"new\" with {xid} the attempt's transactionId as the record gives it. \"changedFiles\" (E6): \"cases\" names the test cases of the file that a ruling changed; \"parts\" what they touch: \"storedUnder\" (stored paths with that prefix are not compared), \"extraRounds\" (rounds of loops with that prefix may be added; every baseline round must still be there), \"newOn\" (sessions and loops of that database are new, not compared), \"gone\" (these baseline sessions, by who and the sha256 of their text, and these stored paths are no longer captured). Everything else in the file is compared as in any file. \"configs\" (E6) names the field and its value, and requires them in every config.json written in the pretty form.",
     "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it.",
-    "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\"."
+    "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\".",
+    "Round P3 (P3-rulings-postgres-13-15.md, Addendum 1 and 2). \"inside\" (rulings P3-A3 and P3-A2): in the one statement whose whole text, as the baseline holds it, has the sha256 \"sha256\", \"old\", which occurs there exactly once, becomes \"new\", wherever that statement runs (every session and loop round, and the STATEMENT: line of an error); any other statement is left as it is. \"statement\" entries of P3-A2 and P3-2 replace the whole text of the query of the columns a generated column reads and of init's query of the existing roles. \"again\", a part of a changedFiles entry (P3-B4): baseline sessions, by who and the sha256 of their text, that the changed cases run once more; the candidate must hold each one more time, exactly the baseline's session with the list's edits. Ruling P3-2's words under \"To fix\" show in no captured item, so no entry names them."
   ],
   "paragraphs": [
     {
@@ -242,6 +243,36 @@
         "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = '<xid>'",
         "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = NULL"
       ]
+    },
+    {
+      "ruling": "P3-A3",
+      "name": "the privileges review also asks for each schema where everyone may create objects, right after its part on large objects",
+      "kind": "inside",
+      "sha256": "db70df363c57d1767d3bb03fe91f9a6d3ed6364ee9adf3604a7e0f9547c5d78e",
+      "old": "HAVING pg_catalog.count(*) > 0\n",
+      "new": "HAVING pg_catalog.count(*) > 0\nUNION ALL\nSELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n"
+    },
+    {
+      "ruling": "P3-A2",
+      "name": "the columns a generated column reads, found where Postgres 15 and later record them and where Postgres 14 does",
+      "kind": "statement",
+      "old": "SELECT ga.attname, sa.attname\n               FROM pg_catalog.pg_attrdef d\n               JOIN pg_catalog.pg_attribute ga ON ga.attrelid = d.adrelid AND ga.attnum = d.adnum AND ga.attgenerated <> '' AND NOT ga.attisdropped\n               JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dp.objid = d.oid\n                AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = d.adrelid AND dp.refobjsubid > 0 AND dp.refobjsubid <> d.adnum\n               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = d.adrelid AND sa.attnum = dp.refobjsubid AND NOT sa.attisdropped\n              WHERE d.adrelid = $1::pg_catalog.oid\n              ORDER BY ga.attnum, sa.attnum",
+      "new": "SELECT ga.attname, sa.attname\n               FROM pg_catalog.pg_attribute ga\n               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ga.attrelid AND sa.attnum > 0 AND sa.attnum <> ga.attnum AND NOT sa.attisdropped\n              WHERE ga.attrelid = $1::pg_catalog.oid AND ga.attnum > 0 AND ga.attgenerated <> '' AND NOT ga.attisdropped\n                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend dp\n                             WHERE dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = sa.attrelid AND dp.refobjsubid = sa.attnum\n                               AND ((dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass\n                                     AND dp.objid IN (SELECT d.oid FROM pg_catalog.pg_attrdef d WHERE d.adrelid = ga.attrelid AND d.adnum = ga.attnum))\n                                 OR (dp.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.objid = ga.attrelid AND dp.objsubid = ga.attnum)))\n              ORDER BY ga.attnum, sa.attnum"
+    },
+    {
+      "ruling": "P3-A2",
+      "name": "the code query also reads what a generated column's expression uses where Postgres 14 records it",
+      "kind": "inside",
+      "sha256": "5c8f5668c1dcee62f09764e9bd3b07e767a11fc23af60752f12b691bbbf14e09",
+      "old": "        AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))\n     UNION ALL\n",
+      "new": "        AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))\n     UNION ALL\n     -- Postgres 14 records what a generated column's expression uses on the column itself\n     -- (pg_class, with the column's number), as automatic dependencies, not on its pg_attrdef\n     -- row (ruling P3-A2). A column's own type is a normal dependency, and is not taken here.\n     SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'\n                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END,\n            d.refobjid, ''::pg_catalog.text\n       FROM pg_catalog.pg_attrdef ad\n       JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum\n      WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'\n        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)\n     UNION ALL\n"
+    },
+    {
+      "ruling": "P3-2",
+      "name": "init reads whether each existing role is a superuser or a replication role, in name order",
+      "kind": "statement",
+      "old": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2",
+      "new": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls), rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2 ORDER BY 1"
     }
   ],
   "records": [
@@ -336,6 +367,25 @@
           ],
           "stored": [
             "project/.chopmark/changes/<record update public.customers 'Upgrade.' #2>.json"
+          ]
+        }
+      }
+    },
+    {
+      "ruling": "P3-B4",
+      "file": "cold-review.test.ts",
+      "why": "ruling P3-A2 has each of these two cases propose two guesses and read the server's statement log; the case on public.gen_in made one guess before, so its second guess runs once more the preview session B0 ran for the first, refused before anything runs on the table",
+      "cases": [
+        "cold review: a column read by a generated column in a key to a table not given is locked too, before anything runs",
+        "cold review: a column read by a generated column that another table references with ON UPDATE CASCADE is locked too"
+      ],
+      "parts": {
+        "again": {
+          "sessions": [
+            {
+              "who": "preview as chopmark_writer on app",
+              "sha256": "cda07e94caba9d63863022ed8970b90358dd5fc9acb4af214c29ce1f314839a2"
+            }
           ]
         }
       }
