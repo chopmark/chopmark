@@ -63,6 +63,17 @@
 //   other order, for another database or another role, only one of them, after a role init made, or
 //   the printed SQL without them, fails. From PROOF-P3-01 on, P3-A3's part is checked as C7 and C3 leave
 //   it, since a build of this round sends it so.
+// PROOF-P3-14 to -17 (P3-rulings-postgres-13-15.md, Addendum 9, H1 and H2; Addendum 6, F6, with Addendum
+//   10, K4): the last pass of round P3, in which no statement changes. init --replace's summary of its SQL
+//   gains a line on removing the roles' own settings and limits (P3-F6, a "sentences" entry after P3-C3's),
+//   and the review app's one script changed, so its path and its integrity value change in every response
+//   of REF-4 and REF-5 that names them, and its own response is captured under its new path (P3-H1, a
+//   "pageScript" entry, the kind made for it: the exact old and new script, each named by the SHA-256 its
+//   path and integrity are made from). The exact change passes and names both rulings; the line missing,
+//   with one character more, with the words before K4, unwrapped, in another place, twice or where init
+//   made the roles, fails; the old script anywhere, another script, a path and an integrity of two
+//   different scripts, the new script in only some responses, or the old script's response kept, fails.
+//   From here on runWith makes both changes by default, as a build of this pass does.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -157,7 +168,10 @@ function withMcpHelp(text: string, edits: [string, string][] = HELP_EDITS): stri
  * captures, with the help as `editHelp` makes it (by default R9's line, as the refactored build
  * prints it (tests/fixtures/refactor-expected.json), and the lines of ruling S1-10), each init item as `editInit` makes it, each item of the words at
  * connect as `editConnect` makes it (by default, as ruling B6 has them) and each tools/list item
- * as `editTools` makes it (by default, as ruling C1 has it).
+ * as `editTools` makes it (by default, as ruling C1 has it). `last` (the last pass of round P3):
+ * `summary` edits each init item after the others (by default the line of ruling P3-F6 in init
+ * --replace) and `script` edits the scenario's items (REF-4's and REF-7's) and REF-5's (by default
+ * the new page script of ruling P3-H1 wherever a response of REF-4 or REF-5 names the script).
  */
 function runWith(
   editInit: (text: string, item: Item) => string,
@@ -168,7 +182,9 @@ function runWith(
   downgrade: (ref9: Ref9) => void = refusedBy030,
   editHelp: (baseline: string, withR9: (text: string) => string) => string = (text, withR9) => withMcpHelp(withR9(text)),
   editRoles: (text: string, item: Item) => string = withRoleResets,
+  last: { summary?: (text: string, item: Item) => string; script?: (scenario: Record<string, string>, ref5: Record<string, string>) => void } = {},
 ): string {
+  const { summary = withSettingsBullet, script = withNewScript } = last;
   const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
   const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
   const r9 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'refactor-expected.json'), 'utf8')).expected.find((e: { step: string }) => e.step === 'R9');
@@ -177,9 +193,12 @@ function runWith(
   for (const item of INIT_ITEMS) {
     const items = item.case === 'REF-7' ? scenarios.items : upgrade['REF-9'].items;
     assert.equal(typeof items[item.item], 'string', `the baseline has no item ${item.item}`);
-    // Ruling P3-C3 after P2-2's edits: init --replace prints the ALTER ROLE with no limit and the two resets.
-    items[item.item] = editRoles(editSeal(editInit(items[item.item], item), item), item);
+    // Ruling P3-C3 after P2-2's edits: init --replace prints the ALTER ROLE with no limit and the two
+    // resets; then ruling P3-F6's line in its summary of the SQL.
+    items[item.item] = summary(editRoles(editSeal(editInit(items[item.item], item), item), item), item);
   }
+  // Ruling P3-H1: the page script's new path and integrity in REF-4's responses and REF-5's.
+  script(scenarios.items, upgrade['REF-5'].items);
   // Addendum 1 of the P2 rulings, A1: 0.3.0 refuses the installation the build sealed.
   downgrade(upgrade['REF-9']);
   for (const item of SERVE_ITEMS) {
@@ -475,6 +494,57 @@ function withRoleResets(text: string, item: Item, parts: ('count' | 'chopmark_re
   if (parts.includes('count') && out.includes(C3_COUNT[0])) out = once(out, C3_COUNT[0], C3_COUNT[1], item.item);
   for (const role of ['chopmark_reader', 'chopmark_writer'] as const) if (parts.includes(role)) out = once(out, C3_PRINTED(role), C3_PRINTED_NEW(role), item.item);
   return out;
+}
+
+/**
+ * Ruling P3-F6 with K4's words (Addendum 6 and 10 of the P3 rulings; Addendum 9, H2): init's summary of
+ * its SQL says that it removes the roles' own settings and limits, as a line right after the one on the
+ * existing roles' new passwords, wrapped as init prints it through a pipe (78 columns).
+ */
+const F6_SENTENCE = "remove the roles' own settings and limits (each setting, the connection limit, the date the password stops working): Chopmark's roles must have none";
+const F6_PLACE = '  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n';
+const F6_LINES = ["  - remove the roles' own settings and limits (each setting, the connection", "    limit, the date the password stops working): Chopmark's roles must", '    have none'];
+
+/** REF-7's init --replace with ruling P3-F6's line (or `lines`) right after `place`; other items as they are. */
+function withSettingsBullet(text: string, item: Item, lines: string[] = F6_LINES, place = F6_PLACE): string {
+  if (item.item !== C3_REPLACE_ITEM) return text;
+  return once(text, place, `${place}${lines.join('\n')}\n`, item.item);
+}
+
+/**
+ * Ruling P3-H1 (Addendum 9 of the P3 rulings): the review app's one script changed, so its path and its
+ * integrity value, both made from the SHA-256 of its bytes (src/style.rs), change wherever a captured
+ * response names them, and the script's own response is captured under its new path.
+ */
+type Script = { sha256: string; path: string; integrity: string };
+const scriptOf = (sha256: string): Script => ({ sha256, path: `/app-${sha256.slice(0, 12)}.js`, integrity: `sha256-${Buffer.from(sha256, 'hex').toString('base64')}` });
+const SCRIPT_OLD = scriptOf('e5e94589861dd0ae41bfbafdbabf236f3c0907e4cf2644c05dc532abe53baadb');
+const SCRIPT_NEW = scriptOf('305dfb6a30f53d300d1a27e99677fd755be45a7ea86fb4978a90d9ca7623017c');
+
+/**
+ * `items` with the script `from` named as `to` (by default the old script as the new one), in order:
+ * its path in every text and in an item's name, and its integrity value; `which` picks the items (all
+ * by default) and `parts` what is replaced.
+ */
+function withScript(items: Record<string, string>, to: Script = SCRIPT_NEW, which: (name: string) => boolean = () => true, parts: { path?: boolean; integrity?: boolean } = { path: true, integrity: true }, from: Script = SCRIPT_OLD): void {
+  const all = Object.entries(items);
+  for (const [name] of all) delete items[name];
+  for (const [name, text] of all) {
+    if (!which(name)) {
+      items[name] = text;
+      continue;
+    }
+    let now = text;
+    if (parts.path) now = now.split(from.path).join(to.path);
+    if (parts.integrity) now = now.split(`integrity="${from.integrity}"`).join(`integrity="${to.integrity}"`);
+    items[parts.path ? name.split(from.path).join(to.path) : name] = now;
+  }
+}
+
+/** REF-4's items (of the scenario's) and REF-5's as a build of ruling P3-H1 serves them. */
+function withNewScript(scenario: Record<string, string>, ref5: Record<string, string>): void {
+  withScript(scenario, SCRIPT_NEW, (name) => name.startsWith('REF-4 '));
+  withScript(ref5);
 }
 
 /** One event (or a loop round's text) with the statement edits of ruling P2-2 made. */
@@ -1520,7 +1590,8 @@ test('PROOF-P3-09: the statements of rulings C3, C6 and C7 wherever they run pas
   assert.match(out, /^REF-1\s+expected\b.*P3-C3, P3-C6, P3-C7/m, out);
   assert.match(out, /^REF-7\s+expected\b.*P3-C3/m, out);
   for (const ruling of ['P3-C3', 'P3-C6', 'P3-C7']) assert.match(out, new RegExp(`expected \\(ruling ${ruling}\\): the statements of ruling ${ruling}, as it intends`), out);
-  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3 intends/, out);
+  // Ruling P3-F6 (the last pass of round P3) edits the same item: PROOF-P3-15.
+  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6 intends/, out);
 });
 
 test('PROOF-P3-10: one session that still sends a statement of rulings C3, C6 or C7 as the build before them did fails REF-1, which names the ruling', () => {
@@ -1626,6 +1697,122 @@ test('PROOF-P3-13: init --replace without the SQL of ruling C3, with its old cou
     assert.equal(code, 1, `${what}: ${out}`);
     assert.match(out, /^REF-7\s+different\b/m, `${what}: ${out}`);
     assert.match(out, /REF-7 init --replace.*P3-C3/, `${what}: ${out}`);
+  }
+});
+
+// ---- round P3, the last pass: rulings F6 (with K4) and H1 -------------------------------------------
+
+/** Runs the proof with the edits of every ruling as runWith makes them, but `last` for the last pass. */
+const runLast = (last: Parameters<typeof runWith>[8]) => runWith((text, item) => withParagraph(text, item), withNewWords, withNewPropose, withSealColumn, withUnsealedSentence, refusedBy030, undefined, withRoleResets, last);
+/** The baseline's items of REF-4 (of the scenario's) and of REF-5 that name `script` (its path or its integrity value). */
+function itemsNaming(script: Script): { ref4: string[]; ref5: string[] } {
+  const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
+  const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
+  const naming = (items: Record<string, string>) => Object.entries(items).filter(([k, t]) => `${k}\n${t}`.includes(script.path) || t.includes(script.integrity)).map(([k]) => k);
+  return { ref4: naming(scenarios.items).filter((k) => k.startsWith('REF-4 ')), ref5: naming(upgrade['REF-5'].items) };
+}
+
+test('PROOF-P3-14: the list holds the two entries of the last pass exactly: P3-F6\'s line in init --replace, last of the sentences, and P3-H1\'s page script, each side named by the SHA-256 its path and integrity are made from', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  // P3-F6: one "sentences" entry, after P3-C3's three, the last of the list.
+  const f6 = list.sentences.filter((e: { ruling: string }) => e.ruling === 'P3-F6');
+  assert.equal(f6.length, 1, 'one entry of ruling P3-F6');
+  assert.equal(list.sentences.at(-1), f6[0], "P3-F6's entry is the last of the sentences");
+  const lastC3 = list.sentences.findLastIndex((e: { ruling: string }) => e.ruling === 'P3-C3');
+  assert.ok(lastC3 >= 0 && lastC3 < list.sentences.indexOf(f6[0]), "P3-F6's entry follows P3-C3's, which edit the same item");
+  assert.deepEqual([f6[0].old, f6[0].new, f6[0].items], [F6_PLACE, `${F6_PLACE}${F6_LINES.join('\n')}\n`, C3_REPLACE_ITEMS]);
+  assert.ok(typeof f6[0].name === 'string' && f6[0].name.length > 20, 'P3-F6: the entry has a name');
+  // The line is the source's sentence, with K4's words, at init's indents, no wider than prose wraps through a pipe.
+  assert.equal(F6_LINES.map((l) => l.trim()).join(' '), `- ${F6_SENTENCE}`);
+  assert.ok(F6_SENTENCE.includes('the date the password stops working') && !F6_SENTENCE.includes('end of validity'), "K4's words for VALID UNTIL");
+  F6_LINES.forEach((line, i) => {
+    assert.ok([...line].length <= 78, `wider than 78 columns: ${line}`);
+    assert.ok(i === 0 ? line.startsWith('  - ') : line.startsWith('    ') && !line.startsWith('     '), `not at init's indent: ${JSON.stringify(line)}`);
+  });
+  assert.ok(readFileSync(join(ROOT, 'src', 'engine', 'postgres', 'init.rs'), 'utf8').includes(`0 => items.push("${F6_SENTENCE}".into())`), 'P3-F6: src/engine/postgres/init.rs does not say the line, for roles that exist, as the entry has it');
+  const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
+  assert.equal(scenarios.items[C3_REPLACE_ITEM].split(F6_PLACE).length - 1, 1, "P3-F6: the line on the new passwords is in the baseline's init --replace exactly once");
+  assert.ok(!scenarios.items[C3_REPLACE_ITEM].includes('settings and limits'), 'P3-F6: the baseline says the line already');
+  // P3-H1: one "pageScript" entry, the exact old and new script, for REF-4 and REF-5.
+  assert.deepEqual(list.pageScript?.map((e: { ruling: string; cases: string[]; old: Script; new: Script }) => [e.ruling, e.cases, e.old, e.new]), [['P3-H1', ['REF-4', 'REF-5'], SCRIPT_OLD, SCRIPT_NEW]]);
+  assert.ok(typeof list.pageScript[0].name === 'string' && list.pageScript[0].name.length > 20, 'P3-H1: the entry has a name');
+  // Each side's path and integrity are the ones src/style.rs makes from the SHA-256 of the script's bytes.
+  const style = readFileSync(join(ROOT, 'src', 'style.rs'), 'utf8');
+  for (const made of ['include_str!("../assets/app.js")', 'format!("sha256-{}", crate::util::base64_std(&crate::util::sha256(SCRIPT.as_bytes())))', 'format!("/app-{}.js", &crate::util::hex(&crate::util::sha256(SCRIPT.as_bytes()))[..12])']) {
+    assert.ok(style.includes(made), `src/style.rs no longer holds ${made}`);
+  }
+  // The new side is the script in the source; the baseline names the old one in REF-4 and REF-5 only, never the new one.
+  assert.equal(createHash('sha256').update(readFileSync(join(ROOT, 'assets', 'app.js'))).digest('hex'), SCRIPT_NEW.sha256, 'assets/app.js is not the script the entry names as new');
+  const named = itemsNaming(SCRIPT_OLD);
+  assert.ok(named.ref4.includes(`REF-4 asset ${SCRIPT_OLD.path}`), "the baseline holds the script's own response under its old path");
+  assert.ok(named.ref4.length > 100 && named.ref5.length > 0, `the baseline's REF-4 (${named.ref4.length}) and REF-5 (${named.ref5.length}) name the old script`);
+  assert.deepEqual(itemsNaming(SCRIPT_NEW), { ref4: [], ref5: [] }, 'the baseline names the new script already');
+  const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
+  const others = [...Object.entries(scenarios.items).filter(([k]) => !k.startsWith('REF-4 ')), ...Object.entries(upgrade['REF-9'].items)] as [string, string][];
+  assert.deepEqual(others.filter(([k, t]) => `${k}\n${t}`.includes(SCRIPT_OLD.path) || t.includes(SCRIPT_OLD.integrity)).map(([k]) => k), [], 'another case names the script, so the entry must list it');
+  // The script's bytes are captured only as a digest the normaliser numbers: they are compared through the path and the integrity.
+  assert.equal(scenarios.items[`REF-4 asset ${SCRIPT_OLD.path}`].split('\n\n').at(-1), 'sha256 <hex64-1>');
+});
+
+test('PROOF-P3-15: with the line of P3-F6 and the new script in every response that names it, REF-4, REF-5 and REF-7 pass; the lines name P3-H1 and P3-F6, and the script\'s finding counts the items', () => {
+  const named = itemsNaming(SCRIPT_OLD);
+  const { code, out } = prove(runLast({}), 'REF-4,REF-5,REF-7');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1\)/m, out);
+  assert.match(out, /^REF-7\s+expected \(plan R9, ruling P1-3, P2-2, P3-C3, P3-F6, S1-10\)/m, out);
+  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6 intends/, out);
+  const said = (c: string, n: number) => `expected (ruling P3-H1): the page script of ruling P3-H1, as it intends: ${JSON.parse(readFileSync(LIST, 'utf8')).pageScript[0].name}: ${SCRIPT_OLD.path} (integrity ${SCRIPT_OLD.integrity}) is ${SCRIPT_NEW.path} (integrity ${SCRIPT_NEW.integrity}) in each of the ${n} items of ${c} that name it`;
+  assert.ok(out.includes(`[REF-4] ${said('REF-4', named.ref4.length)}, the script's own response among them (REF-4 asset ${SCRIPT_OLD.path} is REF-4 asset ${SCRIPT_NEW.path})`), out);
+  assert.ok(out.includes(`[REF-5] ${said('REF-5', named.ref5.length)}\n`), out);
+});
+
+test('PROOF-P3-16: init --replace without the line of P3-F6, with one character more, with the words before K4, unwrapped, in another place, twice, or also where init made the roles, fails REF-7', () => {
+  const take = '  - take back what the roles were granted before, then grant them what they\n    need on the tables above\n';
+  const passwords = "  Chopmark makes the roles' passwords; a placeholder stands where each goes.\n";
+  for (const [what, summary, names] of [
+    ['without the line', (text: string) => text, true],
+    ['with a full stop more', (text: string, item: Item) => withSettingsBullet(text, item, [...F6_LINES.slice(0, 2), '    have none.']), false],
+    ['with the words of the build before K4 ("the end of validity")', (text: string, item: Item) => withSettingsBullet(text, item, ["  - remove the roles' own settings and limits (each setting, the connection", "    limit, the end of validity): Chopmark's roles must have none"]), false],
+    ['on one line, not wrapped', (text: string, item: Item) => withSettingsBullet(text, item, [`  - ${F6_SENTENCE}`]), false],
+    ['after the line on what is taken back', (text: string, item: Item) => withSettingsBullet(text, item, F6_LINES, take), false],
+    ['before the line on the new passwords', (text: string, item: Item) => (item.item === C3_REPLACE_ITEM ? once(text, F6_PLACE, `${F6_LINES.join('\n')}\n${F6_PLACE}`, item.item) : text), false],
+    ['twice', (text: string, item: Item) => withSettingsBullet(withSettingsBullet(text, item), item, F6_LINES, `${F6_PLACE}${F6_LINES.join('\n')}\n`), false],
+    ['also in the first init, which made the roles', (text: string, item: Item) => (item.item === C3_REPLACE_ITEM ? withSettingsBullet(text, item) : item.item === INIT_ITEMS[0]!.item ? once(text, passwords, `${F6_LINES.join('\n')}\n${passwords}`, item.item) : text), false],
+  ] as const) {
+    const { code, out } = prove(runLast({ summary }), 'REF-7');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-7\s+different\b/m, `${what}: ${out}`);
+    if (names) assert.match(out, /REF-7 init --replace is not the baseline with .*the new words of ruling P3-F6/, `${what}: ${out}`);
+  }
+});
+
+test('PROOF-P3-17: the old script anywhere, another script, the new path with the old integrity or the other way round, the new script only in some responses, or the old script\'s response kept beside the new one, fails REF-4 or REF-5', () => {
+  const other = scriptOf(createHash('sha256').update('another script').digest('hex'));
+  const ownOld = `REF-4 asset ${SCRIPT_OLD.path}`;
+  const ref4 = (name: string) => name.startsWith('REF-4 ');
+  for (const [what, script, fails, said] of [
+    ['the old script everywhere (the build before H1)', () => {}, ['REF-4', 'REF-5'], 'the page script of ruling P3-H1 is missing'],
+    ['another script, its path and integrity made from its own hash', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, other, ref4), withScript(r5, other)), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
+    ['the new path with the old integrity', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, ref4, { path: true }), withScript(r5, SCRIPT_NEW, () => true, { path: true })), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
+    ['the new integrity with the old path', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, ref4, { integrity: true }), withScript(r5, SCRIPT_NEW, () => true, { integrity: true })), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
+    ['the new script in REF-4 only, the old one in REF-5', (s: Record<string, string>) => withScript(s, SCRIPT_NEW, ref4), ['REF-5'], 'the page script of ruling P3-H1 is missing'],
+    ['the old script kept in one page (the Inbox)', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, (k) => ref4(k) && k !== 'REF-4 page Inbox'), withScript(r5)), ['REF-4'], 'REF-4 page Inbox: the page script of ruling P3-H1 is missing'],
+    ['the new path only in the header that names the script, not in the page', (s: Record<string, string>, r5: Record<string, string>) => {
+      withNewScript(s, r5);
+      s['REF-4 page Inbox'] = s['REF-4 page Inbox']!.replace(`<script src="${SCRIPT_NEW.path}"`, `<script src="${SCRIPT_OLD.path}"`);
+    }, ['REF-4'], 'REF-4 page Inbox is not the baseline with the page script of ruling P3-H1'],
+    ["the script's own response still under its old path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, (k) => ref4(k) && k !== ownOld), withScript(r5)), ['REF-4'], `REF-4 asset ${SCRIPT_NEW.path}: the page script of ruling P3-H1 is missing (the candidate holds it as ${ownOld})`],
+    ["the old script's response beside the new one", (s: Record<string, string>, r5: Record<string, string>) => {
+      const kept = s[ownOld]!;
+      withNewScript(s, r5);
+      s[ownOld] = kept;
+    }, ['REF-4'], `${ownOld}: only in the candidate`],
+  ] as const) {
+    const { code, out } = prove(runLast({ script }), 'REF-4,REF-5');
+    assert.equal(code, 1, `${what}: ${out}`);
+    for (const c of fails) assert.match(out, new RegExp(`^${c}\\s+different\\b`, 'm'), `${what}: ${out}`);
+    if (said) assert.ok(out.includes(said), `${what}: the output does not say ${JSON.stringify(said)}: ${out}`);
   }
 });
 

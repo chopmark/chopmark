@@ -27,7 +27,9 @@
 // P3-A2, P3-2; an "inside" entry puts a part in one statement, named by its sha256) and the test
 // file whose cases run a session again (P3-B4, the part "again"); those of its Addendum 3 (P3-C6,
 // P3-C7, P3-C3; an "existing-role" entry gives init's ALTER ROLE of a role that exists other words
-// and puts the role's two resets after it) and init --replace's printed SQL; AFTER_BASELINE below lists the
+// and puts the role's two resets after it) and init --replace's printed SQL; those of its last pass (P3-F6,
+// a line of init --replace's summary; P3-H1, a "pageScript" entry: the review app's script, by the exact
+// old and new path and integrity, in every response that names it); AFTER_BASELINE below lists the
 // test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
@@ -255,6 +257,101 @@ const RULED = [
 
 /** The listed changes, said for a finding: "the paragraph of ruling P1-3", "the new words of ruling B6". */
 const named = (listed) => listed.map((r) => `${r.kind} of ruling ${r.ruling}`).join(' and ');
+
+// ---- the review app's page script (round P3, ruling P3-H1) -----------------------------------------
+//
+// The list's "pageScript": the review app's one script changed, so its path ("/app-<first 12 hex digits
+// of its SHA-256>.js") and its integrity value ("sha256-<base64 of its SHA-256>", src/style.rs) change in
+// every captured response of a listed case that names them (a page's script element, and the
+// Content-Security-Policy header every response carries), and the script's own response is captured
+// under its new path. Each side is named by the SHA-256 of the script's bytes, and its path and
+// integrity must be the ones the build makes from it, so an entry cannot pair one script's path with
+// another's integrity. Only those exact values are excused; another script, the old one kept in one
+// response, or any other change of an item stays a difference.
+
+const PAGE_SCRIPT = EXPECTED_0_4_0.pageScript ?? [];
+const scriptMadeFrom = (sha256) => ({ path: `/app-${sha256.slice(0, 12)}.js`, integrity: `sha256-${Buffer.from(sha256, 'hex').toString('base64')}` });
+const scriptSaid = (entries) => entries.map((e) => `the page script of ruling ${e.ruling}`).join(' and ');
+
+/**
+ * A case's items (those `filter` keeps) with the pageScript entries that list the case made, before any
+ * plan step's or ruled edit of an item: in every text each `old.path` becomes `new.path` and each
+ * `integrity="<old.integrity>"` becomes `integrity="<new.integrity>"`, and an item named by the old path
+ * is named by the new one. Returns the items, `touched` (for each item the edit changed, by its name now:
+ * its name and text before, and the entries) and the findings of an entry that cannot be made.
+ */
+function withPageScript(items, c, filter) {
+  let out = items;
+  const touched = new Map();
+  const findings = [];
+  for (const entry of PAGE_SCRIPT) {
+    if (!(entry.cases ?? []).includes(c)) continue;
+    const said = `${scriptSaid([entry])} (${entry.name})`;
+    const wrong = ['old', 'new'].filter((side) => {
+      const s = entry[side] ?? {};
+      if (!/^[0-9a-f]{64}$/.test(s.sha256 ?? '')) return true;
+      const made = scriptMadeFrom(s.sha256);
+      return made.path !== s.path || made.integrity !== s.integrity;
+    });
+    if (wrong.length) {
+      findings.push({ what: `${said}: the ${wrong.join(' and ')} path and integrity are not the ones the build makes from the sha256 the entry gives` });
+      continue;
+    }
+    const next = {};
+    let changed = 0;
+    let already = false;
+    for (const [k, text] of Object.entries(out)) {
+      if (!filter(k)) {
+        next[k] = text;
+        continue;
+      }
+      if (`${k}\n${text}`.includes(entry.new.path) || text.includes(entry.new.integrity)) already = true;
+      const name = k.split(entry.old.path).join(entry.new.path);
+      const now = text.split(entry.old.path).join(entry.new.path).split(`integrity="${entry.old.integrity}"`).join(`integrity="${entry.new.integrity}"`);
+      if (name !== k || now !== text) {
+        changed += 1;
+        const before = touched.get(k) ?? { key: k, text, entries: [] };
+        touched.delete(k);
+        touched.set(name, { ...before, entries: [...before.entries, entry] });
+      }
+      next[name] = now;
+    }
+    if (already) findings.push({ what: `${said}: the baseline's items of ${c} name the new script ${entry.new.path} already` });
+    else if (!changed) findings.push({ what: `${said}: no item of the baseline's ${c} names the script ${entry.old.path}` });
+    out = next;
+  }
+  return { items: out, touched, findings };
+}
+
+/**
+ * For each pageScript entry that changed items of the case, the expected finding: how many of those
+ * items the candidate holds exactly as the list says (compareItems marks them `right`). Each item it
+ * holds otherwise is a difference of its own.
+ */
+function scriptIntended(s, cand, c) {
+  const findings = [];
+  for (const entry of PAGE_SCRIPT) {
+    const mine = [...s.touched].filter(([, b]) => b.entries.includes(entry));
+    const right = mine.filter(([, b]) => b.right);
+    if (!right.length) continue;
+    const [k, before] = right.find(([name, b]) => name !== b.key) ?? right[0];
+    const own = k !== before.key ? `, the script's own response among them (${before.key} is ${k})` : '';
+    findings.push({
+      what: `${scriptSaid([entry])}, as it intends: ${entry.name}: ${entry.old.path} (integrity ${entry.old.integrity}) is ${entry.new.path} (integrity ${entry.new.integrity}) in ${right.length === mine.length ? 'each' : right.length} of the ${mine.length} items of ${c} that name it${own}`,
+      expected: entry.ruling,
+      ruling: entry.ruling,
+      diff: lineDiff(before.text, cand[k]),
+    });
+  }
+  return findings;
+}
+
+/** compareItems with the pageScript entries made first (ruling P3-H1). */
+function compareWithScript(c, base, cand, filter, expected) {
+  const s = withPageScript(base, c, filter);
+  const found = compareItems(s.items, cand, filter, '', expected, c, s.touched);
+  return [...s.findings, ...found, ...scriptIntended(s, cand, c)];
+}
 
 /** How an intended finding is named: the plan step, or the rulings of the listed changes. */
 const intent = (f) => (f.ruling ? `ruling ${f.ruling}` : `plan ${f.expected}`);
@@ -809,7 +906,12 @@ function planEdit(entry, text) {
   return text;
 }
 
-function compareItems(base, cand, filter, label, expected = [], c = '') {
+/**
+ * The items of one case compared. `script` (compareWithScript): the items the pageScript entries
+ * changed in `base`, by their name now, with their name and text before; an item the candidate holds
+ * as it was before is named as missing the new script, and one it holds right is marked `right`.
+ */
+function compareItems(base, cand, filter, label, expected = [], c = '', script = new Map()) {
   const findings = [];
   const keys = [...new Set([...Object.keys(base), ...Object.keys(cand)])].filter(filter);
   // An item a ruled change lists must be there: one that neither side holds cannot show it.
@@ -818,7 +920,13 @@ function compareItems(base, cand, filter, label, expected = [], c = '') {
       if (i.case === c && !keys.includes(i.item)) findings.push({ what: `${label}${i.item}: not captured, so ${named([r])} cannot be checked` });
     }
   }
+  // An item the new script renamed (the script's own response) that the candidate holds only under its
+  // old name: the finding on its new name says so, so the old name is not a finding of its own.
+  const underOldName = new Set([...script].filter(([k, b]) => b.key !== k && cand[k] === undefined && cand[b.key] !== undefined).map(([, b]) => b.key));
   for (const k of keys) {
+    if (underOldName.has(k) && base[k] === undefined) continue;
+    const before = script.get(k);
+    const scriptNames = before ? ` and ${scriptSaid(before.entries)}` : '';
     // An item a ruled change lists is right only when it is the baseline with every listed
     // change made, exactly, in its one place. Without them, or with anything else changed, it is
     // different.
@@ -829,19 +937,35 @@ function compareItems(base, cand, filter, label, expected = [], c = '') {
       // first, then the ruled ones (Addendum 1 of the stdio bridge's rulings); the item is right only
       // with both, and the finding names both.
       const plan = expected.filter((e) => !e.used && e.case === c && e.item === k);
+      const edits = (text) => listed.reduce((t, r) => (t === undefined ? undefined : r.edit(t)), plan.reduce((t, e) => (t === undefined ? undefined : planEdit(e, t)), text));
       const planned = plan.reduce((text, e) => (text === undefined ? undefined : planEdit(e, text)), base[k]);
-      const want = listed.reduce((text, r) => (text === undefined ? undefined : r.edit(text)), planned);
+      const want = edits(base[k]);
       if (want !== undefined && cand[k] === want) {
         for (const e of plan) e.used = true;
+        if (before) before.right = true;
         const steps = plan.map((e) => e.step).join(', ');
         const as = plan.length ? `as plan ${steps} and ruling ${rulings} intend` : `as ruling ${rulings} intends`;
         findings.push({ what: `${label}${k}, ${as}`, expected: rulings, ruling: rulings, ...(plan.length ? { plan: steps } : {}), diff: lineDiff(base[k], cand[k]) });
-      } else if (cand[k] !== undefined && (cand[k] === base[k] || (plan.length && cand[k] === planned))) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
+      } else if (before && cand[k] !== undefined && cand[k] === edits(before.text)) findings.push({ what: `${label}${k}: ${scriptSaid(before.entries)} is missing`, diff: lineDiff(want ?? '', cand[k], { max: 20 }) });
+      else if (cand[k] !== undefined && (cand[k] === base[k] || (plan.length && cand[k] === planned))) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
       else if (want === undefined) findings.push({ what: `${label}${k}: the baseline does not hold, exactly once, the place of ${named(listed)}`, diff: lineDiff(base[k] ?? '', cand[k] ?? '', { max: 20 }) });
-      else findings.push({ what: `${label}${k} is not the baseline with ${named(listed)}`, diff: lineDiff(want, cand[k] ?? '', { max: 20 }) });
+      else findings.push({ what: `${label}${k} is not the baseline with ${named(listed)}${scriptNames}`, diff: lineDiff(want, cand[k] ?? '', { max: 20 }) });
       continue;
     }
-    if (base[k] === cand[k]) continue;
+    if (base[k] === cand[k]) {
+      if (before) before.right = true;
+      continue;
+    }
+    if (before) {
+      // An item the new script changed: held as it was before (under its old name, for the script's
+      // own response), or held otherwise.
+      const theirs = cand[k] !== undefined ? cand[k] : cand[before.key];
+      const where = cand[k] === undefined && theirs !== undefined ? ` (the candidate holds it as ${before.key})` : '';
+      if (theirs === before.text) findings.push({ what: `${label}${k}: ${scriptSaid(before.entries)} is missing${where}`, diff: lineDiff(base[k], theirs, { max: 20 }) });
+      else if (theirs === undefined) findings.push({ what: `${label}${k}: missing in the candidate`, diff: lineDiff(base[k], '', { max: 20 }) });
+      else findings.push({ what: `${label}${k} is not the baseline with ${scriptSaid(before.entries)}${where}`, diff: lineDiff(base[k], theirs, { max: 20 }) });
+      continue;
+    }
     if (base[k] === undefined) findings.push({ what: `${label}${k}: only in the candidate`, diff: lineDiff('', cand[k], { max: 20 }) });
     else if (cand[k] === undefined) findings.push({ what: `${label}${k}: missing in the candidate`, diff: lineDiff(base[k], '', { max: 20 }) });
     else {
@@ -931,7 +1055,7 @@ function compareAll(baselineDir, work, cases, expected = []) {
     for (const c of ['REF-4', 'REF-7']) {
       if (!cases.includes(c)) continue;
       if (!bSc || !cSc) missing(c, 'the scenario was not captured, in the baseline or in this run');
-      else set(c, compareItems(bSc.items, cSc.items, (k) => k.startsWith(`${c} `), '', expected, c));
+      else set(c, compareWithScript(c, bSc.items, cSc.items, (k) => k.startsWith(`${c} `), expected));
     }
   }
   for (const c of ['REF-5', 'REF-9']) {
@@ -940,7 +1064,7 @@ function compareAll(baselineDir, work, cases, expected = []) {
     else {
       // REF-9 under ruling P2-A1: release 0.3.0's refusal is the expected result (downgraded).
       const d = downgraded(c, bUp[c], cUp[c]);
-      set(c, [...d.findings, ...compareItems(d.baseItems, d.candItems, () => true, '', expected, c)]);
+      set(c, [...d.findings, ...compareWithScript(c, d.baseItems, d.candItems, () => true, expected)]);
     }
   }
   if (cases.includes('REF-2') || cases.includes('REF-8c') || cases.includes('REF-8b')) {

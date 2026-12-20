@@ -15,7 +15,8 @@
     "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it.",
     "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\".",
     "Round P3 (P3-rulings-postgres-13-15.md, Addendum 1 and 2). \"inside\" (rulings P3-A3 and P3-A2): in the one statement whose whole text, as the baseline holds it, has the sha256 \"sha256\", \"old\", which occurs there exactly once, becomes \"new\", wherever that statement runs (every session and loop round, and the STATEMENT: line of an error); any other statement is left as it is. \"statement\" entries of P3-A2 and P3-2 replace the whole text of the query of the columns a generated column reads and of init's query of the existing roles. \"again\", a part of a changedFiles entry (P3-B4): baseline sessions, by who and the sha256 of their text, that the changed cases run once more; the candidate must hold each one more time, exactly the baseline's session with the list's edits. Ruling P3-2's words under \"To fix\" show in no captured item, so no entry names them.",
-    "Round P3, Addendum 3 (rulings C1 to C10) and Addendum 5 (E1), on Postgres 16 where the proof runs. The entries of a list are made in its order: an \"inside\" entry after another on the same statement names, by \"sha256\", the text the entries before it leave (P3-C7 the privileges review as P3-A3 leaves it, P3-C3 as P3-C7 leaves it), and the \"sentences\" of one item are made one after the other (P3-C3's count of init --replace edits the count P2-2's entry gives). \"statement\" P3-C6: init's question about the schema chopmark. \"existing-role\" (P3-C3): in every session whose who starts with \"sessions\", each event that is one line, \"old\" with {role} a name in double quotes and then the rest of the line (the password), becomes \"new\" with the same name and rest, and the events of \"insert\" follow it, with {role} that name and {database} the session's database (from its who) in double quotes; any other event or session is left as it is. The question init asks only on Postgres 14 and 15 (C4) runs nowhere in the proof, and the sessions C2 closes before they send anything are only in server-version.test.ts, which is left out. settings.test.ts (E1) sets its settings on the database now; Chopmark's sessions there are as B0's with these edits, so it is not a changed file."
+    "Round P3, Addendum 3 (rulings C1 to C10) and Addendum 5 (E1), on Postgres 16 where the proof runs. The entries of a list are made in its order: an \"inside\" entry after another on the same statement names, by \"sha256\", the text the entries before it leave (P3-C7 the privileges review as P3-A3 leaves it, P3-C3 as P3-C7 leaves it), and the \"sentences\" of one item are made one after the other (P3-C3's count of init --replace edits the count P2-2's entry gives). \"statement\" P3-C6: init's question about the schema chopmark. \"existing-role\" (P3-C3): in every session whose who starts with \"sessions\", each event that is one line, \"old\" with {role} a name in double quotes and then the rest of the line (the password), becomes \"new\" with the same name and rest, and the events of \"insert\" follow it, with {role} that name and {database} the session's database (from its who) in double quotes; any other event or session is left as it is. The question init asks only on Postgres 14 and 15 (C4) runs nowhere in the proof, and the sessions C2 closes before they send anything are only in server-version.test.ts, which is left out. settings.test.ts (E1) sets its settings on the database now; Chopmark's sessions there are as B0's with these edits, so it is not a changed file.",
+    "Round P3, the last pass (Addendum 9, H1 and H2; Addendum 6, F6, with Addendum 10, K4). No statement Chopmark sends changes. \"sentences\" P3-F6: init --replace's summary of its SQL gains one line, as init prints it through a pipe, right after the line on the existing roles' new passwords (made after P3-C3's entries). \"pageScript\" (H1): the review app's one script changed, so its path (\"/app-<first 12 hex digits of its SHA-256>.js\") and its integrity value (\"sha256-<base64 of its SHA-256>\") change. In every captured item of each listed case, each \"old\" path becomes the \"new\" path and each integrity=\"<old integrity>\" becomes integrity=\"<new integrity>\", in the item's text and in its name (the script's own response); this is made before any plan step's or ruled edit of the same item. Each side names the SHA-256 of the script's bytes, and its path and integrity must be the ones the build makes from it. Another script, the old one kept in any response, or any other change of an item is different. The script's own response holds its bytes only as a digest, which the normaliser numbers (<hex64-1>), so the bytes are compared through the path and the integrity, which are made from them."
   ],
   "paragraphs": [
     {
@@ -229,6 +230,38 @@
           "item": "REF-7 init --replace"
         }
       ]
+    },
+    {
+      "ruling": "P3-F6",
+      "name": "init --replace: its summary of the SQL says, right after the existing roles' new passwords, that it removes the roles' own settings and limits (with ruling K4's words for VALID UNTIL)",
+      "old": "  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n",
+      "new": "  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n  - remove the roles' own settings and limits (each setting, the connection\n    limit, the date the password stops working): Chopmark's roles must\n    have none\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    }
+  ],
+  "pageScript": [
+    {
+      "ruling": "P3-H1",
+      "name": "the review app's script says aloud, when serve refuses the database's sessions, what the bar says, so its bytes, its path and its integrity value change",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "e5e94589861dd0ae41bfbafdbabf236f3c0907e4cf2644c05dc532abe53baadb",
+        "path": "/app-e5e94589861d.js",
+        "integrity": "sha256-5elFiYYd0K5Bv7r9ur8jbzwJB+TPJkTAXcUyq+U7qts="
+      },
+      "new": {
+        "sha256": "305dfb6a30f53d300d1a27e99677fd755be45a7ea86fb4978a90d9ca7623017c",
+        "path": "/app-305dfb6a30f5.js",
+        "integrity": "sha256-MF37ajD1PTANGifplnf9dVvkWn6ob7SXipDZynYjAXw="
+      }
     }
   ],
   "statements": [
