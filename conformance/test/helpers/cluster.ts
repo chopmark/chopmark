@@ -4,11 +4,11 @@
 // "another session"; Chopmark never connects as it.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import pg from 'pg';
+import { freePort } from './ports.ts';
 
 export const PG_BIN = process.env.CHOPMARK_TEST_PG_BIN ?? '/opt/homebrew/opt/postgresql@16/bin';
 export const TEMP_PREFIX = 'chopmark-test-';
@@ -80,17 +80,8 @@ const identity = (value: string) => value;
 /** The test's own connections also take every value as text. */
 export const textTypes = { getTypeParser: () => identity } as unknown as pg.CustomTypesConfig;
 
-export function freePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolvePort(port));
-    });
-  });
-}
+// The ports the helpers and tests pick: reserved for the test process (helpers/ports.ts).
+export { freePort };
 
 export interface Cluster {
   dir: string;
@@ -134,9 +125,12 @@ export async function startCluster(options: { logStatements?: boolean; settings?
   }
   const logFile = join(dir, 'postgres.log');
   let port = 0;
-  let started = false;
   let settings = '';
-  for (let attempt = 0; attempt < 5 && !started; attempt++) {
+  // The port is reserved for this process (freePort), so only a program outside the tests can
+  // have taken it since. Postgres then says so in its log, and the helper picks again, at most
+  // five times. Any other failure to start is reported at once, with what Postgres wrote.
+  const taken: number[] = [];
+  for (;;) {
     port = await freePort();
     settings = [
       `-p ${port}`,
@@ -151,12 +145,17 @@ export async function startCluster(options: { logStatements?: boolean; settings?
       ...(capture ? CAPTURE_SETTINGS : []),
       ...(options.settings ?? []).map((setting) => `-c ${setting}`),
     ].join(' ');
+    const logged = existsSync(logFile) ? statSync(logFile).size : 0;
     const result = spawnSync(join(PG_BIN, 'pg_ctl'), ['-D', data, '-l', logFile, '-w', '-t', '60', '-o', settings, 'start'], { stdio: 'ignore' });
-    started = result.status === 0;
-  }
-  if (!started) {
+    if (result.status === 0) break;
+    const said = existsSync(logFile) ? readFileSync(logFile).subarray(logged).toString('utf8') : '';
+    if (/could not bind IPv[46] (address|socket)[^\n]*: Address already in use/.test(said) && taken.length + 1 < 5) {
+      taken.push(port);
+      continue;
+    }
     rmSync(dir, { recursive: true, force: true });
-    throw new Error('Could not start a throwaway Postgres cluster.');
+    const before = taken.length > 0 ? ` (the ports picked before, ${taken.join(', ')}, were in use)` : '';
+    throw new Error(`Could not start a throwaway Postgres cluster on port ${port}${before}:\n${said.trim() || '(its log is empty)'}`);
   }
   let stopped = false;
   const cluster: Cluster = {

@@ -9,6 +9,7 @@ import { closeSync, constants, openSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer, type Server, type Socket } from 'node:net';
 import { chopmarkCommand } from './chopmark.ts';
+import { freePort } from './ports.ts';
 
 /** Every sentence of the bridge, exactly (RULINGS-T13.md, sections 1 to 5). */
 export const WORDS = {
@@ -313,9 +314,9 @@ export interface Watched {
 }
 
 /**
- * Listens on `host` (and on `alsoHost` with the same port, when it can) and records every
- * connection and what it sends; answers with `reply` when given (bytes written once the request's
- * head has arrived), else never answers.
+ * Listens on `host` (and on `alsoHost` with the same port, when the machine has that address) and
+ * records every connection and what it sends; answers with `reply` when given (bytes written once
+ * the request's head has arrived), else never answers.
  */
 export async function watchPort(options: { host?: string; port?: number; alsoHost?: string; reply?: (request: Buffer, socket: Socket) => void } = {}): Promise<Watched> {
   const connections: { from: string; bytes: Buffer }[] = [];
@@ -336,34 +337,52 @@ export async function watchPort(options: { host?: string; port?: number; alsoHos
       });
       socket.on('error', () => {});
     });
-  const servers: Server[] = [];
-  const first = make();
-  const port = await new Promise<number>((resolvePort, reject) => {
-    first.once('error', reject);
-    first.listen(options.port ?? 0, options.host ?? '127.0.0.1', () => {
-      const address = first.address();
-      resolvePort(typeof address === 'object' && address ? address.port : 0);
-    });
-  });
-  servers.push(first);
-  if (options.alsoHost) {
-    const second = make();
-    await new Promise<void>((resolveListen) => {
-      second.once('error', () => resolveListen());
-      second.listen(port, options.alsoHost, () => {
-        servers.push(second);
-        resolveListen();
+  const listen = (server: Server, port: number, host: string) =>
+    new Promise<NodeJS.ErrnoException | null>((resolveListen) => {
+      server.once('error', resolveListen);
+      server.listen(port, host, () => {
+        server.off('error', resolveListen);
+        resolveListen(null);
       });
     });
+  // With alsoHost, the port must be free on both hosts. One the system picks (port 0) is free on
+  // the first host only: another program can hold it on the second, and that host would then not
+  // be watched. So the port comes from freePort, which checks both hosts and keeps other test
+  // files away from it (helpers/ports.ts). When a host still says the port is in use, the helper
+  // picks again, at most five times, and only then.
+  const picked = options.port === undefined && options.alsoHost !== undefined;
+  const servers: Server[] = [];
+  for (let pick = 1; ; pick++) {
+    const first = make();
+    const failed = await listen(first, picked ? await freePort() : (options.port ?? 0), options.host ?? '127.0.0.1');
+    if (failed) {
+      if (picked && failed.code === 'EADDRINUSE' && pick < 5) continue;
+      throw failed;
+    }
+    servers.push(first);
+    const address = first.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    if (options.alsoHost) {
+      const second = make();
+      const failedToo = await listen(second, port, options.alsoHost);
+      if (!failedToo) servers.push(second);
+      else if (failedToo.code === 'EADDRINUSE') {
+        await new Promise<void>((r) => first.close(() => r()));
+        servers.length = 0;
+        if (picked && pick < 5) continue;
+        throw failedToo;
+      }
+      // Any other failure: the machine has no such address (no IPv6), and only `host` is watched.
+    }
+    return {
+      port,
+      connections,
+      close: async () => {
+        for (const s of sockets) s.destroy();
+        await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
+      },
+    };
   }
-  return {
-    port,
-    connections,
-    close: async () => {
-      for (const s of sockets) s.destroy();
-      await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
-    },
-  };
 }
 
 /** Whether `bytes` hold a whole HTTP request: the head and as many body bytes as Content-Length says. */

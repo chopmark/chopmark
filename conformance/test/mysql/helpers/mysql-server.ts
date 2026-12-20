@@ -20,10 +20,10 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import mysql from 'mysql2/promise';
+import { releasePort, reservedPort } from '../../helpers/ports.ts';
 
 export const MYSQLD = process.env.CHOPMARK_TEST_MYSQLD ?? '/opt/homebrew/bin/mysqld';
 export const MYSQLBINLOG = process.env.CHOPMARK_TEST_MYSQLBINLOG ?? '/opt/homebrew/bin/mysqlbinlog';
@@ -225,23 +225,13 @@ process.on('exit', () => {
   }
 });
 
-function portFree(port: number): Promise<boolean> {
-  return new Promise((resolveFree) => {
-    const probe = createServer();
-    probe.once('error', () => resolveFree(false));
-    probe.listen(port, '127.0.0.1', () => probe.close(() => resolveFree(true)));
-  });
-}
-
-/** A port from 33200 to 33299 that nothing listens on now, tried from a random start. */
-export async function freeMysqlPort(): Promise<number> {
-  const span = LAST_PORT - FIRST_PORT + 1;
-  const start = Math.floor(Math.random() * span);
-  for (let i = 0; i < span; i++) {
-    const port = FIRST_PORT + ((start + i) % span);
-    if (await portFree(port)) return port;
-  }
-  throw new Error(`No free port from ${FIRST_PORT} to ${LAST_PORT}.`);
+/**
+ * A port from 33200 to 33299 that nothing listens on now, tried from a random start, and that no
+ * other test process holds: this process holds it until the server stops (../../helpers/ports.ts),
+ * so another test file's server cannot take it between the pick and mysqld's start, or a restart.
+ */
+export function freeMysqlPort(): Promise<number> {
+  return reservedPort(FIRST_PORT, LAST_PORT);
 }
 
 function fixedArgs(dir: string, port: number): string[] {
@@ -346,7 +336,9 @@ export async function startMysql(options: MysqlServerOptions = {}): Promise<Mysq
         (child as ChildProcess).kill('SIGKILL');
         await exitOf(child);
       }
-      if (attempt < 4 && /Address already in use|Can't start server/.test(String(error))) continue;
+      releasePort(port);
+      // Only a port that mysqld says is in use is picked again; any other failure is reported.
+      if (attempt < 4 && /Bind on TCP\/IP port: Address already in use/.test(String(error))) continue;
       rmSync(dir, { recursive: true, force: true });
       throw error;
     }
@@ -411,6 +403,7 @@ export async function startMysql(options: MysqlServerOptions = {}): Promise<Mysq
       stopped = true;
       await stopChild('SIGKILL');
       rmSync(dir, { recursive: true, force: true });
+      releasePort(port);
     },
   };
   return server;

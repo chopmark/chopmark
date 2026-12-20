@@ -20,9 +20,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer, connect as netConnect } from 'node:net';
+import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { releasePort, reservedPort } from '../../helpers/ports.ts';
 import { arr, doc, i32, plain, get, str, type Field } from './bson.ts';
 import { TestMongo } from './wire.ts';
 
@@ -71,23 +72,13 @@ process.on('exit', () => {
   }
 });
 
-function portFree(port: number): Promise<boolean> {
-  return new Promise((resolveFree) => {
-    const probe = createServer();
-    probe.once('error', () => resolveFree(false));
-    probe.listen(port, '127.0.0.1', () => probe.close(() => resolveFree(true)));
-  });
-}
-
-/** A port from 27200 to 27299 that nothing listens on now, tried from a random start. */
-export async function freeMongoPort(avoid: number[] = []): Promise<number> {
-  const span = LAST_PORT - FIRST_PORT + 1;
-  const start = Math.floor(Math.random() * span);
-  for (let i = 0; i < span; i++) {
-    const port = FIRST_PORT + ((start + i) % span);
-    if (!avoid.includes(port) && (await portFree(port))) return port;
-  }
-  throw new Error(`No free port from ${FIRST_PORT} to ${LAST_PORT}.`);
+/**
+ * A port from 27200 to 27299 that nothing listens on now, tried from a random start, and that no
+ * other test process holds: this process holds it until the server stops (../../helpers/ports.ts),
+ * so another test file's server cannot take it between the pick and mongod's start, or a restart.
+ */
+export function freeMongoPort(avoid: number[] = []): Promise<number> {
+  return reservedPort(FIRST_PORT, LAST_PORT, (port) => avoid.includes(port));
 }
 
 function exitOf(child: ChildProcess): Promise<void> {
@@ -209,6 +200,7 @@ export async function startMongo(options: MongoOptions = {}): Promise<MongoServe
       child = await launch(dir, port, [...fixedArgs(dir, port, key, replicaSet, options.tls), ...args]);
       break;
     } catch (error) {
+      releasePort(port);
       if (attempt < 4 && /Address already in use/.test(String(error))) continue;
       rmSync(dir, { recursive: true, force: true });
       throw error;
@@ -230,6 +222,7 @@ export async function startMongo(options: MongoOptions = {}): Promise<MongoServe
     child!.kill('SIGKILL');
     await exitOf(child!);
     rmSync(dir, { recursive: true, force: true });
+    releasePort(port);
     throw error;
   }
 
@@ -284,6 +277,7 @@ export async function startMongo(options: MongoOptions = {}): Promise<MongoServe
       stopped = true;
       await stopChild('SIGKILL');
       rmSync(dir, { recursive: true, force: true });
+      releasePort(port);
     },
   };
   return server;
@@ -326,6 +320,7 @@ export async function startReplicaSet(n = 3, args: string[] = []): Promise<Repli
   } catch (error) {
     for (const x of members) x.child.kill('SIGKILL');
     rmSync(root, { recursive: true, force: true });
+    for (const port of ports) releasePort(port);
     throw error;
   }
   const owner = (port: number) => TestMongo.connect({ port, user: OWNER, password: OWNER_PASSWORD });
@@ -366,6 +361,7 @@ export async function startReplicaSet(n = 3, args: string[] = []): Promise<Repli
         await exitOf(x.child);
       }
       rmSync(root, { recursive: true, force: true });
+      for (const port of ports) releasePort(port);
     },
   };
   return set;

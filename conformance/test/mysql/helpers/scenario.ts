@@ -14,9 +14,9 @@
 
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Agent, Browser, connectAgent, runCli, startServer, waitFor, type CliResult, type RunningServer } from '../../helpers/chopmark.ts';
+import { freePort } from '../../helpers/ports.ts';
 import { PASSPHRASE, tokenFrom } from '../../helpers/scenario.ts';
 import { startMysql, type MysqlServer, type TextConnection } from './mysql-server.ts';
 import { MysqlProxy } from './proxy.ts';
@@ -31,21 +31,9 @@ export const APP_OWNER_PASSWORD = 'app-owner-password-for-tests';
 export const READER = 'chopmark_reader';
 export const WRITER = 'chopmark_writer';
 
-/** A port for serve that is free now, outside the owner's demo range (7400 to 7499) and the MySQL range. */
-export function freePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => {
-        if ((port >= 7400 && port <= 7499) || (port >= 33200 && port <= 33299)) freePort().then(resolvePort, reject);
-        else resolvePort(port);
-      });
-    });
-  });
-}
+// A port for serve: reserved for this test process (../../helpers/ports.ts), from a range outside
+// the owner's demo range (7400 to 7499) and the MySQL range.
+export { freePort };
 
 export type Channel = 'socket' | 'tls';
 

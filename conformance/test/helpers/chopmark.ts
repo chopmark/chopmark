@@ -11,7 +11,7 @@ import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { freePort } from './cluster.ts';
+import { freePort } from './ports.ts';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -79,13 +79,15 @@ const PICKS = 5;
 
 /**
  * Starts serve and waits for its ready line. With `port`, serve listens there. Without it, the
- * helper picks one with freePort. The pick and serve's bind are two steps: in between, another
- * program can take the port (another test file's serve or proxy, or any program the system gives
- * that port). So when serve exits 1 saying that this very port is already in use, and the data
- * directory is as it was before serve started, the helper picks again, at most PICKS times. Any
- * other failure is the test's failure, as before. A taken port after serve changed the data
- * directory is one too, as a serve started again would start from another state. Without
- * `port`, the test reads the port from the result.
+ * helper picks one with freePort. The pick and serve's bind are two steps. freePort keeps other
+ * test files and the system away from the port in between (helpers/ports.ts), but a program
+ * outside the tests can still take it. So when serve exits 1 saying that this very port is
+ * already in use, and the data directory is as it was before serve started, the helper picks
+ * again, at most PICKS times. Any other failure is the test's failure, as before. A taken port
+ * after serve changed the data directory is one too, as a serve started again would start from
+ * another state. Without `port`, the test reads the port from the result. With `port` (a port
+ * from freePort written in the agent's settings, or a restart), the port stays reserved for the
+ * test process, so nothing in the tests takes it between a stop and a start.
  */
 export async function startServer(options: { cwd: string; dir: string; port?: number; env?: Record<string, string> }): Promise<RunningServer> {
   if (options.port !== undefined) return serveOn({ ...options, port: options.port });

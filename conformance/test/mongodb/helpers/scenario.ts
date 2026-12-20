@@ -11,9 +11,9 @@
 
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Agent, Browser, connectAgent, runCli, startServer, waitFor, type CliResult, type RunningServer } from '../../helpers/chopmark.ts';
+import { freePort } from '../../helpers/ports.ts';
 import { PASSPHRASE, tokenFrom } from '../../helpers/scenario.ts';
 import { decode, doc, encode, get, i32, plain, str, type Field, type Value } from './bson.ts';
 import { OWNER, OWNER_PASSWORD, startMongo, type MongoOptions, type MongoServer } from './mongo-server.ts';
@@ -31,21 +31,9 @@ export const WRITER = 'chopmark_writer';
 export const APPLIED = 'chopmark.applied';
 export const INSTALLATION = 'chopmark.installation';
 
-/** A port for serve that is free now, outside the owner's demo range and the MongoDB range. */
-export function freePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => {
-        if ((port >= 7400 && port <= 7499) || (port >= 27200 && port <= 27299)) freePort().then(resolvePort, reject);
-        else resolvePort(port);
-      });
-    });
-  });
-}
+// A port for serve: reserved for this test process (../../helpers/ports.ts), from a range outside
+// the owner's demo range (7400 to 7499) and the MongoDB range.
+export { freePort };
 
 export function ownerUrl(port: number, o: { user?: string; password?: string; database?: string; query?: string; host?: string } = {}): string {
   const user = encodeURIComponent(o.user ?? OWNER);

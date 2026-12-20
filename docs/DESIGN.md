@@ -403,7 +403,7 @@ init may still use roles and a `chopmark` schema that already exist, so that run
 - The `chopmark` schema, `chopmark.applied` and `chopmark.installation` must be owned by the operator. Another owner is a reason to refuse, at init and in the standing check.
 - Names from the database that these new messages print are quoted as identifiers and have control characters replaced.
 
-Not covered: before Postgres 16, a role with CREATEROLE can change any role that is not a superuser. That is Postgres's rule, and the README names it.
+Not covered: before Postgres 16, a role with CREATEROLE can change any role that is neither a superuser nor a replication role, so it can set the password of Chopmark's two roles or grant membership in them. That is Postgres's rule, and NOTES.md names it.
 
 ### 22.3 Built-in functions that are not immutable
 
