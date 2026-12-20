@@ -14,7 +14,15 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { runCli } from './helpers/chopmark.ts';
+import { skipBefore } from './helpers/cluster.ts';
 import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
+
+// Multirange types came with Postgres 14: before 14 the table "multi" is not made, and its case is skipped.
+const NO_MULTIRANGE = skipBefore(14, 'multirange types');
+const MULTI = `
+CREATE TABLE multi (id integer PRIMARY KEY, lo numeric, hi numeric, v text, CONSTRAINT multi_ok CHECK (NOT pg_catalog.isempty(numspan_multirange(numspan(lo, hi)))));
+INSERT INTO multi VALUES (1, 1, 2, 'a');
+`;
 
 const SUPERUSER = `
 CREATE EXTENSION pg_trgm;
@@ -37,8 +45,7 @@ CREATE TABLE slots (id integer PRIMARY KEY, lo numeric, hi numeric, v text, EXCL
 INSERT INTO slots VALUES (1, 1, 2, 'a');
 CREATE TABLE spans (id integer PRIMARY KEY, lo numeric, hi numeric, v text, CONSTRAINT spans_ok CHECK (NOT pg_catalog.isempty(numspan(lo, hi, '[]'))));
 INSERT INTO spans VALUES (1, 1, 2, 'a');
-CREATE TABLE multi (id integer PRIMARY KEY, lo numeric, hi numeric, v text, CONSTRAINT multi_ok CHECK (NOT pg_catalog.isempty(numspan_multirange(numspan(lo, hi)))));
-INSERT INTO multi VALUES (1, 1, 2, 'a');
+${NO_MULTIRANGE ? '' : MULTI}
 CREATE FUNCTION num_diff(a numeric, b numeric) RETURNS float8 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT (a - b)::float8';
 CREATE TYPE diffspan AS RANGE (subtype = numeric, subtype_diff = num_diff);
 CREATE TABLE dslots (id integer PRIMARY KEY, lo numeric, hi numeric, v text, EXCLUDE USING gist (diffspan(lo, hi) WITH &&));
@@ -52,7 +59,7 @@ CREATE TABLE later_unlogged (id integer PRIMARY KEY, v text);
 INSERT INTO later_unlogged VALUES (1, 'a');
 `;
 
-const TABLES = ['docs', 'docs_later', 'ext_plpgsql', 'slots', 'spans', 'multi', 'dslots', 'scratch', 'scratch_ok', 'later_unlogged'].map((t) => `public.${t}`);
+const TABLES = ['docs', 'docs_later', 'ext_plpgsql', 'slots', 'spans', ...(NO_MULTIRANGE ? [] : ['multi']), 'dslots', 'scratch', 'scratch_ok', 'later_unlogged'].map((t) => `public.${t}`);
 
 let s: Scenario;
 let described: any;
@@ -130,12 +137,12 @@ test('extension code: a function of the extension changed after the preview make
   assert.equal((await rowsAsText(s.db, 'docs_later'))[0]!.v, 'a');
 });
 
-for (const [table, what] of [
-  ['public.slots', 'an exclusion constraint on the constructor of a user range type'],
-  ['public.spans', 'a CHECK constraint that calls the constructor of a user range type'],
-  ['public.multi', 'a CHECK constraint that calls the constructors of a user range type and its multirange type'],
+for (const [table, what, skip] of [
+  ['public.slots', 'an exclusion constraint on the constructor of a user range type', false],
+  ['public.spans', 'a CHECK constraint that calls the constructor of a user range type', false],
+  ['public.multi', 'a CHECK constraint that calls the constructors of a user range type and its multirange type', NO_MULTIRANGE],
 ] as const) {
-  test(`range constructors: a table with ${what} is supported`, async () => {
+  test(`range constructors: a table with ${what} is supported`, { skip }, async () => {
     const t = describedTable(table);
     assert.equal(t.supported, true, JSON.stringify(t.reasons));
     assert.deepEqual(initSection(table), { status: 'update, insert, delete', text: '' });

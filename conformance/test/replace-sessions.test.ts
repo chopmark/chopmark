@@ -29,7 +29,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import { runCli } from './helpers/chopmark.ts';
+import { runCli, waitFor } from './helpers/chopmark.ts';
 import { APP_OWNER, createAppDatabase, freePort, startCluster, textTypes, type Cluster } from './helpers/cluster.ts';
 import { PASSPHRASE } from './helpers/scenario.ts';
 
@@ -138,7 +138,10 @@ test('PG-P23-01 (P2-3): with an operator that may end them, the roles\' sessions
 test('PG-P23-02 (P2-3): with no session of the roles open, init --replace\'s output has no added line, and its one new statement is the count', async () => {
   // Whatever an earlier case left open is ended first, by the cluster's superuser.
   for (const c of open.splice(0)) await c.end().catch(() => {});
-  await asSuperuser("SELECT pg_catalog.pg_terminate_backend(pid, 5000) FROM pg_catalog.pg_stat_activity WHERE usename IN ('chopmark_reader', 'chopmark_writer')");
+  // The one-argument form, which every supported version has (Postgres 13 has no timeout
+  // argument), and then a wait until the sessions are gone.
+  await asSuperuser("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename IN ('chopmark_reader', 'chopmark_writer')");
+  await waitFor('the roles\' sessions to end', async () => Object.keys(await sessionsOfTheRoles()).length === 0, 5_000);
   assert.deepEqual(await sessionsOfTheRoles(), {});
   const mark = statSync(cluster.logFile).size;
   const replaced = await init(['--replace']);

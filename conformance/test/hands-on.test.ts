@@ -25,9 +25,17 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, startServer, waitFor } from './helpers/chopmark.ts';
+import { skipBefore } from './helpers/cluster.ts';
 import { PASSPHRASE, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const ZW = '​';
+
+// Statistics on expressions came with Postgres 14. Before 14 the three objects whose expressions
+// call public.bump() are not made and their cases are skipped; the cases about a statistics
+// object as such (added after the review, on a marker table) use one on plain columns there.
+const NO_EXPRESSION_STATS = skipBefore(14, 'statistics on expressions');
+/** The statement, from Postgres 14 on; nothing before. */
+const onExpressions = (sql: string) => (NO_EXPRESSION_STATS ? '' : sql);
 
 const SUPERUSER = `
 CREATE SEQUENCE public.probe_seq;
@@ -43,10 +51,10 @@ CREATE FUNCTION public.audit_ok(text) RETURNS boolean LANGUAGE plpgsql IMMUTABLE
 const SCHEMA = `
 CREATE TABLE stats_t (id integer PRIMARY KEY, a integer NOT NULL, b text);
 INSERT INTO stats_t VALUES (1, 10, 'x'), (2, 20, 'y');
-CREATE STATISTICS stats_t_s ON (a + public.bump()), b FROM stats_t;
+${onExpressions('CREATE STATISTICS stats_t_s ON (a + public.bump()), b FROM stats_t;')}
 CREATE TABLE stats_parent (id integer PRIMARY KEY, label text);
 INSERT INTO stats_parent VALUES (1, 'p1'), (2, 'p2');
-CREATE STATISTICS stats_parent_s ON (id + public.bump()), label FROM stats_parent;
+${onExpressions('CREATE STATISTICS stats_parent_s ON (id + public.bump()), label FROM stats_parent;')}
 CREATE TABLE stats_child (id integer PRIMARY KEY, parent_id integer REFERENCES stats_parent (id), note text);
 INSERT INTO stats_child VALUES (1, 1, 'c1');
 CREATE TABLE later_stats (id integer PRIMARY KEY, a integer NOT NULL, b text);
@@ -82,7 +90,7 @@ CREATE TABLE plain (id integer PRIMARY KEY, v text, w text);
 CREATE TABLE regions (id integer PRIMARY KEY, name text) PARTITION BY RANGE (id);
 CREATE TABLE regions_low PARTITION OF regions FOR VALUES FROM (0) TO (100);
 INSERT INTO regions VALUES (1, 'r1');
-CREATE STATISTICS regions_low_s ON (id + public.bump()), name FROM regions_low;
+${onExpressions('CREATE STATISTICS regions_low_s ON (id + public.bump()), name FROM regions_low;')}
 CREATE TABLE stores (id integer PRIMARY KEY, region_id integer REFERENCES regions (id), note text);
 `;
 
@@ -135,7 +143,7 @@ async function restart(): Promise<void> {
   s.browser = await Browser.unlocked(s.port, PASSPHRASE);
 }
 
-test('S1: a statistics object whose expression calls a user function makes the table unsupported, and it never runs', async () => {
+test('S1: a statistics object whose expression calls a user function makes the table unsupported, and it never runs', { skip: NO_EXPRESSION_STATS }, async () => {
   const before = await probe();
   const { isError, text } = await s.agent.raw('propose', { table: 'public.stats_t', reason: 'Change b.', operations: [{ key: { id: '1' }, set: { b: 'changed' } }] });
   assert.equal(await probe(), before, `public.bump() ran in the preview, which answered: ${text.slice(0, 160)}`);
@@ -146,7 +154,7 @@ test('S1: a statistics object whose expression calls a user function makes the t
   assert.match(t.actions.insert.reasons.join(' '), /statistics stats_t_s runs public\.bump\(\), which is not built into Postgres; what it does when a row is inserted/);
 });
 
-test('S1: the statistics of the table at the other end of a key count, as its indexes do', async () => {
+test('S1: the statistics of the table at the other end of a key count, as its indexes do', { skip: NO_EXPRESSION_STATS }, async () => {
   const before = await probe();
   const { isError, text } = await s.agent.raw('propose', { table: 'public.stats_child', reason: 'Add.', operations: [{ insert: { id: '2', parent_id: '2', note: 'c2' } }] });
   assert.equal(await probe(), before, `public.bump() ran in the key's check, which answered: ${text.slice(0, 160)}`);
@@ -154,7 +162,7 @@ test('S1: the statistics of the table at the other end of a key count, as its in
   assert.match(text, /\(statistics stats_parent_s of public\.stats_parent\) runs public\.bump\(\)/);
 });
 
-test('S1: the statistics of a partition of the table at the other end of a key count too', async () => {
+test('S1: the statistics of a partition of the table at the other end of a key count too', { skip: NO_EXPRESSION_STATS }, async () => {
   const before = await probe();
   const { isError, text } = await s.agent.raw('propose', { table: 'public.stores', reason: 'Add.', operations: [{ insert: { id: '1', region_id: '1' } }] });
   assert.equal(await probe(), before, `public.bump() ran in the key's check, which answered: ${text.slice(0, 160)}`);
@@ -164,7 +172,7 @@ test('S1: the statistics of a partition of the table at the other end of a key c
 
 test('S1: a statistics object added after the review makes the change stale', async () => {
   const proposal = await s.agent.call('propose', { table: 'public.later_stats', reason: 'Change b.', operations: [{ key: { id: '1' }, set: { b: 'changed' } }] });
-  await s.db.query('CREATE STATISTICS later_stats_s ON (a + 1), b FROM later_stats');
+  await s.db.query(NO_EXPRESSION_STATS ? 'CREATE STATISTICS later_stats_s ON a, b FROM later_stats' : 'CREATE STATISTICS later_stats_s ON (a + 1), b FROM later_stats');
   try {
     const status = await approve(proposal.change_id);
     assert.equal(status.status, 'stale', status.status_reason);
@@ -177,7 +185,11 @@ test('S1: a statistics object added after the review makes the change stale', as
 
 test('S1: statistics on the marker table stop the apply', async () => {
   const proposal = await s.agent.call('propose', { table: 'public.later_stats', reason: 'Change b.', operations: [{ key: { id: '1' }, set: { b: 'marked' } }] });
-  await s.db.query('CREATE STATISTICS chopmark.applied_s ON (length(digest) + public.bump()), approver FROM chopmark.applied');
+  await s.db.query(
+    NO_EXPRESSION_STATS
+      ? 'CREATE STATISTICS chopmark.applied_s ON digest, approver FROM chopmark.applied'
+      : 'CREATE STATISTICS chopmark.applied_s ON (length(digest) + public.bump()), approver FROM chopmark.applied',
+  );
   // Design section 23.17, T4: checked from the catalogs before the marker tables are read,
   // so the function never runs.
   const before = await probe();
@@ -194,7 +206,11 @@ test('S1: statistics on the marker table stop the apply', async () => {
 
 test('S1: statistics on chopmark.installation stop the apply before it is read (design section 23.17, T4)', async () => {
   const proposal = await s.agent.call('propose', { table: 'public.later_stats', reason: 'Change b.', operations: [{ key: { id: '1' }, set: { b: 'marked' } }] });
-  await s.db.query('CREATE STATISTICS chopmark.installation_s ON (length(id) + public.bump()), created_at FROM chopmark.installation');
+  await s.db.query(
+    NO_EXPRESSION_STATS
+      ? 'CREATE STATISTICS chopmark.installation_s ON id, created_at FROM chopmark.installation'
+      : 'CREATE STATISTICS chopmark.installation_s ON (length(id) + public.bump()), created_at FROM chopmark.installation',
+  );
   const before = await probe();
   try {
     const status = await approve(proposal.change_id);

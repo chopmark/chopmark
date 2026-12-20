@@ -13,6 +13,19 @@ import pg from 'pg';
 export const PG_BIN = process.env.CHOPMARK_TEST_PG_BIN ?? '/opt/homebrew/opt/postgresql@16/bin';
 export const TEMP_PREFIX = 'chopmark-test-';
 
+/**
+ * The major version of the Postgres in PG_BIN, read once from `postgres --version`. A test
+ * whose subject does not exist before some version is skipped there by design, with a reason
+ * that names the version (`skipBefore`); a test of something a version does differently has
+ * its own expectation for each version.
+ */
+export const PG_MAJOR = Number(/(\d+)/.exec(execFileSync(join(PG_BIN, 'postgres'), ['--version'], { encoding: 'utf8' }))![1]);
+
+/** A test's `skip` option: the reason, when the server is older than `major`; else false. */
+export function skipBefore(major: number, what: string): string | false {
+  return PG_MAJOR < major ? `Postgres ${PG_MAJOR} has no ${what} (added in ${major})` : false;
+}
+
 // Capture for the refactor's proof (tools/prove-refactor.mjs, cases REF-1 and REF-3). Only when
 // CHOPMARK_TEST_CAPTURE names a directory: every cluster then logs every statement and every
 // session's start and end (the default log line prefix is kept, so tests that read the log

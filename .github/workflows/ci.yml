@@ -70,6 +70,8 @@ jobs:
         run: tools/ci-earlier-releases.sh
 
       - name: Conformance suite
+        # Ruling P3-7: a suite that hangs is stopped, and the runner says which tests were running.
+        timeout-minutes: 25
         env:
           CHOPMARK_TEST_PG_BIN: /usr/lib/postgresql/16/bin
         run: |
@@ -89,12 +91,14 @@ jobs:
     # The release binary built once by the job above, against PostgreSQL 13, 14, 15,
     # 17 and 18. It runs once that job has kept the binary, even if the suite failed
     # there, and each version reports on its own. PostgreSQL 13, 14 and 15 have not
-    # passed yet: this job is the first to run the suite on them.
+    # passed yet: this job is the first to run the suite on them. Ruling P3-7: 25
+    # minutes at most, and a hang names its test (conformance/run.mjs prints each
+    # test as it ends, and every minute what has run longer than a minute).
     name: Conformance (x86_64 Linux, PostgreSQL ${{ matrix.postgres }})
     needs: linux
     if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:

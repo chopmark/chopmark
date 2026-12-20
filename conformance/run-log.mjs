@@ -1,11 +1,18 @@
-// Loaded into every test file's process by conformance/run.mjs (node --import): writes each
-// throwaway directory a test makes (fs.mkdtempSync with the chopmark-test- prefix) to the
-// run's log, CHOPMARK_TEST_RUN_LOG, so that the runner's cleanup touches only the
+// Loaded into every test file's process by conformance/run.mjs (node --import). Two jobs, each
+// only when the runner set its variable; without either it does nothing.
+//
+// CHOPMARK_TEST_RUN_LOG: writes each throwaway directory a test makes (fs.mkdtempSync with the
+// chopmark-test- prefix) to the run's log, so that the runner's cleanup touches only the
 // directories and processes of its own run, never another suite's (audit R1, runner hazards).
-// Without that variable it does nothing.
+//
+// CHOPMARK_TEST_PROGRESS: writes a line to that file when the test file starts, when each of its
+// tests starts and ends (ok or not ok, and how long it took), and when the file's process ends.
+// The runner prints these lines as they come, so a test that never ends is named while it runs
+// (ruling P3-7): Node's runner reports a file's results only once the file is done.
 
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { basename } from 'node:path';
 
 const log = process.env.CHOPMARK_TEST_RUN_LOG;
 if (log) {
@@ -17,4 +24,32 @@ if (log) {
   };
   // Test files import { mkdtempSync } from 'node:fs': their bindings follow the patched one.
   syncBuiltinESMExports();
+}
+
+const progress = process.env.CHOPMARK_TEST_PROGRESS;
+// Only in a test file's own process, which Node's runner starts with NODE_TEST_CONTEXT set; the
+// runner's own process has no tests.
+if (progress && (process.env.NODE_TEST_CONTEXT ?? '').startsWith('child')) {
+  const { afterEach, beforeEach } = await import('node:test');
+  const file = basename(process.argv[1] ?? 'unknown');
+  /** One line of tab-separated fields: the event, the file, then the rest. Tabs and line breaks in a field become spaces. */
+  const write = (event, ...rest) => {
+    try {
+      fs.appendFileSync(progress, `${[event, file, ...rest].map((f) => String(f).replace(/[\t\r\n]+/g, ' ')).join('\t')}\n`);
+    } catch {
+      // A line not written is only a line the runner does not print; the test goes on.
+    }
+  };
+  const name = (t) => t.fullName ?? t.name;
+  const started = new Map();
+  write('file');
+  beforeEach((t) => {
+    started.set(name(t), Date.now());
+    write('start', name(t));
+  });
+  afterEach((t) => {
+    const ms = Date.now() - (started.get(name(t)) ?? Date.now());
+    write('end', name(t), t.passed === false ? 'not ok' : 'ok', ms);
+  });
+  process.on('exit', (code) => write('exit', code));
 }

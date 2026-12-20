@@ -62,6 +62,8 @@ const AFTER_BASELINE = [
   { file: 'stdio-bridge-bounds.test.ts', ruling: 'S1-7' },
   // Its audit's fixes (Addendum 2 of the S1 rulings, H1 to H3).
   { file: 'stdio-bridge-audit.test.ts', ruling: 'S1-H1' },
+  // Who may change a role that exists before init, on each version of Postgres (P3-2 and P3-3).
+  { file: 'init-existing-roles.test.ts', ruling: 'P3-2' },
 ];
 
 function arg(name) {

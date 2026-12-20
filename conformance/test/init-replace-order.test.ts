@@ -177,7 +177,11 @@ test('init --replace onto another database, killed while its COMMIT waits: the d
   try {
     await waitFor(
       'init to wait in its COMMIT',
-      async () => Number((await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = 'chopmark init' AND wait_event = 'SyncRep'")).rows[0].n) > 0,
+      async () => {
+        // An init that ended has nothing left to wait in: the case did not run, and what init said is why.
+        if (child.exitCode !== null || child.signalCode !== null) assert.fail(`init ended (exit ${child.exitCode ?? child.signalCode}) before it waited in its COMMIT:\n${output}`);
+        return Number((await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = 'chopmark init' AND wait_event = 'SyncRep'")).rows[0].n) > 0;
+      },
       30_000,
     );
     child.kill('SIGKILL');
