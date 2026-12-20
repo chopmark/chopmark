@@ -540,6 +540,28 @@ fn in_table(table: &[(u32, u32)], c: char) -> bool {
         .is_ok()
 }
 
+/// Whether one character is of those `unseen_characters` lists (tab and line feed are not; the
+/// terminal writes them as tokens anyway).
+pub fn is_unseen(c: char) -> bool {
+    c != '\t' && c != '\n' && in_table(crate::unicode_tables::UNSEEN, c)
+}
+
+/// A text for the terminal with each character that does not show (`is_unseen`) written as its
+/// token, `<U+XXXX>`, as the terminal writes a control character (ruling C8 of round P3). Every
+/// other character is kept; `term::visible` still writes the controls as tokens when the line is
+/// written. Applying it twice is the same as once.
+pub fn unseen_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unseen(c) && !crate::term::needs_token(c) {
+            out.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Characters a person cannot see on the page, or would take for others, from
 /// Unicode's own data (design section 22.7, `unicode_tables.rs`): every
 /// Default_Ignorable code point; every control and format character; line and

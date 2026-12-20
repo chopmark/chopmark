@@ -65,6 +65,14 @@ impl PostgresEngine {
     }
 }
 
+/// Ruling C2 of round P3, at serve start: the refusal when server_version_num could not be read
+/// (`num` 0), or when a role's login named another major version than it, or none; None when
+/// every login and server_version_num agree.
+fn start_version_refusal(logins: &[Option<&str>], num: u32) -> Option<crate::term::Refusal> {
+    let first = if num == 0 { crate::pg::VERSION_UNREAD.to_string() } else { logins.iter().find_map(|login| crate::pg::version_disagreement(*login, num))? };
+    Some(crate::term::Refusal(crate::term::error(&first, &format!("Chopmark will not start. {}", crate::pg::VERSION_HINT))))
+}
+
 /// The Database page's summary of one table describe gives the agent.
 fn summary_of(t: &describe::DescribeTable) -> ObjectSummary {
     let state = |action: Action| {
@@ -95,8 +103,13 @@ impl PostgresEngine {
 
 impl Engine for PostgresEngine {
     fn open(config: &Config, limits: &Limits) -> Result<PostgresEngine, String> {
-        let reader = ConnInfo::parse(&config.reader_url)?;
-        let writer = ConnInfo::parse(&config.writer_url)?;
+        let mut reader = ConnInfo::parse(&config.reader_url)?;
+        let mut writer = ConnInfo::parse(&config.writer_url)?;
+        // Rulings C2 and C4 of round P3: serve's sessions log a refused login, and, once serve
+        // start has found the server's version, must name it at login.
+        let sessions = std::sync::Arc::new(crate::pg::ServeSessions::default());
+        reader.serve = Some(sessions.clone());
+        writer.serve = Some(sessions);
         let lock_secret = config.lock_secret.clone().ok_or("The configuration has no secret for the database lock keys; serve makes one before it starts.")?;
         // serve refuses a configuration without an operator before this is made; an empty
         // name matches no role, so every membership and every marker owner would be refused.
@@ -138,6 +151,9 @@ impl Engine for PostgresEngine {
         let mut reader =
             Conn::connect(&self.reader, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
         reader.set_catalog_budget(limits.catalog_max_bytes);
+        // Ruling C2 of round P3: what each role's login named as the server's version, compared
+        // below with server_version_num before what the roles can reach is asked.
+        let reader_login = reader.parameter("server_version").map(str::to_string);
         let mut summary: Vec<ListedObject> = Vec::new();
         let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
         let checked: Result<(), String> = async {
@@ -155,14 +171,27 @@ impl Engine for PostgresEngine {
         let mut writer =
             Conn::connect(&self.writer, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.writer))?;
         writer.set_catalog_budget(limits.catalog_max_bytes);
+        let writer_login = writer.parameter("server_version").map(str::to_string);
         // The identity as the writer reads it (the writer applies changes, and only it may read
         // the installation id); then what both roles can reach (finding 4, section 16.1).
         let expected = &self.expected;
         let writer_info = &self.writer;
         let checked = async {
-            let (mut identity, _, standby) = read_identity(&mut writer, writer_info).await?;
+            let (mut identity, version_num, standby) = read_identity(&mut writer, writer_info).await?;
             if standby {
-                return Ok(Err(crate::catalog::standby_sentence(&identity.label)));
+                return Ok(Err(crate::term::Refusal::from(format!(
+                    "Chopmark will not start: {}. Connect it to the primary.",
+                    crate::catalog::standby_sentence(&identity.label)
+                ))));
+            }
+            // Ruling C2 of round P3: the version is never guessed. Both logins and
+            // server_version_num must name the same major version before any check that differs
+            // between versions runs.
+            if let Some(refused) = start_version_refusal(&[reader_login.as_deref(), writer_login.as_deref()], version_num) {
+                return Ok(Err(refused));
+            }
+            if let Some(sessions) = &writer_info.serve {
+                let _ = sessions.major.set(version_num / 10000);
             }
             // The owners and the shape of the marker tables are read from the catalogs first;
             // chopmark.installation itself is read only when both are as init made them, so
@@ -177,9 +206,9 @@ impl Engine for PostgresEngine {
         }
         .await;
         writer.close().await;
-        // A standby is never the judge (design section 22.6).
-        let (mut identity, access, checked, fit) =
-            checked.map_err(|e| e.to_string())?.map_err(|standby| format!("Chopmark will not start: {standby}. Connect it to the primary."))?;
+        // A standby is never the judge (design section 22.6); nor is a server whose version is
+        // not known (ruling C2 of round P3).
+        let (mut identity, access, checked, fit) = checked.map_err(|e| e.to_string())??;
         let marker = checked.differences;
         // Not read: the marker or reach refusal below says why; the other values still count here.
         if !fit {
@@ -195,7 +224,11 @@ impl Engine for PostgresEngine {
         if !access.problems.is_empty() {
             let (texts, fixes) = problem_parts(&access.problems);
             return Err(crate::term::Refusal(crate::term::listed_error(
-                "Chopmark's roles can reach more than the tables they were given, so it will not start.",
+                if crate::privileges::only_settings(&access.problems) {
+                    "Chopmark's roles have settings of their own, so it will not start."
+                } else {
+                    "Chopmark's roles can reach more than the tables they were given, so it will not start."
+                },
                 &texts,
                 "",
                 if fixes.is_empty() { "" } else { "An administrator can remove that:" },
@@ -517,5 +550,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(cancelled.load(Ordering::SeqCst), "the catalog read was not cancelled in the database");
+    }
+
+    #[tokio::test]
+    async fn c2_a_later_session_whose_login_names_another_version_than_serve_start_found_is_refused() {
+        // Ruling C2 of round P3, with D1: the call is refused, before anything is sent on the session.
+        let (port, _) = server_that_never_answers_a_catalog_query().await;
+        let config = crate::engine::tests::sample_config(&format!("postgresql://r@127.0.0.1:{port}/app?sslmode=disable"));
+        let limits = Limits::default();
+        let mut engine = PostgresEngine::open(&config, &limits).unwrap();
+        engine.reader.login = crate::pg::Login::Owner;
+        // The two roles share what serve start found; this server says 16.15 at login.
+        assert!(std::sync::Arc::ptr_eq(engine.reader.serve.as_ref().unwrap(), engine.writer.serve.as_ref().unwrap()));
+        engine.writer.serve.as_ref().unwrap().major.set(15).unwrap();
+        let refused = Conn::connect(&engine.reader, "describe", std::time::Duration::from_secs(5)).await.err().expect("refused");
+        assert!(refused.to_string().starts_with("The server named Postgres 16.15 at login, but serve found Postgres 15 when it started."), "{refused}");
+        // A refused call keeps the server's words for the agent.
+        let said = engine.describe(Work { limits: &limits, permit: None }, false).await.err().expect("refused").0;
+        assert!(said.contains("serve found Postgres 15"), "{said}");
+    }
+
+    #[test]
+    fn c2_serve_start_refuses_an_unread_or_disagreeing_version_naming_both() {
+        let said = |logins: &[Option<&str>], num: u32| start_version_refusal(logins, num).map(|r| crate::term::render(&r.0, crate::term::Style::PLAIN));
+        assert_eq!(said(&[Some("16.15"), Some("16.15")], 160015), None);
+        let unread = said(&[Some("16.15"), Some("16.15")], 0).unwrap();
+        assert!(unread.starts_with("chopmark: Chopmark could not read the server's version.\n"), "{unread}");
+        assert!(unread.contains("Chopmark will not start."), "{unread}");
+        let stale = said(&[Some("14.12"), Some("14.12")], 160015).unwrap();
+        let joined = stale.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.starts_with("chopmark: The server named Postgres 14.12 at login, but its server_version_num is 160015 (Postgres 16)."), "{stale}");
+        // Either role's login counts.
+        assert!(said(&[Some("16.15"), None], 160015).unwrap().contains("named no version at login"));
     }
 }

@@ -108,6 +108,37 @@ pub fn quote_visible(name: &Ident) -> String {
     out
 }
 
+/// As `quote_visible`, and a character that does not show (ruling C8 of round P3: every
+/// Default_Ignorable code point, a format character, a space other than the plain one, ...; as the
+/// page flags them) is Unicode-escaped too, so that a statement printed for a person holds no
+/// character they cannot see. Postgres reads it as the same name.
+pub fn quote_unseen(name: &Ident) -> String {
+    let escaped = |c: char| crate::term::needs_token(c) || crate::page::is_unseen(c);
+    if !name.0.chars().any(escaped) {
+        return quote_ident(name);
+    }
+    assert!(!name.0.contains('\0'), "a catalog name held NUL");
+    let mut out = String::from("U&\"");
+    for c in name.0.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\"\""),
+            c if escaped(c) && (c as u32) <= 0xFFFF => out.push_str(&format!("\\{:04X}", c as u32)),
+            c if escaped(c) => out.push_str(&format!("\\+{:06X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A name as the terminal shows it in a sentence (ruling C8 of round P3): as `shown_name`, with
+/// each character that does not show written as its token, `<U+XXXX>`. The agent gets a name as
+/// it is, with the list of such characters beside it.
+pub fn shown_name_unseen(name: &str) -> String {
+    crate::page::unseen_tokens(&shown_name(name))
+}
+
 /// `schema.name`, each part by `quote_visible`.
 pub fn qualified_visible(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_visible(schema), quote_visible(name))

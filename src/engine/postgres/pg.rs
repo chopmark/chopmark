@@ -200,6 +200,89 @@ pub struct ConnInfo {
     pub connect_timeout: Option<u64>,
     /// Whose login this is; a parsed string is a role's until the caller says otherwise.
     pub login: Login,
+    /// serve's own sessions as the reader or the writer (rulings C2 and C4 of round P3); None
+    /// outside serve. Shared by the two roles' strings, and by every copy of them.
+    pub serve: Option<std::sync::Arc<ServeSessions>>,
+}
+
+/// What serve's sessions share (rulings C2 and C4 of round P3): a login the server refuses is
+/// written to serve's log, and once serve start has found the server's major version, a later
+/// session whose login names another one, or none, is refused before anything is sent on it.
+#[derive(Debug, Default)]
+pub struct ServeSessions {
+    /// The server's major version, as serve start found it: the login and server_version_num agreed.
+    pub major: std::sync::OnceLock<u32>,
+}
+
+/// The major version a server_version text names (16 for "16.15 (Homebrew)", 9 for "9.6.3"), or
+/// None when it does not start with a digit.
+pub fn major_of(version: &str) -> Option<u32> {
+    let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// A version text from the server, as a sentence shows it: up to its first space ("16.15", not
+/// "16.15 (Homebrew)"), only printable ASCII, at most 32 characters.
+pub fn shown_version(version: &str) -> String {
+    version.split_whitespace().next().unwrap_or("").chars().filter(|c| c.is_ascii_graphic()).take(32).collect()
+}
+
+/// Ruling C2 of round P3: what the server said of its version at login, as a clause.
+fn at_login(login: Option<&str>) -> String {
+    match login.map(shown_version).filter(|v| !v.is_empty()) {
+        None => "The server named no version at login".to_string(),
+        Some(v) if major_of(&v).is_none() => format!("The server gave {} as its version at login, which names none", crate::term::quoted(&v)),
+        Some(v) => format!("The server named Postgres {v} at login"),
+    }
+}
+
+/// Ruling C2 of round P3, at init and at serve start: the version the server named at login and
+/// its server_version_num (`num`, read with the identity; 0 when it could not be read) must name
+/// the same major version. The sentence that says they do not, naming both, or None when they do.
+/// An unreadable server_version_num is said by `VERSION_UNREAD`, not here.
+pub fn version_disagreement(login: Option<&str>, num: u32) -> Option<String> {
+    let major = num / 10000;
+    if num == 0 || login.and_then(major_of) == Some(major) {
+        return None;
+    }
+    Some(format!("{}, but its server_version_num is {num} (Postgres {major}).", at_login(login)))
+}
+
+/// What a check that differs between versions asks as when the server's version is not known
+/// (ruling C2 of round P3): newer than any, so that no check is left out.
+pub const NEWEST_MAJOR: u32 = u32::MAX;
+
+/// Ruling C4 of round P3: the line serve writes to its log when the server refuses a login as one
+/// of its roles (SQLSTATE class 28, or 53300 for too many connections), or None for any other
+/// failure to connect.
+pub fn refused_login_line(user: &str, error: &PgError) -> Option<String> {
+    let code = error.code()?;
+    if !(code.starts_with("28") || code == "53300") {
+        return None;
+    }
+    Some(format!(
+        "chopmark: the server refused a login as {}: {}",
+        crate::util::for_the_log(&crate::sql::shown_name(user)),
+        crate::util::for_the_log(&error.to_string())
+    ))
+}
+
+/// Ruling C2 of round P3: the first line when server_version_num cannot be read.
+pub const VERSION_UNREAD: &str = "Chopmark could not read the server's version.";
+
+/// Ruling C2 of round P3: what follows a refusal about the server's version.
+pub const VERSION_HINT: &str = "Chopmark does not guess which checks a server needs. Connect to the server directly, or have the pooler or proxy in between pass on the server's own version.";
+
+/// Ruling C2 of round P3: why a later session of serve is refused when its login names another
+/// major version than serve start found (`major`), or none; None when it names the same.
+pub fn later_session_disagreement(login: Option<&str>, major: u32) -> Option<String> {
+    if login.and_then(major_of) == Some(major) {
+        return None;
+    }
+    Some(format!(
+        "{}, but serve found Postgres {major} when it started. Chopmark does not guess which checks a server needs, so it refused this session",
+        at_login(login)
+    ))
 }
 
 impl ConnInfo {
@@ -546,7 +629,7 @@ impl ConnInfo {
                 ssl_mode.as_str()
             ));
         }
-        Ok(ConnInfo { host, port: port.unwrap_or(5432), user, password, database, ssl_mode, root_cert, sni, keepalives, connect_timeout, login: Login::Role })
+        Ok(ConnInfo { host, port: port.unwrap_or(5432), user, password, database, ssl_mode, root_cert, sni, keepalives, connect_timeout, login: Login::Role, serve: None })
     }
 }
 
@@ -1043,12 +1126,25 @@ impl Conn {
     /// (0: wait as long as it takes).
     pub async fn connect(info: &ConnInfo, purpose: &str, timeout: Duration) -> Result<Conn, PgError> {
         let application_name = format!("chopmark {purpose}");
-        let timeout = match info.connect_timeout {
-            Some(0) => return Self::open(info, &application_name).await,
-            Some(seconds) => Duration::from_secs(seconds),
-            None => timeout,
+        let result = match info.connect_timeout {
+            Some(0) => Self::open(info, &application_name).await,
+            Some(seconds) => Self::open_within(info, &application_name, Duration::from_secs(seconds)).await,
+            None => Self::open_within(info, &application_name, timeout).await,
         };
-        match tokio::time::timeout(timeout, Self::open(info, &application_name)).await {
+        // Ruling C4 of round P3: a login as one of serve's roles that the server refuses (a wrong
+        // password, one past its VALID UNTIL, a role that may not log in, a connection limit) is
+        // written to serve's log, as well as said to whoever asked.
+        if info.serve.is_some()
+            && let Err(e) = &result
+            && let Some(line) = refused_login_line(&info.user, e)
+        {
+            crate::util::log_line(&line);
+        }
+        result
+    }
+
+    async fn open_within(info: &ConnInfo, application_name: &str, timeout: Duration) -> Result<Conn, PgError> {
+        match tokio::time::timeout(timeout, Self::open(info, application_name)).await {
             Ok(result) => result,
             Err(_) => Err(PgError::Lost(format!("Timed out connecting to {}:{} after {} seconds.", info.host, info.port, timeout.as_secs()))),
         }
@@ -1162,6 +1258,14 @@ impl Conn {
         frontend::startup_message(startup, &mut conn.wbuf).map_err(|e| PgError::Refused(format!("Could not encode the startup message: {e}")))?;
         conn.flush().await?;
         conn.authenticate(info, verified).await?;
+        // Ruling C2 of round P3: a later session of serve whose login names another major version
+        // than serve start found, or none, is refused before anything is sent on it.
+        if let Some(major) = info.serve.as_ref().and_then(|s| s.major.get())
+            && let Some(why) = later_session_disagreement(conn.parameter("server_version"), *major)
+        {
+            conn.close().await;
+            return Err(PgError::Refused(why));
+        }
         // Fixed settings, then a check of every one the server reports back.
         let sql: Vec<String> = SESSION_SETTINGS.iter().map(|s| format!("SET {} = {}", s.name, s.sql)).collect();
         conn.simple(&sql.join("; ")).await?;
@@ -1824,9 +1928,19 @@ impl Conn {
         Ok(settings_difference(results.last().and_then(|r| r.rows.first())))
     }
 
-    /// The server's major version, from what it reported at login (16 for "16.15 (Homebrew)").
+    /// The major version the server named at login (16 for "16.15 (Homebrew)"), or None when it
+    /// named none, or a text that does not start with a digit.
+    pub fn login_major(&self) -> Option<u32> {
+        self.parameter("server_version").and_then(major_of)
+    }
+
+    /// The major version every check that differs between versions asks as (ruling C2 of round
+    /// P3): the one the server named at login, which init and serve start compare with
+    /// server_version_num, and which every later session of serve must name. When it named none,
+    /// the newest: every check that exists on the newest version runs, and a statement the server
+    /// does not know fails the call. No check is left out because the version is not known.
     pub fn server_major(&self) -> u32 {
-        self.parameter("server_version").and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+        self.login_major().unwrap_or(NEWEST_MAJOR)
     }
 
     /// Sets the most a catalog query's answer may hold (catalogMaxBytes).
@@ -2759,5 +2873,76 @@ mod tests {
             .to_string(),
             "duplicate key Key (a)=(1) exists. (SQLSTATE 23505)"
         );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    // Rulings C2 and C4 of round P3.
+    use super::*;
+
+    #[test]
+    fn c2_a_version_text_names_its_major_version_or_none() {
+        assert_eq!(major_of("16.15 (Homebrew)"), Some(16));
+        assert_eq!(major_of("14.12"), Some(14));
+        assert_eq!(major_of("9.6.3"), Some(9));
+        assert_eq!(major_of("18beta1"), Some(18));
+        assert_eq!(major_of(""), None);
+        assert_eq!(major_of("PgBouncer"), None);
+        assert_eq!(major_of(" 16"), None);
+        assert_eq!(shown_version("16.15 (Homebrew)"), "16.15");
+        assert_eq!(shown_version("1\u{1b}[2J6"), "1[2J6");
+        assert_eq!(shown_version(&"9".repeat(100)).len(), 32);
+        // Unknown, a check asks as the newest version: no part is left out.
+        assert!(NEWEST_MAJOR > 100);
+    }
+
+    #[test]
+    fn c2_at_init_and_serve_start_the_login_and_server_version_num_must_agree() {
+        assert_eq!(version_disagreement(Some("16.15 (Homebrew)"), 160015), None);
+        assert_eq!(version_disagreement(Some("15.8"), 150020), None, "the minor version does not count");
+        assert_eq!(
+            version_disagreement(Some("14.12"), 160015).as_deref(),
+            Some("The server named Postgres 14.12 at login, but its server_version_num is 160015 (Postgres 16).")
+        );
+        assert_eq!(
+            version_disagreement(None, 150020).as_deref(),
+            Some("The server named no version at login, but its server_version_num is 150020 (Postgres 15).")
+        );
+        assert_eq!(
+            version_disagreement(Some("pooled"), 160015).as_deref(),
+            Some("The server gave \"pooled\" as its version at login, which names none, but its server_version_num is 160015 (Postgres 16).")
+        );
+        // An unreadable server_version_num is said apart, by VERSION_UNREAD.
+        assert_eq!(version_disagreement(Some("16.15"), 0), None);
+        assert_eq!(VERSION_UNREAD, "Chopmark could not read the server's version.");
+    }
+
+    #[test]
+    fn c2_a_later_session_of_serve_must_name_the_version_serve_start_found() {
+        assert_eq!(later_session_disagreement(Some("16.4"), 16), None);
+        let stale = later_session_disagreement(Some("14.12"), 16).unwrap();
+        assert!(stale.starts_with("The server named Postgres 14.12 at login, but serve found Postgres 16 when it started."), "{stale}");
+        assert!(stale.ends_with("so it refused this session"), "{stale}");
+        assert!(later_session_disagreement(None, 15).unwrap().starts_with("The server named no version at login, but serve found Postgres 15"));
+        assert!(later_session_disagreement(Some("x.y"), 15).is_some());
+        // Outside serve no session carries a version to name.
+        assert!(ConnInfo::parse("postgresql://u@127.0.0.1:1/db?sslmode=disable").unwrap().serve.is_none());
+    }
+
+    #[test]
+    fn c4_a_refused_login_makes_one_line_for_the_log_and_nothing_else_does() {
+        let db = |code: &str, message: &str| PgError::Db(DbError { severity: "FATAL".into(), code: code.into(), message: message.into(), detail: None });
+        assert_eq!(
+            refused_login_line("pw_writer", &db("28P01", "password authentication failed for user \"pw_writer\"")).as_deref(),
+            Some("chopmark: the server refused a login as pw_writer: password authentication failed for user \"pw_writer\" (SQLSTATE 28P01)")
+        );
+        assert!(refused_login_line("r", &db("28000", "role \"r\" is not permitted to log in")).is_some());
+        assert!(refused_login_line("r", &db("53300", "too many connections for role \"r\"")).is_some());
+        assert!(refused_login_line("r", &db("57P03", "the database system is starting up")).is_none());
+        assert!(refused_login_line("r", &PgError::Lost("Could not connect".into())).is_none());
+        // A line holds no control character, whatever the server said.
+        let line = refused_login_line("r", &db("28P01", "bad\n\u{1b}[2Jline")).unwrap();
+        assert!(!line.chars().any(char::is_control), "{line:?}");
     }
 }

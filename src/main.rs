@@ -36,6 +36,8 @@ mod panic_hook_tests;
 #[cfg(test)]
 mod p2_docs_tests;
 #[cfg(test)]
+mod p3_docs_tests;
+#[cfg(test)]
 mod p2_e8_tests;
 #[cfg(test)]
 mod log_line_tests;

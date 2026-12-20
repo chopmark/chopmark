@@ -13,6 +13,11 @@
 //     never hide a grant to the role.
 //   - A role membership is refused: even with NOINHERIT, a member can take on
 //     the other role's rights with SET ROLE (set_config('role', ...) in a query).
+//     The role that ran init (the operator) may be a member; init says so on
+//     Postgres 14 and 15 (ruling C10 of round P3).
+//   - A setting of either role's own (pg_db_role_setting, for every database or
+//     this one) is refused, with the statement that removes it (ruling C3 of
+//     round P3): it changes how the role's sessions run.
 //   - What every role has because it is granted to everyone cannot be revoked
 //     by Chopmark. It is reported: relations and columns (in the system
 //     catalogs, only grants beyond the defaults, which are what initdb
@@ -25,9 +30,11 @@
 //     when lo_compat_privileges is on); on Postgres 15 and later,
 //     settings anyone may change; and, on every version, each schema in
 //     which everyone may create objects (ruling P3-A3): Chopmark's roles can
-//     create objects there too. Chopmark does not change the person's schema
-//     grants; it names the schema, the two roles and the statement that
-//     removes the grant.
+//     create objects there too, and so plant a function that a role whose
+//     search path holds the schema runs with its own rights (ruling C1 of round
+//     P3). Chopmark does not change the person's schema grants; it names the
+//     schema, its owner, the two roles, the statement that removes the grant,
+//     and who must run it for it to (ruling C7 of round P3).
 //
 // init runs this inside its transaction, after its own grants, and rolls back
 // on any problem; serve runs it at every start, before each propose and each
@@ -73,15 +80,29 @@ pub struct LargeObjects {
 pub struct Problem {
     pub text: String,
     pub fix: Option<String>,
+    /// A setting one of the roles carries (ruling C3 of round P3), rather than something it can reach.
+    pub setting: bool,
 }
 
 /// A schema in which everyone may create objects, and the statement that takes that from everyone
-/// (ruling P3-A3).
+/// (ruling P3-A3), with who must run it (rulings C7 and D2 of round P3).
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CreateSchema {
-    /// As Chopmark shows a name: as it is when Postgres would not quote it, otherwise quoted.
+    /// As Chopmark shows a name: as it is when Postgres would not quote it, otherwise quoted;
+    /// every character as it is, as for tables and columns.
     pub schema: String,
+    /// The characters of the name that do not show, as U+XXXX (ruling C8 of round P3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<String>,
+    /// The schema's owner (ruling C7 of round P3).
+    pub owner: String,
+    /// Who can run the statement so that it takes CREATE from everyone (ruling C7 of round P3).
+    pub who_can_remove: String,
     pub statement: String,
+    /// The schema's line in the terminal: the name, each character that does not show as its
+    /// token (ruling C8), its owner, and who can run the statement under it.
+    #[serde(skip)]
+    pub line: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +127,9 @@ pub struct Access {
     pub settings: Vec<String>,
     /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3).
     pub create_schemas: Vec<CreateSchema>,
+    /// The roles of Chopmark's two that the role which ran init (the operator) is a member of:
+    /// allowed, and said once by init on Postgres 14 and 15 (ruling C10 of round P3).
+    pub operator_member_of: Vec<String>,
 }
 
 pub const PUBLIC_NOTE: &str = "These are granted to everyone (PUBLIC) in this database, so Chopmark's roles have them too, and Chopmark cannot revoke them. read can reach these tables and large objects, and can call these functions: one that runs with its owner's rights can read what its owner can, and one written in a language that is not sandboxed can do anything the server can. Revoke them from PUBLIC in the database if the agent must not reach them.";
@@ -358,9 +382,18 @@ SELECT 'public large objects', NULL, pg_catalog.count(*)::pg_catalog.text, ((pg_
     OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(m.lomacl) y WHERE y.grantee = 0)
 HAVING pg_catalog.count(*) > 0
 UNION ALL
-SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), NULL, NULL, NULL
+SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text,
+       pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text,
+       (SELECT pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text FROM pg_catalog.pg_database d WHERE d.oid = (SELECT db FROM me))
   FROM pg_catalog.pg_namespace n
- WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')
+ CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x
+ WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'
+UNION ALL
+SELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL
+  FROM pg_catalog.pg_db_role_setting s
+  JOIN roles r ON r.oid = s.setrole
+ CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS x(setting)
+ WHERE s.setdatabase = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)])
 @parameters
 ORDER BY 1, 2, 3, 4, 5, 6";
 
@@ -417,17 +450,20 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     let mut extensions: BTreeMap<String, usize> = BTreeMap::new();
     // Inheritance children reached through a table the roles may read, by parent.
     let mut children: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<(String, String)>)> = BTreeMap::new();
+    // Schemas everyone may create in, in the query's order, with every role that gave that.
+    let mut creates: Vec<Creatable> = Vec::new();
     for r in rows {
         let cell = |i: usize| s(&r[i]);
         let (kind, role) = (cell(0), cell(1));
         let role_name = || quote_visible(&ident(role.clone()));
         match kind.as_str() {
             "attributes" => match cell(2).as_str() {
-                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None }),
+                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None, setting: false }),
                 "" => {}
                 attributes => access.problems.push(Problem {
                     text: format!("{role} has {attributes}; Chopmark will not run as such a role"),
                     fix: Some(format!("ALTER ROLE {} NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;", role_name())),
+                    setting: false,
                 }),
             },
             "member" => {
@@ -437,6 +473,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
                     ),
                     fix: Some(format!("REVOKE {} FROM {};", quote_visible(&ident(granted)), role_name())),
+                    setting: false,
                 });
             }
             // Design section 22.2: a role that is a member of the reader or the writer can act
@@ -445,6 +482,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
             "granted" => {
                 let member = cell(2);
                 if member == operator {
+                    // Allowed (ruling P3-3); init says it on Postgres 14 and 15 (ruling C10).
+                    if !access.operator_member_of.contains(&role) {
+                        access.operator_member_of.push(role.clone());
+                    }
                     continue;
                 }
                 let (shown_member, shown_role) = (quoted(&member), quoted(&role));
@@ -454,6 +495,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         quoted(operator)
                     ),
                     fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_visible(&ident(role.clone())), quote_visible(&ident(member.clone())))),
+                    setting: false,
                 });
             }
             "marker owner" => {
@@ -473,9 +515,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         quoted(operator)
                     ),
                     fix: None,
+                    setting: false,
                 });
             }
-            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None }),
+            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None, setting: false }),
             "relation" => {
                 let (schema, table, relkind, column) = (cell(2), cell(3), cell(4), r[5].clone());
                 let held = privileges_of(&r[6]);
@@ -499,12 +542,14 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                             access.problems.push(Problem {
                                 text: format!("{role} can {} on {label} through a grant Chopmark did not make", extra.join(", ")),
                                 fix: Some(format!("REVOKE {revoke} ON {what} {target} FROM {};", role_name())),
+                                setting: false,
                             });
                         }
                         if !options.is_empty() {
                             access.problems.push(Problem {
                                 text: format!("{role} holds {} on {label} WITH GRANT OPTION, which Chopmark did not give", options.join(", ")),
                                 fix: Some(format!("REVOKE GRANT OPTION FOR {} ON {what} {target} FROM {};", options.join(", "), role_name())),
+                                setting: false,
                             });
                         }
                     }
@@ -523,6 +568,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.problems.push(Problem {
                     text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
                     fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_visible(&ident(schema.clone()), &ident(name.clone())), role_name())),
+                    setting: false,
                 });
             }
             "schema" | "database" => {
@@ -544,6 +590,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         } else {
                             format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_visible(&ident(name.clone())), role_name())
                         }),
+                        setting: false,
                     });
                 }
             }
@@ -553,9 +600,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.problems.push(Problem {
                     text: format!("{role} can {} large object {oid} through a grant Chopmark did not make", held.join(", ")),
                     fix: Some(format!("REVOKE ALL ON LARGE OBJECT {oid} FROM {};", role_name())),
+                    setting: false,
                 });
             }
-            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None }),
+            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None, setting: false }),
             "public relation" => {
                 let label = format!("{}.{}", cell(2), cell(3));
                 let column = r[5].clone();
@@ -590,8 +638,17 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.large_objects = Some(LargeObjects { count, first });
             }
             "public setting" => access.settings.push(format!("{} ({})", cell(2), cell(6))),
-            // The name as Postgres would write it in SQL tells whether it needs quotes there.
-            "public create" => access.create_schemas.push(create_schema(&cell(2), cell(3) == cell(2))),
+            // One row per role that gave everyone CREATE on the schema. The name as Postgres would
+            // write it in SQL tells whether it needs quotes there.
+            "public create" => {
+                let name = cell(2);
+                match creates.iter_mut().find(|c| c.name == name) {
+                    Some(found) => found.grantors.push(cell(5)),
+                    None => creates.push(Creatable { plain: cell(3) == name, name, owner: cell(4), grantors: vec![cell(5)], database_owner: cell(6) }),
+                }
+            }
+            // Ruling C3 of round P3: a setting either role carries, for every database or this one.
+            "role setting" => access.problems.push(setting_problem(&role, r[2].as_deref(), &cell(3))),
             "descendant" => {
                 let entry = children.entry((cell(2), cell(3))).or_default();
                 entry.0.insert(role.clone());
@@ -614,6 +671,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 qualified_visible(&ident(schema.clone()), &ident(table.clone())),
                 quote_visible(&ident(role.clone()))
             )),
+            setting: false,
         });
     }
     // A query on a parent also reads its children's rows, and Postgres checks only the
@@ -631,6 +689,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         roles_reaching.iter().cloned().collect::<Vec<_>>().join(" and ")
                     ),
                     fix: None,
+                    setting: false,
                 });
             }
         } else {
@@ -642,6 +701,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     // Ownership first: it is refused whatever else the role holds.
     owned.append(&mut access.problems);
     access.problems = owned;
+    access.create_schemas = creates.iter().map(|c| create_schema(&c.name, c.plain, &c.owner, &c.grantors, &c.database_owner)).collect();
     access.public_tables = public_tables.into_values().collect();
     access.extension_functions = extensions.into_iter().map(|(extension, functions)| ExtensionFunctions { extension, functions }).collect();
     access
@@ -653,11 +713,22 @@ pub fn problem_parts(problems: &[Problem]) -> (Vec<String>, Vec<String>) {
     (problems.iter().map(|p| format!("{}.", p.text)).collect(), problems.iter().filter_map(|p| p.fix.clone()).collect())
 }
 
+/// Whether every problem is a setting of one of the roles (ruling C3 of round P3), so that the
+/// sentence before them speaks of settings, not of what the roles can reach.
+pub fn only_settings(problems: &[Problem]) -> bool {
+    !problems.is_empty() && problems.iter().all(|p| p.setting)
+}
+
 /// The problems in one paragraph, for a refusal sent to the agent or kept with a change.
 pub fn problems_sentence(problems: &[Problem]) -> String {
     let texts: Vec<&str> = problems.iter().map(|p| p.text.as_str()).collect();
     let fixes: Vec<&str> = problems.iter().filter_map(|p| p.fix.as_deref()).collect();
-    let mut out = format!("Chopmark's roles can now reach more than the tables they were given, so Chopmark refuses: {}.", texts.join("; "));
+    let lead = if only_settings(problems) {
+        "Chopmark's roles now have settings of their own, so Chopmark refuses"
+    } else {
+        "Chopmark's roles can now reach more than the tables they were given, so Chopmark refuses"
+    };
+    let mut out = format!("{lead}: {}.", texts.join("; "));
     if !fixes.is_empty() {
         out.push_str(&format!(" An administrator can remove that with: {}", fixes.join(" ")));
     }
@@ -711,46 +782,128 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
     if !access.settings.is_empty() {
         groups.push(("Settings anyone may change".into(), access.settings.clone()));
     }
-    if groups.is_empty() && access.create_schemas.is_empty() {
-        return Vec::new();
+    // Ruling C9 of round P3: the sentence about functions stands only above a list of functions.
+    let functions = !access.definer_functions.is_empty()
+        || !access.unsandboxed_functions.is_empty()
+        || !access.extension_functions.is_empty()
+        || !access.catalog_functions.is_empty();
+    let mut out = Vec::new();
+    if !groups.is_empty() {
+        out.extend([Line::blank(), Line::heading("Grants to everyone")]);
+        let mut lead = "Chopmark's roles can also reach these, because they are granted to everyone (PUBLIC), and Chopmark cannot revoke that.".to_string();
+        if functions {
+            lead.push_str(" The agent's read can call these functions.");
+        }
+        out.extend(crate::term::wrap(&lead, 2, 2));
+        for (title, items) in groups {
+            out.push(Line::plain(format!("  {title}")));
+            out.extend(items.into_iter().map(|i| Line::plain(format!("    {i}"))));
+        }
     }
-    let mut out = vec![Line::blank(), Line::heading("Grants to everyone")];
-    out.extend(crate::term::wrap(
-        "Chopmark's roles can also reach these, because they are granted to everyone (PUBLIC), and Chopmark cannot revoke that. The agent's read can call these functions.",
-        2,
-        2,
-    ));
-    for (title, items) in groups {
-        out.push(Line::plain(format!("  {title}")));
-        out.extend(items.into_iter().map(|i| Line::plain(format!("    {i}"))));
-    }
-    // Ruling P3-A3: each schema everyone may create objects in, with the statement that takes
-    // that from everyone. Chopmark does not run it: the schema's grants are the person's.
+    // Rulings P3-A3 and C1 of round P3: each schema everyone may create objects in, under a
+    // heading of its own, with what that means, who can take it from everyone (C7) and the
+    // statement. Chopmark does not run it: the schema's grants are the person's.
     if !access.create_schemas.is_empty() {
+        out.extend([Line::blank(), Line::heading(CREATE_HEADING)]);
         out.extend(crate::term::wrap(&create_note(&access.reader, &access.writer), 2, 2));
         for found in &access.create_schemas {
-            out.push(Line::plain(format!("    {}", found.schema)));
+            out.extend(crate::term::wrap(&found.line, 4, 6));
             out.push(Line::command(6, found.statement.clone()));
         }
     }
     out
 }
 
-/// What init, serve and describe say of the schemas everyone may create objects in (ruling
-/// P3-A3): who can then create there, that Chopmark leaves the grant alone, and who can remove it.
+/// The heading of the schemas everyone may create objects in (ruling C1 of round P3).
+pub const CREATE_HEADING: &str = "Schemas anyone may create in";
+
+/// What init, serve and describe say of the schemas everyone may create objects in (rulings
+/// P3-A3 and C1 of round P3): who can then create there, what that lets them do to other roles,
+/// when Chopmark sees it, that Chopmark leaves the grant alone, and that who can remove it follows.
 pub fn create_note(reader: &str, writer: &str) -> String {
     format!(
-        "Everyone (PUBLIC) may create objects in these schemas, so {reader} and {writer} can create objects there too. Chopmark does not change a schema's grants; the schema's owner can take that from everyone with the statement given for it:"
+        "Everyone (PUBLIC) may create objects in these schemas, so {reader} and {writer} can create objects there too. Whoever holds either role's password can then create a function there with the name of a built-in one, and a role whose search path holds the schema, a superuser included, runs it with its own rights. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can take CREATE from everyone, and the statement to run:"
     )
 }
 
+/// One schema everyone may create objects in, as the query gives it: every role that gave
+/// everyone CREATE there, and the database's owner (for a schema pg_database_owner owns).
+struct Creatable {
+    name: String,
+    plain: bool,
+    owner: String,
+    grantors: Vec<String>,
+    database_owner: String,
+}
+
+/// A role's name in a sentence: as Chopmark shows a name, each character that does not show as
+/// its token (ruling C8 of round P3).
+fn named(role: &str) -> String {
+    crate::sql::shown_name_unseen(role)
+}
+
 /// A schema everyone may create objects in, with the statement that takes that from everyone
-/// (ruling P3-A3). `plain`: Postgres would write the name without quotes (its quote_ident gives
-/// it back as it is), and so does Chopmark; any other name is quoted as the rest of this file
-/// quotes names, a name with a character the terminal shows as a token Unicode-escaped.
-pub fn create_schema(name: &str, plain: bool) -> CreateSchema {
-    let written = if plain { name.to_string() } else { quote_visible(&ident(name.to_string())) };
-    CreateSchema { schema: if plain { name.to_string() } else { quoted(name) }, statement: format!("REVOKE CREATE ON SCHEMA {written} FROM PUBLIC;") }
+/// (ruling P3-A3), and who must run it (rulings C7 and D2 of round P3). `plain`: Postgres would
+/// write the name without quotes (its quote_ident gives it back as it is), and so does Chopmark;
+/// any other name is quoted, and in the statement a character that does not show, or that the
+/// terminal shows as a token, is Unicode-escaped (ruling C8). A REVOKE takes back only the grants
+/// of the role it acts as, and a superuser's acts as the owner: so where only the owner gave
+/// everyone CREATE, the owner or a superuser can run it; where another role gave it, that role
+/// must, and no superuser is offered (D2).
+pub fn create_schema(name: &str, plain: bool, owner: &str, grantors: &[String], database_owner: &str) -> CreateSchema {
+    let written = if plain { name.to_string() } else { crate::sql::quote_unseen(&ident(name.to_string())) };
+    let schema = if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) };
+    // pg_database_owner (Postgres 14 and later) is whoever owns the database.
+    let (owner_said, runs_as_owner) = if owner == "pg_database_owner" && !database_owner.is_empty() {
+        (format!("{}, that is the database's owner, {}", named(owner), named(database_owner)), named(database_owner))
+    } else {
+        (named(owner), named(owner))
+    };
+    let mut others: Vec<String> = grantors.iter().filter(|g| g.as_str() != owner).map(|g| named(g)).collect();
+    others.dedup();
+    let run_by = if others.is_empty() {
+        format!("{runs_as_owner}, or a superuser, can run")
+    } else {
+        let mut gave = others.clone();
+        if grantors.iter().any(|g| g == owner) {
+            gave.insert(0, runs_as_owner.clone());
+        }
+        let must = if gave.len() == 1 { format!("so {} must run", gave[0]) } else { "so each of them must run".to_string() };
+        format!(
+            "{} gave everyone CREATE here, and a REVOKE takes back only the grants of the role that runs it, {must}",
+            crate::term::and_list(&gave)
+        )
+    };
+    CreateSchema {
+        unseen: crate::page::name_unseen_codes(name),
+        line: format!("{}, owned by {owner_said}: {run_by}:", crate::page::unseen_tokens(&schema)),
+        schema,
+        owner: crate::sql::shown_name(owner),
+        who_can_remove: format!("{run_by} the statement."),
+        statement: format!("REVOKE CREATE ON SCHEMA {written} FROM PUBLIC;"),
+    }
+}
+
+/// Ruling C3 of round P3: a setting `role` carries (`setting`, as pg_db_role_setting holds it:
+/// name=value), for every database, or for this one (`database`). Its name is said, never its
+/// value; the statement resets that one setting, or all of them when its name is not a plain one.
+fn setting_problem(role: &str, database: Option<&str>, setting: &str) -> Problem {
+    let name = setting.split_once('=').map_or(setting, |(n, _)| n);
+    let plain = !name.is_empty()
+        && name.split('.').all(|part| {
+            let b = part.as_bytes();
+            !b.is_empty() && (b[0].is_ascii_lowercase() || b[0] == b'_') && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'$')
+        });
+    let (place, target) = match database {
+        Some(db) => (format!("in database {}", named(db)), format!(" IN DATABASE {}", quote_visible(&ident(db.to_string())))),
+        None => ("for every database".to_string(), String::new()),
+    };
+    let shown = if plain { name.to_string() } else { quoted(&crate::page::unseen_tokens(name)) };
+    Problem {
+        text: format!("{role} has a setting of its own, {shown}, {place}: a setting changes how the role's sessions run, and Chopmark's roles must have none"),
+        fix: Some(format!("ALTER ROLE {}{target} RESET {};", quote_visible(&ident(role.to_string())), if plain { name } else { "ALL" })),
+        setting: true,
+    }
 }
 
 #[cfg(test)]
@@ -1017,13 +1170,10 @@ mod tests {
     #[test]
     fn a_schema_everyone_may_create_in_is_reported_with_the_statement_that_removes_it_and_not_refused() {
         // Ruling P3-A3: on every version, reported, not refused; Chopmark changes no schema grant.
-        // Each row: the name, and the name as Postgres's quote_ident writes it.
-        let rows = vec![
-            row(&[Some("public create"), None, Some("public"), Some("public"), None, None, None]),
-            row(&[Some("public create"), None, Some("Odd \"name\""), Some("\"Odd \"\"name\"\"\""), None, None, None]),
-            row(&[Some("public create"), None, Some("user"), Some("\"user\""), None, None, None]),
-            row(&[Some("public create"), None, Some("bad\u{1b}[2J"), Some("\"bad\u{1b}[2J\""), None, None, None]),
-        ];
+        // Each row: the name, the name as Postgres's quote_ident writes it, the owner, the role
+        // that gave everyone CREATE, and the database's owner.
+        let create = |name: &'static str, written: &'static str| row(&[Some("public create"), None, Some(name), Some(written), Some("own"), Some("own"), Some("own")]);
+        let rows = vec![create("public", "public"), create("Odd \"name\"", "\"Odd \"\"name\"\"\""), create("user", "\"user\""), create("bad\u{1b}[2J", "\"bad\u{1b}[2J\"")];
         let access = classify(&rows, ("chopmark_reader", "chopmark_writer"), "op", &[]);
         assert!(access.problems.is_empty(), "{:?}", access.problems);
         let statements: Vec<&str> = access.create_schemas.iter().map(|c| c.statement.as_str()).collect();
@@ -1041,28 +1191,38 @@ mod tests {
         assert_eq!(access.create_schemas[0].schema, "public");
         assert_eq!(access.create_schemas[1].schema, "\"Odd \"\"name\"\"\"");
         let text = crate::term::render(&public_lines(&access), crate::term::Style::PLAIN);
-        assert!(text.starts_with("\nGrants to everyone\n"), "{text}");
+        // Ruling C1 of round P3: under a heading of its own, never under "Grants to everyone".
+        assert!(text.starts_with("\nSchemas anyone may create in\n"), "{text}");
+        assert!(!text.contains("Grants to everyone") && !text.contains("can also reach"), "{text}");
         // One paragraph: the schema, both roles, that they can create, and the statement.
         let section = text.trim_start_matches('\n');
         assert!(!section.contains("\n\n"), "{text}");
         let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             joined.contains(
-                "Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create objects there too. Chopmark does not change a schema's grants; the schema's owner can take that from everyone with the statement given for it:"
+                "Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create objects there too. Whoever holds either role's password can then create a function there with the name of a built-in one, and a role whose search path holds the schema, a superuser included, runs it with its own rights. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can take CREATE from everyone, and the statement to run:"
             ),
             "{text}"
         );
-        assert!(text.contains("\n    public\n      REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"), "{text}");
+        // Ruling C7: the owner is named, and who can run the statement.
+        assert!(text.contains("\n    public, owned by own: own, or a superuser, can run:\n      REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
-        // Asked of every version, from the schema's own access list.
+        // Asked of every version, from the schema's own access list, one row per role that gave it.
         for major in [14, 15, 16, 18] {
             let query = query_for(major);
             assert!(query.contains("SELECT 'public create'") && query.contains("x.grantee = 0 AND x.privilege_type = 'CREATE'"), "{major}");
+            assert!(query.contains("pg_catalog.pg_get_userbyid(x.grantor)") && query.contains("pg_catalog.pg_get_userbyid(n.nspowner)"), "{major}");
         }
-        // describe gives the same facts, the roles named.
+        // describe gives the same facts, the roles named, and what the grant lets them do.
         let described = serde_json::to_string(&crate::engine::postgres::describe::GrantedToEveryone::from_access(&access)).unwrap();
         assert!(described.contains("\"schemas_anyone_may_create_in\":{\"note\":\"Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create"), "{described}");
-        assert!(described.contains("{\"schema\":\"public\",\"statement\":\"REVOKE CREATE ON SCHEMA public FROM PUBLIC;\"}"), "{described}");
+        assert!(described.contains("search path holds the schema, a superuser included, runs it with its own rights"), "{described}");
+        assert!(
+            described.contains("{\"schema\":\"public\",\"owner\":\"own\",\"who_can_remove\":\"own, or a superuser, can run the statement.\",\"statement\":\"REVOKE CREATE ON SCHEMA public FROM PUBLIC;\"}"),
+            "{described}"
+        );
+        // A control character in a name is listed, as for tables and columns (ruling C8).
+        assert!(described.contains("\"unseen\":[\"U+001B\"]"), "{described}");
         let none = serde_json::to_string(&crate::engine::postgres::describe::GrantedToEveryone::from_access(&classify(&[], ("r", "w"), "op", &[]))).unwrap();
         assert!(!none.contains("schemas_anyone_may_create_in"), "absent when there is none: {none}");
         // Nothing to say: no section.
@@ -1072,10 +1232,142 @@ mod tests {
     #[test]
     fn problems_are_followed_by_the_sql_that_removes_them() {
         let (texts, fixes) = problem_parts(&[
-            Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()) },
-            Problem { text: "r owns public.t".into(), fix: None },
+            Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()), setting: false },
+            Problem { text: "r owns public.t".into(), fix: None, setting: false },
         ]);
         assert_eq!(texts, vec!["r is a member of club.", "r owns public.t."]);
         assert_eq!(fixes, vec!["REVOKE \"club\" FROM \"r\";"]);
+    }
+
+    /// The schema report of `rows`, as the terminal shows it, wrapped lines joined.
+    fn create_report(rows: &[Vec<Cell>]) -> (Access, String) {
+        let access = classify(rows, ("r", "w"), "op", &[]);
+        let text = crate::term::render(&public_lines(&access), crate::term::Style::PLAIN);
+        (access, text)
+    }
+
+    #[test]
+    fn c7_the_report_names_the_owner_and_who_must_run_the_statement() {
+        // Ruling C7 of round P3, with D2. A REVOKE takes back only its runner's grants, and a
+        // superuser's acts as the owner: where another role gave everyone CREATE, that role must
+        // run it, and no superuser is offered.
+        let (access, text) = create_report(&[row(&[Some("public create"), None, Some("s2"), Some("s2"), Some("app_owner"), Some("helper"), Some("app_owner")])]);
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            joined.contains("s2, owned by app_owner: helper gave everyone CREATE here, and a REVOKE takes back only the grants of the role that runs it, so helper must run: REVOKE CREATE ON SCHEMA s2 FROM PUBLIC;"),
+            "{text}"
+        );
+        assert!(text.contains("\n    s2, owned by app_owner: ") && text.contains("\n      REVOKE CREATE ON SCHEMA s2 FROM PUBLIC;\n"), "{text}");
+        assert!(!text.contains("superuser, can run"), "{text}");
+        assert_eq!(access.create_schemas[0].owner, "app_owner");
+        assert_eq!(access.create_schemas[0].who_can_remove, "helper gave everyone CREATE here, and a REVOKE takes back only the grants of the role that runs it, so helper must run the statement.");
+        // Two roles gave it, the owner one of them: each must run it.
+        let (_, text) = create_report(&[
+            row(&[Some("public create"), None, Some("s3"), Some("s3"), Some("own"), Some("helper"), Some("own")]),
+            row(&[Some("public create"), None, Some("s3"), Some("s3"), Some("own"), Some("own"), Some("own")]),
+        ]);
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("s3, owned by own: own and helper gave everyone CREATE here, and a REVOKE takes back only the grants of the role that runs it, so each of them must run: REVOKE CREATE ON SCHEMA s3 FROM PUBLIC;"), "{text}");
+        assert_eq!(text.matches("REVOKE CREATE ON SCHEMA s3").count(), 1, "one statement per schema: {text}");
+        // public on Postgres 15 and later is owned by pg_database_owner, which is the database's owner.
+        let (_, text) = create_report(&[row(&[Some("public create"), None, Some("public"), Some("public"), Some("pg_database_owner"), Some("pg_database_owner"), Some("app_owner")])]);
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("public, owned by pg_database_owner, that is the database's owner, app_owner: app_owner, or a superuser, can run: REVOKE CREATE ON SCHEMA public FROM PUBLIC;"), "{text}");
+        // On Postgres 14 public is owned by the superuser that made the cluster.
+        let (_, text) = create_report(&[row(&[Some("public create"), None, Some("public"), Some("public"), Some("postgres"), Some("postgres"), Some("app_owner")])]);
+        assert!(text.contains("\n    public, owned by postgres: postgres, or a superuser, can run:\n"), "{text}");
+    }
+
+    #[test]
+    fn c8_a_name_with_characters_that_do_not_show_is_flagged_and_written_with_tokens() {
+        // Ruling C8 of round P3: describe lists them in `unseen`, as for tables and columns; the
+        // terminal writes them as tokens, and the statement Unicode-escapes them.
+        let tags = "tag\u{E0049}\u{E0047}";
+        let rows = vec![
+            row(&[Some("public create"), None, Some("zw\u{200B}space"), Some("\"zw\u{200B}space\""), Some("own"), Some("own"), Some("own")]),
+            row(&[Some("public create"), None, Some(tags), Some("\"tag\u{E0049}\u{E0047}\""), Some("own"), Some("own"), Some("own")]),
+        ];
+        let (access, text) = create_report(&rows);
+        assert!(!text.chars().any(|c| c == '\u{200B}' || ('\u{E0000}'..='\u{E007F}').contains(&c)), "{text:?}");
+        assert!(text.contains("\n    \"zw<U+200B>space\", owned by own:"), "{text}");
+        assert!(text.contains("\n      REVOKE CREATE ON SCHEMA U&\"zw\\200Bspace\" FROM PUBLIC;\n"), "{text}");
+        assert!(text.contains("\"tag<U+E0049><U+E0047>\", owned by own:"), "{text}");
+        assert!(text.contains("REVOKE CREATE ON SCHEMA U&\"tag\\+0E0049\\+0E0047\" FROM PUBLIC;"), "{text}");
+        assert_eq!(access.create_schemas[0].unseen, vec!["U+200B"]);
+        assert_eq!(access.create_schemas[1].unseen, vec!["U+E0049", "U+E0047"]);
+        // describe gives the name as it is, with the list beside it.
+        assert_eq!(access.create_schemas[0].schema, "\"zw\u{200B}space\"");
+        let described = serde_json::to_string(&access.create_schemas[1]).unwrap();
+        assert!(described.contains("\"unseen\":[\"U+E0049\",\"U+E0047\"]"), "{described}");
+        // A name whose characters all show carries no list.
+        let (access, _) = create_report(&[row(&[Some("public create"), None, Some("public"), Some("public"), Some("own"), Some("own"), Some("own")])]);
+        assert!(!serde_json::to_string(&access.create_schemas[0]).unwrap().contains("unseen"));
+    }
+
+    #[test]
+    fn c9_the_sentence_about_functions_stands_only_above_a_list_of_functions() {
+        // Ruling C9 of round P3.
+        let schemas_only = vec![row(&[Some("public create"), None, Some("public"), Some("public"), Some("own"), Some("own"), Some("own")])];
+        let (_, text) = create_report(&schemas_only);
+        assert!(!text.contains("call these functions") && !text.contains("Grants to everyone"), "{text}");
+        let table = row(&[Some("public relation"), None, Some("public"), Some("open"), Some("r"), None, Some("SELECT")]);
+        let (_, text) = create_report(&[table.clone()]);
+        assert!(text.contains("Grants to everyone") && !text.contains("call these functions"), "a table only: {text}");
+        let function = row(&[Some("public function"), None, Some("public.peek()"), Some("definer"), Some("sql"), None, None]);
+        let (_, text) = create_report(&[table, function, schemas_only[0].clone()]);
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("Chopmark cannot revoke that. The agent's read can call these functions."), "{text}");
+        // Each under its own heading, the schemas after the grants.
+        let grants = text.find("\nGrants to everyone\n").unwrap();
+        let schemas = text.find("\n\nSchemas anyone may create in\n").unwrap();
+        assert!(grants < schemas && !text[schemas..].contains("public.peek()"), "{text}");
+    }
+
+    #[test]
+    fn c3_a_setting_of_either_role_is_refused_with_the_statement_that_removes_it() {
+        // Ruling C3 of round P3: for every database or this one, on every version.
+        let rows = vec![
+            row(&[Some("role setting"), Some("w"), None, Some("synchronous_commit=off"), None, None, None]),
+            row(&[Some("role setting"), Some("r"), Some("app"), Some("work_mem=2MB"), None, None, None]),
+            row(&[Some("role setting"), Some("r"), Some("My DB"), Some("Odd.Name=1"), None, None, None]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w has a setting of its own, synchronous_commit, for every database: a setting changes how the role's sessions run, and Chopmark's roles must have none",
+                "r has a setting of its own, work_mem, in database app: a setting changes how the role's sessions run, and Chopmark's roles must have none",
+                "r has a setting of its own, \"Odd.Name\", in database \"My DB\": a setting changes how the role's sessions run, and Chopmark's roles must have none",
+            ]
+        );
+        let fixes: Vec<&str> = access.problems.iter().filter_map(|p| p.fix.as_deref()).collect();
+        assert_eq!(fixes, ["ALTER ROLE \"w\" RESET synchronous_commit;", "ALTER ROLE \"r\" IN DATABASE \"app\" RESET work_mem;", "ALTER ROLE \"r\" IN DATABASE \"My DB\" RESET ALL;"]);
+        // The value is never said.
+        assert!(!texts.iter().any(|t| t.contains("off") || t.contains("2MB")), "{texts:?}");
+        // Said as settings, not as something the roles can reach.
+        assert!(only_settings(&access.problems));
+        assert!(problems_sentence(&access.problems).starts_with("Chopmark's roles now have settings of their own, so Chopmark refuses: w has a setting of its own"));
+        let mixed = classify(&[rows[0].clone(), row(&[Some("owns"), Some("r"), Some("table public.t"), None, None, None, None])], ("r", "w"), "op", &[]);
+        assert!(!only_settings(&mixed.problems));
+        assert!(problems_sentence(&mixed.problems).starts_with("Chopmark's roles can now reach more than the tables they were given"));
+        // The query asks pg_db_role_setting for both roles, for every database and this one.
+        for major in [14, 15, 16] {
+            let query = query_for(major);
+            assert!(query.contains("SELECT 'role setting'") && query.contains("FROM pg_catalog.pg_db_role_setting s"), "{major}");
+            assert!(query.contains("s.setdatabase = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)])"), "{major}");
+        }
+    }
+
+    #[test]
+    fn c10_the_operator_as_a_member_is_allowed_and_noted() {
+        // Rulings P3-3 and C10 of round P3.
+        let rows = vec![
+            row(&[Some("granted"), Some("w"), Some("op"), None, None, None, None]),
+            row(&[Some("granted"), Some("r"), Some("op"), None, None, None, None]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        assert!(access.problems.is_empty(), "{:?}", access.problems);
+        assert_eq!(access.operator_member_of, vec!["w", "r"]);
     }
 }
