@@ -42,14 +42,21 @@ if (progress && (process.env.NODE_TEST_CONTEXT ?? '').startsWith('child')) {
   };
   const name = (t) => t.fullName ?? t.name;
   const started = new Map();
+  /** The tests that ended not ok, by full name ("parent > child"). */
+  const failed = new Set();
   write('file');
   beforeEach((t) => {
     started.set(name(t), Date.now());
     write('start', name(t));
   });
   afterEach((t) => {
-    const ms = Date.now() - (started.get(name(t)) ?? Date.now());
-    write('end', name(t), t.passed === false ? 'not ok' : 'ok', ms);
+    const own = name(t);
+    const ms = Date.now() - (started.get(own) ?? Date.now());
+    // Node marks a test whose subtests failed as failed only after its hooks have run, so here it
+    // still looks passed. Its line says "not ok", as Node's own report does (ruling Y3).
+    const bad = t.passed === false || [...failed].some((f) => f.startsWith(`${own} > `));
+    if (bad) failed.add(own);
+    write('end', own, bad ? 'not ok' : 'ok', ms);
   });
   process.on('exit', (code) => write('exit', code));
 }

@@ -41,6 +41,11 @@
 // Before that build: PG-F1-01 fails on every version (the log says nothing; the page says the
 // database "is not reachable"); PG-F6-03 fails on every version ("The server named Postgres 15.20
 // at login, but its server_version_num is 150020 (Postgres 15).").
+//
+// Ruling U1 of the page states (20 December 2026) makes the review page's bar short: "serve must
+// be started again, the server's version changed". PG-F1-01 takes those words on the page too
+// ("start ... again"); the log keeps the full sentence and is checked as before.
+// page-states.test.ts holds the cases of that ruling.
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -264,6 +269,12 @@ const HEALTH_EVERY_MS = 5000;
 
 /** Says to stop serve and start it again, or to restart it (ruling F1). */
 const saysRestart = (text: string) => /\brestart/i.test(text) || (/\bstop\b/i.test(text) && /\bstart\b/i.test(text));
+/**
+ * The same instruction on the review page. Ruling U1 of the page states (20 December 2026)
+ * gives the bar the words "serve must be started again", so the page may also say it that way;
+ * the long sentence with "stop serve and start it again" stands on the Database page.
+ */
+const pageSaysRestart = (text: string) => saysRestart(text) || /\bstart(?:ed|ing)?\b[^.]*\bagain\b/i.test(text);
 
 /** serve's log as messages: a line at column 0 with the indented lines under it, wrapped lines joined. */
 function messages(output: string): string[] {
@@ -327,7 +338,7 @@ test(`PG-F1-01 (F1): the login version changes (to ${STALE}) under a running ser
         const blocks = pageBlocks(page.text);
         const unreachable = blocks.filter((b) => /not reachable/i.test(b));
         if (unreachable.length > 0) problems.push(`the review page says the database is not reachable: ${JSON.stringify(unreachable)}`);
-        if (!blocks.some((b) => /\bversion/i.test(b) && saysRestart(b))) {
+        if (!blocks.some((b) => /\bversion/i.test(b) && pageSaysRestart(b))) {
           problems.push(`the review page does not say what the log says (the server's version, and to stop serve and start it again); what it says: ${JSON.stringify(blocks.slice(0, 40))}`);
         }
       } finally {

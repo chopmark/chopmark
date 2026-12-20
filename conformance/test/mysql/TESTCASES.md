@@ -2397,3 +2397,35 @@ seal-upgrade 7 of 7, sealed-marker 9 of 9, init 13 of 13, init-replace-order 5 o
 helper's new branch was also checked alone with a stand-in serve (a taken port once: started on the second
 pick; a given port: not retried; another error, a port taken five times, the data directory changed: each
 reported as before).
+
+### Page states (rulings U4 to U8 of `audit/U1-rulings-page-states.md`, 20 December 2026; written by T24 before the build)
+
+The rulings on what the review page shows in the MySQL states captured on 20 December. The Postgres
+side (U1 to U4: the state in which serve refuses its sessions, "not reachable", a socket directory) is
+in `../page-states.test.ts`; U5's neutral "Checking" and U8's "Not applied" heading on Postgres are in
+`../review-pages.test.ts`. The stylesheet and the page script are read as text
+(`../helpers/page-states.ts`), not drawn or run.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-U4-01 | page-states.test.ts | A long socket path (the fault proxy's): the Database page's value breaks inside its box at 390 and 1440 px (overflow-wrap:anywhere or word-break reaches it); the sidebar card names MySQL and "socket", not the path | U4 |
+| MY-U5-01 | page-states.test.ts | "Cannot decide" (lost reply to COMMIT, row changed after, recovery many rounds): the status chip is the warning chip, its words are in the banner's lead, and the Inbox and History items, both titles, the Timeline and the decision bar without its desktop-only part carry them; never "Checking" | U5 |
+| MY-U5-02 | page-states.test.ts | Its banner: at most 400 characters outside the message box, says not to ask the agent to propose it again, and what recovery found ("holds neither ...") is in a message box with Copy | U5 |
+| MY-U5-03 | page-states.test.ts | A change Chopmark is still settling (lost reply, recovery every 10 minutes): "Checking" on the page and in the Inbox, shown neutral (no warning chip) | U5 |
+| MY-U6-01 | page-states.test.ts | An applied insert's receipt (Inbox and History): no "Undo Chopmark change", no Copy for an undo request; a sentence says an insert on MySQL cannot be undone through Chopmark. An applied update's receipt still offers its undo request with Copy | U6 |
+| MY-U7-01 | page-states.test.ts | The note "MySQL sets updated_at ..." and the elements around it in the pane: no hidden attribute, and no rule of the stylesheet gives them display:none at 390 or 1440 px | U7 |
+| MY-U7-02 | page-states.test.ts | The note on the table owner's expressions (it names the virtual column label) has a heading, and each of its sentences starts with a capital letter | U7 |
+| MY-U7-03 | page-states.test.ts | `Region` is shown as Region, without backticks, in the subtitle, the column chips, the table's header, the phone cards and their titles | U7 |
+| MY-U8-01 | page-states.test.ts | The Agent page's refused propose_undo: the tool name and "Refused" are separate elements; the row shows the reason (deleting rows); the tool name breaks, or its grid column is sized to its content, at 390 and 1440 px | U8 |
+| MY-U8-02 | page-states.test.ts | History: an applied MySQL change's note has no bare "tx" and no empty value | U8 |
+| MY-U8-03 | page-states.test.ts | "Not applied" (a marker row Chopmark did not seal; a COMMIT that never reached the server): the heading names the cause after "Not applied."; the message for the agent, naming the change, is in the box with Copy; no message box without Copy | U8 |
+| MY-U8-04 | page-states.test.ts | The Database page: "cannot see which other tables refer" stands once; no table's limits repeat it; a simple table's limits are at most 80 characters | U8 |
+| MY-PAGE-02 (changed) | pages.test.ts | The customers row says it takes no delete in a short line and does not repeat the long sentence, which stands once on the page (it asserted the sentence in the row) | U8 |
+
+Runs on the MySQL build of HEAD `ff7032c`, MySQL 26.10.0, under the lock: page-states 12 tests, 0 pass, each
+for the reason its ruling names (the long sidebar path and no wrap rule; "Checking" with the warning chip
+on the "cannot decide" change and in its title, Timeline and items; a 1,365-character banner with the reason
+in plain text; the undo request on the insert's receipt; `.colnote{display:none}` above 760 px; no heading
+and "label is computed ..."; backticks; a 72 px column and "the agent's answer said why"; "tx" and an empty
+value; "Not applied." alone and Chopmark's reason in a box without Copy; the deletes sentence three times).
+pages 7 tests, 6 pass; MY-PAGE-02 fails because the row repeats the long sentence.

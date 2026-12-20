@@ -166,11 +166,13 @@ test('the agent\'s name: escaped and shown with tokens on every page, stored on 
     ['ok', 'describe', '4 tables'],
     ['ok', 'status', `<a class="link mono" href="${browser.prefix}/changes/${id}">${id.slice(0, 8)}</a> → pending`],
     ['ok', 'read', '1 row'],
-    // A refused call keeps none of the agent's words; the line says where the reason went
-    // (design section 26.14, walk-through F13).
-    ['refused', 'propose', '<span class="ref">Refused</span> <span class="dim">· the agent’s answer said why</span>'],
+    // A refused call keeps none of the agent's words; the line says why in Chopmark's own short
+    // words from a fixed list (design section 26.14, walk-through F13; rulings U8 and X6 of the page states).
+    ['refused', 'propose', '<span class="ref">Refused</span> <span class="dim">· the table was not given to Chopmark</span>'],
     ['ok', 'propose', `<span class="name">public.things</span> · 1 row → <a class="link mono" href="${browser.prefix}/changes/${id}">${id.slice(0, 8)}</a>`],
   ]);
+  // Ruling X6: serve made this refusal itself, so the row never says "the agent's answer said why".
+  assert.ok(!rows[3]![2]!.includes('the agent’s answer said why'), 'the refused propose gives its own short reason');
   // Never a value, a reason, SQL, or the text of a refused call.
   assert.ok(!agent.text.includes('SECRET'), 'the Agent page holds no value, reason or SQL');
   // The tools the agent has, counted since serve started.

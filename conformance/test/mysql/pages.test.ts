@@ -125,11 +125,17 @@ test('MY-PAGE-02: the Database page names MySQL, gives every read-only reason, s
     assert.match(visible(row), reason, table);
   }
   // A table that takes changes: update and insert, never delete, and the sentence that says why.
+  // Ruling U8 of the page states (20 December 2026) changed where that sentence stands: it was
+  // in every table's row; now the row says "no delete" in a short line and the sentence stands
+  // once on the page.
   const customers = databaseRow(html, 'app.customers');
   assert.match(customers, /<span class="act update">/);
   assert.match(customers, /<span class="act insert">/);
   assert.doesNotMatch(customers, /<span class="act delete">/);
-  assert.ok(visible(customers).includes(DELETES), visible(customers));
+  assert.match(visible(customers), /\bdelete/i, `the row says the table takes no delete: ${visible(customers)}`);
+  const why = DELETES.slice(DELETES.indexOf('Chopmark cannot see'), DELETES.indexOf(' to this one'));
+  assert.ok(!visible(customers).includes(why), `the row repeats the long sentence: ${visible(customers)}`);
+  assert.equal(text.split(why).length - 1, 1, 'the long sentence about deletes stands once on the page');
   // The unique column of app.coded cannot change; its other column can.
   const coded = visible(databaseRow(html, 'app.coded'));
   assert.match(coded, /\bcode\b[^.]*part of an index/i);

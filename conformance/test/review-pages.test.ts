@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, rawRequest, startServer } from './helpers/chopmark.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
+import { outer } from './helpers/page-states.ts';
 
 /** The small warning mark before a cell's "Now ..., was ... when proposed" line (design section 26.6). */
 const WARN_MARK = '<svg class="i sm" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10.3 4.6 2.9 17.5a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 10v3.5"/><path d="M12 17h.01"/></svg>';
@@ -585,12 +586,28 @@ test('every change page, in every status and mode, keeps the rules and is titled
   checkTitled(naPage, 'not applied', changeTitle('Update 1 row in public.customers', 'not applied'));
   checkWhole(naPage, 'not applied', notApplied, 'banner');
   checkDecided(naPage, 'not applied');
-  assert.match(naPage, /<h3 id="bnH">Not applied\. Nothing was written\.<\/h3><pre class="msgbox reason-code">The database refused the change: duplicate key value/);
+  // Ruling U8 of the page states (20 December 2026) changed what stood here (the heading "Not
+  // applied. Nothing was written." and Chopmark's reason in the agent's message box): the cause
+  // is in the heading, as the stale and locked pages have it; the message for the agent is in the
+  // box with Copy; Chopmark's own reason is not drawn in that box. The database's words stay on the page.
+  const naBanner = /<section class="banner (?:info|warn|bad)" aria-labelledby="bnH">[\s\S]*?<\/section>/.exec(naPage)?.[0] ?? '';
+  const naHeading = textOf(/<h3 id="bnH">([\s\S]*?)<\/h3>/.exec(naBanner)?.[1] ?? '');
+  assert.match(naHeading, /^Not applied\./, 'the heading says Not applied');
+  assert.ok(naHeading.replace(/^Not applied\.\s*/, '').replace(/Nothing was written\.?/, '').trim().length >= 10, `the heading names the cause: ${JSON.stringify(naHeading)}`);
+  const naTell = /<div class="msgbox"><span id="tell">([^<]*)<\/span><button class="btn sm" type="button" data-copy="([^"]*)" data-copy-label="Message for the agent"/.exec(naBanner);
+  assert.ok(naTell, `the message for the agent, in the box with Copy: ${naBanner.slice(0, 600)}`);
+  assert.ok(naTell[1]!.includes(notApplied) && decodeHtml(naTell[2]!) === decodeHtml(naTell[1]!), 'the message names the change, and Copy copies it');
+  for (const box of naBanner.matchAll(/<[a-z]+\b[^>]*\bclass="[^"]*\bmsgbox\b[^"]*"[^>]*>/g)) {
+    assert.match(outer(naBanner, box.index!), /\sdata-copy="/, `Chopmark's own reason is drawn in a message box without Copy: ${box[0]}`);
+  }
+  assert.ok(textOf(naPage).includes('duplicate key value violates unique constraint'), "the database's own words are still on the page");
   const unknownPage = (await s.browser.open(unknown)).html;
   checkTitled(unknownPage, 'unknown', changeTitle('Update 1 row in public.customers', 'unknown'));
   checkWhole(unknownPage, 'unknown', unknown, 'banner');
   checkDecided(unknownPage, 'unknown');
   assert.match(unknownPage, /<h3 id="bnH">Checking whether this was written\.<\/h3>/);
+  // Ruling U5 of the page states: a change Chopmark is still settling keeps "Checking", neutral.
+  assert.match(unknownPage, /<div class="d-meta" data-status="unknown"><span class="chip(?: (?!warn\b|bad\b)[a-z]+)?"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span>/, 'the status chip: Checking, neutral');
   assert.match(unknownPage, /It asks <span class="mono"><span class="v">[^<]+<\/span><\/span> again every 2 seconds and marks this change Applied or Not applied\./);
   assert.match(unknownPage, /<h3 id="tlH">Timeline<\/h3>/);
   // What was to be written: the rows, and a safety check that ran but whose outcome is not known.
@@ -628,7 +645,10 @@ test('every change page, in every status and mode, keeps the rules and is titled
   const item = (part: string, id: string) => new RegExp(`<a class="item" id="opt-${id}"[^>]*>[\\s\\S]*?</a>`).exec(part)?.[0] ?? '';
   assert.equal(count(needsList, /<a class="item" /), 3);
   assert.equal(count(needsList, /<span class="chip(?: [a-z]+)?"><svg/), 3);
-  assert.match(item(needsList, unknown), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span><span class="i-note">whether it was written<\/span>/);
+  // Ruling U5 of the page states (20 December 2026) changed the chip asserted here: "Checking"
+  // is kept for a change Chopmark is still settling by itself (this one: its page says Chopmark
+  // asks again every 2 seconds), and is shown neutral, not with the warning chip.
+  assert.match(item(needsList, unknown), /<span class="chip(?: (?!warn\b|bad\b)[a-z]+)?"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span><span class="i-note">whether it was written<\/span>/);
   assert.match(item(needsList, stale), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">rows changed first<\/span>/);
   assert.match(item(needsList, notApplied), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">nothing was written<\/span>/);
   assert.doesNotMatch(textOf(inbox), /Stale: not applied/);
