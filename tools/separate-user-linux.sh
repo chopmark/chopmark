@@ -24,14 +24,17 @@
 #   - "chopmark" is the user the guide makes in step 1.
 #
 # How the commands are taken from the guide. tools/separate-user-guide.py reads the guide and
-# takes out its Linux commands: in steps 1, 2, 3 and 5, the code block after the paragraph that
-# starts "On Linux"; in steps 4, 6 and 8, the section's code block (in step 8, its line for
+# takes out its Linux commands: in steps 1, 2, 3 and 5, the code blocks after the paragraphs that
+# start "On Linux" (in step 2, the install and then the check of the program's folders); in step
+# 2 also the command for a folder open to others and the one, marked "on Linux", that deletes the
+# program's folder; in steps 4, 6 and 8, the section's code block (in step 8, its line for
 # Linux); in "Upgrades and init --replace", the commands marked "on Linux". It fails, and says
 # what changed, when one is missing or no longer has the shape this script expects. The script
 # fills in only what the guide says to fill in: <version> and <target> in step 2 (the target
-# from the guide's own table), and the port and <the agent token> in step 4. Each block then
-# runs as written, with bash, one line after the other, and stops at the first that fails.
-# Where the guide has a person read or type something, what is done instead is said there.
+# from the guide's own table), <folder> for a folder the check shows open, and the port and
+# <the agent token> in step 4. Each block then runs as written, with bash, one line after the
+# other, and stops at the first that fails. Where the guide has a person read or type
+# something, what is done instead is said there.
 #
 # It ends with a table: each section of the guide, each claim checked, pass or fail, and the
 # steps not run here. It exits 1 when any check failed. Passwords, passphrases, agent tokens and
@@ -188,15 +191,15 @@ as_service_user() { (cd / && /usr/bin/sudo -H -u "$service_user" -- "$@"); }
 # An administrator.
 as_root() { /usr/bin/sudo -- "$@"; }
 
-# run_block <name> <commands>: prints the commands as they will run, then runs them with bash,
-# as a person types them one after the other, and stops at the first that fails. It runs as
-# you, in the folder the script was started in, with standard input closed: no command of these
-# blocks asks anything.
+# run_block <name> <commands> [<folder>]: prints the commands as they will run, then runs them
+# with bash, as a person types them one after the other, and stops at the first that fails. It
+# runs as you, with standard input closed (no command of these blocks asks anything), in the
+# folder the script was started in, or in <folder>: your home folder stands for a new window.
 run_block() {
-    local name=$1 text=$2 status=0
-    say "  As you, in a terminal:"
+    local name=$1 text=$2 from=${3:-$PWD} status=0
+    if [ -n "${3:-}" ]; then say "  As you, in a new terminal window (it starts in $from):"; else say "  As you, in a terminal:"; fi
     printf '%s\n' "$text" | indent '    | '
-    PS4='+ ' /bin/bash --noprofile --norc -e -x -c "$text" > "$work/$name.out" 2>&1 < /dev/null || status=$?
+    (cd "$from" && PS4='+ ' /bin/bash --noprofile --norc -e -x -c "$text") > "$work/$name.out" 2>&1 < /dev/null || status=$?
     say "  What it printed (the lines with + are the commands, as bash ran them):"
     mask < "$work/$name.out" | indent '    > '
     say "  Exit status: $status"
@@ -212,11 +215,13 @@ restarts() { /bin/systemctl show -p NRestarts --value "$unit"; }
 # ---- the guide's commands, filled in ----------------------------------------------------------
 
 # Step 2's commands, with <version> and <target> filled in. The two downloads cannot run here:
-# this commit has no GitHub release. Each is replaced by a command that puts the same file, with
-# the same name, owned by root and readable by everyone as curl run with sudo leaves it, into the
-# folder the guide downloads to: the release binary CI built from this commit, packed as a
-# release archive is packed (tools/release-target.sh), and a SHA256SUMS that lists it. Every
-# other line runs as written.
+# this commit has no GitHub release. Each is replaced by a command that writes the same file,
+# with the same name, into the folder the guide downloads to, as root and the way curl -O does:
+# a shell redirection opens the file with mode 0666, so the umask and the folder's access list
+# decide its mode, as they would for curl. The files are the release binary CI built from this
+# commit, packed as a release archive is packed (tools/release-target.sh), and a SHA256SUMS that
+# lists it. Every other line runs as written. With "upgrade", only the lines from the first
+# through the install of the program, as "Upgrades and init --replace" says.
 install_commands() {
     local standin=$1 line out=""
     while IFS= read -r line; do
@@ -225,9 +230,12 @@ install_commands() {
         case $line in
         */usr/bin/curl*)
             out="$out# Not run here, the download: $line"$'\n'
-            out="$out/usr/bin/sudo /usr/bin/install -o root -g root -m 644 $standin/${line##*/} ${line##*/}"$'\n'
+            out="$out/usr/bin/sudo /bin/sh -c '/bin/cat \"\$1\" > \"\$2\"' sh $standin/${line##*/} ${line##*/}"$'\n'
             ;;
         *) out="$out$line"$'\n' ;;
+        esac
+        case $line in
+        */usr/bin/install*" /opt/chopmark/chopmark") if [ "${2:-}" = upgrade ]; then break; fi ;;
         esac
     done < "$g/install"
     printf '%s' "$out"
@@ -305,6 +313,12 @@ if [ "$dry_run" = 1 ]; then
     say ""
     say "Step 2:"
     install_commands '<folder of the stand-in release files>' | indent '    | '
+    say "Then the check of the program and every folder above it, as you:"
+    indent '    | ' < "$g/folders-check"
+    say "and, for each folder it shows open to others (<folder> filled in), then once:"
+    indent '    | ' < "$g/folders-remedy"
+    indent '    | ' < "$g/folders-remove"
+    say "and step 2 again from its first command, until the check is clean."
     say ""
     say "Step 3, in a new pseudo-terminal; init's questions, and what is typed:"
     init_commands | indent '    | '
@@ -326,11 +340,16 @@ if [ "$dry_run" = 1 ]; then
     say "Step 8, as you and as the agent's user; it must say $(cat "$g/check-says"):"
     indent '    | ' < "$g/check"
     say ""
-    say "Upgrades and init --replace, twice: stop, then step 2's commands again (as above), then start;"
-    say "stop, then step 3's commands with --replace added, then start:"
+    say "Upgrades and init --replace, twice. Stop; step 2's commands from the first through the install"
+    say "of the program, in a new window (your home folder); start:"
+    indent '    | ' < "$g/upgrade-stop"
+    install_commands '<folder of the stand-in release files>' upgrade | indent '    | '
+    indent '    | ' < "$g/upgrade-start"
+    say "Stop; step 3's commands with --replace added; start; then step 4 again with the new token:"
     indent '    | ' < "$g/upgrade-stop"
     init_commands replace | indent '    | '
     indent '    | ' < "$g/upgrade-start"
+    indent '    | ' < "$g/upgrade-token"
     say ""
     say "Read serve's output as the guide says: $(cat "$g/journal") (for members of: $(cat "$g/journal-groups"))"
     say ""
@@ -343,7 +362,10 @@ fi
 # ---- before the guide: the program, the agent's user, the database -------------------------------
 
 heading "Before the guide: the program, the agent's user, the database (none of this is in the guide)"
-say "Your umask here: $(umask). Under sudo the umask is this and sudo's own 0022 together."
+say "Your umask here: $(umask). A command run with sudo gets the umask $(/usr/bin/sudo /bin/sh -c umask)."
+say "sudo here: $(/usr/bin/sudo --version 2>&1 | sed -n 1p) (/usr/bin/sudo is $(readlink -f /usr/bin/sudo))."
+say "/opt before the guide: $(stat -c '%a %U:%G' /opt)$(/bin/ls -ld /opt | awk '{ if ($1 ~ /\+$/) print ", with an access list (+)" }')"
+if [ -x /usr/bin/getfacl ]; then /usr/bin/getfacl -p /opt 2> /dev/null | indent '    '; fi
 case "$artifact" in
 /*) ;;
 *) artifact=$PWD/$artifact ;;
@@ -424,7 +446,8 @@ fi
 heading "Before you start"
 programs_are_there() {
     local p bad=0
-    for p in $(cat "$g/make-user" "$g/install" "$g/init" "$g/unit" "$g/close" "$g/check" "$g/upgrade-stop" "$g/upgrade-start" "$g/journal" |
+    for p in $(cat "$g/make-user" "$g/install" "$g/folders-check" "$g/folders-remedy" "$g/folders-remove" "$g/init" "$g/unit" "$g/close" \
+        "$g/check" "$g/upgrade-stop" "$g/upgrade-start" "$g/journal" |
         grep -o '/\(usr/\)\{0,1\}s\{0,1\}bin/[A-Za-z0-9._-]*' | sort -u); do
         if [ -f "$p" ] && [ -x "$p" ]; then say "$p is there"; else
             say "$p is not on this machine"
@@ -487,8 +510,8 @@ say "  The two downloads are replaced: this commit has no release on GitHub. The
 say "  as a release archive, and its SHA256SUMS are put where curl would put them, as root."
 run_block install "$(install_commands "$standin")" || die "$S2" "the guide's commands install the program (downloads replaced)"
 record "$S2" pass "the guide's commands install the program (downloads replaced)"
-sum_says_ok() {
-    grep -F -x "$name.tar.gz: $(cat "$g/install-ok")" "$work/install.out"
+sum_says_ok() { # sum_says_ok [<name of the run>]
+    grep -F -x "$name.tar.gz: $(cat "$g/install-ok")" "$work/${1:-install}.out"
 }
 check "$S2" "the check says $(cat "$g/install-ok") for the archive" sum_says_ok
 program_is_installed() {
@@ -511,8 +534,74 @@ only_an_administrator_can_change() {
     done
     return "$bad"
 }
+# The guide's own check of the folders (W6), run as written, as you. Its rule, from the guide:
+# the owner (third column) is root, and the first column has no w in its 6th and 9th places.
+# The same is read independently with stat (open_in_chain), on the same state, so that the
+# guide's check is itself checked. Where it shows a folder above the program open to others,
+# the guide's answer runs as written: chmod go-w on that folder, then the program's folder is
+# deleted and step 2 is done again from its first command, until the check is clean.
+open_in_chain() { # open_in_chain <path>: the path and every folder above it that is open, sorted
+    local p=$1 mode
+    while :; do
+        mode=$(stat -c '%a' "$p")
+        if [ "$(stat -c %U "$p")" != root ] || [ $((8#$mode & 8#022)) -ne 0 ]; then printf '%s\n' "$p"; fi
+        [ "$p" = / ] && break
+        p=$(dirname "$p")
+    done | LC_ALL=C sort
+}
+chain() { # chain <path>: the path and every folder above it, sorted
+    local p=$1
+    while :; do
+        printf '%s\n' "$p"
+        [ "$p" = / ] && break
+        p=$(dirname "$p")
+    done | LC_ALL=C sort
+}
+guide_check() { # guide_check <name>: the guide's check; writes <name>.listed and <name>.open
+    local status=0
+    run_block "$1" "$(cat "$g/folders-check")" || status=$?
+    awk '/^[-dlbcps]/ { print $NF }' "$work/$1.out" | LC_ALL=C sort > "$work/$1.listed"
+    awk '/^[-dlbcps]/ { if ($3 != "root" || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w") print $NF }' "$work/$1.out" | LC_ALL=C sort > "$work/$1.open"
+    return "$status"
+}
+lists_the_chain() { # lists_the_chain <name>
+    say "the check lists: $(tr '\n' ' ' < "$work/$1.listed")"
+    [ "$(cat "$work/$1.listed")" = "$(chain /opt/chopmark/chopmark)" ]
+}
+agrees_with_stat() { # agrees_with_stat <name>
+    local independent
+    independent=$(open_in_chain /opt/chopmark/chopmark)
+    say "open to others by the guide's rule: $(tr '\n' ' ' < "$work/$1.open")(none if empty); by owner and mode, read with stat: $(printf '%s' "$independent" | tr '\n' ' ')(none if empty)"
+    [ "$(cat "$work/$1.open")" = "$independent" ]
+}
+heading "$S2: the check of the program and every folder above it (guide line $(guide_lines folders-check))"
+guide_check folders || die "$S2" "the guide's check of the folders runs"
+check "$S2" "the guide's check lists the program and every folder above it" lists_the_chain folders
+check "$S2" "the guide's check finds the folders open to others that owner and mode show" agrees_with_stat folders
+round=0
+while [ -s "$work/folders.open" ]; do
+    round=$((round + 1))
+    if [ "$round" -gt 2 ] || grep -q -x /opt/chopmark/chopmark "$work/folders.open"; then
+        die "$S2" "the guide's answer to a folder open to others makes its check clean"
+    fi
+    say "  The check shows folders above the program open to others: $(tr '\n' ' ' < "$work/folders.open")"
+    say "  The guide says not to go on until $(cat "$g/folders-clean"). Its answer, as written, for each such folder:"
+    for folder in $(cat "$work/folders.open"); do
+        run_block "remedy-$round" "$(sed "s|<folder>|$folder|" "$g/folders-remedy")" || die "$S2" "the guide's command takes away the others' right to write to $folder"
+    done
+    run_block "remove-$round" "$(cat "$g/folders-remove")" || die "$S2" "the guide's command deletes the program's folder"
+    say "  Then step 2 again from its first command:"
+    run_block "install-$round" "$(install_commands "$standin")" || die "$S2" "step 2 again, from its first command"
+    check "$S2" "step 2 again: the check says $(cat "$g/install-ok") for the archive" sum_says_ok "install-$round"
+    guide_check "folders-$round" || die "$S2" "the guide's check of the folders runs"
+    cp "$work/folders-$round.open" "$work/folders.open"
+    check "$S2" "after the guide's answer, its check agrees with owner and mode" agrees_with_stat "folders-$round"
+done
+if [ "$round" -gt 0 ]; then record "$S2" pass "the guide's answer to a folder open to others makes its check clean"; fi
 check "$S2" "the program's folder, and every folder above it, only an administrator can change" \
-    only_an_administrator_can_change /opt/chopmark/chopmark /opt/chopmark/download/SHA256SUMS
+    only_an_administrator_can_change /opt/chopmark/chopmark
+check "$S2" "nothing your own user can write is between the download and the program (the downloaded files and every folder above them)" \
+    only_an_administrator_can_change "/opt/chopmark/download/$name.tar.gz" /opt/chopmark/download/SHA256SUMS
 
 # ---- 3. Run init as the new user ----------------------------------------------------------------
 
@@ -757,16 +846,49 @@ fi
 
 S6="6. Close the setup"
 heading "$S6 (guide line $(guide_lines close))"
-say "  (On this machine sudo asks no password, so there is nothing for sudo -k to forget; it runs as written.)"
+say "  (Your sudo here asks no password, so there is nothing for sudo -k to end; it runs as written.)"
 if run_block close "$(cat "$g/close")"; then record "$S6" pass "the guide's command runs"; else record "$S6" fail "the guide's command runs"; fi
-sudo_remembers_15_minutes() {
-    local said
-    said=$(as_root /usr/bin/sudo -V | grep -i 'timestamp timeout' || true)
-    say "sudo -V, as root: ${said:-no line about the timestamp timeout}"
-    case $said in *": 15.0 minutes"*) return 0 ;; esac
-    return 1
+
+# What the guide says of it: sudo -k ends what sudo remembers. The runner's own sudo asks no
+# password, so the check is made with a user made for it, "person", which has a password and a
+# sudo rule that asks for it. In a new pseudo-terminal, as that user: sudo -v, with the password
+# typed when sudo asks; sudo -n then shows whether sudo remembers it; then the guide's command;
+# then sudo -n again, which must fail: sudo asks again. Where sudo remembers nothing to begin
+# with, or never asks, there is nothing to check, and the claim goes to "not run here".
+person=person
+person_password=$(openssl rand -hex 16)
+credential "$person_password"
+sudo_k_script=$(printf '%s\n' \
+    '/usr/bin/sudo -v' \
+    'if /usr/bin/sudo -n /bin/true 2> /dev/null; then echo "sudo remembers the password: yes"; else echo "sudo remembers the password: no"; fi' \
+    "$(cat "$g/close")" \
+    'if /usr/bin/sudo -n /bin/true 2> /dev/null; then echo "after it: sudo still remembers"; else echo "after it: sudo asks again"; fi')
+sudo_k_status=0
+if getent passwd "$person" > /dev/null; then
+    sudo_k_status=9
+    say "A user named $person exists already on this machine."
+else
+    as_root /usr/sbin/useradd --create-home --shell /bin/bash "$person"
+    printf '%s:%s\n' "$person" "$person_password" | as_root /usr/sbin/chpasswd
+    printf '%s ALL=(ALL:ALL) ALL\n' "$person" > "$work/sudoers-person"
+    as_root /usr/bin/install -m 440 -o root -g root "$work/sudoers-person" /etc/sudoers.d/separate-user-check
+    printf '%s\t%s\n' '[Pp]assword[^\n]*: ?$' ANSWER_PASSWORD > "$work/sudo-questions"
+    say "  As $person, a user with a password, in a new pseudo-terminal (the password is typed when sudo asks):"
+    printf '%s\n' "$sudo_k_script" | indent '    | '
+    (cd / && ANSWER_PASSWORD=$person_password python3 -I "$helper" terminal "$work/sudo-k.raw" "$work/sudo-k.txt" "$work/sudo-questions" -- \
+        /usr/bin/sudo -u "$person" /bin/bash --noprofile --norc -c "$sudo_k_script") || sudo_k_status=$?
+    show_transcript "$work/sudo-k.txt"
+    as_root /bin/rm -f /etc/sudoers.d/separate-user-check
+fi
+sudo_k_ends_it() {
+    grep -E '^(sudo remembers|after it)' "$work/sudo-k.txt"
+    grep -q -x 'sudo remembers the password: yes' "$work/sudo-k.txt" && grep -q -x 'after it: sudo asks again' "$work/sudo-k.txt"
 }
-check "$S6" "sudo remembers the password 15 minutes by default on Ubuntu" sudo_remembers_15_minutes
+if [ "$sudo_k_status" = 0 ] && grep -q -x 'sudo remembers the password: yes' "$work/sudo-k.txt"; then
+    check "$S6" "after $(cat "$g/close"), sudo asks for the password again" sudo_k_ends_it
+else
+    skip "Step 6: that $(cat "$g/close") ends what sudo remembers: the check could not be made here (sudo did not ask for a password, or remembered none; the terminal is shown above)"
+fi
 
 # ---- 7. Open the review page (HTTP only) -------------------------------------------------------------
 
@@ -1125,8 +1247,9 @@ SU="Upgrades and init --replace"
 SN="What this does not protect against"
 heading "$SU: a new release (guide lines $(guide_lines upgrade-stop)-$(guide_lines upgrade-start))"
 say "  Item 2 reads: $(cat "$g/upgrade-words")"
-say "  On Linux every command of step 2 downloads, checks or installs, so step 2's commands run again,"
-say "  with the same stand-in for the downloads (there is no newer release: the same build is installed again)."
+say "  So step 2's commands run again from the first through the install of the program, from your home"
+say "  folder as in a new window, with the same stand-in for the downloads (there is no newer release:"
+say "  the same build is installed again)."
 service_is_stopped() {
     say "the service is $(active_state)"
     [ "$(active_state)" = inactive ]
@@ -1146,11 +1269,18 @@ if run_block upgrade-stop "$(cat "$g/upgrade-stop")"; then
 else
     record "$SU" fail "step 1 stops the service"
 fi
-if run_block reinstall "$(install_commands "$standin")"; then
-    record "$SU" pass "step 2: step 2's commands run again over the installed release"
+if run_block reinstall "$(install_commands "$standin" upgrade)" "$HOME"; then
+    record "$SU" pass "step 2: step 2's commands, from the first through the install of the program, run again from a new window"
 else
-    record "$SU" fail "step 2: step 2's commands run again over the installed release"
+    record "$SU" fail "step 2: step 2's commands, from the first through the install of the program, run again from a new window"
 fi
+nothing_downloaded_into_home() {
+    local found
+    found=$(cd "$HOME" && /bin/ls -d "$name.tar.gz" SHA256SUMS "$name" 2> /dev/null | tr '\n' ' ' || true)
+    say "in your home folder: ${found:-none of the downloaded files}; in the download folder: $(/bin/ls /opt/chopmark/download | tr '\n' ' ')"
+    [ -z "$found" ] && grep -F -x "$name.tar.gz: $(cat "$g/install-ok")" "$work/reinstall.out" > /dev/null
+}
+check "$SU" "the downloads go to the download folder, not to your home folder, and the check says $(cat "$g/install-ok")" nothing_downloaded_into_home
 check "$SU" "the program is the release, owned by root, mode 755" program_is_installed
 if run_block upgrade-start "$(cat "$g/upgrade-start")"; then
     check "$SU" "step 3 starts it again, and serve is ready" wait_ready
@@ -1193,9 +1323,8 @@ old_token_is_refused() {
     say "the agent token from before init --replace: HTTP $code"
     [ "$code" = 401 ]
 }
-check "$SU" "after init --replace, the old agent token is refused" old_token_is_refused
-say "  Not in this section of the guide: the agent needs the new token. Step 4 is done again with it"
-say "  (step 3 and the section on moving say so; init --replace says it too)."
+say "  The guide (line $(guide_lines upgrade-token)): $(cat "$g/upgrade-token")"
+check "$SU" "from then on Chopmark refuses the old token" old_token_is_refused
 write_agent_settings
 check "$SU" "with the new token in .mcp.json (step 4 again), the agent's calls are answered" agent_reads_a_row
 

@@ -79,12 +79,12 @@ On Linux, the user is a system user named `chopmark`, with no password and no lo
 
 ## 2. Install Chopmark
 
-The program goes into a folder owned by the administrator: `/Library/Chopmark` on macOS, `/opt/chopmark` on Linux. The download goes there too, so that nothing your own user can write is ever between the download and the program.
+The program goes into a folder owned by the administrator: `/Library/Chopmark` on macOS, `/opt/chopmark` on Linux. The download goes there too, so that nothing your own user can write is ever between the download and the program. Each folder is made with its owner and its mode stated, so that your umask does not decide who can write to it.
 
 On macOS:
 
 ```sh
-/usr/bin/sudo /bin/mkdir -p /Library/Chopmark/download
+/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g wheel /Library/Chopmark /Library/Chopmark/download
 cd /Library/Chopmark/download
 /usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
 /usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
@@ -93,7 +93,7 @@ cd /Library/Chopmark/download
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 chopmark-<version>-<target>/chopmark /Library/Chopmark/chopmark
 /usr/bin/sudo /bin/mkdir -m 700 /Library/Chopmark/data
 /usr/bin/sudo /usr/sbin/chown _chopmark /Library/Chopmark/data
-/usr/bin/sudo /bin/mkdir -p /Library/Logs/Chopmark
+/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g wheel /Library/Logs/Chopmark
 /usr/bin/sudo /usr/bin/touch /Library/Logs/Chopmark/serve.log
 /usr/bin/sudo /usr/sbin/chown _chopmark /Library/Logs/Chopmark/serve.log
 /usr/bin/sudo /bin/chmod 644 /Library/Logs/Chopmark/serve.log
@@ -104,7 +104,7 @@ The log is readable by every user of this machine: it holds what serve prints, w
 On Linux:
 
 ```sh
-/usr/bin/sudo /bin/mkdir -p /opt/chopmark/download
+/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g root /opt/chopmark /opt/chopmark/download
 cd /opt/chopmark/download
 /usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
 /usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
@@ -114,6 +114,35 @@ cd /opt/chopmark/download
 ```
 
 The check must say `OK` for the archive. If it does not, stop.
+
+Then check that only an administrator can change the program, or any folder above it. On macOS:
+
+```sh
+/bin/ls -ld / /Library /Library/Chopmark /Library/Chopmark/chopmark
+```
+
+On Linux:
+
+```sh
+/bin/ls -ld / /opt /opt/chopmark /opt/chopmark/chopmark
+```
+
+Every line must name `root` in its third column, the owner. The first column must have no `w` in its 6th and 9th places: those are the group's and everyone else's right to write. A good answer on Linux looks like this; on macOS the fourth column says `wheel`:
+
+```text
+drwxr-xr-x 20 root root    4096 Dec 20 09:12 /
+drwxr-xr-x  4 root root    4096 Dec 20 09:30 /opt
+drwxr-xr-x  3 root root    4096 Dec 20 09:30 /opt/chopmark
+-rwxr-xr-x  1 root root 9437184 Dec 20 09:30 /opt/chopmark/chopmark
+```
+
+A folder above the program that others can write to lets them replace the program, which runs as the new user and can read its passwords. If such a folder is yours to administer, take away the others' right to write to it (`<folder>` is the folder on that line):
+
+```sh
+/usr/bin/sudo /bin/chmod go-w <folder>
+```
+
+Anything in it may have been changed while it was open. So then delete the program's folder, with `/usr/bin/sudo /bin/rm -rf /Library/Chopmark` on macOS or `/usr/bin/sudo /bin/rm -rf /opt/chopmark` on Linux, and do this step again from its first command. If a folder is owned by another account, or is not yours to administer, install under another folder whose every line is clean, and use that folder in every command below. Do not go on until every line is clean.
 
 ## 3. Run init as the new user
 
@@ -204,7 +233,7 @@ EOF
 /usr/bin/tail /Library/Logs/Chopmark/serve.log
 ```
 
-On Linux, a systemd unit. `User=` is the user it runs as:
+On Linux, a systemd unit. `User=` is the user it runs as, and `Restart=always` starts it again whenever it stops, unless you stop it with `systemctl`:
 
 ```sh
 /usr/bin/sudo /usr/bin/tee /etc/systemd/system/chopmark.service > /dev/null <<'EOF'
@@ -217,7 +246,7 @@ Wants=network-online.target
 User=chopmark
 UMask=0077
 ExecStart=/opt/chopmark/chopmark serve --dir /var/lib/chopmark/data
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 [Install]
@@ -240,7 +269,7 @@ End sudo's memory of your password, then close the window:
 /usr/bin/sudo -k
 ```
 
-sudo remembers your password for some minutes in the terminal where you typed it: by default 5 minutes on macOS and 15 on Debian and Ubuntu.
+sudo remembers your password for a while in the terminal where you typed it. How long depends on the sudo program and its settings, and it differs between systems. `/usr/bin/sudo -k` ends it at once, whatever the length.
 
 ## 7. Open the review page
 
@@ -262,8 +291,10 @@ The one for your system must say `Permission denied`. Then start your agent and 
 Do them as you did the setup: in a new window of a plain terminal, with `/usr/bin/sudo` by its full path, and `/usr/bin/sudo -k` at the end.
 
 1. Stop the service: `/usr/bin/sudo /bin/launchctl bootout system/dev.chopmark.serve` on macOS, `/usr/bin/sudo /bin/systemctl stop chopmark` on Linux.
-2. Install the new release with the commands of step 2 that download, check and install the program; or run `init --replace` with the command of step 3, `--replace` added.
+2. Install the new release with step 2's commands, from the first through the `install` that puts the program in its folder. A new window starts in your home folder: run the first commands too, so that the `cd` among them takes you to the download folder. Or run `init --replace` with the command of step 3, `--replace` added.
 3. Start it again: `/usr/bin/sudo /bin/launchctl bootstrap system /Library/LaunchDaemons/dev.chopmark.serve.plist` on macOS, `/usr/bin/sudo /bin/systemctl start chopmark` on Linux.
+
+After `init --replace`, give your agent the new token, as in step 4. From then on Chopmark refuses the old one.
 
 ## The review passphrase
 

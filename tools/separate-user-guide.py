@@ -104,13 +104,19 @@ def find_section(sections, heading: str):
     return found[0]
 
 
-def linux_block(sections, heading: str) -> dict:
-    """The one code block of a section whose paragraph before it starts with "On Linux"."""
+def linux_blocks(sections, heading: str, count: int) -> list[dict]:
+    """The code blocks of a section whose paragraph before each starts with "On Linux", in
+    order; there must be `count` of them."""
     section = find_section(sections, heading)
     found = [b for b in code_blocks(section[2]) if b['before'].startswith('On Linux')]
-    if len(found) != 1:
-        fail(f'Section "{heading}" (line {section[1]}) has {len(found)} code blocks after a paragraph that starts "On Linux", not one.')
-    return found[0]
+    if len(found) != count:
+        fail(f'Section "{heading}" (line {section[1]}) has {len(found)} code blocks after a paragraph that starts "On Linux", not {count}.')
+    return found
+
+
+def linux_block(sections, heading: str) -> dict:
+    """The one code block of a section whose paragraph before it starts with "On Linux"."""
+    return linux_blocks(sections, heading, 1)[0]
 
 
 def only_block(sections, heading: str) -> dict:
@@ -186,10 +192,13 @@ def blocks(guide: str, folder: str) -> int:
     expect_placeholders('Step 1', text_of(b), set())
     keep('make-user', where(b), text_of(b))
 
-    # Step 2: the program. The two downloads are named by the file each one fetches.
-    b = linux_block(sections, '2. Install Chopmark')
+    # Step 2: the program. The two downloads are named by the file each one fetches. Then the
+    # check of the program and every folder above it, its rule, and what to do when a folder
+    # above is open to others.
+    heading = '2. Install Chopmark'
+    b, folders = linux_blocks(sections, heading, 2)
     expect_lines('Step 2', b, [
-        r'/usr/bin/sudo /bin/mkdir -p /opt/chopmark/download',
+        r'/usr/bin/sudo /usr/bin/install -d (?:\S+ )*/opt/chopmark /opt/chopmark/download',
         r'cd /opt/chopmark/download',
         r'/usr/bin/sudo /usr/bin/curl -q \S+ https://github\.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>\.tar\.gz',
         r'/usr/bin/sudo /usr/bin/curl -q \S+ https://github\.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS',
@@ -198,9 +207,23 @@ def blocks(guide: str, folder: str) -> int:
         r'/usr/bin/sudo /usr/bin/install (?:\S+ )*chopmark-<version>-<target>/chopmark /opt/chopmark/chopmark',
     ])
     expect_placeholders('Step 2', text_of(b), {'<version>', '<target>'})
-    n, _ = expect_sentence(sections, '2. Install Chopmark', r'The check must say `OK` for the archive\.')
+    n, _ = expect_sentence(sections, heading, r'The check must say `OK` for the archive\.')
     keep('install', where(b), text_of(b))
     keep('install-ok', str(n), 'OK\n')
+    expect_lines('Step 2, the folders', folders, [r'/bin/ls -ld(?: /\S*)+ /opt/chopmark/chopmark'])
+    expect_placeholders('Step 2, the folders', text_of(folders), set())
+    keep('folders-check', where(folders), text_of(folders))
+    n, _ = expect_sentence(sections, heading, r'Every line must name `root` in its third column, the owner\. The first column must have no `w` in its 6th and 9th places')
+    keep('folders-rule', str(n), 'owner root (third column); no w at the 6th or 9th place of the first column\n')
+    remedy = [x for x in code_blocks(find_section(sections, heading)[2]) if any('<folder>' in t for _, t in x['lines'])]
+    if len(remedy) != 1:
+        fail(f'Step 2: {len(remedy)} code blocks name <folder>, not one (the command for a folder open to others).')
+    expect_lines('Step 2, a folder open to others', remedy[0], [r'/usr/bin/sudo /bin/chmod go-w <folder>'])
+    keep('folders-remedy', where(remedy[0]), text_of(remedy[0]))
+    n, m = expect_sentence(sections, heading, r'`(/usr/bin/sudo /bin/rm -rf /opt/chopmark)` on Linux, and do this step again from its first command\.')
+    keep('folders-remove', str(n), m.group(1) + '\n')
+    n, _ = expect_sentence(sections, heading, r'Do not go on until every line is clean\.')
+    keep('folders-clean', str(n), 'every line is clean\n')
 
     # Step 3: init as the new user.
     b = linux_block(sections, '3. Run init as the new user')
@@ -251,10 +274,12 @@ def blocks(guide: str, folder: str) -> int:
     n, m = expect_sentence(sections, '5. Start serve as a service', r"The log's last line, `(Review page: http://localhost:\d+)`, says serve is ready\.")
     keep('ready', str(n), m.group(1) + '\n')
 
-    # Step 6: closing the setup.
+    # Step 6: closing the setup, and what the guide says sudo -k does.
     b = only_block(sections, '6. Close the setup')
     expect_lines('Step 6', b, [r'/usr/bin/sudo -k'])
     keep('close', where(b), text_of(b))
+    n, _ = expect_sentence(sections, '6. Close the setup', r'`/usr/bin/sudo -k` ends it at once, whatever the length\.')
+    keep('close-says', str(n), 'sudo -k ends what sudo remembers\n')
 
     # Step 8: the check as yourself, the line for Linux.
     b = only_block(sections, '8. Check that it worked')
@@ -282,9 +307,13 @@ def blocks(guide: str, folder: str) -> int:
             fail(f'"{heading}", item {number} (line {n}): its command for Linux is not {pattern}:\n    {t}')
         keep(name, str(n), found[0] + '\n')
     n, t = items['2']
-    if not re.fullmatch(r'2\. Install the new release with the commands of step 2 that download, check and install the program; or run `init --replace` with the command of step 3, `--replace` added\.', t):
+    if not re.fullmatch(r"2\. Install the new release with step 2's commands, from the first through the `install` that puts the program in its folder\. "
+                        r'A new window starts in your home folder: run the first commands too, so that the `cd` among them takes you to the download folder\. '
+                        r'Or run `init --replace` with the command of step 3, `--replace` added\.', t):
         fail(f'"{heading}", item 2 (line {n}) no longer reads as this script follows it:\n    {t}')
     keep('upgrade-words', str(n), t + '\n')
+    n, m = expect_sentence(sections, heading, r'(After `init --replace`, give your agent the new token, as in step 4\. From then on Chopmark refuses the old one\.)')
+    keep('upgrade-token', str(n), m.group(1) + '\n')
 
     os.makedirs(folder, exist_ok=True)
     for name, place, text in out:
