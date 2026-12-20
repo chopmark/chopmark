@@ -228,17 +228,23 @@ fn f1_the_docs_quote_what_serve_s_log_and_the_review_page_say_when_the_version_c
     for doc in ["docs/INTERFACE.md", "docs/NOTES.md", "README.md", "CHANGELOG.md"] {
         assert!(!read(doc).contains("refuses every session"), "{doc}");
     }
-    let bar = format!("its bar says `<database>: <those words> {}`", crate::app::REFUSED_BAR_TAIL);
+    // Ruling U1 of the page states: the bar, the decision bar and the script say it in short; the
+    // Database page holds serve's words once.
+    let bar = format!("its bar says `<database>: {}`", crate::app::REFUSED_BAR);
+    let decide = format!("the decision bar says `<database>: {}` in bold and `{}`", crate::detail::REFUSED_LEAD, crate::detail::REFUSED_DECIDE);
+    let another = format!("followed by `{}`", crate::setup::REFUSED_ANOTHER);
     for words in [
         bar.as_str(),
-        "the decision bar says `<database>: <those words> You can read this change; deciding waits until serve is started again.`",
+        decide.as_str(),
+        another.as_str(),
         "`Sessions refused, checked <hh:mm>`",
         "`Reload this page after serve is started again.`",
     ] {
         assert!(interface.contains(words), "{words:?} is not in INTERFACE");
     }
-    // Ruling H1 of round P3: the script's spoken notice says what the bar says.
-    assert!(interface.contains(&format!("the script says aloud what the bar says, with the words `/health` gives: `<database>: <those words> {}` (ruling H1 of round P3)", crate::app::REFUSED_BAR_TAIL)));
+    assert!(!interface.contains("<those words> You can read"), "the bars no longer repeat serve's words");
+    // Rulings U1 and V1: the script's notice is its own short sentence, said once.
+    assert!(interface.contains("the script says once, in its own words, `<database>: the server's version changed. Deciding waits until serve is started again.`; the bar is not a live region of its own"));
     assert!(interface.contains("the script says `Serve accepts sessions again.`; after a database that did not answer, it says `The database is reachable again.`"));
     assert!(!interface.contains("the script's words for this state are not changed yet"));
 }

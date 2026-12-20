@@ -323,6 +323,8 @@ async fn call_tool(service: &ChangeService, params: &Map<String, Value>, agent: 
     // call is recorded as an internal error too, not as a refusal (ruling P1A-18).
     let target = match &outcome {
         Err(refusal) if refusal.0 == internal_error(name) => Target::InternalError,
+        // Ruling U8 of the page states: the Agent page says why, in Chopmark's own words.
+        Err(refusal) if target == Target::Nothing => Target::Refused(crate::agent::refusal_gist(&refusal.0)),
         _ => target,
     };
     service.agent.record(crate::agent::Call { at_ms: crate::util::now_ms(), tool, ok: outcome.is_ok(), target });

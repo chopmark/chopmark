@@ -260,8 +260,19 @@ pub enum PingFailed {
     /// The database did not answer, or not in time: a sentence for the page.
     NoAnswer(String),
     /// The database answered, and serve refuses its sessions until it is started again (ruling
-    /// F1 of round P3): what serve's log said, which the page says in place of "not reachable".
-    Refused(String),
+    /// F1 of round P3), which the page says in place of "not reachable".
+    Refused(SessionsRefused),
+}
+
+/// Why serve refuses the database's sessions (ruling F1 of round P3), in the engine's words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionsRefused {
+    /// What serve's log said: the whole explanation, which the Database page shows once (ruling
+    /// U1 of the page states).
+    pub note: String,
+    /// The Database page's Server fact while it lasts: the version the server named at login and
+    /// the one serve found when it started, both (ruling U1 of the page states).
+    pub server: String,
 }
 
 /// One database engine. The core asks a database for nothing except through this.
@@ -284,9 +295,20 @@ pub trait Engine: Send + Sync + Sized {
     /// `config.database` (the engine compared it) and no reach problem exists now.
     async fn check_at_start(&self, config: &Config) -> Result<StartReport, crate::term::Refusal>;
 
-    /// Health: a new connection as the reader and the cheapest round trip, within
-    /// `timeout`, connecting included. Read only. Err says why, for the page.
+    /// Health: a new connection as the writer and the cheapest round trip, within `timeout`,
+    /// connecting included. Read only. Err says why, for the page. Deciding is off while it fails,
+    /// and for nothing else (rulings X1 and Y1 of the page states): the role that applies is the
+    /// one asked, never the role the agent's reads use.
     async fn ping(&self, timeout: Duration) -> Result<Duration, PingFailed>;
+
+    /// The reader's half of the health check (rulings X2 and Y1 of the page states): Some(false)
+    /// only when the server refused the reader's login, Some(true) when it logged in, None when
+    /// this engine does not check it or the check said neither. Read only; within `timeout`. It
+    /// never turns deciding off.
+    async fn reader_can_log_in(&self, timeout: Duration) -> Option<bool> {
+        let _ = timeout;
+        None
+    }
 
     /// The agent's describe, and the Database page's summary. Runs no agent text; holds
     /// answers to catalogMaxBytes; gives every reason an action is not possible.
@@ -430,6 +452,17 @@ impl AnyEngine {
             AnyEngine::MySql(e) => e.ping(timeout).await,
             #[cfg(test)]
             AnyEngine::Test(e) => e.ping(timeout).await,
+        }
+    }
+
+    pub async fn reader_can_log_in(&self, timeout: Duration) -> Option<bool> {
+        match self {
+            #[cfg(feature = "postgres")]
+            AnyEngine::Postgres(e) => e.reader_can_log_in(timeout).await,
+            #[cfg(feature = "mysql")]
+            AnyEngine::MySql(e) => e.reader_can_log_in(timeout).await,
+            #[cfg(test)]
+            AnyEngine::Test(e) => e.reader_can_log_in(timeout).await,
         }
     }
 
@@ -745,6 +778,7 @@ pub(crate) mod tests {
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         assert_send(&engine.check_at_start(&config));
         assert_send(&engine.ping(Duration::from_secs(1)));
+        assert_send(&engine.reader_can_log_in(Duration::from_secs(1)));
         assert_send(&engine.describe(Work { limits: &limits, permit: None }, true));
         assert_send(&engine.read(Work { limits: &limits, permit: None }, &request));
         let input = ProposalInput { object: Value::Null, reason: String::new(), action: Action::Update, operations: Operations::Rows(Vec::new()) };

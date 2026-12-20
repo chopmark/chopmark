@@ -448,8 +448,9 @@
       checkHealth(true);
       return;
     }
-    if (act === 'off') {
-      unreachableSay();
+    if (act === 'off' || act === 'refused') {
+      // A greyed Approve or Reject while deciding is off says why: the bar's own sentence.
+      offSay(t);
       return;
     }
     if (act === 'kbd') {
@@ -865,9 +866,9 @@
     } else if (key === 'k' || key === 'K') {
       e.preventDefault();
       step(-1);
-    } else if ((key === 'a' || key === 'A' || key === 'r' || key === 'R') && doc.querySelector('.decide [data-act=off]')) {
+    } else if ((key === 'a' || key === 'A' || key === 'r' || key === 'R') && doc.querySelector('.decide [aria-disabled=true]')) {
       e.preventDefault();
-      unreachableSay();
+      offSay(doc.querySelector('.decide [aria-disabled=true]'));
     } else if (key === 'a' || key === 'A') {
       var a = doc.querySelector('.decide [data-act=approve]');
       if (a) {
@@ -1099,22 +1100,43 @@
   }
 
   // ---- the database's health: every 5 s while the tab is visible -----------------------------
+  // The state the last check found: 'ok', 'down' (the database does not answer) or 'refused'
+  // (serve refuses its sessions; ruling F1 of round P3), both of which turn deciding off, or
+  // 'reader' (the writer answers and the reader cannot log in; ruling X2 of the page states),
+  // which does not. Null until the first check, which compares with what the page was drawn with.
   var healthy = null;
-  // Whether the last check found serve refusing the database's sessions (ruling F1 of round P3).
-  var wasRefused = false;
+  // What the bar across the app shows: the same four states.
+  function shownState() {
+    var bar = doc.getElementById('sysbar');
+    if (!bar || bar.hidden) return 'ok';
+    var drawn = bar.getAttribute('data-state');
+    return drawn === 'refused' || drawn === 'reader' ? drawn : 'down';
+  }
   function unreachableSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
     say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. Deciding waits until it is back.');
   }
-  // Ruling H1 of round P3: the database answers and serve refuses its sessions. Said as the bar
-  // says it, with the server's words from the check, and never as "not reachable".
-  function refusedSay(note) {
+  // Ruling X2 of the page states: said once, when the state begins; deciding stays on.
+  function readerSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
-    say((ws ? ws.getAttribute('data-name') : 'The database') + ': ' + note + ' You can read changes; approving and rejecting wait until serve is started again.');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ": Chopmark's reading role cannot log in. You can still decide.");
   }
-  // When the database comes or goes, the parts that say so are taken from the page asked for
-  // again: the bar across the app, the sidebar's database, and the decision bar when nothing
-  // in it is in use (design sections 26.12 and 26.14, B7 and F5).
+  // Ruling U1 of the page states: one short sentence of the script's own, said once when the
+  // state begins; the bar is not a live region of its own (ruling V1).
+  function refusedSay() {
+    var ws = doc.querySelector('.side .ws[data-name]');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ": the server's version changed. Deciding waits until serve is started again.");
+  }
+  // A greyed button of the decision bar, pressed or asked for with A or R: the sentence that
+  // describes it (aria-describedby), which says why deciding is off, in either state.
+  function offSay(button) {
+    var why = button && doc.getElementById(button.getAttribute('aria-describedby') || 'offWhy');
+    if (why) say(why.textContent);
+  }
+  // When the state changes, the parts that say it are taken from the page asked for again: the
+  // bar across the app, the sidebar's database, the first run's line about the database, and
+  // the decision bar when nothing in it is in use (design sections 26.12 and 26.14, B7 and F5;
+  // ruling U3 of the page states).
   function healthParts() {
     return ask(location.href, 'text/html').then(function (next) {
       var bar = doc.getElementById('sysbar');
@@ -1123,6 +1145,9 @@
       var ws = doc.querySelector('.side .ws');
       var ws2 = next.querySelector('.side .ws');
       if (ws && ws2) ws.replaceWith(doc.adoptNode(ws2));
+      var line = doc.getElementById('firstDb');
+      var line2 = next.getElementById('firstDb');
+      if (line && line2) line.replaceWith(doc.adoptNode(line2));
       var decide = doc.getElementById('decide');
       var decide2 = next.getElementById('decide');
       var pane2 = next.getElementById('detail');
@@ -1142,19 +1167,20 @@
     }
     ask(inbox + 'health', 'application/json')
       .then(function (h) {
-        var reachable = h.reachable === true;
-        var note = !reachable && typeof h.refused === 'string' ? h.refused : '';
-        var bar = doc.getElementById('sysbar');
-        var shownDown = !!bar && !bar.hidden;
-        if (healthy !== null && reachable !== healthy) {
-          // After refused sessions the database had answered all along: "reachable again" is not true.
-          if (reachable) say(wasRefused ? 'Serve accepts sessions again.' : 'The database is reachable again.');
-          else if (note) refusedSay(note);
+        var refused = h.reachable !== true && typeof h.refused === 'string';
+        var state = h.reachable === true ? (h.readerCanLogIn === false ? 'reader' : 'ok') : refused ? 'refused' : 'down';
+        if (healthy === null) healthy = shownState();
+        // Said once, when the state begins, also on a move between "not reachable" and
+        // "refused"; after refused sessions the database had answered all along, so "reachable
+        // again" is not true then, nor after the reader's login was refused.
+        if (state !== healthy) {
+          if (state === 'ok') say(healthy === 'refused' ? 'Serve accepts sessions again.' : healthy === 'reader' ? "Chopmark's reading role can log in again." : 'The database is reachable again.');
+          else if (state === 'reader') readerSay();
+          else if (refused) refusedSay();
           else unreachableSay();
         }
-        healthy = reachable;
-        wasRefused = note !== '';
-        if (shownDown === reachable) return healthParts();
+        healthy = state;
+        if (shownState() !== state) return healthParts();
       })
       .catch(function () {})
       .then(function () {

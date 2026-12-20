@@ -83,15 +83,27 @@ struct Session {
     dismissed: Option<String>,
 }
 
-/// The last health check of the database (design section 26.12): when it ran, and what it found.
+/// The last health check of the database (design section 26.12): when it began and ended, and
+/// what it found.
 struct HealthCheck {
     at: tokio::time::Instant,
+    started: tokio::time::Instant,
     health: crate::app::Health,
 }
 
 /// Whether a new health check may run: none ran yet, or the last is HEALTH_EVERY old.
 fn health_due(last: Option<&HealthCheck>) -> bool {
     last.is_none_or(|h| h.at.elapsed() >= HEALTH_EVERY)
+}
+
+/// Why deciding is off after a health check, or None (ruling U2 of the page states). Only the
+/// writer's half counts (rulings X1 and Y1): a reader that cannot log in leaves deciding on.
+pub(crate) fn deciding_off(health: &crate::app::Health) -> Option<crate::service::DecidingOff> {
+    match (health.reachable, &health.refused) {
+        (true, _) => None,
+        (false, Some(_)) => Some(crate::service::DecidingOff::Refused),
+        (false, None) => Some(crate::service::DecidingOff::NotReachable),
+    }
 }
 
 /// At most one check of the database this often, however many pages and polls ask.
@@ -117,6 +129,10 @@ fn tables_fresh(last: Option<&TablesRead>) -> bool {
 /// A check gives up after this long.
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Why the Database page has no tables while the server refuses the reader's login (ruling X2 of
+/// the page states), after "Chopmark could not read the tables just now:".
+pub const READER_TABLES: &str = "Chopmark's reading role cannot log in.";
+
 pub struct Web {
     service: Arc<ChangeService>,
     allowed_hosts: [String; 3],
@@ -128,6 +144,13 @@ pub struct Web {
     hashing: tokio::sync::Semaphore,
     /// The last health check; held while one runs, so checks never overlap.
     health: tokio::sync::Mutex<Option<HealthCheck>>,
+    /// What the last health check found, for pages that must not wait: also while the next
+    /// check runs (ruling U3 of the page states: a page drawn then tells the truth).
+    last_health: Mutex<Option<crate::app::Health>>,
+    /// The last check that found deciding off: a decision the service held back draws its whole
+    /// page from it when a later check has already cleared the state, so that the banner and the
+    /// bars say one state (ruling X4 of the page states).
+    last_off: Mutex<Option<crate::app::Health>>,
     /// The last read of the tables for the Database page; held while one runs (design section 26.13).
     tables: tokio::sync::Mutex<Option<TablesRead>>,
     /// The init commands the Setup pages give.
@@ -286,6 +309,8 @@ impl Web {
             limiter: Mutex::new(limiter),
             hashing: tokio::sync::Semaphore::new(2),
             health: tokio::sync::Mutex::new(None),
+            last_health: Mutex::new(None),
+            last_off: Mutex::new(None),
             tables: tokio::sync::Mutex::new(None),
             commands,
             service,
@@ -325,12 +350,18 @@ impl Web {
             return t.result.clone();
         }
         if let Some(h) = self.health_now().filter(|h| !h.reachable) {
-            // Ruling F1 of round P3: refused sessions are said as serve's log says them.
-            if let Some(note) = h.refused {
-                return Err(note);
+            // Ruling F1 of round P3: refused sessions are not "not reachable". Ruling U1 of the page
+            // states: the page's banner says the whole of it once; here, the cause alone.
+            if h.refused.is_some() {
+                return Err("the server's version changed.".into());
             }
             let db = &self.service.config.database;
-            return Err(format!("{} is not reachable at {}:{}.", db.database, db.host, db.port));
+            return Err(format!("{} is not reachable at {}.", db.database, crate::app::address(db)));
+        }
+        // Ruling X2 of the page states: the tables are read as the reader, whose login the server
+        // refused at the last check; the page says that, once, without another refused login.
+        if self.health_now().is_some_and(|h| h.reader_locked_out()) {
+            return Err(READER_TABLES.into());
         }
         let result = match tokio::time::timeout(TABLES_TIMEOUT, self.service.describe_for_page()).await {
             Ok(Ok(d)) => Ok(Arc::new(d)),
@@ -613,10 +644,12 @@ impl Web {
             return match csrf {
                 Some(_) => {
                     let h = self.health().await;
-                    let mut said = serde_json::json!({"reachable": h.reachable, "roundTripMs": h.round_trip_ms, "since": h.since});
+                    // Ruling Y1 of the page states: "reachable" is the writer's; the reader's state
+                    // is a field of its own, which never turns deciding off.
+                    let mut said = serde_json::json!({"reachable": h.reachable, "roundTripMs": h.round_trip_ms, "since": h.since, "readerCanLogIn": h.reader_can_log_in});
                     // Ruling F1 of round P3: only when serve refuses the database's sessions.
-                    if let Some(note) = h.refused {
-                        said["refused"] = serde_json::Value::String(note);
+                    if let Some(refused) = h.refused {
+                        said["refused"] = serde_json::Value::String(refused.note);
                     }
                     respond(200, "application/json; charset=utf-8", format!("{said}\n"))
                 }
@@ -708,22 +741,54 @@ impl Web {
     /// requests at once; a check gives up after HEALTH_TIMEOUT. Only an unlocked session's
     /// pages and its health poll ask (design section 26.12).
     async fn health(&self) -> crate::app::Health {
+        self.check_health(None).await
+    }
+
+    /// A health check made after the decision now arriving (rulings X1 and U2 of the page
+    /// states): serve asks the writer itself, rather than take what an open page last saw. Checks
+    /// still never overlap; a check that another decision began after this one arrived is used.
+    async fn health_for_decision(&self) -> crate::app::Health {
+        self.check_health(Some(tokio::time::Instant::now())).await
+    }
+
+    /// One check: the writer's half (`ping`, which alone turns deciding off) and the reader's half
+    /// (for the page; ruling X2), at once, each within HEALTH_TIMEOUT. With `fresh_after`, only a
+    /// check begun after it is used; without, one younger than HEALTH_EVERY is.
+    async fn check_health(&self, fresh_after: Option<tokio::time::Instant>) -> crate::app::Health {
         let mut last = self.health.lock().await;
-        if !health_due(last.as_ref())
-            && let Some(h) = last.as_ref()
-        {
+        let usable = match fresh_after {
+            Some(arrived) => last.as_ref().is_some_and(|h| h.started > arrived),
+            None => !health_due(last.as_ref()),
+        };
+        if usable && let Some(h) = last.as_ref() {
             return h.health.clone();
         }
-        let checked = self.service.ping(HEALTH_TIMEOUT).await;
+        let started = tokio::time::Instant::now();
+        let (checked, reader) = tokio::join!(self.service.ping(HEALTH_TIMEOUT), self.service.reader_can_log_in(HEALTH_TIMEOUT));
         let previous = last.as_ref().map(|h| h.health.clone());
-        let health = crate::app::Health::after(previous.as_ref(), checked.map(|d| d.as_millis() as u64), now_ms());
-        *last = Some(HealthCheck { at: tokio::time::Instant::now(), health: health.clone() });
+        let health = crate::app::Health::after(previous.as_ref(), checked.map(|d| d.as_millis() as u64), reader, now_ms());
+        *last = Some(HealthCheck { at: tokio::time::Instant::now(), started, health: health.clone() });
+        // Ruling U2 of the page states: what the check found is what serve knows when a decision
+        // comes in, on every engine; the pages draw the same state. The page's copy is written
+        // first, so that whoever finds deciding off finds the check that turned it off (X4).
+        let off = deciding_off(&health);
+        *self.last_health.lock().expect("last health") = Some(health.clone());
+        if off.is_some() {
+            *self.last_off.lock().expect("last off") = Some(health.clone());
+        }
+        self.service.set_deciding_off(off);
         health
+    }
+
+    /// The check a decision the service held back was held back by (ruling X4 of the page
+    /// states): the last one, when it still says deciding is off, else the last that said so.
+    fn health_when_held(&self) -> Option<crate::app::Health> {
+        self.health_now().filter(|h| deciding_off(h).is_some()).or_else(|| self.last_off.lock().expect("last off").clone())
     }
 
     /// The health as last checked, without checking: for pages that must not wait.
     fn health_now(&self) -> Option<crate::app::Health> {
-        self.health.try_lock().ok().and_then(|h| h.as_ref().map(|h| h.health.clone()))
+        self.last_health.lock().expect("last health").clone()
     }
 
     /// What the session's next page says once in the live region, taken.
@@ -763,17 +828,23 @@ impl Web {
 
     fn inbox(&self, req: &Request<Incoming>, csrf: &str, root: &str, selected: Option<&str>, asked: Asked, error: Option<BarError>, message: String) -> Response<Body> {
         let sid = self.session_id(req);
-        match self.inbox_html(sid.as_deref(), csrf, root, selected, asked, error, message) {
+        match self.inbox_html(sid.as_deref(), csrf, root, selected, asked, error, message, None) {
             Ok((status, page)) => html(status, page),
             Err(r) => r,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn inbox_html(&self, sid: Option<&str>, csrf: &str, root: &str, selected: Option<&str>, asked: Asked, error: Option<BarError>, message: String) -> Result<(u16, String), Response<Body>> {
+    fn inbox_html(&self, sid: Option<&str>, csrf: &str, root: &str, selected: Option<&str>, asked: Asked, error: Option<BarError>, message: String, form: Option<FormAnswer>) -> Result<(u16, String), Response<Body>> {
         let now = now_ms();
         let (waiting, attention, needing) = self.service.store.inbox(now).map_err(Self::read_failed)?;
-        let shell = Shell { root, csrf, database: &self.service.config.database, waiting: waiting.len(), place: Place::Inbox, health: self.health_now(), ends: self.session_ends(sid), agent: self.agent_side() };
+        // One health for the whole page: the bar across the app, the sidebar and the decision bar
+        // (ruling X4 of the page states; audit U2A-6).
+        let (health, try_href) = match form {
+            Some(f) => (f.health.or_else(|| self.health_now()), Some(f.try_href)),
+            None => (self.health_now(), None),
+        };
+        let shell = Shell { product: self.service.words().product, root, csrf, database: &self.service.config.database, waiting: waiting.len(), place: Place::Inbox, health: health.clone(), ends: self.session_ends(sid), agent: self.agent_side(), try_href };
         let chosen = selected.map(str::to_string);
         let extra = chosen.as_deref().filter(|id| is_change_id(id)).and_then(|id| self.service.store.summary(id));
         // The change applied last, for the stamp of an empty Inbox (craft S10): read only when
@@ -856,8 +927,8 @@ impl Web {
             next: at.and_then(|i| ids.get(i + 1).cloned()),
             fresh,
             next_waiting,
-            reachable: self.health_now().is_none_or(|h| h.reachable),
-            refused: self.health_now().and_then(|h| h.refused),
+            reachable: health.as_ref().is_none_or(|h| h.reachable),
+            refused: health.and_then(|h| h.refused).map(|r| r.note),
             lock_timeout_ms: self.service.limits.lock_timeout_ms,
             dismissed: change.dismissed_at.clone(),
             rows_estimate: change.table_rows_estimate,
@@ -878,7 +949,7 @@ impl Web {
             (None, false, None) if chosen.is_some() => said,
             _ => String::new(),
         };
-        let title = format!("{}, {} · Inbox", title_text(&view), crate::app::chip_parts(view.status).2.to_lowercase());
+        let title = format!("{}, {} · Inbox", title_text(&view), crate::app::chip_of(view.status, crate::detail::cannot_decide_view(&view)).2.to_lowercase());
         Ok((200, crate::app::app_page_with(&title, &shell, if chosen.is_some() { "detail-open" } else { "" }, &page, &say, &toasts)))
     }
 
@@ -902,7 +973,7 @@ impl Web {
             count(crate::store::Listing::Any(crate::store::UNWRITTEN)),
         ];
         let sid = self.session_id(req);
-        let shell = Shell { root, csrf, database: &self.service.config.database, waiting: store.pending().0, place: Place::History, health: self.health_now(), ends: self.session_ends(sid.as_deref()), agent: self.agent_side() };
+        let shell = Shell { product: self.service.words().product, root, csrf, database: &self.service.config.database, waiting: store.pending().0, place: Place::History, health: self.health_now(), ends: self.session_ends(sid.as_deref()), agent: self.agent_side(), try_href: None };
         let list = HistoryList { listing, page, total, items: &items, counts, retention_days: self.service.config.retention_days };
         let ids = list.ids();
         let id = selected.map(str::to_string).or_else(|| ids.first().cloned());
@@ -952,8 +1023,8 @@ impl Web {
             next: at.and_then(|i| ids.get(i + 1).cloned()),
             fresh: false,
             next_waiting: None,
-            reachable: self.health_now().is_none_or(|h| h.reachable),
-            refused: self.health_now().and_then(|h| h.refused),
+            reachable: shell.health.as_ref().is_none_or(|h| h.reachable),
+            refused: shell.health.as_ref().and_then(|h| h.refused.as_ref()).map(|r| r.note.clone()),
             lock_timeout_ms: self.service.limits.lock_timeout_ms,
             dismissed: change.dismissed_at.clone(),
             rows_estimate: change.table_rows_estimate,
@@ -961,7 +1032,7 @@ impl Web {
         };
         let (page_html, said) = split_view(&shell, Beside::History(&list), &view, &cx, now, selected.is_some());
         if selected.is_some() {
-            title = format!("{}, {} · History", title_text(&view), crate::app::chip_parts(view.status).2.to_lowercase());
+            title = format!("{}, {} · History", title_text(&view), crate::app::chip_of(view.status, crate::detail::cannot_decide_view(&view)).2.to_lowercase());
         }
         let say = if say.is_empty() && selected.is_some() { said } else { say };
         html(200, app_page(&title, &shell, if selected.is_some() { "detail-open" } else { "" }, &page_html, &say))
@@ -973,7 +1044,7 @@ impl Web {
         let tables = self.tables().await;
         let service = &self.service;
         let health = self.health_now();
-        let shell = Shell { root, csrf, database: &service.config.database, waiting: service.store.pending().0, place: Place::Database, health: health.clone(), ends: self.session_ends(sid.as_deref()), agent: self.agent_side() };
+        let shell = Shell { product: service.words().product, root, csrf, database: &service.config.database, waiting: service.store.pending().0, place: Place::Database, health: health.clone(), ends: self.session_ends(sid.as_deref()), agent: self.agent_side(), try_href: None };
         let view = crate::setup::database_page(&crate::setup::DatabaseView {
             database: &service.config.database,
             words: service.words(),
@@ -1007,7 +1078,7 @@ impl Web {
             now - ((t.hour * 3600 + t.minute * 60 + t.second) * 1000) - now.rem_euclid(1000)
         };
         let waiting = service.store.pending().0;
-        let shell = Shell { root, csrf, database: &service.config.database, waiting, place: Place::Agent, health: self.health_now(), ends: self.session_ends(sid.as_deref()), agent: side.clone() };
+        let shell = Shell { product: service.words().product, root, csrf, database: &service.config.database, waiting, place: Place::Agent, health: self.health_now(), ends: self.session_ends(sid.as_deref()), agent: side.clone(), try_href: None };
         let mcp_url = self.mcp_url();
         let view = crate::setup::agent_page(&crate::setup::AgentView {
             root,
@@ -1184,7 +1255,7 @@ impl Web {
                 with_header(text(303, "Dismissed."), "Location", "../../")
             }
             Err(Decision::NotFound) => text(404, "No such change."),
-            Err(Decision::Conflict(message)) => match self.inbox_html(Some(&sid), &csrf, &format!("/s/{segment}/"), Some(&id), Asked::default(), Some(BarError::Top(message)), String::new()) {
+            Err(Decision::Conflict(message)) => match self.inbox_html(Some(&sid), &csrf, &format!("/s/{segment}/"), Some(&id), Asked::default(), Some(BarError::Top(message)), String::new(), Some(FormAnswer::at(segment, &id, None, None))) {
                 Ok((_, body)) => html(409, body),
                 Err(r) => r,
             },
@@ -1198,10 +1269,24 @@ impl Web {
 
     /// The change's page in answer to a decision that did not go through: the Inbox with the
     /// bar in the same mode and the message kept. It is shown at
-    /// /s/<segment>/changes/<id>/approve (or /reject), so its links go up two levels.
-    fn decide_page(&self, sid: &str, segment: &str, id: &str, csrf: &str, mode: Mode, error: BarError, message: String) -> Result<(u16, String), Response<Body>> {
+    /// /s/<segment>/changes/<id>/approve (or /reject), so its links go up two levels; "Try now"
+    /// leads to the change's own page in the same mode (ruling X4 of the page states). `health`:
+    /// the check the whole page is drawn from, when it answers "nothing was decided".
+    #[allow(clippy::too_many_arguments)]
+    fn decide_page(&self, sid: &str, segment: &str, id: &str, csrf: &str, mode: Mode, error: BarError, message: String, health: Option<crate::app::Health>) -> Result<(u16, String), Response<Body>> {
         let asked = Asked { mode: Some(mode), page: 1, ..Asked::default() };
-        self.inbox_html(Some(sid), csrf, &format!("/s/{segment}/"), Some(id), asked, Some(error), message)
+        self.inbox_html(Some(sid), csrf, &format!("/s/{segment}/"), Some(id), asked, Some(error), message, Some(FormAnswer::at(segment, id, Some(mode), health)))
+    }
+
+    /// "Nothing was decided" (rulings U2, X1 and X4 of the page states): the page, all of it drawn
+    /// from `health`, the check that found deciding off.
+    #[allow(clippy::too_many_arguments)]
+    fn nothing_decided(&self, sid: &str, segment: &str, id: &str, csrf: &str, mode: Mode, health: crate::app::Health, typed: String) -> Response<Body> {
+        let refused = health.refused.is_some();
+        match self.decide_page(sid, segment, id, csrf, mode, BarError::Off(refused), typed, Some(health)) {
+            Ok((_, body)) => html(503, body),
+            Err(r) => r,
+        }
     }
 
     /// Approve or reject, posted to /s/<segment>/changes/<id>/approve (design section 26.7).
@@ -1226,10 +1311,23 @@ impl Web {
         let mode = if approve { Mode::Approve } else { Mode::Reject };
         let typed = form.get("message").cloned().unwrap_or_default();
         let message = if approve { None } else { one_line_message(&typed) };
-        let page = |status: u16, error: BarError, typed: String| match self.decide_page(&sid, segment, &id, &csrf, mode, error, typed) {
+        let page = |status: u16, error: BarError, typed: String| match self.decide_page(&sid, segment, &id, &csrf, mode, error, typed, None) {
             Ok((_, body)) => html(status, body),
             Err(r) => r,
         };
+        // Ruling U2 of the page states: while deciding is off, a decision posted anyway is
+        // answered "nothing was decided" and why, before the passphrase is asked for (no try is
+        // used up) and before anything of the change is touched. Ruling X1: serve asks the writer
+        // itself now, rather than take what an open page last saw. Ruling X3: only of a change
+        // that still waits; any other gets the answer that says what happened to it, as before.
+        // The service takes the same rule where the decision is taken in
+        // (`ChangeService::approve` and `reject`).
+        if change.status == Status::Pending {
+            let health = self.health_for_decision().await;
+            if deciding_off(&health).is_some() {
+                return self.nothing_decided(&sid, segment, &id, &csrf, mode, health, typed);
+            }
+        }
         if message.as_ref().is_some_and(|m| m.chars().count() > MESSAGE_MAX_CHARS) {
             let said = format!("The message is longer than {MESSAGE_MAX_CHARS} characters. Shorten it. Nothing was rejected.");
             return page(400, BarError::Message(said), typed);
@@ -1266,7 +1364,7 @@ impl Web {
                 // elsewhere, with its outcome (design section 26.12).
                 if current.status != Status::Pending {
                     let asked = Asked { elsewhere: true, ..Asked::default() };
-                    return match self.inbox_html(Some(&sid), &csrf, &format!("/s/{segment}/"), Some(&id), asked, None, String::new()) {
+                    return match self.inbox_html(Some(&sid), &csrf, &format!("/s/{segment}/"), Some(&id), asked, None, String::new(), Some(FormAnswer::at(segment, &id, None, None))) {
                         Ok((_, body)) => html(409, body),
                         Err(r) => r,
                     };
@@ -1274,10 +1372,16 @@ impl Web {
                 page(409, BarError::Top(message), typed)
             }
             Err(Decision::NotFound) => text(404, "No such change."),
+            // Deciding went off between the check above and the decision: nothing was decided. The
+            // page is drawn from the check that turned it off (ruling X4).
+            Err(Decision::Off(off)) => match self.health_when_held() {
+                Some(health) => self.nothing_decided(&sid, segment, &id, &csrf, mode, health, typed),
+                None => page(503, BarError::Off(off == crate::service::DecidingOff::Refused), typed),
+            },
             Err(Decision::Unrecorded { status, error }) => html(
                 500,
                 message_page(
-                    &Shell { root: &format!("/s/{segment}/"), csrf: &csrf, database: &self.service.config.database, waiting: self.service.store.pending().0, place: Place::None, health: None, ends: None, agent: self.agent_side() },
+                    &Shell { product: self.service.words().product, root: &format!("/s/{segment}/"), csrf: &csrf, database: &self.service.config.database, waiting: self.service.store.pending().0, place: Place::None, health: None, ends: None, agent: self.agent_side(), try_href: None },
                     "Not recorded yet",
                     &format!(
                         "The change is {}, but Chopmark could not record that in its data directory ({error}). It keeps the outcome and records it as soon as it can. This change's page will then show it.",
@@ -1299,6 +1403,21 @@ fn kept_slot_busy() -> Response<Body> {
     let mut r = with_header(text(503, "Chopmark is serving as many connections as it allows. Try again in a few seconds."), "Retry-After", "5");
     security_headers(&mut r, None);
     r
+}
+
+/// A change's page answered at a form's address (.../approve, .../reject, .../dismiss): where the
+/// bar's "Try now" leads, the change's own page, which a GET opens (ruling X4 of the page states;
+/// audit U2A-5), and the health check the whole page is drawn from, when one is given (U2A-6).
+struct FormAnswer {
+    try_href: String,
+    health: Option<crate::app::Health>,
+}
+
+impl FormAnswer {
+    fn at(segment: &str, id: &str, mode: Option<Mode>, health: Option<crate::app::Health>) -> FormAnswer {
+        let mode = mode.map(|m| format!("?decide={}", m.as_str())).unwrap_or_default();
+        FormAnswer { try_href: format!("/s/{segment}/changes/{id}{mode}"), health }
+    }
 }
 
 /// The detail pane for a change whose record cannot be read.
@@ -1706,9 +1825,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_health_check_runs_at_most_once_every_five_seconds_and_gives_up_after_two() {
         // Design section 26.12: however many pages and polls ask.
-        let healthy = crate::app::Health { reachable: true, refused: None, round_trip_ms: Some(3), since: None, checked: 0, answering_since: Some(0) };
+        let healthy = crate::app::Health { reachable: true, refused: None, round_trip_ms: Some(3), since: None, checked: 0, answering_since: Some(0), reader_can_log_in: Some(true), reader_since: None };
         assert!(health_due(None));
-        let check = HealthCheck { at: tokio::time::Instant::now(), health: healthy };
+        let check = HealthCheck { at: tokio::time::Instant::now(), started: tokio::time::Instant::now(), health: healthy };
         for _ in 0..100 {
             assert!(!health_due(Some(&check)));
         }
@@ -1719,4 +1838,39 @@ mod tests {
         assert!(HEALTH_TIMEOUT <= Duration::from_secs(2) && HEALTH_EVERY >= Duration::from_secs(5));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn x1_x4_a_decision_is_gated_by_a_writer_check_made_after_it_arrived_and_its_page_by_that_check() {
+        // Rulings X1, X4 and Y1 of the page states. A page's check is used for 5 s; a decision
+        // asks the writer again; only the writer's half turns deciding off; and a decision the
+        // service held back is drawn from the check that turned deciding off.
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-x1-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        let engine = crate::engine::fake::FakeEngine { reader_login: Some(false), ..Default::default() };
+        let service = Arc::new(ChangeService::new(config, crate::config::Limits::default(), &dir, "http://localhost:7420".into(), crate::engine::AnyEngine::Test(engine)).unwrap());
+        let crate::engine::AnyEngine::Test(fake) = service.engine_for_tests() else { panic!("the test adapter") };
+        let web = Web::new(service.clone(), 7420, crate::setup::Commands::default());
+        let pings = || fake.pings.load(Ordering::SeqCst);
+        // The reader cannot log in, the writer answers: deciding stays on, the page says so.
+        let h = web.health().await;
+        assert!(h.reachable && h.reader_locked_out() && service.deciding_off().is_none());
+        web.health().await;
+        assert_eq!(pings(), 1, "a page's check is used for HEALTH_EVERY");
+        // The writer stops answering. A page within 5 s still sees the last check; a decision does not.
+        *fake.ping_fails.lock().unwrap() = Some(crate::engine::PingFailed::NoAnswer("no answer".into()));
+        assert!(web.health().await.reachable && service.deciding_off().is_none());
+        let at_decision = web.health_for_decision().await;
+        assert_eq!(pings(), 2, "the decision asked the writer itself");
+        assert!(!at_decision.reachable && service.deciding_off() == Some(crate::service::DecidingOff::NotReachable));
+        assert_eq!(web.health_when_held().map(|h| h.checked), Some(at_decision.checked));
+        // A later check clears it: a decision the service held back meanwhile is still drawn from
+        // the check that turned deciding off, so its banner and its bars say one state.
+        *fake.ping_fails.lock().unwrap() = None;
+        tokio::time::advance(HEALTH_EVERY).await;
+        let back = web.health().await;
+        assert!(back.reachable && service.deciding_off().is_none());
+        let held = web.health_when_held().expect("the check that turned deciding off");
+        assert!(!held.reachable && deciding_off(&held) == Some(crate::service::DecidingOff::NotReachable));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

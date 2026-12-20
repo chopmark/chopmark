@@ -33,6 +33,12 @@ pub struct FakeEngine {
     pub recover_panics_for: Option<String>,
     /// recover settles every other change as applied (ruling E8's test); false: unknown, as before.
     pub recover_applies: bool,
+    /// What the reader's half of the health check says (rulings X2 and Y1 of the page states).
+    pub reader_login: Option<bool>,
+    /// How many health checks (the writer's half) reached this adapter.
+    pub pings: AtomicUsize,
+    /// Why the writer's half fails, while it does; None: it answers.
+    pub ping_fails: Mutex<Option<crate::engine::PingFailed>>,
 }
 
 /// Unit tests only: held by each test that changes the process's panic hook (MySQL's R4-2 test,
@@ -71,7 +77,15 @@ impl Engine for FakeEngine {
     }
 
     async fn ping(&self, _timeout: Duration) -> Result<Duration, crate::engine::PingFailed> {
-        Ok(Duration::ZERO)
+        self.pings.fetch_add(1, Ordering::SeqCst);
+        match self.ping_fails.lock().unwrap().clone() {
+            Some(failed) => Err(failed),
+            None => Ok(Duration::ZERO),
+        }
+    }
+
+    async fn reader_can_log_in(&self, _timeout: Duration) -> Option<bool> {
+        self.reader_login
     }
 
     async fn describe(&self, _work: Work<'_>, _cancel_when_dropped: bool) -> Result<Described, Refusal> {

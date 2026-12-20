@@ -47,6 +47,8 @@ mod p2_addendum_tests;
 mod s1_docs_tests;
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod page_states_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).

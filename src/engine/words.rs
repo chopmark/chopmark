@@ -28,6 +28,9 @@ pub struct Words {
     pub object: (&'static str, &'static str),
     /// How a name is shown to a person and the agent (Postgres: `sql::shown_name`).
     pub shown_name: fn(&str) -> String,
+    /// How a column is named on the review page, in its code chip (ruling U7 of the page states):
+    /// Postgres as `shown_name`; MySQL without its quote marks, as its names are not case sensitive.
+    pub page_name: fn(&str) -> String,
     /// How a table is shown (Postgres: `catalog::table_label`).
     pub shown_object: fn(&str, &str) -> String,
     /// The label of the receipt's transaction id; None when the engine gives none.
@@ -121,6 +124,7 @@ pub static POSTGRES: Words = Words {
     field: ("column", "columns"),
     object: ("table", "tables"),
     shown_name: postgres_shown_name,
+    page_name: postgres_shown_name,
     shown_object: postgres_shown_object,
     receipt_id_label: Some("Transaction"),
     commit_time_ms: crate::util::ms_from_pg_time,
@@ -300,6 +304,12 @@ pub fn mysql_shown_name(name: &str) -> String {
     if plain { name.to_string() } else { format!("`{}`", name.replace('`', "``")) }
 }
 
+/// A MySQL column as the review page names it (ruling U7 of the page states): as it is, without
+/// backticks. The page shows a name in its own code chip, so the quote marks add nothing.
+pub fn mysql_page_name(name: &str) -> String {
+    name.to_string()
+}
+
 /// A MySQL table as shown: its database and its name, each as `mysql_shown_name` shows it.
 pub fn mysql_shown_object(database: &str, name: &str) -> String {
     format!("{}.{}", mysql_shown_name(database), mysql_shown_name(name))
@@ -334,6 +344,7 @@ pub static MYSQL: Words = Words {
     field: ("column", "columns"),
     object: ("table", "tables"),
     shown_name: mysql_shown_name,
+    page_name: mysql_page_name,
     shown_object: mysql_shown_object,
     receipt_id_label: None,
     commit_time_ms: mysql_commit_time_ms,
@@ -537,6 +548,7 @@ static OTHER: Words = Words {
     field: ("column", "columns"),
     object: ("table", "tables"),
     shown_name: other_shown_name,
+    page_name: other_shown_name,
     shown_object: other_shown_object,
     receipt_id_label: None,
     commit_time_ms: no_time,

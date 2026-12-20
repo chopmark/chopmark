@@ -46,6 +46,9 @@ pub struct ChangeSummary {
     /// What the Inbox notes of a MySQL "not applied" that rests on what Chopmark read, in place of
     /// "nothing was written" (audit M7-12; `engine::words::not_applied_note`).
     pub read_note: Option<&'static str>,
+    /// An unknown change Chopmark cannot decide from the database: a person must look (ruling U5
+    /// of the page states; `engine::words::cannot_decide`).
+    pub cannot_decide: bool,
     /// Its record is of a format this build reads (format 1). Another format's is listed and
     /// shown as unreadable, and never read by recovery or at start-up (audit R1-5, R1-6, R1-9).
     pub readable: bool,
@@ -89,6 +92,7 @@ impl ChangeSummary {
             locked: was_locked(change.status, change.status_reason.as_deref()),
             other_engine: was_other_engine(change.status, change.status_reason.as_deref()),
             read_note: crate::engine::words::not_applied_note(change.engine.as_deref(), change.status, change.status_reason.as_deref()),
+            cannot_decide: change.status == Status::Unknown && crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref()),
             readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
@@ -352,6 +356,7 @@ impl ChangeStore {
                 locked: was_locked(record.status, record.status_reason.as_deref()),
                 other_engine: was_other_engine(record.status, record.status_reason.as_deref()),
                 read_note: crate::engine::words::not_applied_note(record.engine.as_deref(), record.status, record.status_reason.as_deref()),
+                cannot_decide: record.status == Status::Unknown && crate::engine::words::cannot_decide(record.engine.as_deref(), record.status_reason.as_deref()),
                 readable,
                 agent_name: record.agent_name,
                 flags,

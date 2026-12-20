@@ -67,6 +67,21 @@ pub enum Decision {
         status: Status,
         error: String,
     },
+    /// Nothing was decided: serve knows that deciding is off (ruling U2 of the page states). No
+    /// attempt was made, nothing of the change was saved, and it is still waiting.
+    Off(DecidingOff),
+}
+
+/// Why deciding is off, as serve last found it (ruling U2 of the page states): the last health
+/// check, made as the writer, failed (rulings X1 and Y1). Approving and rejecting wait, on every
+/// engine. The reader alone never turns deciding off.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecidingOff {
+    /// The database did not answer the writer, or refused its login.
+    NotReachable,
+    /// The database answered, and serve refuses its sessions until it is started again (ruling
+    /// F1 of round P3).
+    Refused,
 }
 
 /// Saves of an outcome are tried this many times, with these pauses, before it is left to recovery.
@@ -95,6 +110,9 @@ pub struct ChangeService {
     /// The agent as the review app shows it: its name, when it was last heard from, and its
     /// last calls. In memory only; never used for a decision (design section 26.13).
     pub agent: crate::agent::AgentLog,
+    /// Why deciding is off, from the last health check, or None (ruling U2 of the page states).
+    /// Set by whoever checks the health (the web layer); read where a decision is taken in.
+    deciding_off: Mutex<Option<DecidingOff>>,
 }
 
 /// The window of maxSequenceValuesPerHour.
@@ -167,7 +185,19 @@ impl ChangeService {
             no_verdict: Mutex::new(HashMap::new()),
             sequence_window: Mutex::new(std::collections::VecDeque::new()),
             agent: crate::agent::AgentLog::new(crate::util::now_ms()),
+            deciding_off: Mutex::new(None),
         })
+    }
+
+    /// What the last health check found (ruling U2 of the page states): None when the database
+    /// answered and serve accepts its sessions, else why deciding is off until the next check.
+    pub fn set_deciding_off(&self, off: Option<DecidingOff>) {
+        *self.deciding_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = off;
+    }
+
+    /// Why deciding is off, as serve last found it, or None.
+    pub fn deciding_off(&self) -> Option<DecidingOff> {
+        self.deciding_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// A permit for one piece of database work for the agent, or a plain refusal when all are taken.
@@ -197,6 +227,12 @@ impl ChangeService {
             )));
         }
         Ok(())
+    }
+
+    /// The engine itself, for a test to read what the test adapter was asked.
+    #[cfg(test)]
+    pub fn engine_for_tests(&self) -> &AnyEngine {
+        &self.engine
     }
 
     /// The id of this install's engine. Tests only, since ruling P1-1: the MCP layer no longer
@@ -248,10 +284,17 @@ impl ChangeService {
         self.engine.size_estimate(table, permit).await
     }
 
-    /// Whether the database answers, within `timeout` (design section 26.12). The time it
-    /// took, or why not. Read only; the web layer bounds how often it runs.
+    /// Whether the database answers the writer, within `timeout` (design section 26.12; rulings X1
+    /// and Y1 of the page states). The time it took, or why not. Read only; the web layer bounds
+    /// how often it runs. What it finds is what turns deciding off.
     pub async fn ping(&self, timeout: Duration) -> Result<Duration, crate::engine::PingFailed> {
         self.engine.ping(timeout).await
+    }
+
+    /// Whether the reader can log in, within `timeout` (rulings X2 and Y1 of the page states):
+    /// for the page only. It never turns deciding off.
+    pub async fn reader_can_log_in(&self, timeout: Duration) -> Option<bool> {
+        self.engine.reader_can_log_in(timeout).await
     }
 
     /// Takes a change that was not applied out of the Inbox; History keeps it (design section
@@ -451,11 +494,25 @@ impl ChangeService {
         Ok(change)
     }
 
+    /// Ruling U2 of the page states, the rule above the engines (V4): while serve knows that
+    /// deciding is off, a decision is taken in as nothing: no attempt, no record of one, and the
+    /// change stays waiting. Checked under the change's lock, after the change is read and found
+    /// waiting (ruling X3: a change that no longer waits gets the answer that says what happened
+    /// to it), before anything of it is saved. A database that fails during an attempt is the
+    /// attempt's outcome, as before.
+    fn deciding_on(&self) -> Result<(), Decision> {
+        match self.deciding_off() {
+            Some(off) => Err(Decision::Off(off)),
+            None => Ok(()),
+        }
+    }
+
     /// Approves and applies. The caller has already checked the passphrase.
     pub async fn approve(&self, id: &str, digest: &str) -> Result<Change, Decision> {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let mut change = self.pending_with_digest(id, digest, "approved")?;
+        self.deciding_on()?;
         let as_it_was = change.clone();
         change.authorisation = Some(Authorisation {
             change_id: change.id.clone(),
@@ -571,6 +628,7 @@ impl ChangeService {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let mut change = self.pending_with_digest(id, digest, "rejected")?;
+        self.deciding_on()?;
         change.reject_message = message;
         self.set_status(&mut change, Status::Rejected, Some("Rejected by a person. Nothing was written.".into())).map_err(Decision::Failed)?;
         Ok(change)

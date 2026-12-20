@@ -282,18 +282,20 @@ impl Engine for PostgresEngine {
         })
     }
 
-    /// Whether the database answers: a new connection as the reader role, `SELECT 1`, within
+    /// Whether the database answers: a new connection as the writer role, `SELECT 1`, within
     /// `timeout` (design section 26.12). The time it took, or why not. Read only; the web
-    /// layer bounds how often it runs.
+    /// layer bounds how often it runs. As the writer, the role that applies (rulings X1 and Y1
+    /// of the page states): the reader is the role the agent's reads use, and a role may end its
+    /// own sessions, so a check as the reader could be held failing by the agent.
     async fn ping(&self, timeout: Duration) -> Result<Duration, PingFailed> {
         let started = Instant::now();
         let work = async {
-            let mut conn = match Conn::connect(&self.reader, "health", timeout).await {
+            let mut conn = match Conn::connect(&self.writer, "health", timeout).await {
                 Ok(conn) => conn,
                 // Ruling F1 of round P3: the server answered, and its login named another version
                 // than serve start found. The page says what serve's log said, not "not reachable".
                 Err(e) => {
-                    return Err(match self.reader.serve.as_ref().and_then(|s| s.version_note_for(&e)) {
+                    return Err(match self.writer.serve.as_ref().and_then(|s| s.version_note_for(&e)) {
                         Some(note) => PingFailed::Refused(note),
                         None => PingFailed::NoAnswer(e.to_string()),
                     });
@@ -308,6 +310,21 @@ impl Engine for PostgresEngine {
             Ok(Ok(())) => Ok(started.elapsed()),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(PingFailed::NoAnswer("no answer".into())),
+        }
+    }
+
+    /// Whether the reader can log in (rulings X2 and Y1 of the page states): a new connection as
+    /// the reader, under a name of its own ("chopmark reader check"), closed once it is open. Only
+    /// a login the server refused (`pg::login_refused`) says no; a session ended after it logged
+    /// in, or no answer in time, says nothing.
+    async fn reader_can_log_in(&self, timeout: Duration) -> Option<bool> {
+        match tokio::time::timeout(timeout, Conn::connect(&self.reader, "reader check", timeout)).await {
+            Ok(Ok(conn)) => {
+                conn.close().await;
+                Some(true)
+            }
+            Ok(Err(e)) if crate::pg::login_refused(&e) => Some(false),
+            _ => None,
         }
     }
 

@@ -6,7 +6,7 @@
 // ?decide=reject), so a page never has more than one passphrase field and Enter does what the
 // visible button says. History shows records and has no bar.
 
-use crate::app::{TryError, chip_parts, icon, seal};
+use crate::app::{TryError, icon, seal};
 use crate::engine::words::words_for;
 use crate::flags::{Flag, Kind, Place, flags};
 use crate::model::{Action, Status};
@@ -88,6 +88,10 @@ pub enum BarError {
     Message(String),
     /// The change was already decided, or changed under the page: a banner at the top.
     Top(String),
+    /// Nothing was decided: deciding is off (ruling U2 of the page states). True while serve
+    /// refuses the database's sessions, false while the database does not answer. A banner at
+    /// the top, in the warning colour, as the bar that says deciding is off.
+    Off(bool),
 }
 
 /// What a change's pane needs besides the change.
@@ -206,13 +210,13 @@ pub fn short(id: &str) -> String {
 
 /// A column's name as the page shows it, in a name element.
 fn column_name(view: &ChangeView, i: usize) -> String {
-    shown_markup(&(words_for(view.engine.as_deref()).shown_name)(view.columns.get(i).map(|c| c.0.as_str()).unwrap_or("")))
+    shown_markup(&(words_for(view.engine.as_deref()).page_name)(view.columns.get(i).map(|c| c.0.as_str()).unwrap_or("")))
 }
 
 /// A column's name as plain text, for a screen reader's sentence or an attribute (escaped),
 /// with text tokens for what cannot be seen (design section 26.14).
 fn column_text(view: &ChangeView, i: usize) -> String {
-    esc(&plain_tokens(&(words_for(view.engine.as_deref()).shown_name)(view.columns.get(i).map(|c| c.0.as_str()).unwrap_or(""))))
+    esc(&plain_tokens(&(words_for(view.engine.as_deref()).page_name)(view.columns.get(i).map(|c| c.0.as_str()).unwrap_or(""))))
 }
 
 /// The places of the key's columns.
@@ -267,7 +271,8 @@ fn zone_words(zone: &str) -> String {
 }
 
 /// The note on one flag of a cell, with the data attribute the record's kind of flag has.
-fn cell_note(status: Status, cell: &CellView, kind: &Kind) -> String {
+fn cell_note(view: &ChangeView, cell: &CellView, kind: &Kind) -> String {
+    let status = view.status;
     match kind {
         Kind::Unseen(chars, side) => unseen_note(chars, *side),
         Kind::Mixed(chars, side) => mixed_note(&texts_of(cell), chars, *side),
@@ -293,6 +298,21 @@ fn cell_note(status: Status, cell: &CellView, kind: &Kind) -> String {
         Kind::Undo(_) => String::new(),
     }
 }
+
+/// The bold lead of a flag on this change. Ruling U7 of the page states: on MySQL a column MySQL
+/// sets itself has one lead, in an update (ON UPDATE) and in an insert (its default time).
+fn lead_of(view: &ChangeView, flag: &Flag) -> &'static str {
+    let mysql = view.engine.as_deref() == Some(crate::engine::MYSQL);
+    let auto = |row: usize, col: usize| view.rows.get(row).and_then(|r| r.changed.iter().chain(r.untouched.iter()).find(|c| c.index == col)).is_some_and(|c| c.auto.is_some());
+    match (&flag.kind, &flag.place) {
+        (Kind::Time, _) if mysql => SET_BY_MYSQL,
+        (Kind::ByDatabase, Place::Cell { row, col }) if mysql && auto(*row, *col) => SET_BY_MYSQL,
+        (kind, _) => flag_lead(kind),
+    }
+}
+
+/// The lead of a flag on a column MySQL sets itself.
+const SET_BY_MYSQL: &str = "Set by MySQL";
 
 /// The bold lead of a flag, as the flagged-values panel says it.
 fn flag_lead(kind: &Kind) -> &'static str {
@@ -694,7 +714,7 @@ fn rows_section(view: &ChangeView, cx: &DetailContext, kinds: &HashMap<(usize, u
             "<th scope=\"col\" class=\"{}\" id=\"h-{c}\" tabindex=\"-1\" data-col=\"{}\" title=\"{}\"><span class=\"th-n\">{key}{}</span><span class=\"ty\">{}{how}</span></th>",
             classes.join(" "),
             esc(name),
-            esc(&plain_tokens(&(words_for(view.engine.as_deref()).shown_name)(name))),
+            esc(&plain_tokens(&(words_for(view.engine.as_deref()).page_name)(name))),
             column_name(view, c),
             esc(type_name)
         ));
@@ -853,7 +873,8 @@ fn rows_section(view: &ChangeView, cx: &DetailContext, kinds: &HashMap<(usize, u
         for (c, (name, _)) in view.columns.iter().enumerate() {
             let rows = auto_rows.get(c).copied().unwrap_or(0);
             if rows > 0 {
-                said.push(format!("<p class=\"colnote\" data-auto=\"true\">{}.</p>", esc(&(words.auto_summary)(&(words.shown_name)(name), rows))));
+                // Ruling U7 of the page states: shown at every width, with its icon, as the phone has it.
+                said.push(format!("<p class=\"colnote\" data-auto=\"true\">{}<span>{}.</span></p>", icon::DB, esc(&(words.auto_summary)(&(words.page_name)(name), rows))));
             }
         }
         said.concat()
@@ -1159,74 +1180,88 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 ),
             )
         }
-        Status::NotApplied if crate::engine::words::not_applied_as_seen(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => banner(
-            "warn",
-            icon::WARN,
-            "Not applied.".into(),
-            format!(
-                "<pre class=\"msgbox reason-code\">{}</pre><p>Chopmark read {db} to find out whether this change was written: what it read is above, and it was most likely not written. Ask the agent to propose the change again only if it is still wanted.</p>",
-                text_markup(view.status_reason.as_deref().unwrap_or(""))
-            ),
-        ),
+        // Ruling U8 of the page states, for every "Not applied" below: the cause in the heading, as
+        // the stale and locked pages have it; the message for the agent in the box with Copy; and
+        // Chopmark's own reason in plain small text under it, never in the agent's box.
+        Status::NotApplied if crate::engine::words::not_applied_as_seen(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => {
+            let message = format!("Change {} was not applied: Chopmark read the database and found it most likely not written. Propose it again only if it is still wanted.", view.change_id);
+            banner(
+                "warn",
+                icon::WARN,
+                "Not applied. Chopmark read the database: most likely not written.".into(),
+                format!(
+                    "<p>Chopmark read {db} to find out whether this change was written; what it read is below. Ask the agent to propose the change again only if it is still wanted.</p>{}<p class=\"b-sm\">{}</p>",
+                    tell_box(&message),
+                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                ),
+            )
+        }
         // Rulings A3 and B1 (Postgres): an approval that met a lost seal column wrote nothing, and
         // no row there proves whether the change was written before.
-        Status::NotApplied if crate::engine::words::not_applied_seal_lost(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => banner(
-            "warn",
-            icon::WARN,
-            "Not applied.".into(),
-            format!(
-                "<pre class=\"msgbox reason-code\">{}</pre><p>This attempt wrote nothing to {db}. chopmark.applied has lost the column for Chopmark's seal, so Chopmark cannot tell from it whether the change was written before. Run chopmark init --replace (with the same --dir) to add the column again, and look at the rows before you ask the agent to propose the change again.</p>",
-                text_markup(view.status_reason.as_deref().unwrap_or(""))
-            ),
-        ),
+        Status::NotApplied if crate::engine::words::not_applied_seal_lost(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => {
+            let message = format!("Change {} was not applied: chopmark.applied has lost the column for Chopmark's seal. Whether the change was written before is not known. Ask the person before you propose it again.", view.change_id);
+            banner(
+                "warn",
+                icon::WARN,
+                "Not applied. chopmark.applied has lost the column for Chopmark's seal.".into(),
+                format!(
+                    "<p>This attempt wrote nothing to {db}. Chopmark cannot tell from chopmark.applied whether the change was written before. Run chopmark init --replace (with the same --dir) to add the column again, and look at the rows before you ask the agent to propose the change again.</p>{}<p class=\"b-sm\">{}</p>",
+                    tell_box(&message),
+                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                ),
+            )
+        }
         // Ruling E7: an apply that wrote nothing beside a row that is not its proof, of a record
         // read from disk: whether the change was written before is not known.
-        Status::NotApplied if crate::engine::words::not_applied_this_attempt(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => banner(
-            "warn",
-            icon::WARN,
-            "Not applied.".into(),
-            format!(
-                "<pre class=\"msgbox reason-code\">{}</pre><p>This attempt wrote nothing to {db}. Chopmark found a row for this change in chopmark.applied that is not its proof, and it cannot tell from what it read whether the change was written before: what it read is above. Look at the rows before you ask the agent to propose the change again.</p>",
-                text_markup(view.status_reason.as_deref().unwrap_or(""))
-            ),
-        ),
-        Status::NotApplied => banner(
-            "warn",
-            icon::WARN,
-            "Not applied. Nothing was written.".into(),
-            format!(
-                "<pre class=\"msgbox reason-code\">{}</pre><p>The database {db} is unchanged. Fix what stopped it, then ask the agent to propose the change again.</p>",
-                text_markup(view.status_reason.as_deref().unwrap_or(""))
-            ),
-        ),
-        // Postgres (ruling E2 of the second Postgres round): what Chopmark read cannot decide it, and
-        // nothing here says that it will settle by itself.
-        Status::Unknown
-            if view.engine.as_deref() != Some(crate::engine::MYSQL) && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) =>
-        {
+        Status::NotApplied if crate::engine::words::not_applied_this_attempt(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => {
+            let message = format!("Change {} was not applied: this attempt wrote nothing, and whether the change was written before is not known. Ask the person before you propose it again.", view.change_id);
+            banner(
+                "warn",
+                icon::WARN,
+                "Not applied. chopmark.applied holds a row for this change that is not Chopmark's proof.".into(),
+                format!(
+                    "<p>This attempt wrote nothing to {db}. Chopmark cannot tell from what it read whether the change was written before; what it read is below. Look at the rows before you ask the agent to propose the change again.</p>{}<p class=\"b-sm\">{}</p>",
+                    tell_box(&message),
+                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                ),
+            )
+        }
+        Status::NotApplied => {
+            // With text tokens for what cannot be seen, so the box shows what Copy copies.
+            let cause = plain_tokens(&cause_of(view.status_reason.as_deref().unwrap_or("")));
+            let message = format!("Change {} was not applied. {cause} Nothing was written. Propose it again once what stopped it is fixed, if it is still wanted.", view.change_id);
+            banner(
+                "warn",
+                icon::WARN,
+                format!("Not applied. {}", esc(&cause)),
+                format!(
+                    "<p>Nothing was written. The database {db} is unchanged. Fix what stopped it, then ask the agent to propose the change again.</p>{}<p class=\"b-sm\">{}</p>",
+                    tell_box(&message),
+                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                ),
+            )
+        }
+        // Ruling E2 of the second Postgres round, and MySQL's recovery after several rounds: what
+        // Chopmark read cannot decide it, and nothing here says that it will settle by itself.
+        // Ruling U5 of the page states: a short banner (what is not known, not to ask the agent
+        // again, what to look at), and what Chopmark found in the message box with Copy.
+        Status::Unknown if cannot_decide_view(view) => {
+            let found = found_text(view.status_reason.as_deref().unwrap_or(""));
             banner(
                 "warn",
                 icon::WARN,
                 format!("{}.", crate::engine::words::CANNOT_DECIDE),
                 format!(
-                    "<p>Not known whether {} written. What Chopmark read in {db} does not show it either way. A person must look; what Chopmark found is below.</p><p class=\"b-sm\">Do not ask the agent to propose it again, or the change may be made twice. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"b-sm\">{}</p>",
+                    "<p>Not known whether {} written: what Chopmark read in {db} does not show it either way. A person must look at {} in {db} and compare {} with the rows below.</p><p class=\"b-sm\">Do not ask the agent to propose it again, or the change may be made twice. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"msg-l\">What Chopmark found:</p><div class=\"msgbox\"><span>{}</span>{}</div>",
                     if view.counts.rows == 1 { "the row was".to_string() } else { format!("the {} were", plural(view.counts.rows, "row", "rows")) },
+                    if view.counts.rows == 1 { "that row" } else { "those rows" },
+                    if view.counts.rows == 1 { "it" } else { "them" },
                     cx.href(&view.change_id, &[]),
-                    prose_markup(view.status_reason.as_deref().unwrap_or(""))
+                    text_markup(&found),
+                    text_copy_button(&found, "What Chopmark found", "Copy")
                 ),
             )
         }
-        Status::Unknown if crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) => banner(
-            "warn",
-            icon::WARN,
-            format!("{}.", crate::engine::words::CANNOT_DECIDE),
-            format!(
-                "<p>Chopmark read chopmark.applied and, where they could decide it, this change's rows in {db}, several rounds in a row, and what it read does not show whether {} written. It keeps looking, less and less often. A person must look; what Chopmark found is below.</p><p class=\"b-sm\">Do not ask the agent to propose it again, or the change may be made twice. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"b-sm\">{}</p>",
-                if view.counts.rows == 1 { "the row was".to_string() } else { format!("the {} were", plural(view.counts.rows, "row", "rows")) },
-                cx.href(&view.change_id, &[]),
-                prose_markup(view.status_reason.as_deref().unwrap_or(""))
-            ),
-        ),
         Status::Unknown if crate::engine::words::unknown_while_reading(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => {
             let seconds = cx.recovery_interval_ms.div_ceil(1000).max(1) as usize;
             banner(
@@ -1257,6 +1292,42 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 ),
             )
         }
+    }
+}
+
+/// The receipt's line where an undo would stand, for an insert on MySQL (ruling U6 of the page
+/// states).
+pub const MYSQL_INSERT_NO_UNDO: &str = "An insert on MySQL cannot be undone through Chopmark in this build: undoing it would delete rows, and Chopmark takes no deletes on MySQL.";
+
+/// The message for the agent, in the box with Copy, with the line before it, as the stale and
+/// locked pages give it.
+fn tell_box(message: &str) -> String {
+    format!(
+        "<p class=\"msg-l\">The agent does not see this by itself. Paste this into its chat, or press Copy:</p><div class=\"msgbox\"><span id=\"tell\">{}</span>{}</div>",
+        text_markup(message),
+        text_copy_button(message, "Message for the agent", "Copy")
+    )
+}
+
+/// The cause of a change not applied, from its reason, for the banner's heading (ruling U8 of the
+/// page states): the words before the reason's first colon, or its first sentence, when that is
+/// short; else a sentence of Chopmark's own. Ends with a full stop.
+fn cause_of(reason: &str) -> String {
+    let head = reason.split(": ").next().unwrap_or("");
+    let head = head.split(". ").next().unwrap_or("").trim().trim_end_matches('.');
+    let n = head.chars().count();
+    if (10..=90).contains(&n) { format!("{head}.") } else { "Something stopped the write before it committed.".into() }
+}
+
+/// What Chopmark found, from the reason of a change it cannot decide, without the words the
+/// banner's heading already says ("Unknown. Chopmark cannot decide this from the database: ").
+fn found_text(reason: &str) -> String {
+    let rest = reason.strip_prefix("Unknown. ").unwrap_or(reason);
+    let rest = rest.strip_prefix(crate::engine::words::CANNOT_DECIDE).and_then(|r| r.strip_prefix(": ")).unwrap_or(rest);
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -1360,6 +1431,10 @@ fn receipt(view: &ChangeView, cx: &DetailContext) -> String {
     let live = if cx.fresh { "live" } else { "static" };
     let undo = if view.action == Action::Delete && (view.undo_summary.is_some() || view.undo_note.is_some()) {
         String::new()
+    } else if view.action == Action::Insert && view.engine.as_deref() == Some(crate::engine::MYSQL) {
+        // Ruling U6 of the page states: undoing an insert deletes rows, and Chopmark takes no
+        // deletes on MySQL in this build, so no undo is offered that cannot be had.
+        format!("<p class=\"rc-undo\">{}<span>{MYSQL_INSERT_NO_UNDO}</span></p>", icon::UNDO_SM)
     } else {
         // A sentence the person can act on, with the whole request and a labelled Copy
         // (design section 26.14): the agent proposes the reverse, and the person approves it.
@@ -1428,22 +1503,33 @@ fn reason(view: &ChangeView, reason_flags: &[&Flag], rows_above: bool, agent: Op
 /// One quiet line under the change's facts (rulings H1, H3, H4): the expressions of the table's
 /// owner that MySQL computes when it writes the table's rows, named, and the virtual generated
 /// columns the rows do not show. Nothing for a table with neither (and nothing on Postgres).
+/// Ruling U7 of the page states: an info banner with a heading, and sentences that start with a
+/// capital letter.
 fn computed_line(view: &ChangeView) -> String {
     let words = words_for(view.engine.as_deref());
-    let mut said = view.computed_note.clone().unwrap_or_default();
+    let mut said: Vec<String> = view.computed_note.iter().cloned().collect();
     if !view.not_read.is_empty() {
-        let names: Vec<String> = view.not_read.iter().map(|n| (words.shown_name)(n)).collect();
-        let (them, are) = if names.len() == 1 { ("it", "is") } else { ("them", "are") };
-        if !said.is_empty() {
-            said.push(' ');
-        }
-        said.push_str(&format!(
-            "{} {are} computed by MySQL from other columns whenever {} read. Chopmark never reads {them}, so the rows here do not show {them}.",
-            names.join(", "),
+        let names: Vec<String> = view.not_read.iter().map(|n| (words.page_name)(n)).collect();
+        let them = if names.len() == 1 { "it" } else { "them" };
+        said.push(format!(
+            "MySQL computes {} from other columns whenever {} read. Chopmark never reads {them}, so the rows here do not show {them}.",
+            listed(&names),
             if names.len() == 1 { "it is" } else { "they are" }
         ));
     }
-    if said.is_empty() { String::new() } else { format!("<p class=\"off-page\" data-computed=\"true\">{}</p>", esc(&said)) }
+    if said.is_empty() {
+        return String::new();
+    }
+    let paragraphs: String = said.iter().map(|s| format!("<p>{}</p>", esc(s))).collect();
+    format!("<section class=\"banner info\" aria-labelledby=\"cmpH\" data-computed=\"true\">{}<div><h3 id=\"cmpH\">MySQL computes some of this table's values itself.</h3>{paragraphs}</div></section>", icon::DB)
+}
+
+/// "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.join(""),
+    }
 }
 
 /// The four facts: how many rows, which columns (or what the database fills, or how to get
@@ -1610,7 +1696,7 @@ fn insert_keys(view: &ChangeView) -> Option<String> {
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
         [] => return None,
     };
-    Some(format!("{} {listed}", shown_markup(&(words_for(view.engine.as_deref()).shown_name)(&view.primary_key[0]))))
+    Some(format!("{} {listed}", shown_markup(&(words_for(view.engine.as_deref()).page_name)(&view.primary_key[0]))))
 }
 
 /// "Writes only if no row has id 2, 3 or 4 yet", "Written because no row had id 2 yet"; without
@@ -1648,7 +1734,7 @@ fn flag_place(view: &ChangeView, flag: &Flag, cx: &DetailContext) -> (String, Op
 fn flag_what(view: &ChangeView, flag: &Flag) -> String {
     match (&flag.place, &flag.kind) {
         (Place::Cell { row, col }, kind) => match view.rows.get(*row).and_then(|r| r.changed.iter().chain(r.untouched.iter()).find(|c| c.index == *col)) {
-            Some(cell) => cell_note(view.status, cell, kind),
+            Some(cell) => cell_note(view, cell, kind),
             None => String::new(),
         },
         (Place::Undo, Kind::Undo(why)) => format!("<span data-undo=\"none\">{} {}.</span>", esc(crate::view::UNDO_NOTE), esc(why)),
@@ -1685,7 +1771,7 @@ fn flags_panel(view: &ChangeView, all: &[Flag], cx: &DetailContext) -> String {
             format!(
                 "<div class=\"flag-row\" data-flag=\"{}\"><span class=\"f-where\">{where_}</span><span class=\"f-what\">{}{}</span>{go}</div>",
                 f.kind.code(),
-                match flag_lead(&f.kind) {
+                match lead_of(view, f) {
                     "" => String::new(),
                     lead => format!("<b>{lead}.</b> "),
                 },
@@ -1799,6 +1885,8 @@ fn timeline(view: &ChangeView, cx: &DetailContext) -> String {
     // What holds now.
     match view.status {
         Status::Pending => items.push((None, "", icon::WAIT_SM, "Waiting for your decision".into())),
+        // Ruling U5 of the page states: the chip's words, where Chopmark has stopped settling it.
+        Status::Unknown if now_cannot_decide => items.push((None, "warn", icon::WARN_SM, "Chopmark cannot decide this from the database. A person must look".into())),
         Status::Unknown => items.push((None, "", icon::CLOCK_SM, "Checking whether the rows were written".into())),
         Status::Stale | Status::NotApplied => match cx.dismissed.as_deref() {
             Some(at) => items.push((Some(at), "", icon::CHECK_SM, "<b>You</b> dismissed it from the Inbox".into())),
@@ -1968,7 +2056,9 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
         let hidden = |name: &str, value: &str| format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">", esc(value));
         let off = if matches!(try_error, Some(TryError::Wait { .. })) { " disabled" } else { "" };
         let say_err = try_error.map(|e| format!(" data-say=\"{}\"", esc(&e.words()))).unwrap_or_default();
-        let inner = match cx.asked.mode {
+        // Ruling U2 of the page states: while deciding is off, a mode asked for (?decide=approve,
+        // ?decide=reject) shows the off bar too, never the passphrase form.
+        let inner = match cx.asked.mode.filter(|_| cx.reachable) {
             Some(Mode::Approve) => {
                 let words = if destroy { format!("delete {}", plural(view.counts.rows, "row", "rows")) } else { format!("write {}", plural(view.counts.rows, "row", "rows")) };
                 // What to weigh comes first, as in the idle bar: an undo-less delete (C7) and the
@@ -2034,11 +2124,11 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
                 // section 26.12). The script's health poll brings them back.
                 let db = text_markup(&view.database_identity.database);
                 // Ruling F1 of round P3: serve refuses the database's sessions until it is started
-                // again, and says what serve's log says (ruling K1: "until serve is started again").
-                // The buttons' act is "off" only where the script's own words fit: it says the
-                // database "is not reachable" when one is pressed.
+                // again. Ruling U1 of the page states: a bold lead and one sentence, the twin of
+                // "not reachable"; the whole explanation stands on the Database page. Pressing a
+                // button says the sentence (`aria-describedby`), in either state.
                 let (why, act) = match &cx.refused {
-                    Some(note) => (format!("<b><span class=\"v\">{db}</span>:</b> {} You can read this change; deciding waits until serve is started again.", esc(note)), "refused"),
+                    Some(_) => (format!("<b><span class=\"v\">{db}</span>: {REFUSED_LEAD}</b> {REFUSED_DECIDE}"), "refused"),
                     None => (format!("<b><span class=\"v\">{db}</span> is not reachable.</b> You can read this change; deciding waits until it is back."), "off"),
                 };
                 format!(
@@ -2096,10 +2186,9 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
         Status::NotApplied if crate::engine::words::not_applied_as_seen(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => ("warn", "<b>Not applied.</b>", " Most likely not written.", false),
         Status::NotApplied if crate::engine::words::not_applied_this_attempt(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => ("warn", "<b>Not applied.</b>", " This attempt wrote nothing.", false),
         Status::NotApplied => ("warn", "<b>Not applied.</b>", " Nothing was written.", false),
-        // Ruling E3: under "cannot decide" (MySQL only) nothing promises that the change settles.
-        Status::Unknown if crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) => {
-            ("warn", "<b>Not known whether the rows were written.</b>", "<span class=\"dk-only\"> Approve and Reject are off for this change. A person must look.</span>", false)
-        }
+        // Ruling E3: under "cannot decide" nothing promises that the change settles. Ruling U5 of
+        // the page states: the banner's lead words, and "A person must look" on a phone too.
+        Status::Unknown if crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) => ("warn", CANNOT_DECIDE_LEAD, " A person must look.", false),
         Status::Unknown => ("warn", "<b>Checking whether the rows were written.</b>", "<span class=\"dk-only\"> Approve and Reject are off until this settles.</span>", false),
         Status::Approved => ("warn", "<b>Writing.</b>", "<span class=\"dk-only\"> Approve and Reject are off until this settles.</span>", false),
         Status::Pending => unreachable!(),
@@ -2111,6 +2200,8 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
         Status::Applied => icon::OK_CIRCLE,
         Status::Rejected => icon::X_CIRCLE,
         Status::Stale | Status::NotApplied => icon::WARN,
+        // Ruling U5 of the page states: the warning sign, as the chip and the banner have it.
+        Status::Unknown if cannot_decide_view(view) => icon::WARN,
         _ => icon::CLOCK,
     };
     let action = match &next {
@@ -2145,6 +2236,36 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
     ))
 }
 
+/// The decision bar's words for a change Chopmark cannot decide from the database: the banner's
+/// lead (ruling U5 of the page states).
+const CANNOT_DECIDE_LEAD: &str = "<b>Chopmark cannot decide this from the database.</b>";
+
+/// The decision bar's bold lead after the database's name while serve refuses its sessions
+/// (ruling U1 of the page states), and its one sentence.
+pub const REFUSED_LEAD: &str = "the server's version changed.";
+pub const REFUSED_DECIDE: &str = "You can read this change; deciding waits until serve is started again.";
+
+/// The heading of the answer to a decision posted while deciding is off (ruling U2 of the page
+/// states).
+pub const NOTHING_DECIDED: &str = "Nothing was decided.";
+
+/// Why nothing was decided, after NOTHING_DECIDED, as markup: the state, and that the change still
+/// waits. `refused`: serve refuses the database's sessions, else the database does not answer.
+pub fn off_words(view: &ChangeView, refused: bool) -> String {
+    let db = format!("<span class=\"mono\"><span class=\"v\">{}</span></span>", text_markup(&view.database_identity.database));
+    if refused {
+        format!("{db}: serve must be started again because the server's version changed. The change still waits for you.")
+    } else {
+        format!("{db} is not reachable. The change still waits for you; decide it when the database is back.")
+    }
+}
+
+/// Whether a change is unknown and Chopmark cannot decide it from the database (ruling U5 of the
+/// page states): it has stopped settling it by itself, and a person must look.
+pub fn cannot_decide_view(view: &ChangeView) -> bool {
+    view.status == Status::Unknown && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref())
+}
+
 // ---- the pane -----------------------------------------------------------------------------------
 
 /// A change's detail pane, and what the live region says when it is shown.
@@ -2160,7 +2281,7 @@ pub fn detail_pane(view: &ChangeView, cx: &DetailContext) -> (String, String) {
     let undo_flag = all.iter().find(|f| f.place == Place::Undo);
     let flagged_cols: Vec<usize> = all.iter().filter_map(|f| if let Place::Column(i) = f.place { Some(i) } else { None }).collect();
     let reason_flags: Vec<&Flag> = all.iter().filter(|f| f.place == Place::Reason).collect();
-    let (chip_class, chip_svg, chip_word) = chip_parts(view.status);
+    let (chip_class, chip_svg, chip_word) = crate::app::chip_of(view.status, cannot_decide_view(view));
     let back = if cx.in_history {
         format!("<a class=\"icon-btn back\" href=\"{}history\" aria-label=\"Back to History\">{}</a>", esc(cx.root), icon::BACK)
     } else {
@@ -2181,6 +2302,9 @@ pub fn detail_pane(view: &ChangeView, cx: &DetailContext) -> (String, String) {
     );
     let top_error = match &cx.error {
         Some(BarError::Top(m)) => format!("<section class=\"banner bad\" aria-labelledby=\"errH\" role=\"alert\">{}<div><h3 id=\"errH\">{}</h3></div></section>", icon::X_CIRCLE, esc(m)),
+        Some(BarError::Off(refused)) => {
+            format!("<section class=\"banner warn\" aria-labelledby=\"errH\" role=\"alert\">{}<div><h3 id=\"errH\">{NOTHING_DECIDED}</h3><p>{}</p></div></section>", icon::WARN, off_words(view, *refused))
+        }
         _ => String::new(),
     };
     // "Proposed 2 min ago by agent `claude-code`" (design section 26.14, C2).
@@ -2958,7 +3082,7 @@ mod tests {
         let mut not_applied = update_change(1);
         not_applied.status = Status::NotApplied;
         not_applied.status_reason = Some("ERROR: check failed".into());
-        assert!(render(&not_applied, &context(Asked::default(), None)).contains("<p>The database <span class=\"mono\">"));
+        assert!(render(&not_applied, &context(Asked::default(), None)).contains("<p>Nothing was written. The database <span class=\"mono\">"));
         // An insert names the keys it writes only while unused (craft S15, walk-through 7).
         let mut insert = update_change(3);
         insert.action = Some(Action::Insert);
@@ -3134,15 +3258,15 @@ mod tests {
         // (accessibility review, at risk 7).
         assert!(html.contains("<button class=\"btn lg\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">Reject</button>") && !html.contains("?decide=approve"));
         assert!(html.contains("<span class=\"one\" id=\"offWhy\"><b>"));
-        // Ruling F1 of round P3: serve refuses the sessions for the server's version. The bar says
-        // what serve's log says, never "not reachable", and pressing a button says nothing else.
+        // Ruling F1 of round P3: serve refuses the sessions for the server's version, never "not
+        // reachable". Ruling U1 of the page states: a bold lead and one sentence, the long
+        // explanation only on the Database page; ruling K1: until serve is started again.
         let mut cx = context(Asked::default(), None);
         cx.reachable = false;
         cx.refused = Some(crate::pg::version_changed_note(Some("14.12"), 15));
         let html = render(&pending, &cx);
-        assert!(!html.contains("not reachable") && html.contains("so serve refuses each session whose login does not name Postgres 15. Stop serve and start it again"), "{html}");
-        // Ruling K1 of round P3: until serve is started again, not "until then".
-        assert!(html.contains("You can read this change; deciding waits until serve is started again.</span>") && !html.contains("waits until then"), "{html}");
+        assert!(!html.contains("not reachable") && !html.contains("pooler") && !html.contains("14.12"), "{html}");
+        assert!(html.contains(": the server's version changed.</b> You can read this change; deciding waits until serve is started again.</span>") && !html.contains("waits until then"), "{html}");
         assert!(html.contains("data-act=\"refused\">Reject</button>") && !html.contains("data-act=\"off\""), "{html}");
         // The row estimate is a fact about the table when the change was proposed.
         let mut cx = context(Asked::default(), None);

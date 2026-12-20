@@ -224,17 +224,19 @@ struct VersionRefused {
     why: String,
     /// What serve's log and the review page say.
     note: String,
+    /// The Database page's Server fact while it lasts (ruling U1 of the page states).
+    server: String,
 }
 
 impl ServeSessions {
     /// A session was refused for its version: the note is written to serve's log once, and
     /// again only after a session that named the version serve start found, or with other words.
-    fn refused_for_version(&self, why: &str, note: &str) {
+    fn refused_for_version(&self, why: &str, note: &str, server: &str) {
         let mut last = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if last.as_ref().map(|r| r.note.as_str()) != Some(note) {
             crate::util::log_line(&format!("chopmark: {}", crate::util::for_the_log(note)));
         }
-        *last = Some(VersionRefused { why: why.to_string(), note: note.to_string() });
+        *last = Some(VersionRefused { why: why.to_string(), note: note.to_string(), server: server.to_string() });
     }
 
     /// A session named the version serve start found.
@@ -244,10 +246,10 @@ impl ServeSessions {
 
     /// What serve's log said when `error` is the refusal of a session for its version (ruling F1
     /// of round P3), or None for any other failure.
-    pub fn version_note_for(&self, error: &PgError) -> Option<String> {
+    pub fn version_note_for(&self, error: &PgError) -> Option<crate::engine::SessionsRefused> {
         let PgError::Refused(why) = error else { return None };
         let last = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.as_ref().filter(|r| r.why == *why).map(|r| r.note.clone())
+        last.as_ref().filter(|r| r.why == *why).map(|r| crate::engine::SessionsRefused { note: r.note.clone(), server: r.server.clone() })
     }
 }
 
@@ -305,6 +307,18 @@ pub fn version_changed_note(login: Option<&str>, major: u32) -> String {
     )
 }
 
+/// Ruling U1 of the page states: the Database page's Server fact while serve refuses the sessions,
+/// both versions, the one the login names now first: "Postgres 14.12 at login now; Postgres 16
+/// when serve started".
+pub fn version_changed_server(login: Option<&str>, major: u32) -> String {
+    let now = match login.filter(|v| !login_word(v).is_empty()) {
+        None => "No version at login now".to_string(),
+        Some(v) if major_of(v).is_none() => format!("{} at login now, which names no version", crate::term::quoted(&shown_version(v))),
+        Some(v) => format!("Postgres {} at login now", shown_version(v)),
+    };
+    format!("{now}; Postgres {major} when serve started")
+}
+
 /// Ruling F1 of round P3: what to do once the server's version changed under a running serve, and
 /// (ruling K1) what it means when serve then does not start.
 pub const VERSION_RESTART: &str = "Stop serve and start it again: it reads the server's version again when it starts. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version.";
@@ -326,6 +340,14 @@ pub fn refused_login_line(user: &str, error: &PgError) -> Option<String> {
         crate::util::for_the_log(&crate::sql::shown_name(user)),
         crate::util::for_the_log(&error.to_string())
     ))
+}
+
+/// Whether the server refused a login (rulings X2 and Y1 of the page states): a wrong password or
+/// one past its VALID UNTIL, a role that may not log in, a pg_hba.conf line (class 28), no CONNECT
+/// privilege on the database (42501), or a connection limit (53300). A session ended after it
+/// logged in (57P01), no answer, or serve's own refusal for the server's version is not one.
+pub fn login_refused(error: &PgError) -> bool {
+    error.code().is_some_and(|code| code.starts_with("28") || code == "42501" || code == "53300")
 }
 
 /// Ruling C2 of round P3: the first line when server_version_num cannot be read.
@@ -1328,7 +1350,7 @@ impl Conn {
             let login = conn.parameter("server_version").map(str::to_string);
             match later_session_disagreement(login.as_deref(), *major) {
                 Some(why) => {
-                    sessions.refused_for_version(&why, &version_changed_note(login.as_deref(), *major));
+                    sessions.refused_for_version(&why, &version_changed_note(login.as_deref(), *major), &version_changed_server(login.as_deref(), *major));
                     conn.close().await;
                     return Err(PgError::Refused(why));
                 }
@@ -3063,8 +3085,11 @@ mod version_tests {
         let why = later_session_disagreement(Some("14.12"), 15).unwrap();
         let refused = PgError::Refused(why.clone());
         assert_eq!(sessions.version_note_for(&refused), None, "nothing refused yet");
-        sessions.refused_for_version(&why, &note);
-        assert_eq!(sessions.version_note_for(&refused).as_deref(), Some(note.as_str()));
+        let server = version_changed_server(Some("14.12 (Homebrew)"), 15);
+        assert_eq!(server, "Postgres 14.12 at login now; Postgres 15 when serve started");
+        assert_eq!(version_changed_server(None, 16), "No version at login now; Postgres 16 when serve started");
+        sessions.refused_for_version(&why, &note, &server);
+        assert_eq!(sessions.version_note_for(&refused), Some(crate::engine::SessionsRefused { note: note.clone(), server: server.clone() }));
         // Another failure is not the version's.
         assert_eq!(sessions.version_note_for(&PgError::Refused("Could not encode the startup message".into())), None);
         assert_eq!(sessions.version_note_for(&PgError::Lost(why.clone())), None);

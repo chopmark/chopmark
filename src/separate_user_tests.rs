@@ -21,7 +21,9 @@
 // machine is the real boundary (B1); its migration step asks for a new passphrase and ends the
 // roles' sessions on Postgres, and "only guess through the review page" carries its condition
 // (B3); the docs claim nothing about other calls after an internal error, and NOTES says when to
-// restart serve (B4); the sudo timing names both defaults and the setup ends with sudo -k (B8).
+// restart serve (B4); the setup ends with sudo -k (B8), and, since ruling W7 of the guide's
+// rulings, the guide states no sudo timing as a fact of the system: it says the length differs
+// and that sudo -k ends it at once.
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -469,13 +471,23 @@ fn b1_another_machine_is_the_real_boundary_said_once_near_the_top() {
 }
 
 #[test]
-fn b8_the_sudo_timing_names_both_defaults_and_the_setup_ends_with_sudo_k() {
+fn b8_w7_the_guide_states_no_sudo_timing_as_a_fact_says_sudo_k_ends_it_and_the_setup_ends_with_sudo_k() {
+    // Ruling W7 of the guide's rulings (it replaces B8's two defaults): the time sudo remembers
+    // the password cannot be read from every sudo program a current system ships (sudo-rs), so
+    // the guide says that it differs and states no number of minutes; it says that sudo -k ends it
+    // at once, and the setup ends with sudo -k, as before.
     let g = guide();
-    let timing: Vec<String> = prose_sentences(&g).into_iter().filter(|s| s.contains("sudo") && s.contains("minutes")).collect();
-    assert!(!timing.is_empty(), "{GUIDE} does not say how long sudo remembers the password");
-    for s in &timing {
-        assert!(s.contains('5') && s.contains("15") && s.contains("macOS") && (s.contains("Debian") || s.contains("Ubuntu")), "the sudo timing does not name both defaults (5 minutes on macOS, 15 on Debian and Ubuntu): {s}");
+    let prose = prose_sentences(&g);
+    let remembers: Vec<&String> = prose.iter().filter(|s| s.contains("sudo remembers your password")).collect();
+    assert!(!remembers.is_empty(), "{GUIDE} does not say that sudo remembers the password");
+    assert!(
+        prose.iter().any(|s| s.contains("How long depends on the sudo program and its settings") && s.contains("differs between systems")),
+        "{GUIDE} does not say that how long sudo remembers it differs between systems"
+    );
+    for s in prose.iter().filter(|s| s.contains("sudo") && s.contains("minute")) {
+        panic!("{GUIDE} states a sudo timing as a fact of the system: {s}");
     }
+    assert!(prose.iter().any(|s| s.contains("sudo -k") && s.contains("ends it at once")), "{GUIDE} does not say that sudo -k ends it at once");
     assert!(code_lines(&g).iter().any(|l| l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w[0].ends_with("sudo") && w[1] == "-k")), "the setup does not end with sudo -k");
 }
 
