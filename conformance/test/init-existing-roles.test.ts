@@ -18,7 +18,8 @@
 //              and each existing role is named with that reason (ruling A4, Addendum 1)
 //   PG-P32-05  a reused role that is a superuser, or a replication role: refused, nothing changed
 //   PG-P32-06  the "To fix" paragraph of each of those refusals does not start with "Or"
-//   PG-P33-01  the operator a member of both roles: init --replace and an apply go through
+//   PG-P33-01  the operator a member of both roles: init --replace and an apply go through (before 16,
+//              init may say that the operator is a member: ruling C10 of Addendum 3)
 //
 // Before the build, on Postgres 15 and earlier, PG-P32-01 to -05 and PG-P33-01 fail: init refuses
 // with "cannot change it (no ADMIN OPTION)". PG-P32-06 fails on every version: a refusal whose
@@ -258,7 +259,11 @@ test('PG-P33-01 (P3-3): with the operator a member of both roles (Postgres makes
   assert.deepEqual(await membersOf('mem'), [[APP_OWNER, 'mem_reader'], [APP_OWNER, 'mem_writer']], 'the operator is a member of both roles');
   const replaced = await init(url, 'mem', 'mem', [...args, '--replace']);
   assert.equal(replaced.code, 0, said(replaced));
-  assert.doesNotMatch(said(replaced), /is a member of/);
+  // No member is reported against the roles. Before 16, ruling C10 (Addendum 3) has init say that
+  // the operator is a member, with the REVOKE statement (init-role-findings.test.ts, PG-C10-01):
+  // there, every sentence that says "is a member of" is about the operator.
+  if (PG_MAJOR >= 16) assert.doesNotMatch(said(replaced), /is a member of/);
+  else for (const sentence of said(replaced).split(/(?<=\.)\s+/).filter((s) => /is a member of/.test(s))) assert.match(sentence, new RegExp(`\\b${APP_OWNER}\\b`), `a member other than the operator is reported: ${sentence}`);
   const token = JSON.parse(readFileSync(client, 'utf8')).mcpServers.chopmark.headers.Authorization.replace(/^Bearer /, '');
   const server = await startServer({ cwd: project, dir, port });
   try {
