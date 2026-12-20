@@ -29,7 +29,12 @@
 // P3-C7, P3-C3; an "existing-role" entry gives init's ALTER ROLE of a role that exists other words
 // and puts the role's two resets after it) and init --replace's printed SQL; those of its last pass (P3-F6,
 // a line of init --replace's summary; P3-H1, a "pageScript" entry: the review app's script, by the exact
-// old and new path and integrity, in every response that names it); AFTER_BASELINE below lists the
+// old and new path and integrity, in every response that names it); those of the page states (U1, a
+// second "pageScript" entry after P3-H1's; U1, U4, U7 and U8, a "pageStyle" entry: the one stylesheet,
+// by the exact old and new text and hash, in every page and header; U8, two reasons on the Agent
+// page); those of the decide path (X1, the health check's loop as the writer, a "loop-role" entry, and
+// the reader's check beside it, a "beside-loop" entry; X1, a third "pageScript" entry; X6, six more
+// reasons on the Agent page; Y1, the health answer's field for the reader); AFTER_BASELINE below lists the
 // test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
@@ -82,6 +87,12 @@ const AFTER_BASELINE = [
   { file: 'schema-create-report.test.ts', ruling: 'P3-C1' },
   { file: 'role-settings.test.ts', ruling: 'P3-C3' },
   { file: 'init-role-findings.test.ts', ruling: 'P3-C4' },
+  // The page states (U1-rulings-page-states.md, U1 to U8 and Addendum 1, V1 to V4): a state in which
+  // deciding is off, a decision that cannot be sent then, a page open when the state changes, long values.
+  { file: 'page-states.test.ts', ruling: 'U1' },
+  // The decide path (Addendum 2 of the page states' rulings, X1 to X4; Addendum 4, Y2): whether deciding
+  // is off is asked of the writer, when a decision arrives too; the reader alone down; what is answered.
+  { file: 'page-decide.test.ts', ruling: 'X1' },
 ];
 
 function arg(name) {
@@ -256,7 +267,7 @@ const RULED = [
 ];
 
 /** The listed changes, said for a finding: "the paragraph of ruling P1-3", "the new words of ruling B6". */
-const named = (listed) => listed.map((r) => `${r.kind} of ruling ${r.ruling}`).join(' and ');
+const named = (listed) => [...new Set(listed.map((r) => `${r.kind} of ruling ${r.ruling}`))].join(' and ');
 
 // ---- the review app's page script (round P3, ruling P3-H1) -----------------------------------------
 //
@@ -271,30 +282,109 @@ const named = (listed) => listed.map((r) => `${r.kind} of ruling ${r.ruling}`).j
 
 const PAGE_SCRIPT = EXPECTED_0_4_0.pageScript ?? [];
 const scriptMadeFrom = (sha256) => ({ path: `/app-${sha256.slice(0, 12)}.js`, integrity: `sha256-${Buffer.from(sha256, 'hex').toString('base64')}` });
-const scriptSaid = (entries) => entries.map((e) => `the page script of ruling ${e.ruling}`).join(' and ');
+
+// ---- the review app's stylesheet (the page states, rulings U1 to U8) -------------------------------
+//
+// The list's "pageStyle": the one stylesheet, which every page holds inline (`<style>...</style>`) and
+// whose hash the Content-Security-Policy header names (`style-src 'sha256-<base64 of its SHA-256>'`,
+// src/style.rs and src/web.rs), changed. Each side is named by the SHA-256 of the stylesheet's text, with
+// the hash the build makes from it; `edits` are the exact changes of its text, each with its ruling,
+// made in order (each `old` occurs exactly once in the text the edits before it leave). The old text is
+// the one the baseline's items hold with that SHA-256; the edits must make exactly the text the entry
+// names as new. Then, in every item of a listed case, the old text between `<style>` and `</style>`
+// becomes the new, and `style-src '<old hash>'` becomes `style-src '<new hash>'`; nothing else.
+
+const PAGE_STYLE = EXPECTED_0_4_0.pageStyle ?? [];
+const styleHashOf = (sha256) => `sha256-${Buffer.from(sha256, 'hex').toString('base64')}`;
+const sha256Hex = (text) => createHash('sha256').update(text).digest('hex');
+
+/** The made asset entries, said for a finding: "the page script of ruling P3-H1 and the stylesheet of ruling U1". */
+const assetSaid = (made) => made.map((m) => m.said).join(' and ');
+const isAre = (made) => (made.length > 1 ? 'are' : 'is');
 
 /**
- * A case's items (those `filter` keeps) with the pageScript entries that list the case made, before any
- * plan step's or ruled edit of an item: in every text each `old.path` becomes `new.path` and each
- * `integrity="<old.integrity>"` becomes `integrity="<new.integrity>"`, and an item named by the old path
- * is named by the new one. Returns the items, `touched` (for each item the edit changed, by its name now:
- * its name and text before, and the entries) and the findings of an entry that cannot be made.
+ * One asset entry of a case, ready to be made: `apply` (an item's text), `rename` (an item's name),
+ * `names` (whether an item names the new side already), or `finding` when the entry cannot be made.
  */
-function withPageScript(items, c, filter) {
-  let out = items;
-  const touched = new Map();
-  const findings = [];
-  for (const entry of PAGE_SCRIPT) {
-    if (!(entry.cases ?? []).includes(c)) continue;
-    const said = `${scriptSaid([entry])} (${entry.name})`;
-    const wrong = ['old', 'new'].filter((side) => {
+function assetOf(entry, style, items, c, filter) {
+  const said = `${style ? 'the stylesheet' : 'the page script'} of ruling ${entry.ruling}`;
+  const fail = (why) => ({ finding: { what: `${said} (${entry.name}): ${why}` } });
+  const sides = ['old', 'new'];
+  if (!style) {
+    const wrong = sides.filter((side) => {
       const s = entry[side] ?? {};
       if (!/^[0-9a-f]{64}$/.test(s.sha256 ?? '')) return true;
       const made = scriptMadeFrom(s.sha256);
       return made.path !== s.path || made.integrity !== s.integrity;
     });
-    if (wrong.length) {
-      findings.push({ what: `${said}: the ${wrong.join(' and ')} path and integrity are not the ones the build makes from the sha256 the entry gives` });
+    if (wrong.length) return fail(`the ${wrong.join(' and ')} path and integrity are not the ones the build makes from the sha256 the entry gives`);
+    const pairs = [
+      [entry.old.path, entry.new.path],
+      [`integrity="${entry.old.integrity}"`, `integrity="${entry.new.integrity}"`],
+    ];
+    return {
+      entry,
+      said,
+      apply: (text) => pairs.reduce((t, [a, b]) => t.split(a).join(b), text),
+      rename: (name) => name.split(entry.old.path).join(entry.new.path),
+      names: (name, text) => `${name}\n${text}`.includes(entry.new.path) || text.includes(entry.new.integrity),
+    };
+  }
+  const wrong = sides.filter((side) => {
+    const s = entry[side] ?? {};
+    return !/^[0-9a-f]{64}$/.test(s.sha256 ?? '') || styleHashOf(s.sha256) !== s.hash;
+  });
+  if (wrong.length) return fail(`the ${wrong.join(' and ')} hash is not the one the build makes from the sha256 the entry gives`);
+  const edits = entry.edits ?? [];
+  if (!edits.length || edits.some((e) => typeof e.ruling !== 'string' || typeof e.old !== 'string' || typeof e.new !== 'string' || e.old === '')) return fail('its edits are not each a ruling, an old text and a new one');
+  // The old text: the one the baseline's items of the case hold with the SHA-256 the entry names.
+  let oldText;
+  for (const [k, text] of Object.entries(items)) {
+    if (!filter(k) || oldText !== undefined) continue;
+    for (const m of text.matchAll(/<style>([\s\S]*?)<\/style>/g)) if (sha256Hex(m[1]) === entry.old.sha256) oldText = m[1];
+  }
+  if (oldText === undefined) return fail(`no item of the baseline's ${c} holds the stylesheet ${entry.old.hash}`);
+  let newText = oldText;
+  for (const [i, e] of edits.entries()) {
+    const at = onlyOnce(newText, e.old);
+    if (at < 0) return fail(`edit ${i + 1} (ruling ${e.ruling}) does not occur exactly once in the stylesheet the edits before it leave`);
+    newText = newText.slice(0, at) + e.new + newText.slice(at + e.old.length);
+  }
+  if (sha256Hex(newText) !== entry.new.sha256) return fail(`its edits make the stylesheet ${styleHashOf(sha256Hex(newText))}, not ${entry.new.hash}`);
+  const pairs = [
+    [`<style>${oldText}</style>`, `<style>${newText}</style>`],
+    [`style-src '${entry.old.hash}'`, `style-src '${entry.new.hash}'`],
+  ];
+  return {
+    entry,
+    said,
+    style: true,
+    apply: (text) => pairs.reduce((t, [a, b]) => t.split(a).join(b), text),
+    rename: (name) => name,
+    names: (name, text) => text.includes(`'${entry.new.hash}'`) || text.includes(`<style>${newText}</style>`),
+  };
+}
+
+/**
+ * A case's items (those `filter` keeps) with the pageScript entries, then the pageStyle entries, that
+ * list the case made, each in the list's order, before any plan step's or ruled edit of an item. A
+ * script entry: in every text each `old.path` becomes `new.path` and each `integrity="<old.integrity>"`
+ * becomes `integrity="<new.integrity>"`, and an item named by the old path is named by the new one; a
+ * second entry of one release names, as its old side, the script the first one leaves (ruling U1 of the
+ * page states, after P3-H1). A stylesheet entry: as said above. Returns the items, `touched` (for each
+ * item an entry changed, by its name now: its name and text before, and the entries made, `made`) and
+ * the findings of an entry that cannot be made.
+ */
+function withPageAssets(items, c, filter) {
+  let out = items;
+  const touched = new Map();
+  const findings = [];
+  const entries = [...PAGE_SCRIPT.map((e) => [e, false]), ...PAGE_STYLE.map((e) => [e, true])];
+  for (const [entry, style] of entries) {
+    if (!(entry.cases ?? []).includes(c)) continue;
+    const m = assetOf(entry, style, out, c, filter);
+    if (m.finding) {
+      findings.push(m.finding);
       continue;
     }
     const next = {};
@@ -305,52 +395,92 @@ function withPageScript(items, c, filter) {
         next[k] = text;
         continue;
       }
-      if (`${k}\n${text}`.includes(entry.new.path) || text.includes(entry.new.integrity)) already = true;
-      const name = k.split(entry.old.path).join(entry.new.path);
-      const now = text.split(entry.old.path).join(entry.new.path).split(`integrity="${entry.old.integrity}"`).join(`integrity="${entry.new.integrity}"`);
+      if (m.names(k, text)) already = true;
+      const name = m.rename(k);
+      const now = m.apply(text);
       if (name !== k || now !== text) {
         changed += 1;
-        const before = touched.get(k) ?? { key: k, text, entries: [] };
+        const before = touched.get(k) ?? { key: k, text, made: [] };
         touched.delete(k);
-        touched.set(name, { ...before, entries: [...before.entries, entry] });
+        touched.set(name, { ...before, made: [...before.made, m] });
       }
       next[name] = now;
     }
-    if (already) findings.push({ what: `${said}: the baseline's items of ${c} name the new script ${entry.new.path} already` });
-    else if (!changed) findings.push({ what: `${said}: no item of the baseline's ${c} names the script ${entry.old.path}` });
+    const what = style ? `the stylesheet ${entry.new.hash}` : `the new script ${entry.new.path}`;
+    if (already) findings.push({ what: `${m.said} (${entry.name}): the baseline's items of ${c} name ${what} already` });
+    else if (!changed) findings.push({ what: `${m.said} (${entry.name}): no item of the baseline's ${c} names ${style ? `the stylesheet ${entry.old.hash}` : `the script ${entry.old.path}`}` });
     out = next;
   }
   return { items: out, touched, findings };
 }
 
 /**
- * For each pageScript entry that changed items of the case, the expected finding: how many of those
- * items the candidate holds exactly as the list says (compareItems marks them `right`). Each item it
- * holds otherwise is a difference of its own.
+ * The asset entries an item's candidate lacks: the largest part of the entries made on the item (each
+ * changing it when made in the list's order, so a second script entry never counts as made without the
+ * first) that, with `edits` (the item's plan step's and ruled edits) made after, gives exactly what the
+ * candidate holds, under the name that part gives. Null when no such part (the whole of them excepted)
+ * gives it: then the item is otherwise different.
  */
-function scriptIntended(s, cand, c) {
+function lacking(before, cand, edits = (t) => t) {
+  const n = before.made.length;
+  const masks = [...Array((1 << n) - 1).keys()].sort((a, b) => bits(b) - bits(a));
+  for (const mask of masks) {
+    let text = before.text;
+    let name = before.key;
+    let ok = true;
+    for (const [i, m] of before.made.entries()) {
+      if (!(mask & (1 << i))) continue;
+      const now = m.apply(text);
+      const renamed = m.rename(name);
+      if (now === text && renamed === name) ok = false;
+      text = now;
+      name = renamed;
+    }
+    if (!ok) continue;
+    const want = edits(text);
+    if (want !== undefined && cand[name] !== undefined && cand[name] === want) return { missing: before.made.filter((_, i) => !(mask & (1 << i))), name };
+  }
+  return null;
+}
+const bits = (n) => n.toString(2).replaceAll('0', '').length;
+
+/**
+ * For each asset entry that changed items of the case, the expected finding: how many of those items
+ * the candidate holds exactly as the list says (compareItems marks them `right`), and what the entry
+ * changed in one of them. Each item it holds otherwise is a difference of its own.
+ */
+function assetIntended(s, c) {
   const findings = [];
-  for (const entry of PAGE_SCRIPT) {
-    const mine = [...s.touched].filter(([, b]) => b.entries.includes(entry));
+  const all = [...new Set([...s.touched.values()].flatMap((b) => b.made))];
+  for (const m of all) {
+    const mine = [...s.touched].filter(([, b]) => b.made.includes(m));
     const right = mine.filter(([, b]) => b.right);
     if (!right.length) continue;
-    const [k, before] = right.find(([name, b]) => name !== b.key) ?? right[0];
-    const own = k !== before.key ? `, the script's own response among them (${before.key} is ${k})` : '';
-    findings.push({
-      what: `${scriptSaid([entry])}, as it intends: ${entry.name}: ${entry.old.path} (integrity ${entry.old.integrity}) is ${entry.new.path} (integrity ${entry.new.integrity}) in ${right.length === mine.length ? 'each' : right.length} of the ${mine.length} items of ${c} that name it${own}`,
-      expected: entry.ruling,
-      ruling: entry.ruling,
-      diff: lineDiff(before.text, cand[k]),
-    });
+    // The item and its name and text before and after this entry (the entries before it made first).
+    const at = (b) => {
+      const i = b.made.indexOf(m);
+      const name = b.made.slice(0, i).reduce((x, e) => e.rename(x), b.key);
+      const text = b.made.slice(0, i).reduce((x, e) => e.apply(x), b.text);
+      return { name, text, after: m.rename(name), now: m.apply(text) };
+    };
+    const shown = right.map(([, b]) => at(b));
+    // Shown: the script's own response (renamed), or a page that holds the stylesheet's text.
+    const one = shown.find((x) => x.after !== x.name) ?? (m.style ? shown.find((x) => x.text.includes('<style>')) : undefined) ?? shown[0];
+    const count = `in ${right.length === mine.length ? 'each' : right.length} of the ${mine.length} items of ${c} that ${m.style ? 'hold it' : 'name it'}`;
+    const e = m.entry;
+    const what = m.style
+      ? `${m.said}, as it intends: ${e.name}: the stylesheet ${e.old.hash} is ${e.new.hash}, its text changed by ${e.edits.length} edits (${e.edits.map((x) => `ruling ${x.ruling}`).join(', ')}), ${count}`
+      : `${m.said}, as it intends: ${e.name}: ${e.old.path} (integrity ${e.old.integrity}) is ${e.new.path} (integrity ${e.new.integrity}) ${count}${one.after !== one.name ? `, the script's own response among them (${one.name} is ${one.after})` : ''}`;
+    findings.push({ what, expected: e.ruling, ruling: e.ruling, diff: lineDiff(one.text, one.now) });
   }
   return findings;
 }
 
-/** compareItems with the pageScript entries made first (ruling P3-H1). */
+/** compareItems with the pageScript and pageStyle entries made first (rulings P3-H1, U1 to U8). */
 function compareWithScript(c, base, cand, filter, expected) {
-  const s = withPageScript(base, c, filter);
+  const s = withPageAssets(base, c, filter);
   const found = compareItems(s.items, cand, filter, '', expected, c, s.touched);
-  return [...s.findings, ...found, ...scriptIntended(s, cand, c)];
+  return [...s.findings, ...found, ...assetIntended(s, c)];
 }
 
 /** How an intended finding is named: the plan step, or the rulings of the listed changes. */
@@ -504,6 +634,8 @@ function editEvents(events, entry, who, file, errors = true) {
     return [...events.slice(0, last + 1), insert, ...events.slice(last + 1)];
   }
   if (entry.kind === 'after-in-rounds') return events;
+  // Who sends a loop's statements (ruling X1): made on a cluster's loops, not on its events (withLoopKinds).
+  if (LOOP_KINDS.has(entry.kind)) return events;
   throw new Error(`tests/fixtures/proof-expected-0.4.0.json: a statement entry of an unknown kind, ${entry.kind}`);
 }
 
@@ -563,6 +695,122 @@ function editedRound(round, skip = -1, who = '', held = []) {
 
 const isRecord = (path) => /(^|\/)changes\/[^/]+\.json$/.test(path);
 const isConfig = (path) => /(^|\/)config\.json$/.test(path);
+
+// ---- who sends a loop's statements (ruling X1 of the page states) ---------------------------------
+//
+// Two kinds of "statements" entry change no statement's text but who sends it, in a loop: a kind of
+// session whose number depends on timing, which tools/capture-suite.mjs keeps as the set of its distinct
+// rounds, each a whole session.
+// - "loop-role": every loop whose name starts with `loops` and that runs as the role a configuration of
+//   its cluster names `from` (its "roles", for the loop's database) runs as the role that configuration
+//   names `to`, with the same rounds. A loop that no configuration names so, or that configurations name
+//   with two roles, is left as it is, so it stays a difference.
+// - "beside-loop": beside every loop whose name starts with `loops` (as the entries before it leave the
+//   loops), sessions named `sessions` run as the role the configuration names `role`, on the same
+//   database (over TLS when the loop is), each exactly `events`. How many run follows how many rounds the
+//   loop ran, which is timing, so on both sides such sessions are compared as a loop's rounds are
+//   (besideAsLoops): the set of distinct sessions, each whole. Beside each such loop at least one must
+//   run, exactly so; anywhere else none may. Their number is not compared.
+// The configurations are the baseline cluster's own (its config.json files as normalised: the role names
+// and the database's name stay literal).
+
+const LOOP_KINDS = new Set(['loop-role', 'beside-loop']);
+const BESIDE = STATEMENTS.filter((e) => e.kind === 'beside-loop');
+
+/** A session's or loop's name, split: what, the role, the database and " over TLS" or "". */
+const splitWho = (who) => {
+  const m = /^(.+?) as (.+?) on (.+?)( over TLS)?$/.exec(who);
+  return m ? { what: m[1], role: m[2], database: m[3], tls: m[4] ?? '' } : null;
+};
+
+/** The roles each configuration of a cluster names, with its database's name: [{ reader, writer, database }]. */
+function configRoles(cluster) {
+  const string = (s) => JSON.parse(`"${s}"`);
+  const out = [];
+  for (const [path, text] of Object.entries(cluster.stored ?? {})) {
+    if (!isConfig(path)) continue;
+    const roles = /"roles"\s*:\s*\{\s*"reader"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"writer"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/.exec(text);
+    const database = /"database"\s*:\s*\{[^{}]*?"database"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text);
+    if (roles && database) out.push({ reader: string(roles[1]), writer: string(roles[2]), database: string(database[1]) });
+  }
+  return out;
+}
+
+/** The one value `pick` gives among `configs`, or undefined when they give none or several. */
+function onlyOne(configs, pick) {
+  const values = [...new Set(configs.map(pick))];
+  return values.length === 1 ? values[0] : undefined;
+}
+
+/**
+ * A side's clusters with the sessions a "beside-loop" entry names taken out of the sessions and kept as a
+ * loop's rounds are: under their name, the sorted set of their distinct texts ("(no statement)" for one
+ * that sent none).
+ */
+function besideAsLoops(clusters) {
+  if (!BESIDE.length) return clusters;
+  const named = (who) => BESIDE.some((e) => who.startsWith(e.sessions));
+  const out = {};
+  for (const [name, c] of Object.entries(clusters)) {
+    const moved = c.sessions.filter((s) => named(s.who));
+    if (!moved.length) {
+      out[name] = c;
+      continue;
+    }
+    const loops = { ...c.loops };
+    for (const s of moved) loops[s.who] = [...new Set([...(loops[s.who] ?? []), s.events.length ? s.events.join('\n') : '(no statement)'])].sort();
+    out[name] = { ...c, sessions: c.sessions.filter((s) => !named(s.who)), loops: Object.fromEntries(Object.entries(loops).sort(([a], [b]) => a.localeCompare(b))) };
+  }
+  return out;
+}
+
+/**
+ * A baseline cluster's loops (`loops`, its rounds already edited) with the "loop-role" and "beside-loop"
+ * entries made, in the list's order. `theirs`: the candidate's cluster (its beside sessions kept as loops),
+ * to name the ruling where it holds a loop as the entry left it or lacks the sessions beside it; `counts`:
+ * for each entry made, how many loops it changed.
+ */
+function withLoopKinds(cluster, loops, theirs, where, findings, counts) {
+  let out = loops;
+  const configs = configRoles(cluster);
+  const union = (a = [], b = []) => [...new Set([...a, ...b])].sort();
+  STATEMENTS.forEach((entry, i) => {
+    if (entry.kind === 'loop-role') {
+      const next = {};
+      for (const [who, rounds] of Object.entries(out)) {
+        const w = who.startsWith(entry.loops) ? splitWho(who) : null;
+        const to = w ? onlyOne(configs.filter((r) => r.database === w.database && r[entry.from] === w.role), (r) => r[entry.to]) : undefined;
+        if (to === undefined) {
+          next[who] = union(next[who], rounds);
+          continue;
+        }
+        const now = `${w.what} as ${to} on ${w.database}${w.tls}`;
+        next[now] = union(next[now], rounds);
+        counts.set(i, (counts.get(i) ?? 0) + 1);
+        if (theirs && now !== who && theirs.loops[who] !== undefined && theirs.loops[now] === undefined) {
+          findings.push({ ...where, aspect: 'loops', who, what: `the "${who}" loop: the role of ruling ${entry.ruling} (${entry.name}) is missing: it runs as ${w.role}, not ${to}` });
+        }
+      }
+      out = next;
+    }
+    if (entry.kind === 'beside-loop') {
+      const round = entry.events.length ? entry.events.join('\n') : '(no statement)';
+      for (const who of Object.keys(out)) {
+        const w = who.startsWith(entry.loops) ? splitWho(who) : null;
+        const role = w ? onlyOne(configs.filter((r) => r.database === w.database && (r.reader === w.role || r.writer === w.role)), (r) => r[entry.role]) : undefined;
+        if (role === undefined) continue;
+        const beside = `${entry.sessions}${role} on ${w.database}${w.tls}`;
+        out[beside] = union(out[beside], [round]);
+        counts.set(i, (counts.get(i) ?? 0) + 1);
+        if (theirs && !(theirs.loops[beside] ?? []).length) {
+          findings.push({ ...where, aspect: 'loops', who: beside, what: `the "${beside}" sessions of ruling ${entry.ruling} (${entry.name}) are missing beside the "${who}" loop` });
+        }
+      }
+      out = Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+    }
+  });
+  return out;
+}
 
 /**
  * A record's text with the record entries made: each `old` replaced only where it occurs exactly
@@ -721,12 +969,17 @@ function editClusters(base, cand) {
   const touched = { statements: new Set(), records: new Set(), configs: new Set() };
   const out = { files: {} };
   const candOut = { files: {} };
-  for (const [file, clusters] of Object.entries(cand.files)) {
+  // How many loops each "loop-role" and "beside-loop" entry changed (ruling X1).
+  const loopCounts = new Map();
+  for (const [file, given] of Object.entries(cand.files)) {
     const changed = CHANGED_FILES.find((f) => f.file === file);
+    // Sessions a "beside-loop" entry names are compared as a loop's rounds are, on both sides.
+    const clusters = besideAsLoops(given);
     candOut.files[file] = changed ? numberedAgain(withoutParts(clusters, changed.parts ?? {}, 'cand'), changed.parts ?? {}) : clusters;
   }
-  for (const [file, all] of Object.entries(base.files)) {
+  for (const [file, given] of Object.entries(base.files)) {
     const changed = CHANGED_FILES.find((f) => f.file === file);
+    const all = besideAsLoops(given);
     let clusters = all;
     if (changed) {
       const parts = changed.parts ?? {};
@@ -750,7 +1003,7 @@ function editClusters(base, cand) {
         }
         return { who: s.who, events };
       });
-      const loops = Object.fromEntries(
+      const edited = Object.fromEntries(
         Object.entries(c.loops).map(([who, rounds]) => [
           who,
           rounds.map((r) => {
@@ -766,6 +1019,8 @@ function editClusters(base, cand) {
           }),
         ]),
       );
+      // Then who runs a loop, and what runs beside it (ruling X1).
+      const loops = withLoopKinds(c, edited, theirs, where, findings, loopCounts);
       // A changed case may add rounds to these loops; every baseline round must still be there.
       if (changed && theirs) {
         for (const prefix of changed.parts?.extraRounds ?? []) {
@@ -814,6 +1069,11 @@ function editClusters(base, cand) {
   for (const i of touched.statements) {
     const e = STATEMENTS[i];
     findings.push({ aspect: 'sessions', expected: e.ruling, ruling: e.ruling, what: `the statements of ruling ${e.ruling}, as it intends: ${e.name}` });
+  }
+  for (const [i, n] of loopCounts) {
+    const e = STATEMENTS[i];
+    const many = `${n} ${n === 1 ? 'loop' : 'loops'}`;
+    findings.push({ aspect: 'loops', expected: e.ruling, ruling: e.ruling, what: `the statements of ruling ${e.ruling}, as it intends: ${e.name} (${e.kind === 'beside-loop' ? `beside ${many}` : many})` });
   }
   for (const i of touched.records) {
     const e = RECORDS[i];
@@ -907,9 +1167,10 @@ function planEdit(entry, text) {
 }
 
 /**
- * The items of one case compared. `script` (compareWithScript): the items the pageScript entries
- * changed in `base`, by their name now, with their name and text before; an item the candidate holds
- * as it was before is named as missing the new script, and one it holds right is marked `right`.
+ * The items of one case compared. `script` (compareWithScript): the items the pageScript and pageStyle
+ * entries changed in `base`, by their name now, with their name and text before and the entries made;
+ * an item the candidate holds without some of them is named as missing those, and one it holds right is
+ * marked `right`.
  */
 function compareItems(base, cand, filter, label, expected = [], c = '', script = new Map()) {
   const findings = [];
@@ -920,13 +1181,18 @@ function compareItems(base, cand, filter, label, expected = [], c = '', script =
       if (i.case === c && !keys.includes(i.item)) findings.push({ what: `${label}${i.item}: not captured, so ${named([r])} cannot be checked` });
     }
   }
-  // An item the new script renamed (the script's own response) that the candidate holds only under its
-  // old name: the finding on its new name says so, so the old name is not a finding of its own.
-  const underOldName = new Set([...script].filter(([k, b]) => b.key !== k && cand[k] === undefined && cand[b.key] !== undefined).map(([, b]) => b.key));
+  // An item a script entry renamed (the script's own response) that the candidate holds only under an
+  // earlier name: the finding on its new name says so, so the earlier name is not a finding of its own.
+  const underOldName = new Set(
+    [...script]
+      .filter(([k]) => cand[k] === undefined)
+      .map(([, b]) => lacking(b, cand)?.name)
+      .filter((name) => name !== undefined),
+  );
   for (const k of keys) {
     if (underOldName.has(k) && base[k] === undefined) continue;
     const before = script.get(k);
-    const scriptNames = before ? ` and ${scriptSaid(before.entries)}` : '';
+    const scriptNames = before ? ` and ${assetSaid(before.made)}` : '';
     // An item a ruled change lists is right only when it is the baseline with every listed
     // change made, exactly, in its one place. Without them, or with anything else changed, it is
     // different.
@@ -946,7 +1212,11 @@ function compareItems(base, cand, filter, label, expected = [], c = '', script =
         const steps = plan.map((e) => e.step).join(', ');
         const as = plan.length ? `as plan ${steps} and ruling ${rulings} intend` : `as ruling ${rulings} intends`;
         findings.push({ what: `${label}${k}, ${as}`, expected: rulings, ruling: rulings, ...(plan.length ? { plan: steps } : {}), diff: lineDiff(base[k], cand[k]) });
-      } else if (before && cand[k] !== undefined && cand[k] === edits(before.text)) findings.push({ what: `${label}${k}: ${scriptSaid(before.entries)} is missing`, diff: lineDiff(want ?? '', cand[k], { max: 20 }) });
+        continue;
+      }
+      // Without some of the page's asset entries (an earlier script or stylesheet), all else right.
+      const short = before && cand[k] !== undefined ? lacking(before, cand, edits) : null;
+      if (short && short.name === k) findings.push({ what: `${label}${k}: ${assetSaid(short.missing)} ${isAre(short.missing)} missing`, diff: lineDiff(want ?? '', cand[k], { max: 20 }) });
       else if (cand[k] !== undefined && (cand[k] === base[k] || (plan.length && cand[k] === planned))) findings.push({ what: `${label}${k}: ${named(listed)} ${listed.length > 1 || listed[0].kind === 'the new words' ? 'are' : 'is'} missing` });
       else if (want === undefined) findings.push({ what: `${label}${k}: the baseline does not hold, exactly once, the place of ${named(listed)}`, diff: lineDiff(base[k] ?? '', cand[k] ?? '', { max: 20 }) });
       else findings.push({ what: `${label}${k} is not the baseline with ${named(listed)}${scriptNames}`, diff: lineDiff(want, cand[k] ?? '', { max: 20 }) });
@@ -957,13 +1227,14 @@ function compareItems(base, cand, filter, label, expected = [], c = '', script =
       continue;
     }
     if (before) {
-      // An item the new script changed: held as it was before (under its old name, for the script's
-      // own response), or held otherwise.
-      const theirs = cand[k] !== undefined ? cand[k] : cand[before.key];
-      const where = cand[k] === undefined && theirs !== undefined ? ` (the candidate holds it as ${before.key})` : '';
-      if (theirs === before.text) findings.push({ what: `${label}${k}: ${scriptSaid(before.entries)} is missing${where}`, diff: lineDiff(base[k], theirs, { max: 20 }) });
-      else if (theirs === undefined) findings.push({ what: `${label}${k}: missing in the candidate`, diff: lineDiff(base[k], '', { max: 20 }) });
-      else findings.push({ what: `${label}${k} is not the baseline with ${scriptSaid(before.entries)}${where}`, diff: lineDiff(base[k], theirs, { max: 20 }) });
+      // An item the asset entries changed: held without some of them (under an earlier name, for the
+      // script's own response), or held otherwise.
+      const short = lacking(before, cand);
+      if (short) {
+        const where = short.name !== k ? ` (the candidate holds it as ${short.name})` : '';
+        findings.push({ what: `${label}${k}: ${assetSaid(short.missing)} ${isAre(short.missing)} missing${where}`, diff: lineDiff(base[k], cand[short.name], { max: 20 }) });
+      } else if (cand[k] === undefined) findings.push({ what: `${label}${k}: missing in the candidate`, diff: lineDiff(base[k], '', { max: 20 }) });
+      else findings.push({ what: `${label}${k} is not the baseline with ${assetSaid(before.made)}`, diff: lineDiff(base[k], cand[k], { max: 20 }) });
       continue;
     }
     if (base[k] === undefined) findings.push({ what: `${label}${k}: only in the candidate`, diff: lineDiff('', cand[k], { max: 20 }) });
