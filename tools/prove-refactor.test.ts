@@ -49,6 +49,20 @@
 //   part "again"). The exact change passes; one character more, the old text kept in one session, the
 //   part in another place, an extra statement, or a preview session missing, added twice, changed or in
 //   another file, fails.
+// PROOF-P3-08 to -13 (P3-rulings-postgres-13-15.md, Addendum 3, rulings C3, C6 and C7; Addendum 5, E1):
+//   the statements the build of C1 to C10 sends otherwise on Postgres 16, wherever they run: the
+//   privileges review's part on schemas where everyone may create gives one row per role that granted
+//   it, with the owners (P3-C7), and a part on the settings Chopmark's roles carry follows it (P3-C3),
+//   each an "inside" entry on the text the entries before it leave; init's question about the schema
+//   chopmark (P3-C6), a "statement" entry; init's ALTER ROLE of a role that exists, which restates no
+//   connection limit and no end of validity and is followed by two statements that reset the role's
+//   settings, for all databases and for the session's database (P3-C3), an "existing-role" entry, the
+//   kind made for it; and init --replace, which prints that SQL and counts four statements more (REF-7,
+//   three "sentences" entries of P3-C3). The exact change passes and names the rulings; a session that
+//   still sends a statement as before, one character more, a part in another place, the resets in the
+//   other order, for another database or another role, only one of them, after a role init made, or
+//   the printed SQL without them, fails. From PROOF-P3-01 on, P3-A3's part is checked as C7 and C3 leave
+//   it, since a build of this round sends it so.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -153,6 +167,7 @@ function runWith(
   editServe: (text: string, item: Item) => string = (text) => text,
   downgrade: (ref9: Ref9) => void = refusedBy030,
   editHelp: (baseline: string, withR9: (text: string) => string) => string = (text, withR9) => withMcpHelp(withR9(text)),
+  editRoles: (text: string, item: Item) => string = withRoleResets,
 ): string {
   const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
   const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
@@ -162,7 +177,8 @@ function runWith(
   for (const item of INIT_ITEMS) {
     const items = item.case === 'REF-7' ? scenarios.items : upgrade['REF-9'].items;
     assert.equal(typeof items[item.item], 'string', `the baseline has no item ${item.item}`);
-    items[item.item] = editSeal(editInit(items[item.item], item), item);
+    // Ruling P3-C3 after P2-2's edits: init --replace prints the ALTER ROLE with no limit and the two resets.
+    items[item.item] = editRoles(editSeal(editInit(items[item.item], item), item), item);
   }
   // Addendum 1 of the P2 rulings, A1: 0.3.0 refuses the installation the build sealed.
   downgrade(upgrade['REF-9']);
@@ -423,6 +439,44 @@ function withUnsealedSentence(text: string, item: Item, lines = UNSEALED_LINES):
   return once(text, 'Chopmark 0.3.0\n', `Chopmark 0.3.0\n\n${lines.join('\n')}\n`, item.item);
 }
 
+/**
+ * Ruling P3-C3 (Addendum 3 of the P3 rulings): init's ALTER ROLE of a role that exists restates that
+ * the role has no connection limit and no end of validity, and two statements right after it reset the
+ * role's settings, for all databases and for the session's database.
+ */
+const C3_ALTER_OLD = ' WITH LOGIN NOINHERIT PASSWORD ';
+const C3_ALTER_NEW = " WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD ";
+const C3_RESETS = (role: string, database: string) => [`ALTER ROLE ${role} RESET ALL`, `ALTER ROLE ${role} IN DATABASE ${database} RESET ALL`];
+const C3_EVENT = /^LOG: statement: ALTER ROLE ("(?:[^"]|"")+") WITH LOGIN NOINHERIT PASSWORD ([^\n]*)$/;
+
+/** An init session's events as a build of ruling C3 sends them; `resets` makes the two resets of one role (by default both, in order). */
+function withRoleResetEvents(who: string, events: string[], resets = (role: string, database: string) => C3_RESETS(role, database)): string[] {
+  const db = /^init as .+? on (.+?)(?: over TLS)?$/.exec(who)?.[1];
+  if (db === undefined) return events;
+  return events.flatMap((e) => {
+    const m = C3_EVENT.exec(e);
+    if (!m) return [e];
+    return [`LOG: statement: ALTER ROLE ${m[1]}${C3_ALTER_NEW}${m[2]}`, ...resets(m[1]!, `"${db.replaceAll('"', '""')}"`).map((s) => `LOG: statement: ${s}`)];
+  });
+}
+
+/** REF-7's init --replace as it prints the SQL of ruling C3: each existing role's ALTER and resets, and four statements more. */
+const C3_PRINTED = (role: string) => `  ALTER ROLE "${role}"${C3_ALTER_OLD}'(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n`;
+const C3_PRINTED_NEW = (role: string) =>
+  `  ALTER ROLE "${role}"${C3_ALTER_NEW}'(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n${C3_RESETS(`"${role}"`, '"app"').map((s) => `  ${s};\n`).join('')}`;
+const C3_COUNT: [string, string] = ['  42 statements as app_owner on app.', '  46 statements as app_owner on app.'];
+const C3_REPLACE_ITEM = 'REF-7 init --replace';
+
+/** An init item with ruling P3-C3's printed SQL, in REF-7's init --replace only; `parts`: which of its three edits (all by default). */
+function withRoleResets(text: string, item: Item, parts: ('count' | 'chopmark_reader' | 'chopmark_writer')[] = ['count', 'chopmark_reader', 'chopmark_writer']): string {
+  if (item.item !== C3_REPLACE_ITEM) return text;
+  let out = text;
+  // After ruling P2-2's count: a test that leaves that count out leaves this one out too.
+  if (parts.includes('count') && out.includes(C3_COUNT[0])) out = once(out, C3_COUNT[0], C3_COUNT[1], item.item);
+  for (const role of ['chopmark_reader', 'chopmark_writer'] as const) if (parts.includes(role)) out = once(out, C3_PRINTED(role), C3_PRINTED_NEW(role), item.item);
+  return out;
+}
+
 /** One event (or a loop round's text) with the statement edits of ruling P2-2 made. */
 function sealedStatements(text: string, seal = P2_STATEMENTS.seal): string {
   const insert = `LOG: execute <unnamed>: ${P2_STATEMENTS.insertOld}\nDETAIL: parameters: `;
@@ -440,12 +494,14 @@ function sealedStatements(text: string, seal = P2_STATEMENTS.seal): string {
 const COMMIT_NOT_RETURNED = [{ file: 'init-replace-order.test.ts', who: 'init as app_owner on slowcommit' }];
 
 function editedSession(session: { who: string; events: string[] }, options: { count?: boolean; seal?: string } = {}): { who: string; events: string[] } {
-  const events: string[] = [];
+  let events: string[] = [];
   for (const e of session.events) {
     // Round P3's statements too (p3Event), as a build of that round sends them.
     events.push(p3Event(sealedStatements(e, options.seal)));
     if (e === P2_STATEMENTS.create) events.push(P2_STATEMENTS.alter);
   }
+  // Ruling P3-C3: init's ALTER ROLE of a role that exists, and the two resets after it.
+  if (session.who.startsWith('init as ')) events = withRoleResetEvents(session.who, events);
   const roles = session.events.filter((e) => e.startsWith('LOG: statement: ALTER ROLE ')).map((e) => /^LOG: statement: ALTER ROLE "((?:[^"]|"")+)"/.exec(e)![1]!.replaceAll('""', '"'));
   if ((options.count ?? true) && session.who.startsWith('init as ') && roles.length > 0) {
     // Only where the new passwords were committed: an init that rolled back changed none.
@@ -1121,17 +1177,60 @@ const COLD_CASES = [
 
 const sha256Of = (text: string) => createHash('sha256').update(text).digest('hex');
 
-/** One event as a build of round P3 sends it: the two statements replaced, the two parts put in. */
+/**
+ * Addendum 3 of the P3 rulings: the privileges review's part on schemas where everyone may create, as
+ * P3-A3 put it in, gives one row per role that granted it, with the schema's owner and the database's
+ * owner (C7); the part on the settings Chopmark's roles carry follows it (C3). Each is one edit of the
+ * text the edits before it leave.
+ */
+const C7_OLD = "NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n";
+const C7_NEW = [
+  'pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text,',
+  '       pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text,',
+  '       (SELECT pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text FROM pg_catalog.pg_database d WHERE d.oid = (SELECT db FROM me))',
+  '  FROM pg_catalog.pg_namespace n',
+  ' CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x',
+  " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'",
+  '',
+].join('\n');
+const C3_PLACE = " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\n";
+const C3_PART = [
+  'UNION ALL',
+  "SELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL",
+  '  FROM pg_catalog.pg_db_role_setting s',
+  '  JOIN roles r ON r.oid = s.setrole',
+  ' CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS x(setting)',
+  ' WHERE s.setdatabase = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)])',
+  '',
+].join('\n');
+/** Rulings C7 and C3 made on a text that holds P3-A3's part (each place once). */
+const withC7C3 = (text: string, what: string) => once(once(text, C7_OLD, C7_NEW, `${what} (P3-C7)`), C3_PLACE, C3_PLACE + C3_PART, `${what} (P3-C3)`);
+/** P3-A3's part as a build of round P3 sends it now, after C7 and C3. */
+const A3_SENT = withC7C3(A3_INSIDE.part, 'P3-A3');
+/** The part an "inside" entry of Addendum 1 and 2 puts in, as a build of round P3 sends it now. */
+const sentPart = (x: Inside) => (x === A3_INSIDE ? A3_SENT : x.part);
+
+/** Ruling P3-C6: init asks whether the schema chopmark exists, whether it may use it, and who owns it. */
+const C6_OLD = "SELECT (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'chopmark'), pg_catalog.to_regclass('chopmark.applied'), pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE')";
+const C6_NEW = [
+  "SELECT n.oid, CASE WHEN pg_catalog.has_schema_privilege(n.oid, 'USAGE') THEN pg_catalog.to_regclass('chopmark.applied') END,",
+  "                pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE'), pg_catalog.has_schema_privilege(n.oid, 'USAGE'),",
+  '                pg_catalog.pg_get_userbyid(n.nspowner)',
+  "           FROM (VALUES (1)) AS one (x) LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = 'chopmark'",
+].join('\n');
+
+/** One event as a build of round P3 sends it: the three statements replaced, the parts put in (A3's as C7 and C3 leave it). */
 function p3Event(e: string): string {
   let out = e;
   for (const [old, now] of [
     [P3_STATEMENTS.generatedOld, P3_STATEMENTS.generatedNew],
     [P3_STATEMENTS.rolesOld, P3_STATEMENTS.rolesNew],
+    [C6_OLD, C6_NEW],
   ] as const) {
     const head = `LOG: execute <unnamed>: ${old}`;
     if (out === head || out.startsWith(`${head}\nDETAIL: `)) out = `LOG: execute <unnamed>: ${now}${out.slice(head.length)}`;
   }
-  for (const x of [A3_INSIDE, A2_INSIDE]) if (out.startsWith(`LOG: execute <unnamed>: ${x.start}`)) out = once(out, x.old, x.old + x.part, x.ruling);
+  for (const x of [A3_INSIDE, A2_INSIDE]) if (out.startsWith(`LOG: execute <unnamed>: ${x.start}`)) out = once(out, x.old, x.old + sentPart(x), x.ruling);
   return out;
 }
 
@@ -1201,7 +1300,8 @@ function everyEvent(files: Record<string, Record<string, Cluster>>, edit: (event
 
 test('PROOF-P3-01: the list holds the statements of round P3 exactly; each names one statement of the baseline and one place in it, and the build sends what the source holds', () => {
   const list = JSON.parse(readFileSync(LIST, 'utf8'));
-  const p3 = list.statements.filter((e: { ruling: string }) => e.ruling.startsWith('P3-'));
+  // The entries of Addendum 1 and 2; PROOF-P3-08 checks those of Addendum 3, which follow them.
+  const p3 = list.statements.filter((e: { ruling: string }) => ['P3-A3', 'P3-A2', 'P3-2'].includes(e.ruling));
   assert.deepEqual(
     p3.map((e: { ruling: string; kind: string }) => [e.ruling, e.kind]),
     [
@@ -1223,7 +1323,8 @@ test('PROOF-P3-01: the list holds the statements of round P3 exactly; each names
     assert.equal(e.sha256, sha256Of(named[0]!), `${x.ruling}: the entry names that statement by the sha256 of its text`);
     assert.equal(named[0]!.split(x.old).length - 1, 1, `${x.ruling}: the place is in that statement exactly once`);
     assert.ok(!named[0]!.includes(x.part), `${x.ruling}: B0 sent the part already`);
-    assert.ok(readFileSync(join(ROOT, x.source), 'utf8').includes(`${x.old.trimStart()}${x.part}`), `${x.ruling}: ${x.source} does not hold the place and the part as they are sent`);
+    // P3-A3's part as rulings C7 and C3 leave it (PROOF-P3-08): what a build of round P3 sends.
+    assert.ok(readFileSync(join(ROOT, x.source), 'utf8').includes(`${x.old.trimStart()}${sentPart(x)}`), `${x.ruling}: ${x.source} does not hold the place and the part as they are sent`);
   }
   for (const [e, old, now, source] of [
     [p3[1], P3_STATEMENTS.generatedOld, P3_STATEMENTS.generatedNew, 'src/engine/postgres/catalog.rs'],
@@ -1255,7 +1356,7 @@ test('PROOF-P3-02: the statements of round P3 wherever they run, and cold-review
 
 test('PROOF-P3-03: one session that still sends a statement of round P3 as B0 sent it fails REF-1, which names the ruling', () => {
   for (const [ruling, who, now, old] of [
-    ['P3-A3', 'serve check as ', A3_INSIDE.old + A3_INSIDE.part, A3_INSIDE.old],
+    ['P3-A3', 'serve check as ', A3_INSIDE.old + A3_SENT, A3_INSIDE.old],
     ['P3-A2', 'preview as ', A2_INSIDE.old + A2_INSIDE.part, A2_INSIDE.old],
     ['P3-A2', 'apply as ', P3_STATEMENTS.generatedNew, P3_STATEMENTS.generatedOld],
     ['P3-2', 'init as ', P3_STATEMENTS.rolesNew, P3_STATEMENTS.rolesOld],
@@ -1275,7 +1376,7 @@ test('PROOF-P3-03: one session that still sends a statement of round P3 as B0 se
 
 test('PROOF-P3-04: a part or statement of round P3 with one character more, wherever it is sent, fails REF-1', () => {
   for (const [what, now, wrong] of [
-    ['P3-A3, a space in the part', A3_INSIDE.part, A3_INSIDE.part.replace("privilege_type = 'CREATE')", "privilege_type = 'CREATE' )")],
+    ['P3-A3, a space in the part', A3_SENT, A3_SENT.replace("SELECT 'public create', NULL,", "SELECT 'public create', NULL ,")],
     ['P3-A2, a dot in the part', A2_INSIDE.part, A2_INSIDE.part.replace('not taken here.', 'not taken here..')],
     ['P3-A2, a space in the statement', P3_STATEMENTS.generatedNew, P3_STATEMENTS.generatedNew.replace('ORDER BY ga.attnum', 'ORDER BY  ga.attnum')],
     ['P3-2, a space at the end', P3_STATEMENTS.rolesNew, `${P3_STATEMENTS.rolesNew} `],
@@ -1292,7 +1393,8 @@ test('PROOF-P3-05: a part of round P3 in another place of its statement, whereve
     ['P3-A3, before the part on large objects', A3_INSIDE, "SELECT 'public large objects'"],
     ['P3-A2, before the first step (the checks)', A2_INSIDE, "  SELECT 'check', c.oid, 'check constraint '"],
   ] as const) {
-    const moved = (e: string) => (e.includes(x.old + x.part) ? once(e.replace(x.old + x.part, x.old), elsewhere, `${x.part}${elsewhere}`, what) : e);
+    const part = sentPart(x);
+    const moved = (e: string) => (e.includes(x.old + part) ? once(e.replace(x.old + part, x.old), elsewhere, `${part}${elsewhere}`, what) : e);
     const { code, out } = prove(runWithSuite((files) => everyEvent(files, moved)), 'REF-1');
     assert.equal(code, 1, `${what}: ${out}`);
     assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
@@ -1302,9 +1404,9 @@ test('PROOF-P3-05: a part of round P3 in another place of its statement, whereve
 test('PROOF-P3-06: an extra statement beside the edited one fails REF-1: the part sent again as a statement of its own', () => {
   const { code, out } = prove(
     runWithSuite((files) => {
-      const s = lonelySession(files, 'serve check as ', A3_INSIDE.part);
-      const at = s.events.findIndex((e) => e.includes(A3_INSIDE.part));
-      s.events.splice(at + 1, 0, `LOG: execute <unnamed>: ${A3_INSIDE.part.replace(/^UNION ALL\n/, '')}`);
+      const s = lonelySession(files, 'serve check as ', A3_SENT);
+      const at = s.events.findIndex((e) => e.includes(A3_SENT));
+      s.events.splice(at + 1, 0, `LOG: execute <unnamed>: ${A3_SENT.replace(/^UNION ALL\n/, '')}`);
     }),
     'REF-1',
   );
@@ -1334,6 +1436,196 @@ test('PROOF-P3-07: cold-review\'s second guess is B0\'s preview of public.gen_in
     const { code, out } = prove(runWithSuite(tamper), 'REF-1');
     assert.equal(code, 1, `${what}: ${out}`);
     assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+// ---- round P3, Addendum 3: rulings C3, C6 and C7 ----------------------------------------------------
+
+/** Ruling P3-C3's existing-role entry, as the list must hold it. */
+const C3_ROLE_ENTRY = {
+  sessions: 'init as ',
+  old: `LOG: statement: ALTER ROLE {role}${C3_ALTER_OLD}`,
+  new: `LOG: statement: ALTER ROLE {role}${C3_ALTER_NEW}`,
+  insert: ['LOG: statement: ALTER ROLE {role} RESET ALL', 'LOG: statement: ALTER ROLE {role} IN DATABASE {database} RESET ALL'],
+};
+const C3_REPLACE_ITEMS = [{ case: 'REF-7', item: C3_REPLACE_ITEM }];
+/** One of the two resets, as an event. */
+const RESET_EVENT = /^LOG: statement: ALTER ROLE "(?:[^"]|"")+" (?:IN DATABASE "(?:[^"]|"")+" )?RESET ALL$/;
+
+test('PROOF-P3-08: the list holds the statements of rulings C3, C6 and C7 exactly, last; each "inside" entry names the text the entries before it leave, and the build sends what the source holds', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  const p3 = list.statements.filter((e: { ruling: string }) => e.ruling.startsWith('P3-'));
+  assert.deepEqual(
+    p3.map((e: { ruling: string; kind: string }) => [e.ruling, e.kind]),
+    [
+      ['P3-A3', 'inside'],
+      ['P3-A2', 'statement'],
+      ['P3-A2', 'inside'],
+      ['P3-2', 'statement'],
+      ['P3-C6', 'statement'],
+      ['P3-C7', 'inside'],
+      ['P3-C3', 'inside'],
+      ['P3-C3', 'existing-role'],
+    ],
+  );
+  assert.deepEqual(list.statements.slice(-p3.length), p3, "round P3's entries are the list's last, in this order");
+  const [c6, c7, c3, role] = p3.slice(4);
+  for (const e of [c6, c7, c3, role]) assert.ok(typeof e.name === 'string' && e.name.length > 20, `${e.ruling}: the entry has a name`);
+  const texts = [...baselineStatementTexts()];
+  const sources = (path: string) => readFileSync(join(ROOT, path), 'utf8');
+  // P3-C6: one statement's whole text.
+  assert.deepEqual([c6.old, c6.new, c6.addParameter], [C6_OLD, C6_NEW, undefined], c6.name);
+  assert.ok(texts.includes(C6_OLD), 'P3-C6: the baseline sends the old question');
+  assert.ok(!texts.includes(C6_NEW), 'P3-C6: the baseline sends the new question already');
+  assert.ok(sources('src/engine/postgres/init.rs').includes(C6_NEW), 'P3-C6: src/engine/postgres/init.rs does not hold the question as it is sent');
+  // P3-C7, then P3-C3, each on the text the entries before it leave (P3-A3's, then C7's).
+  const named = texts.filter((t) => t.startsWith(A3_INSIDE.start));
+  assert.equal(named.length, 1, 'the baseline sends one privileges review');
+  const afterA3 = once(named[0]!, A3_INSIDE.old, A3_INSIDE.old + A3_INSIDE.part, 'P3-A3');
+  assert.deepEqual([c7.old, c7.new], [C7_OLD, C7_NEW], c7.name);
+  assert.equal(c7.sha256, sha256Of(afterA3), 'P3-C7 names the privileges review as P3-A3 leaves it');
+  assert.equal(afterA3.split(C7_OLD).length - 1, 1, 'P3-C7: the old text is in it exactly once');
+  const afterC7 = once(afterA3, C7_OLD, C7_NEW, 'P3-C7');
+  assert.deepEqual([c3.old, c3.new], [C3_PLACE, C3_PLACE + C3_PART], c3.name);
+  assert.equal(c3.sha256, sha256Of(afterC7), 'P3-C3 names the privileges review as P3-C7 leaves it');
+  assert.equal(afterC7.split(C3_PLACE).length - 1, 1, 'P3-C3: the place is in it exactly once');
+  assert.ok(!afterA3.includes("'role setting'"), 'P3-C3: the part was there already');
+  assert.ok(sources(A3_INSIDE.source).includes(`${A3_INSIDE.old}${A3_SENT}@parameters\n`), `${A3_INSIDE.source} does not hold the parts of P3-A3, C7 and C3 as they are sent`);
+  // P3-C3: init's ALTER ROLE of a role that exists, and the two resets.
+  assert.deepEqual({ sessions: role.sessions, old: role.old, new: role.new, insert: role.insert }, C3_ROLE_ENTRY, role.name);
+  assert.ok(texts.some((t) => C3_EVENT.test(`LOG: statement: ${t}`)), "P3-C3: the baseline's init sends no ALTER ROLE of a role that exists");
+  assert.ok(!texts.some((t) => t.includes('CONNECTION LIMIT') || (t.startsWith('ALTER ROLE ') && t.includes(' RESET '))), 'P3-C3: the baseline sends the new words already');
+  const init = sources('src/engine/postgres/init.rs');
+  for (const held of ["(\"ALTER\", \"LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity'\")", 'format!("ALTER ROLE {name} RESET ALL")', 'format!("ALTER ROLE {name} IN DATABASE {} RESET ALL", quote_visible(database))']) {
+    assert.ok(init.includes(held), `P3-C3: src/engine/postgres/init.rs does not hold ${held}`);
+  }
+  // REF-7: init --replace prints that SQL, and four statements more, after P2-2's count.
+  const sentences = list.sentences.filter((e: { ruling: string }) => e.ruling === 'P3-C3');
+  assert.deepEqual(
+    sentences.map((e: { old: string; new: string; items: Item[] }) => [e.old, e.new, e.items]),
+    [
+      [C3_COUNT[0], C3_COUNT[1], C3_REPLACE_ITEMS],
+      [C3_PRINTED('chopmark_reader'), C3_PRINTED_NEW('chopmark_reader'), C3_REPLACE_ITEMS],
+      [C3_PRINTED('chopmark_writer'), C3_PRINTED_NEW('chopmark_writer'), C3_REPLACE_ITEMS],
+    ],
+  );
+  const p22 = list.sentences.findIndex((e: { ruling: string; new: string }) => e.ruling === 'P2-2' && e.new === C3_COUNT[0]);
+  assert.ok(p22 >= 0 && p22 < list.sentences.indexOf(sentences[0]), "P3-C3's count follows P2-2's, whose text it edits");
+  for (const e of sentences) assert.ok(typeof e.name === 'string' && e.name.length > 20, 'P3-C3: a sentence has a name');
+});
+
+test('PROOF-P3-09: the statements of rulings C3, C6 and C7 wherever they run pass REF-1, and init --replace with their SQL passes REF-7; the lines name the rulings', () => {
+  const { code, out } = prove(runWithSuite(), 'REF-1,REF-7');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-1\s+expected\b.*P3-C3, P3-C6, P3-C7/m, out);
+  assert.match(out, /^REF-7\s+expected\b.*P3-C3/m, out);
+  for (const ruling of ['P3-C3', 'P3-C6', 'P3-C7']) assert.match(out, new RegExp(`expected \\(ruling ${ruling}\\): the statements of ruling ${ruling}, as it intends`), out);
+  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3 intends/, out);
+});
+
+test('PROOF-P3-10: one session that still sends a statement of rulings C3, C6 or C7 as the build before them did fails REF-1, which names the ruling', () => {
+  for (const [ruling, who, held, tamper] of [
+    ['P3-C6', 'init as ', C6_NEW, (e: string) => e.replace(C6_NEW, C6_OLD)],
+    // Neither C7 nor C3: P3-A3's part as it was; C7 is named, the first edit that is missing.
+    ['P3-C7', 'serve check as ', A3_SENT, (e: string) => e.replace(A3_SENT, A3_INSIDE.part)],
+    ['P3-C3', 'preview as ', C3_PART, (e: string) => e.replace(C3_PLACE + C3_PART, C3_PLACE)],
+    ['P3-C3', 'init as ', C3_ALTER_NEW, (e: string) => (RESET_EVENT.test(e) ? '' : e.replace(C3_ALTER_NEW, C3_ALTER_OLD))],
+  ] as const) {
+    const { code, out } = prove(
+      runWithSuite((files) => {
+        const s = lonelySession(files, who, held);
+        s.events = s.events.map(tamper).filter((e) => e !== '');
+      }),
+      'REF-1',
+    );
+    assert.equal(code, 1, `${ruling} in a ${who}session: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${ruling}: ${out}`);
+    assert.match(out, new RegExp(`the new statements of ruling ${ruling} \\(`), `${ruling}: ${out}`);
+  }
+});
+
+/** The first init session, in a file of the ordinary list, that holds an event `event` picks. */
+const initWith = (files: Record<string, Record<string, Cluster>>, event: (e: string) => boolean, who = 'init as ') => {
+  for (const file of Object.keys(files).sort()) {
+    if (CHANGED.includes(file)) continue;
+    for (const c of Object.values(files[file]!)) for (const s of c.sessions) if (s.who.startsWith(who) && s.events.some(event)) return s;
+  }
+  throw new Error(`no ${who}session with such an event`);
+};
+
+test('PROOF-P3-11: init\'s ALTER ROLE of a role that exists and its two resets, each changed a little, fail REF-1', () => {
+  const resetAt = (s: { events: string[] }) => s.events.findIndex((e) => RESET_EVENT.test(e));
+  for (const [what, tamper] of [
+    ['the two resets in the other order', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => RESET_EVENT.test(e));
+      const at = resetAt(s);
+      [s.events[at], s.events[at + 1]] = [s.events[at + 1]!, s.events[at]!];
+    }],
+    ['the reset for this database naming another database', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => e.includes(' IN DATABASE "copy" RESET ALL'), 'init as app_owner on copy');
+      s.events = s.events.map((e) => e.replace(' IN DATABASE "copy" RESET ALL', ' IN DATABASE "app" RESET ALL'));
+    }],
+    ['a reset naming the other role', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => e === 'LOG: statement: ALTER ROLE "chopmark_reader" RESET ALL');
+      s.events = s.events.map((e) => (e === 'LOG: statement: ALTER ROLE "chopmark_reader" RESET ALL' ? 'LOG: statement: ALTER ROLE "chopmark_writer" RESET ALL' : e));
+    }],
+    ['the reset for this database missing', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => RESET_EVENT.test(e));
+      s.events.splice(resetAt(s) + 1, 1);
+    }],
+    ['the reset for all databases missing', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => RESET_EVENT.test(e));
+      s.events.splice(resetAt(s), 1);
+    }],
+    ['the two resets after a role init made', (files: Record<string, Record<string, Cluster>>) => {
+      const s = initWith(files, (e) => e.startsWith('LOG: statement: CREATE ROLE "chopmark_reader" '));
+      const at = s.events.findIndex((e) => e.startsWith('LOG: statement: CREATE ROLE "chopmark_reader" '));
+      s.events.splice(at + 1, 0, ...C3_RESETS('"chopmark_reader"', '"app"').map((x) => `LOG: statement: ${x}`));
+    }],
+    ['a connection limit and no end of validity', (files: Record<string, Record<string, Cluster>>) => {
+      everyEvent(files, (e) => e.replace(C3_ALTER_NEW, ' WITH LOGIN NOINHERIT CONNECTION LIMIT -1 PASSWORD '));
+    }],
+    ['the new attributes on a role init made too', (files: Record<string, Record<string, Cluster>>) => {
+      everyEvent(files, (e) => (e.startsWith('LOG: statement: CREATE ROLE ') ? e.replace(' NOBYPASSRLS PASSWORD ', " NOBYPASSRLS CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD ") : e));
+    }],
+  ] as const) {
+    const { code, out } = prove(runWithSuite(tamper), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+test('PROOF-P3-12: the parts of rulings C7 and C3 with one character more, in another place, twice, or C3\'s without C7\'s, fail REF-1', () => {
+  const withoutC3 = once(A3_SENT, C3_PART, '', 'P3-C3');
+  for (const [what, wrong] of [
+    ['P3-C7, a space more in its part', A3_SENT.replace('d.oid = (SELECT db FROM me))', 'd.oid = (SELECT db FROM me) )')],
+    ['P3-C3, a space more in its part', A3_SENT.replace('(SELECT db FROM me)])', '(SELECT db FROM me)] )')],
+    ["P3-C3's part before the part on schemas", `${C3_PART}${withoutC3}`],
+    ["P3-C3's part twice", `${A3_SENT}${C3_PART}`],
+    ["P3-C3's part, and P3-A3's part as it was before C7", `${A3_INSIDE.part}${C3_PART}`],
+  ] as const) {
+    assert.notEqual(wrong, A3_SENT, what);
+    const { code, out } = prove(runWithSuite((files) => everyEvent(files, (e) => e.split(A3_SENT).join(wrong))), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+  }
+});
+
+test('PROOF-P3-13: init --replace without the SQL of ruling C3, with its old count, with the resets in another order or for another database, fails REF-7, which names P3-C3', () => {
+  const swapped = (role: string) => {
+    const [all, here] = C3_RESETS(`"${role}"`, '"app"');
+    return C3_PRINTED_NEW(role).replace(`  ${all};\n  ${here};\n`, `  ${here};\n  ${all};\n`);
+  };
+  for (const [what, edit] of [
+    ['without the ALTER and the resets of ruling C3', (text: string, item: Item) => withRoleResets(text, item, ['count'])],
+    ['with the count P2-2 gives', (text: string, item: Item) => withRoleResets(text, item, ['chopmark_reader', 'chopmark_writer'])],
+    ["the writer's resets in the other order", (text: string, item: Item) => (item.item === C3_REPLACE_ITEM ? withRoleResets(text, item).replace(C3_PRINTED_NEW('chopmark_writer'), swapped('chopmark_writer')) : text)],
+    ['the reset for this database naming another', (text: string, item: Item) => (item.item === C3_REPLACE_ITEM ? withRoleResets(text, item).replace('"chopmark_reader" IN DATABASE "app"', '"chopmark_reader" IN DATABASE "copy"') : text)],
+  ] as const) {
+    const { code, out } = prove(runWith((text, item) => withParagraph(text, item), withNewWords, withNewPropose, withSealColumn, (text) => text, refusedBy030, undefined, edit), 'REF-7');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-7\s+different\b/m, `${what}: ${out}`);
+    assert.match(out, /REF-7 init --replace.*P3-C3/, `${what}: ${out}`);
   }
 });
 

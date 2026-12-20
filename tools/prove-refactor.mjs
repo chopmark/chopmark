@@ -25,7 +25,9 @@
 // configurations the second Postgres round makes (P2-2, P2-3, A3), the test file whose
 // expectations it changed, and REF-9's expected result after A1; round P3's statements (P3-A3,
 // P3-A2, P3-2; an "inside" entry puts a part in one statement, named by its sha256) and the test
-// file whose cases run a session again (P3-B4, the part "again"); AFTER_BASELINE below lists the
+// file whose cases run a session again (P3-B4, the part "again"); those of its Addendum 3 (P3-C6,
+// P3-C7, P3-C3; an "existing-role" entry gives init's ALTER ROLE of a role that exists other words
+// and puts the role's two resets after it) and init --replace's printed SQL; AFTER_BASELINE below lists the
 // test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
@@ -70,6 +72,14 @@ const AFTER_BASELINE = [
   // everyone may create objects is reported (A3).
   { file: 'init-minimum-version.test.ts', ruling: 'P3-A1' },
   { file: 'privileges-create.test.ts', ruling: 'P3-A3' },
+  // Addendum 3 of the P3 rulings: the version is never guessed (C2); what the report says of a
+  // schema where everyone may create, and who must run what (C1, with C7 to C9); the roles carry no
+  // settings of their own (C3, with C4's line on a refused login); who else can change the roles,
+  // and three of init's refusals and notes (C4, with C5, C6 and C10).
+  { file: 'server-version.test.ts', ruling: 'P3-C2' },
+  { file: 'schema-create-report.test.ts', ruling: 'P3-C1' },
+  { file: 'role-settings.test.ts', ruling: 'P3-C3' },
+  { file: 'init-role-findings.test.ts', ruling: 'P3-C4' },
 ];
 
 function arg(name) {
@@ -309,7 +319,9 @@ const INSIDE_TEXT = new WeakMap();
  * its statement (after "LOG: execute <unnamed>: " or "LOG: statement: ", up to its parameters; for an
  * error, after "STATEMENT: " to the event's end) has the entry's sha256, `old`, which occurs there
  * exactly once, becomes `new`. Any other event is left as it is, so one statement changes, in one
- * place, wherever it runs.
+ * place, wherever it runs. The entries are made in the list's order, so an entry after another on the
+ * same statement names the text the one before leaves (P3-C7 the privileges review as P3-A3 leaves
+ * it, P3-C3 as P3-C7 leaves it).
  */
 function editInside(event, entry) {
   if (!event.includes(entry.old)) return event;
@@ -332,6 +344,33 @@ function editInside(event, entry) {
   return at < 0 ? event : event.slice(0, start) + text.slice(0, at) + entry.new + text.slice(at + entry.old.length) + event.slice(end);
 }
 
+/** A role's or database's name as init writes it in a statement: in double quotes, a quote doubled. */
+const quotedName = (name) => `"${name.replaceAll('"', '""')}"`;
+
+/**
+ * A session's events with an "existing-role" entry's edit (round P3, ruling P3-C3), in a session whose
+ * who starts with `sessions`: each event that is one line, `old` with {role} a name in double quotes,
+ * then the rest of the line (the password), becomes `new` with the same name and rest, and the
+ * `insert` events follow it, with {role} that name and {database} the session's database (from its
+ * who) in double quotes. Any other event, and any other session, is left as it is: a name written
+ * otherwise, a statement that failed (its error is an event of its own, so no statement may follow
+ * it), or the same words on another statement stay differences.
+ */
+function editExistingRole(events, entry, who) {
+  if (who === undefined || !who.startsWith(entry.sessions)) return events;
+  const database = /^.+? as .+? on (.+?)(?: over TLS)?$/.exec(who)?.[1];
+  const [head, tail, extra] = entry.old.split('{role}');
+  const [newHead, newTail] = entry.new.split('{role}');
+  if (database === undefined || tail === undefined || extra !== undefined) return events;
+  return events.flatMap((e) => {
+    if (!e.startsWith(head) || e.includes('\n')) return [e];
+    const role = /^"(?:[^"]|"")+"/.exec(e.slice(head.length))?.[0];
+    if (role === undefined || !e.startsWith(tail, head.length + role.length)) return [e];
+    const rest = e.slice(head.length + role.length + tail.length);
+    return [newHead + role + newTail + rest, ...entry.insert.map((x) => x.replaceAll('{role}', role).replaceAll('{database}', quotedName(database)))];
+  });
+}
+
 /** The names of the roles an "ALTER ROLE" event gives a password to, in the session's order. */
 function rolesGivenPasswords(events, prefix) {
   const names = [];
@@ -349,11 +388,13 @@ const commitNotReturned = (entry, file, who) => (entry.commitNotReturned ?? []).
 /**
  * A list of events (a session's) with one statement entry made. `file`: the test file the session
  * is of. An "after-in-rounds" entry is for loop rounds only (`roundVariants`). An "inside" entry
- * edits error lines too, whatever `errors` says: its statement changes wherever it runs.
+ * edits error lines too, whatever `errors` says: its statement changes wherever it runs. An
+ * "existing-role" entry edits only the sessions it names.
  */
 function editEvents(events, entry, who, file, errors = true) {
   if (entry.kind === 'statement') return events.map((e) => editStatement(e, entry, errors));
   if (entry.kind === 'inside') return events.map((e) => editInside(e, entry));
+  if (entry.kind === 'existing-role') return editExistingRole(events, entry, who);
   if (entry.kind === 'after') return events.flatMap((e) => (e === entry.after ? [e, entry.insert] : [e]));
   if (entry.kind === 'count-sessions') {
     // Only an init that gave an existing role a new password, and only once that committed and
@@ -824,7 +865,8 @@ function compareAll(baselineDir, work, cases, expected = []) {
     const findings = all.filter((f) => !f.expected);
     const intended = all.filter((f) => f.expected);
     const steps = [...new Set([...intended.filter((f) => !f.ruling).map((f) => f.expected), ...intended.filter((f) => f.plan).flatMap((f) => f.plan.split(', '))])].sort().join(', ');
-    const rulings = [...new Set(intended.filter((f) => f.ruling).map((f) => f.ruling))].sort().join(', ');
+    // An item's finding names all its rulings in one text ("P1-3, P2-2"): each is said once.
+    const rulings = [...new Set(intended.filter((f) => f.ruling).flatMap((f) => f.ruling.split(', ')))].sort().join(', ');
     const why = [steps && `plan ${steps}`, rulings && `ruling ${rulings}`].filter(Boolean).join(', ');
     const status = findings.length ? 'different' : intended.length ? `expected (${why})` : notComparable.length ? 'same, apart from what is not comparable' : 'same';
     result[c] = { status, findings, expected: intended, notComparable, summary };

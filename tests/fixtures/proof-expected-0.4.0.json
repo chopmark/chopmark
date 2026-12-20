@@ -14,7 +14,8 @@
     "Addendum 4 of the P2 rulings. \"after-in-rounds\" (E1): in every round of a loop whose name starts with \"loops\", right after each event that begins with \"after\" (the marker read and its DETAIL line, whatever number the change's id has), one of the events of \"insert\" (the normaliser names the parameter of pg_xact_status <xid> by its place). \"rolled-back\" (E1): in a change record that holds an attempt, every \"old\" becomes \"new\" with {xid} the attempt's transactionId as the record gives it. \"changedFiles\" (E6): \"cases\" names the test cases of the file that a ruling changed; \"parts\" what they touch: \"storedUnder\" (stored paths with that prefix are not compared), \"extraRounds\" (rounds of loops with that prefix may be added; every baseline round must still be there), \"newOn\" (sessions and loops of that database are new, not compared), \"gone\" (these baseline sessions, by who and the sha256 of their text, and these stored paths are no longer captured). Everything else in the file is compared as in any file. \"configs\" (E6) names the field and its value, and requires them in every config.json written in the pretty form.",
     "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it.",
     "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\".",
-    "Round P3 (P3-rulings-postgres-13-15.md, Addendum 1 and 2). \"inside\" (rulings P3-A3 and P3-A2): in the one statement whose whole text, as the baseline holds it, has the sha256 \"sha256\", \"old\", which occurs there exactly once, becomes \"new\", wherever that statement runs (every session and loop round, and the STATEMENT: line of an error); any other statement is left as it is. \"statement\" entries of P3-A2 and P3-2 replace the whole text of the query of the columns a generated column reads and of init's query of the existing roles. \"again\", a part of a changedFiles entry (P3-B4): baseline sessions, by who and the sha256 of their text, that the changed cases run once more; the candidate must hold each one more time, exactly the baseline's session with the list's edits. Ruling P3-2's words under \"To fix\" show in no captured item, so no entry names them."
+    "Round P3 (P3-rulings-postgres-13-15.md, Addendum 1 and 2). \"inside\" (rulings P3-A3 and P3-A2): in the one statement whose whole text, as the baseline holds it, has the sha256 \"sha256\", \"old\", which occurs there exactly once, becomes \"new\", wherever that statement runs (every session and loop round, and the STATEMENT: line of an error); any other statement is left as it is. \"statement\" entries of P3-A2 and P3-2 replace the whole text of the query of the columns a generated column reads and of init's query of the existing roles. \"again\", a part of a changedFiles entry (P3-B4): baseline sessions, by who and the sha256 of their text, that the changed cases run once more; the candidate must hold each one more time, exactly the baseline's session with the list's edits. Ruling P3-2's words under \"To fix\" show in no captured item, so no entry names them.",
+    "Round P3, Addendum 3 (rulings C1 to C10) and Addendum 5 (E1), on Postgres 16 where the proof runs. The entries of a list are made in its order: an \"inside\" entry after another on the same statement names, by \"sha256\", the text the entries before it leave (P3-C7 the privileges review as P3-A3 leaves it, P3-C3 as P3-C7 leaves it), and the \"sentences\" of one item are made one after the other (P3-C3's count of init --replace edits the count P2-2's entry gives). \"statement\" P3-C6: init's question about the schema chopmark. \"existing-role\" (P3-C3): in every session whose who starts with \"sessions\", each event that is one line, \"old\" with {role} a name in double quotes and then the rest of the line (the password), becomes \"new\" with the same name and rest, and the events of \"insert\" follow it, with {role} that name and {database} the session's database (from its who) in double quotes; any other event or session is left as it is. The question init asks only on Postgres 14 and 15 (C4) runs nowhere in the proof, and the sessions C2 closes before they send anything are only in server-version.test.ts, which is left out. settings.test.ts (E1) sets its settings on the database now; Chopmark's sessions there are as B0's with these edits, so it is not a changed file."
   ],
   "paragraphs": [
     {
@@ -192,6 +193,42 @@
           "item": "REF-7 chopmark help"
         }
       ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: four statements more, two resets for each role that exists (after P2-2's count)",
+      "old": "  42 statements as app_owner on app.",
+      "new": "  46 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: the reader's ALTER ROLE with no connection limit and no end of validity, and its two resets",
+      "old": "  ALTER ROLE \"chopmark_reader\" WITH LOGIN NOINHERIT PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n",
+      "new": "  ALTER ROLE \"chopmark_reader\" WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n  ALTER ROLE \"chopmark_reader\" RESET ALL;\n  ALTER ROLE \"chopmark_reader\" IN DATABASE \"app\" RESET ALL;\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: the writer's ALTER ROLE with no connection limit and no end of validity, and its two resets",
+      "old": "  ALTER ROLE \"chopmark_writer\" WITH LOGIN NOINHERIT PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n",
+      "new": "  ALTER ROLE \"chopmark_writer\" WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n  ALTER ROLE \"chopmark_writer\" RESET ALL;\n  ALTER ROLE \"chopmark_writer\" IN DATABASE \"app\" RESET ALL;\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
     }
   ],
   "statements": [
@@ -273,6 +310,41 @@
       "kind": "statement",
       "old": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2",
       "new": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls), rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2 ORDER BY 1"
+    },
+    {
+      "ruling": "P3-C6",
+      "name": "init asks whether the schema chopmark exists, whether it may use it, and who owns it, and looks for the marker table only where it may",
+      "kind": "statement",
+      "old": "SELECT (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'chopmark'), pg_catalog.to_regclass('chopmark.applied'), pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE')",
+      "new": "SELECT n.oid, CASE WHEN pg_catalog.has_schema_privilege(n.oid, 'USAGE') THEN pg_catalog.to_regclass('chopmark.applied') END,\n                pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE'), pg_catalog.has_schema_privilege(n.oid, 'USAGE'),\n                pg_catalog.pg_get_userbyid(n.nspowner)\n           FROM (VALUES (1)) AS one (x) LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = 'chopmark'"
+    },
+    {
+      "ruling": "P3-C7",
+      "name": "the privileges review's part on schemas where everyone may create objects gives one row per role that granted it, with the schema's owner, that role and the database's owner",
+      "kind": "inside",
+      "sha256": "0419b6d94717b74ece04b21616d5c6d4c51b05d2b846956b9b4984c7aad02b33",
+      "old": "NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n",
+      "new": "pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text,\n       pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text,\n       (SELECT pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text FROM pg_catalog.pg_database d WHERE d.oid = (SELECT db FROM me))\n  FROM pg_catalog.pg_namespace n\n CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x\n WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\n"
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "the privileges review also reads each setting Chopmark's roles carry, for all databases or for this one, right after its part on schemas where everyone may create objects",
+      "kind": "inside",
+      "sha256": "d50b04e2df4d93f018be3a467a3913439fb8ef4689b138c8561c775178ebe3af",
+      "old": " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\n",
+      "new": " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\nUNION ALL\nSELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL\n  FROM pg_catalog.pg_db_role_setting s\n  JOIN roles r ON r.oid = s.setrole\n CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS x(setting)\n WHERE s.setdatabase = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)])\n"
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init's ALTER ROLE of a role that exists restates no connection limit and no end of validity, and two statements right after it reset the role's settings, for all databases and for this one",
+      "kind": "existing-role",
+      "sessions": "init as ",
+      "old": "LOG: statement: ALTER ROLE {role} WITH LOGIN NOINHERIT PASSWORD ",
+      "new": "LOG: statement: ALTER ROLE {role} WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD ",
+      "insert": [
+        "LOG: statement: ALTER ROLE {role} RESET ALL",
+        "LOG: statement: ALTER ROLE {role} IN DATABASE {database} RESET ALL"
+      ]
     }
   ],
   "records": [
