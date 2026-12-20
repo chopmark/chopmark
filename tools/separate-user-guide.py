@@ -197,24 +197,32 @@ def blocks(guide: str, folder: str) -> int:
     # above is open to others.
     heading = '2. Install Chopmark'
     b, folders = linux_blocks(sections, heading, 2)
+    # The download folder only an administrator can enter (ruling W8): no line changes into it,
+    # and every file in it is named by its full path; the checksums are checked by root's own
+    # shell, which changes into the folder for that one command.
     expect_lines('Step 2', b, [
-        r'/usr/bin/sudo /usr/bin/install -d (?:\S+ )*/opt/chopmark /opt/chopmark/download',
-        r'cd /opt/chopmark/download',
-        r'/usr/bin/sudo /usr/bin/curl -q \S+ https://github\.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>\.tar\.gz',
-        r'/usr/bin/sudo /usr/bin/curl -q \S+ https://github\.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS',
-        r'/usr/bin/sha256sum -c SHA256SUMS --ignore-missing',
-        r'/usr/bin/sudo /bin/tar (?:\S+ )*-xzf chopmark-<version>-<target>\.tar\.gz',
-        r'/usr/bin/sudo /usr/bin/install (?:\S+ )*chopmark-<version>-<target>/chopmark /opt/chopmark/chopmark',
+        r'/usr/bin/sudo /usr/bin/install -d (?:\S+ )*/opt/chopmark',
+        r'/usr/bin/sudo /usr/bin/install -d (?:\S+ )*/opt/chopmark/download',
+        r'/usr/bin/sudo /usr/bin/curl -q (?:\S+ )*-o /opt/chopmark/download/chopmark-<version>-<target>\.tar\.gz https://github\.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>\.tar\.gz',
+        r'/usr/bin/sudo /usr/bin/curl -q (?:\S+ )*-o /opt/chopmark/download/SHA256SUMS https://github\.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS',
+        r"/usr/bin/sudo /bin/sh -c 'cd /opt/chopmark/download && /usr/bin/sha256sum -c SHA256SUMS --ignore-missing'",
+        r'/usr/bin/sudo /bin/tar (?:\S+ )*-xzf /opt/chopmark/download/chopmark-<version>-<target>\.tar\.gz -C /opt/chopmark/download',
+        r'/usr/bin/sudo /usr/bin/install (?:\S+ )*/opt/chopmark/download/chopmark-<version>-<target>/chopmark /opt/chopmark/chopmark',
     ])
     expect_placeholders('Step 2', text_of(b), {'<version>', '<target>'})
     n, _ = expect_sentence(sections, heading, r'The check must say `OK` for the archive\.')
     keep('install', where(b), text_of(b))
     keep('install-ok', str(n), 'OK\n')
-    expect_lines('Step 2, the folders', folders, [r'/bin/ls -ld(?: /\S*)+ /opt/chopmark/chopmark'])
+    expect_lines('Step 2, the folders', folders, [r'/bin/ls -ld(?: /\S*)+'])
+    listed = folders['lines'][0][1].split()[2:]
+    if '/opt/chopmark/chopmark' not in listed or '/opt/chopmark/download' not in listed:
+        fail(f'Step 2, the folders: line {folders["fence"] + 1} no longer lists both the program and the download folder:\n{shown(folders)}')
     expect_placeholders('Step 2, the folders', text_of(folders), set())
     keep('folders-check', where(folders), text_of(folders))
     n, _ = expect_sentence(sections, heading, r'Every line must name `root` in its third column, the owner\. The first column must have no `w` in its 6th and 9th places')
     keep('folders-rule', str(n), 'owner root (third column); no w at the 6th or 9th place of the first column\n')
+    n, m = expect_sentence(sections, heading, r'The last line is the download folder: its first column must begin with `(d[-rwx]{9})`, so that no one else can enter it')
+    keep('download-rule', str(n), m.group(1) + '\n')
     remedy = [x for x in code_blocks(find_section(sections, heading)[2]) if any('<folder>' in t for _, t in x['lines'])]
     if len(remedy) != 1:
         fail(f'Step 2: {len(remedy)} code blocks name <folder>, not one (the command for a folder open to others).')
@@ -308,7 +316,7 @@ def blocks(guide: str, folder: str) -> int:
         keep(name, str(n), found[0] + '\n')
     n, t = items['2']
     if not re.fullmatch(r"2\. Install the new release with step 2's commands, from the first through the `install` that puts the program in its folder\. "
-                        r'A new window starts in your home folder: run the first commands too, so that the `cd` among them takes you to the download folder\. '
+                        r'They name every file by its full path, so they work from your home folder, where a new window starts\. '
                         r'Or run `init --replace` with the command of step 3, `--replace` added\.', t):
         fail(f'"{heading}", item 2 (line {n}) no longer reads as this script follows it:\n    {t}')
     keep('upgrade-words', str(n), t + '\n')

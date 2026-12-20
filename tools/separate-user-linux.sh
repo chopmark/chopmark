@@ -190,6 +190,34 @@ as_agent() { (cd / && /usr/bin/sudo -H -u "$agent" -- "$@"); }
 as_service_user() { (cd / && /usr/bin/sudo -H -u "$service_user" -- "$@"); }
 # An administrator.
 as_root() { /usr/bin/sudo -- "$@"; }
+# shown <command>...: a command on one line for the log (a Python program is shown by its
+# first line).
+shown() {
+    local word out=""
+    for word in "$@"; do
+        case $word in *$'\n'*) word="'${word%%$'\n'*} ...'" ;; esac
+        out="$out $word"
+    done
+    printf '%s' "${out# }"
+}
+# agent_denied <command>...: run as the agent's user, it must fail with "Permission denied"
+# or "Operation not permitted".
+agent_denied() {
+    local out status=0
+    out=$(as_agent "$@" 2>&1) || status=$?
+    say "as the agent: $(shown "$@") -> exit $status: $out"
+    [ "$status" -ne 0 ] || return 1
+    case $out in *"Permission denied"* | *"Operation not permitted"* | *"EPERM"* | *"EACCES"*) return 0 ;; esac
+    return 1
+}
+# allowed <who> <run as> <command>...: the same command succeeds for another user.
+allowed() {
+    local who=$1 runner=$2 out status=0
+    shift 2
+    out=$("$runner" "$@" 2>&1) || status=$?
+    say "as $who: $(shown "$@") -> exit $status${out:+: $out}"
+    [ "$status" -eq 0 ]
+}
 
 # run_block <name> <commands> [<folder>]: prints the commands as they will run, then runs them
 # with bash, as a person types them one after the other, and stops at the first that fails. It
@@ -215,22 +243,25 @@ restarts() { /bin/systemctl show -p NRestarts --value "$unit"; }
 # ---- the guide's commands, filled in ----------------------------------------------------------
 
 # Step 2's commands, with <version> and <target> filled in. The two downloads cannot run here:
-# this commit has no GitHub release. Each is replaced by a command that writes the same file,
-# with the same name, into the folder the guide downloads to, as root and the way curl -O does:
-# a shell redirection opens the file with mode 0666, so the umask and the folder's access list
-# decide its mode, as they would for curl. The files are the release binary CI built from this
-# commit, packed as a release archive is packed (tools/release-target.sh), and a SHA256SUMS that
-# lists it. Every other line runs as written. With "upgrade", only the lines from the first
-# through the install of the program, as "Upgrades and init --replace" says.
+# this commit has no GitHub release. Each is replaced by a command that writes the same file to
+# the path curl names with -o, as root and the way curl does: a shell redirection opens the file
+# with mode 0666, so the umask and the folder's access list decide its mode, as they would for
+# curl. The files are the release binary CI built from this commit, packed as a release archive
+# is packed (tools/release-target.sh), and a SHA256SUMS that lists it. Every other line runs as
+# written. With "upgrade", only the lines from the first through the install of the program, as
+# "Upgrades and init --replace" says.
 install_commands() {
-    local standin=$1 line out=""
+    local standin=$1 line dest out=""
     while IFS= read -r line; do
         line=${line//<version>/$version}
         line=${line//<target>/$target}
         case $line in
         */usr/bin/curl*)
+            # The path curl writes to (its -o), and the stand-in file of the same name.
+            dest=${line#* -o }
+            dest=${dest%% *}
             out="$out# Not run here, the download: $line"$'\n'
-            out="$out/usr/bin/sudo /bin/sh -c '/bin/cat \"\$1\" > \"\$2\"' sh $standin/${line##*/} ${line##*/}"$'\n'
+            out="$out/usr/bin/sudo /bin/sh -c '/bin/cat \"\$1\" > \"\$2\"' sh $standin/${line##*/} $dest"$'\n'
             ;;
         *) out="$out$line"$'\n' ;;
         esac
@@ -557,36 +588,47 @@ chain() { # chain <path>: the path and every folder above it, sorted
         p=$(dirname "$p")
     done | LC_ALL=C sort
 }
+# The download folder (ruling W8). The guide's rule for its line: the first column begins with
+# the mode it gives (drwx------). Read with stat: owned by root, mode 700.
+download=/opt/chopmark/download
+download_rule=$(cat "$g/download-rule")
 guide_check() { # guide_check <name>: the guide's check; writes <name>.listed and <name>.open
     local status=0
     run_block "$1" "$(cat "$g/folders-check")" || status=$?
     awk '/^[-dlbcps]/ { print $NF }' "$work/$1.out" | LC_ALL=C sort > "$work/$1.listed"
-    awk '/^[-dlbcps]/ { if ($3 != "root" || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w") print $NF }' "$work/$1.out" | LC_ALL=C sort > "$work/$1.open"
+    awk -v d="$download" -v rule="$download_rule" '/^[-dlbcps]/ {
+            if ($3 != "root" || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w" || ($NF == d && substr($1, 1, 10) != rule)) print $NF
+        }' "$work/$1.out" | LC_ALL=C sort > "$work/$1.open"
     return "$status"
 }
 lists_the_chain() { # lists_the_chain <name>
     say "the check lists: $(tr '\n' ' ' < "$work/$1.listed")"
-    [ "$(cat "$work/$1.listed")" = "$(chain /opt/chopmark/chopmark)" ]
+    [ "$(cat "$work/$1.listed")" = "$({ chain /opt/chopmark/chopmark; printf '%s\n' "$download"; } | LC_ALL=C sort)" ]
 }
 agrees_with_stat() { # agrees_with_stat <name>
     local independent
-    independent=$(open_in_chain /opt/chopmark/chopmark)
-    say "open to others by the guide's rule: $(tr '\n' ' ' < "$work/$1.open")(none if empty); by owner and mode, read with stat: $(printf '%s' "$independent" | tr '\n' ' ')(none if empty)"
+    independent=$({
+        open_in_chain /opt/chopmark/chopmark
+        if [ "$(stat -c '%U %a' "$download")" != "root 700" ]; then printf '%s\n' "$download"; fi
+    } | LC_ALL=C sort)
+    say "not clean by the guide's rule: $(tr '\n' ' ' < "$work/$1.open")(none if empty); by owner and mode, read with stat: $(printf '%s' "$independent" | tr '\n' ' ')(none if empty)"
     [ "$(cat "$work/$1.open")" = "$independent" ]
 }
-heading "$S2: the check of the program and every folder above it (guide line $(guide_lines folders-check))"
+heading "$S2: the check of the program, every folder above it and the download folder (guide line $(guide_lines folders-check))"
 guide_check folders || die "$S2" "the guide's check of the folders runs"
-check "$S2" "the guide's check lists the program and every folder above it" lists_the_chain folders
-check "$S2" "the guide's check finds the folders open to others that owner and mode show" agrees_with_stat folders
+check "$S2" "the guide's check lists the program, every folder above it, and the download folder" lists_the_chain folders
+check "$S2" "the guide's check finds the folders that owner and mode show open to others" agrees_with_stat folders
 round=0
 while [ -s "$work/folders.open" ]; do
     round=$((round + 1))
     if [ "$round" -gt 2 ] || grep -q -x /opt/chopmark/chopmark "$work/folders.open"; then
         die "$S2" "the guide's answer to a folder open to others makes its check clean"
     fi
-    say "  The check shows folders above the program open to others: $(tr '\n' ' ' < "$work/folders.open")"
-    say "  The guide says not to go on until $(cat "$g/folders-clean"). Its answer, as written, for each such folder:"
+    say "  The check shows lines that are not clean: $(tr '\n' ' ' < "$work/folders.open")"
+    say "  The guide says not to go on until $(cat "$g/folders-clean"). Its answer, as written: for each folder above"
+    say "  the program, its command; for the download folder, the same deletion and step 2 again."
     for folder in $(cat "$work/folders.open"); do
+        case $folder in /opt/chopmark/*) continue ;; esac
         run_block "remedy-$round" "$(sed "s|<folder>|$folder|" "$g/folders-remedy")" || die "$S2" "the guide's command takes away the others' right to write to $folder"
     done
     run_block "remove-$round" "$(cat "$g/folders-remove")" || die "$S2" "the guide's command deletes the program's folder"
@@ -600,8 +642,39 @@ done
 if [ "$round" -gt 0 ]; then record "$S2" pass "the guide's answer to a folder open to others makes its check clean"; fi
 check "$S2" "the program's folder, and every folder above it, only an administrator can change" \
     only_an_administrator_can_change /opt/chopmark/chopmark
-check "$S2" "nothing your own user can write is between the download and the program (the downloaded files and every folder above them)" \
-    only_an_administrator_can_change "/opt/chopmark/download/$name.tar.gz" /opt/chopmark/download/SHA256SUMS
+# no_other_user_can_reach <file>...: for each file, a folder above it that only root can enter
+# (owned by root, nothing for its group or others), whatever the file's own mode; or else the
+# file and every folder above it pass only_an_administrator_can_change.
+no_other_user_can_reach() {
+    local f p mode closed bad=0
+    for f in "$@"; do
+        closed=
+        p=$(dirname "$f")
+        while :; do
+            mode=$(as_root stat -c '%a' "$p")
+            if [ "$(as_root stat -c %U "$p")" = root ] && [ $((8#$mode & 8#077)) -eq 0 ]; then
+                closed=$p
+                break
+            fi
+            [ "$p" = / ] && break
+            p=$(dirname "$p")
+        done
+        if [ -n "$closed" ]; then
+            say "$(as_root stat -c '%a %U:%G %n' "$f"): only root can enter $(as_root stat -c '%a %U:%G %n' "$closed")"
+        else
+            say "$f: no folder above it closed to others"
+            only_an_administrator_can_change "$f" || bad=1
+        fi
+    done
+    return "$bad"
+}
+check "$S2" "no other user can reach the downloaded files, so nothing your own user can write is between the download and the program (a file of any mode, 666 too, passes inside a folder only root can enter)" \
+    no_other_user_can_reach "$download/$name.tar.gz" "$download/SHA256SUMS"
+check "$S2" "the agent cannot list the download folder" agent_denied /bin/ls "$download"
+check "$S2" "the agent cannot open the archive by its full path" agent_denied /usr/bin/head -c 1 "$download/$name.tar.gz"
+check "$S2" "the agent cannot open the list of checksums by its full path" agent_denied /bin/cat "$download/SHA256SUMS"
+check "Controls (show that a denial is the user boundary)" "an administrator can open both downloaded files" \
+    allowed "root" as_root /bin/bash -c "/usr/bin/head -c 1 $download/$name.tar.gz $download/SHA256SUMS > /dev/null"
 
 # ---- 3. Run init as the new user ----------------------------------------------------------------
 
@@ -1035,34 +1108,6 @@ check "$SK" "it reaches the address with its token, and not without it" token_is
 SL="What changes: the agent loses"
 SC="Controls (show that a denial is the user boundary)"
 heading "$SL"
-# shown <command>...: a command on one line for the log (a Python program is shown by its
-# first line).
-shown() {
-    local word out=""
-    for word in "$@"; do
-        case $word in *$'\n'*) word="'${word%%$'\n'*} ...'" ;; esac
-        out="$out $word"
-    done
-    printf '%s' "${out# }"
-}
-# agent_denied <command>...: run as the agent's user, it must fail with "Permission denied"
-# or "Operation not permitted".
-agent_denied() {
-    local out status=0
-    out=$(as_agent "$@" 2>&1) || status=$?
-    say "as the agent: $(shown "$@") -> exit $status: $out"
-    [ "$status" -ne 0 ] || return 1
-    case $out in *"Permission denied"* | *"Operation not permitted"* | *"EPERM"* | *"EACCES"*) return 0 ;; esac
-    return 1
-}
-# allowed <who> <run as> <command>...: the same command succeeds for another user.
-allowed() {
-    local who=$1 runner=$2 out status=0
-    shift 2
-    out=$("$runner" "$@" 2>&1) || status=$?
-    say "as $who: $(shown "$@") -> exit $status${out:+: $out}"
-    [ "$status" -eq 0 ]
-}
 check "$SL" "it cannot list the data directory" agent_denied /bin/ls "$data"
 check "$SC" "the new user can list it" allowed "the new user" as_service_user /bin/ls "$data"
 check "$SL" "it cannot read config.json" agent_denied /bin/cat "$data/config.json"
@@ -1277,7 +1322,7 @@ fi
 nothing_downloaded_into_home() {
     local found
     found=$(cd "$HOME" && /bin/ls -d "$name.tar.gz" SHA256SUMS "$name" 2> /dev/null | tr '\n' ' ' || true)
-    say "in your home folder: ${found:-none of the downloaded files}; in the download folder: $(/bin/ls /opt/chopmark/download | tr '\n' ' ')"
+    say "in your home folder: ${found:-none of the downloaded files}; in the download folder (read as root): $(as_root /bin/ls /opt/chopmark/download | tr '\n' ' ')"
     [ -z "$found" ] && grep -F -x "$name.tar.gz: $(cat "$g/install-ok")" "$work/reinstall.out" > /dev/null
 }
 check "$SU" "the downloads go to the download folder, not to your home folder, and the check says $(cat "$g/install-ok")" nothing_downloaded_into_home

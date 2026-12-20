@@ -79,18 +79,18 @@ On Linux, the user is a system user named `chopmark`, with no password and no lo
 
 ## 2. Install Chopmark
 
-The program goes into a folder owned by the administrator: `/Library/Chopmark` on macOS, `/opt/chopmark` on Linux. The download goes there too, so that nothing your own user can write is ever between the download and the program. Each folder is made with its owner and its mode stated, so that your umask does not decide who can write to it.
+The program goes into a folder owned by the administrator: `/Library/Chopmark` on macOS, `/opt/chopmark` on Linux. The download goes into a folder inside it that only an administrator can enter, so that nothing your own user can write or reach is ever between the download and the program. Each folder is made with its owner and its mode stated, so that your umask does not decide who can write to it. Your own shell never enters the download folder: each command names the files in it by their full paths, and the checksums are checked by the administrator's own shell, which changes into the folder for that one command.
 
 On macOS:
 
 ```sh
-/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g wheel /Library/Chopmark /Library/Chopmark/download
-cd /Library/Chopmark/download
-/usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
-/usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
-/usr/bin/shasum -a 256 -c SHA256SUMS --ignore-missing
-/usr/bin/sudo /usr/bin/tar --no-same-owner -xzf chopmark-<version>-<target>.tar.gz
-/usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 chopmark-<version>-<target>/chopmark /Library/Chopmark/chopmark
+/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g wheel /Library/Chopmark
+/usr/bin/sudo /usr/bin/install -d -m 700 -o root -g wheel /Library/Chopmark/download
+/usr/bin/sudo /usr/bin/curl -q -fL -o /Library/Chopmark/download/chopmark-<version>-<target>.tar.gz https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
+/usr/bin/sudo /usr/bin/curl -q -fL -o /Library/Chopmark/download/SHA256SUMS https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
+/usr/bin/sudo /bin/sh -c 'cd /Library/Chopmark/download && /usr/bin/shasum -a 256 -c SHA256SUMS --ignore-missing'
+/usr/bin/sudo /usr/bin/tar --no-same-owner -xzf /Library/Chopmark/download/chopmark-<version>-<target>.tar.gz -C /Library/Chopmark/download
+/usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 /Library/Chopmark/download/chopmark-<version>-<target>/chopmark /Library/Chopmark/chopmark
 /usr/bin/sudo /bin/mkdir -m 700 /Library/Chopmark/data
 /usr/bin/sudo /usr/sbin/chown _chopmark /Library/Chopmark/data
 /usr/bin/sudo /usr/bin/install -d -m 755 -o root -g wheel /Library/Logs/Chopmark
@@ -104,36 +104,37 @@ The log is readable by every user of this machine: it holds what serve prints, w
 On Linux:
 
 ```sh
-/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g root /opt/chopmark /opt/chopmark/download
-cd /opt/chopmark/download
-/usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
-/usr/bin/sudo /usr/bin/curl -q -fLO https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
-/usr/bin/sha256sum -c SHA256SUMS --ignore-missing
-/usr/bin/sudo /bin/tar --no-same-owner -xzf chopmark-<version>-<target>.tar.gz
-/usr/bin/sudo /usr/bin/install -o root -g root -m 755 chopmark-<version>-<target>/chopmark /opt/chopmark/chopmark
+/usr/bin/sudo /usr/bin/install -d -m 755 -o root -g root /opt/chopmark
+/usr/bin/sudo /usr/bin/install -d -m 700 -o root -g root /opt/chopmark/download
+/usr/bin/sudo /usr/bin/curl -q -fL -o /opt/chopmark/download/chopmark-<version>-<target>.tar.gz https://github.com/chopmark/chopmark/releases/download/v<version>/chopmark-<version>-<target>.tar.gz
+/usr/bin/sudo /usr/bin/curl -q -fL -o /opt/chopmark/download/SHA256SUMS https://github.com/chopmark/chopmark/releases/download/v<version>/SHA256SUMS
+/usr/bin/sudo /bin/sh -c 'cd /opt/chopmark/download && /usr/bin/sha256sum -c SHA256SUMS --ignore-missing'
+/usr/bin/sudo /bin/tar --no-same-owner -xzf /opt/chopmark/download/chopmark-<version>-<target>.tar.gz -C /opt/chopmark/download
+/usr/bin/sudo /usr/bin/install -o root -g root -m 755 /opt/chopmark/download/chopmark-<version>-<target>/chopmark /opt/chopmark/chopmark
 ```
 
 The check must say `OK` for the archive. If it does not, stop.
 
-Then check that only an administrator can change the program, or any folder above it. On macOS:
+Then check that only an administrator can change the program, or any folder above it, and enter the download folder. On macOS:
 
 ```sh
-/bin/ls -ld / /Library /Library/Chopmark /Library/Chopmark/chopmark
+/bin/ls -ld / /Library /Library/Chopmark /Library/Chopmark/chopmark /Library/Chopmark/download
 ```
 
 On Linux:
 
 ```sh
-/bin/ls -ld / /opt /opt/chopmark /opt/chopmark/chopmark
+/bin/ls -ld / /opt /opt/chopmark /opt/chopmark/chopmark /opt/chopmark/download
 ```
 
-Every line must name `root` in its third column, the owner. The first column must have no `w` in its 6th and 9th places: those are the group's and everyone else's right to write. A good answer on Linux looks like this; on macOS the fourth column says `wheel`:
+Every line must name `root` in its third column, the owner. The first column must have no `w` in its 6th and 9th places: those are the group's and everyone else's right to write. The last line is the download folder: its first column must begin with `drwx------`, so that no one else can enter it, whatever mode the files in it have. A good answer on Linux looks like this; on macOS the fourth column says `wheel`:
 
 ```text
 drwxr-xr-x 20 root root    4096 Dec 20 09:12 /
 drwxr-xr-x  4 root root    4096 Dec 20 09:30 /opt
 drwxr-xr-x  3 root root    4096 Dec 20 09:30 /opt/chopmark
 -rwxr-xr-x  1 root root 9437184 Dec 20 09:30 /opt/chopmark/chopmark
+drwx------  3 root root    4096 Dec 20 09:30 /opt/chopmark/download
 ```
 
 A folder above the program that others can write to lets them replace the program, which runs as the new user and can read its passwords. If such a folder is yours to administer, take away the others' right to write to it (`<folder>` is the folder on that line):
@@ -142,7 +143,7 @@ A folder above the program that others can write to lets them replace the progra
 /usr/bin/sudo /bin/chmod go-w <folder>
 ```
 
-Anything in it may have been changed while it was open. So then delete the program's folder, with `/usr/bin/sudo /bin/rm -rf /Library/Chopmark` on macOS or `/usr/bin/sudo /bin/rm -rf /opt/chopmark` on Linux, and do this step again from its first command. If a folder is owned by another account, or is not yours to administer, install under another folder whose every line is clean, and use that folder in every command below. Do not go on until every line is clean.
+Anything in it may have been changed while it was open. So then delete the program's folder, with `/usr/bin/sudo /bin/rm -rf /Library/Chopmark` on macOS or `/usr/bin/sudo /bin/rm -rf /opt/chopmark` on Linux, and do this step again from its first command. Do the same when the download folder's line is not as above. If a folder is owned by another account, or is not yours to administer, install under another folder whose every line is clean, and use that folder in every command below. Do not go on until every line is clean.
 
 ## 3. Run init as the new user
 
@@ -291,7 +292,7 @@ The one for your system must say `Permission denied`. Then start your agent and 
 Do them as you did the setup: in a new window of a plain terminal, with `/usr/bin/sudo` by its full path, and `/usr/bin/sudo -k` at the end.
 
 1. Stop the service: `/usr/bin/sudo /bin/launchctl bootout system/dev.chopmark.serve` on macOS, `/usr/bin/sudo /bin/systemctl stop chopmark` on Linux.
-2. Install the new release with step 2's commands, from the first through the `install` that puts the program in its folder. A new window starts in your home folder: run the first commands too, so that the `cd` among them takes you to the download folder. Or run `init --replace` with the command of step 3, `--replace` added.
+2. Install the new release with step 2's commands, from the first through the `install` that puts the program in its folder. They name every file by its full path, so they work from your home folder, where a new window starts. Or run `init --replace` with the command of step 3, `--replace` added.
 3. Start it again: `/usr/bin/sudo /bin/launchctl bootstrap system /Library/LaunchDaemons/dev.chopmark.serve.plist` on macOS, `/usr/bin/sudo /bin/systemctl start chopmark` on Linux.
 
 After `init --replace`, give your agent the new token, as in step 4. From then on Chopmark refuses the old one.
