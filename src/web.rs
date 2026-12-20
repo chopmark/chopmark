@@ -324,7 +324,11 @@ impl Web {
         {
             return t.result.clone();
         }
-        if self.health_now().is_some_and(|h| !h.reachable) {
+        if let Some(h) = self.health_now().filter(|h| !h.reachable) {
+            // Ruling F1 of round P3: refused sessions are said as serve's log says them.
+            if let Some(note) = h.refused {
+                return Err(note);
+            }
             let db = &self.service.config.database;
             return Err(format!("{} is not reachable at {}:{}.", db.database, db.host, db.port));
         }
@@ -609,7 +613,12 @@ impl Web {
             return match csrf {
                 Some(_) => {
                     let h = self.health().await;
-                    respond(200, "application/json; charset=utf-8", format!("{}\n", serde_json::json!({"reachable": h.reachable, "roundTripMs": h.round_trip_ms, "since": h.since})))
+                    let mut said = serde_json::json!({"reachable": h.reachable, "roundTripMs": h.round_trip_ms, "since": h.since});
+                    // Ruling F1 of round P3: only when serve refuses the database's sessions.
+                    if let Some(note) = h.refused {
+                        said["refused"] = serde_json::Value::String(note);
+                    }
+                    respond(200, "application/json; charset=utf-8", format!("{said}\n"))
                 }
                 None => text(403, UNLOCK_FIRST),
             };
@@ -848,6 +857,7 @@ impl Web {
             fresh,
             next_waiting,
             reachable: self.health_now().is_none_or(|h| h.reachable),
+            refused: self.health_now().and_then(|h| h.refused),
             lock_timeout_ms: self.service.limits.lock_timeout_ms,
             dismissed: change.dismissed_at.clone(),
             rows_estimate: change.table_rows_estimate,
@@ -943,6 +953,7 @@ impl Web {
             fresh: false,
             next_waiting: None,
             reachable: self.health_now().is_none_or(|h| h.reachable),
+            refused: self.health_now().and_then(|h| h.refused),
             lock_timeout_ms: self.service.limits.lock_timeout_ms,
             dismissed: change.dismissed_at.clone(),
             rows_estimate: change.table_rows_estimate,
@@ -1695,7 +1706,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_health_check_runs_at_most_once_every_five_seconds_and_gives_up_after_two() {
         // Design section 26.12: however many pages and polls ask.
-        let healthy = crate::app::Health { reachable: true, round_trip_ms: Some(3), since: None, checked: 0, answering_since: Some(0) };
+        let healthy = crate::app::Health { reachable: true, refused: None, round_trip_ms: Some(3), since: None, checked: 0, answering_since: Some(0) };
         assert!(health_due(None));
         let check = HealthCheck { at: tokio::time::Instant::now(), health: healthy };
         for _ in 0..100 {

@@ -149,3 +149,158 @@ fn c5_c6_c10_interface_says_the_refusals_and_the_note_as_init_prints_them() {
         assert!(interface.contains(words), "{words:?} is not in INTERFACE");
     }
 }
+
+// Rulings F1 to F7 of round P3 (Addendum 6), with G1 to G5 (Addendums 7 and 8).
+
+#[test]
+fn f2_the_docs_list_every_member_of_the_role_that_ran_init_on_16_and_later() {
+    let bullet = notes_bullet("On Postgres 14 and 15, any role with CREATEROLE");
+    for words in [
+        "`SELECT r.rolname FROM pg_catalog.pg_roles r WHERE pg_catalog.pg_has_role(r.oid, '<the role that ran init>', 'MEMBER') ORDER BY 1;`",
+        "a member that holds CREATEROLE itself, whatever the options of its membership, can set their passwords and give them settings",
+        "a member that inherits the rights of the role that ran init can make itself or another role a member of them",
+        "superusers included",
+    ] {
+        assert!(bullet.contains(words), "{words:?} is not in: {bullet}");
+    }
+    assert!(!bullet.contains("'<the role that ran init>', 'SET')"), "the query that misses members without SET");
+    let readme = read("README.md");
+    assert!(readme.contains("On 16 and later, every role that is a member of the role that ran init, in any way, can do some or all of this"));
+    assert!(!readme.contains("On 16 and later, every role that can become the role that ran init can do the same."));
+}
+
+#[test]
+fn f7_notes_names_exactly_the_settings_chopmark_fixes_and_claims_nothing_more() {
+    let bullet = notes_bullet("Every connection, read included, fixes these fifteen settings");
+    assert_eq!(crate::pg::SESSION_SETTINGS.len(), 15);
+    for setting in &crate::pg::SESSION_SETTINGS {
+        assert!(bullet.contains(&format!("`{}`", setting.name)), "{} is not named in: {bullet}", setting.name);
+    }
+    assert!(bullet.contains("Chopmark does not look for those settings and does not report them."), "{bullet}");
+    assert!(!read("docs/NOTES.md").contains("fixes the settings that change how values are written or read as text (time zone"));
+}
+
+#[test]
+fn f7_notes_says_a_setting_between_two_checks_still_applies_and_what_a_refused_init_writes() {
+    let bullet = notes_bullet("On Postgres 14 and 15, any role with CREATEROLE");
+    assert!(bullet.contains("Nor is a setting given to either role and taken away between two checks, and it still applies to every session of that role opened in between"), "{bullet}");
+    let notes = read("docs/NOTES.md");
+    assert!(!notes.contains("the data directory is left exactly as it was"));
+    assert!(notes.contains("the data directory is left as it was, but for `serve.lock`: init takes the same lock on the directory that serve takes, and that writes init's process id into the file"));
+    // As the code does it: init takes serve's lock, which writes the process id.
+    let init = read("src/engine/postgres/init.rs");
+    let serve = read("src/serve.rs");
+    assert!(init.contains("crate::serve::lock_data_dir(&options.dir)") && serve.contains("writeln!(file, \"{}\", std::process::id())"));
+    assert!(read("docs/INTERFACE.md").contains("Nothing in the data directory is changed before step 11, but for `serve.lock`"));
+}
+
+#[test]
+fn f7_interface_states_the_order_at_serve_start_and_what_later_sessions_compare() {
+    let interface = read("docs/INTERFACE.md");
+    for words in [
+        "The order at serve start is: the reader's login and its reads of the chosen tables, from the catalogs",
+        "Then the version each role's login named and `server_version_num` must name the same major version, before the marker tables and what the roles can reach are asked",
+        "its login version is compared, and `server_version_num` is not read again",
+    ] {
+        assert!(interface.contains(words), "{words:?} is not in INTERFACE");
+    }
+    assert!(!interface.contains("must name the same major version, before anything that differs between versions is asked"));
+}
+
+#[test]
+fn f1_the_docs_quote_what_serve_s_log_and_the_review_page_say_when_the_version_changes() {
+    let note = crate::pg::version_changed_note(Some("14.12"), 15);
+    assert!(note.ends_with(crate::pg::VERSION_RESTART));
+    for doc in ["docs/INTERFACE.md", "docs/NOTES.md"] {
+        let text = read(doc);
+        assert!(
+            text.contains("`chopmark: The server named Postgres <version> at login, but serve found Postgres <major> when it started, so serve refuses each session whose login does not name Postgres <major>. Stop serve and start it again: it reads the server's version again when it starts. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version.`"),
+            "{doc}"
+        );
+        assert!(text.contains(crate::pg::VERSION_RESTART), "{doc}");
+    }
+    let interface = read("docs/INTERFACE.md");
+    assert!(interface.contains("the sidebar's label is `Restart serve`"));
+    // Ruling K1 of round P3: each such session, not every session; the bars say until serve is
+    // started again; the Database page's round trip in that state, and its reload.
+    let readme = read("README.md");
+    assert!(readme.contains("serve refuses each session whose login does not name the version it found at start, and its log and the review page say to stop serve and start it again. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version."));
+    for doc in ["docs/INTERFACE.md", "docs/NOTES.md", "README.md", "CHANGELOG.md"] {
+        assert!(!read(doc).contains("refuses every session"), "{doc}");
+    }
+    let bar = format!("its bar says `<database>: <those words> {}`", crate::app::REFUSED_BAR_TAIL);
+    for words in [
+        bar.as_str(),
+        "the decision bar says `<database>: <those words> You can read this change; deciding waits until serve is started again.`",
+        "`Sessions refused, checked <hh:mm>`",
+        "`Reload this page after serve is started again.`",
+    ] {
+        assert!(interface.contains(words), "{words:?} is not in INTERFACE");
+    }
+    // Ruling H1 of round P3: the script's spoken notice says what the bar says.
+    assert!(interface.contains(&format!("the script says aloud what the bar says, with the words `/health` gives: `<database>: <those words> {}` (ruling H1 of round P3)", crate::app::REFUSED_BAR_TAIL)));
+    assert!(interface.contains("the script says `Serve accepts sessions again.`; after a database that did not answer, it says `The database is reachable again.`"));
+    assert!(!interface.contains("the script's words for this state are not changed yet"));
+}
+
+#[test]
+fn f6_the_docs_describe_a_planted_function_as_it_truly_runs() {
+    let bullet = notes_bullet("Where everyone (PUBLIC) may create objects in a schema");
+    assert!(bullet.contains("create a function there that a call resolves to before the built-in one of the same name, because its argument types fit the call better"), "{bullet}");
+    assert!(bullet.contains("one with the built-in's own argument types is never reached, as `pg_catalog` is searched first"), "{bullet}");
+    // Ruling K4 of round P3: the product's paragraph says the server picks the planted function, and
+    // who can remove the CREATE right that everyone has.
+    let note = crate::privileges::create_note("<reader>", "<writer>");
+    assert!(note.contains("a function there that the server picks instead of the built-in one of the same name") && note.contains("who can remove the CREATE right that everyone has"), "{note}");
+    for doc in ["docs/NOTES.md", "docs/INTERFACE.md", "README.md", "CHANGELOG.md"] {
+        let flat = read(doc).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!flat.contains("create a function there with the name of a built-in one"), "{doc}");
+    }
+    // The product's paragraph, as INTERFACE shows it.
+    let interface = read("docs/INTERFACE.md").split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = crate::privileges::create_note("<reader>", "<writer>");
+    assert!(interface.contains(&note), "INTERFACE does not show: {note}");
+}
+
+#[test]
+fn f3_f6_g1_interface_says_the_new_refusals_as_the_product_says_them() {
+    let interface = read("docs/INTERFACE.md");
+    let (said, list, remove) = crate::privileges::cancelled_check("x_role", "x_db");
+    let placed = |text: &str| text.replace("x_role", "<role>").replace("x_db", "<db>");
+    assert!(interface.contains(&placed(&said)), "{said}");
+    assert!(interface.contains(&placed(&list)), "{list}");
+    assert!(interface.contains(&format!("`{}` and `{}`", placed(&remove[0]), placed(&remove[1]))), "{remove:?}");
+    // Ruling K2 of round P3.
+    assert!(interface.contains(&format!("`3. {}`, `4. Start serve again.`", crate::privileges::CANCELLED_ELSEWHERE)));
+    assert!(interface.contains(&format!("RESET ALL; {}` (rulings F3 and K2 of round P3)", crate::privileges::CANCELLED_ELSEWHERE)));
+    assert!(interface.contains("`chopmark: Postgres cancelled one of serve's start-up checks: <the server's message> (SQLSTATE 57014). Chopmark will not start.`"));
+    for words in [
+        // Ruling K4 of round P3.
+        "`A superuser can remove that:` instead: a superuser can always remove a setting. With statements of both kinds, `1. An administrator can remove these settings:`",
+        "and then `2. A superuser can remove the others:`",
+        "`An administrator can remove these settings with: <SQL> A superuser can remove the others with: <SQL>`",
+        "Chopmark's list of the settings any role may change (those whose context is `user`, as on Postgres 15 to 18)",
+        "`1. Remove what is listed above. A superuser can run:`",
+        "The settings listed are still there: the role running init may not reset them. Nothing was changed in the database: the SQL was rolled back.",
+        "`- remove the roles' own settings and limits (each setting, the connection limit, the date the password stops working): Chopmark's roles must have none`",
+        // Ruling K3 of round P3.
+        "`Run init connected as <owner>, who owns the schema \"chopmark\": that role must be able to log in, and needs CREATEROLE and CREATE on the database (a superuser needs neither). Or have <owner> drop the schema with the statement below, which removes everything in it, a Chopmark installation made there included, and run init again.`, then that statement on a line of its own, `DROP SCHEMA chopmark CASCADE;`",
+        "`owner_unseen` and `who_can_remove_unseen`",
+    ] {
+        assert!(interface.contains(words), "{words:?} is not in INTERFACE");
+    }
+    for old in ["remove the rest", "the end of validity)", "only a superuser may reset", "only a superuser may, and", "serve's check of Chopmark's roles"] {
+        assert!(!interface.contains(old), "{old:?} is still in INTERFACE");
+    }
+    let log = unreleased();
+    for words in [
+        "\"To fix\" names the schema's owner and the two ways that work",
+        "or have that owner drop the schema with the statement given, `DROP SCHEMA chopmark CASCADE;`",
+        "That statement is said by \"An administrator\" for a setting on Chopmark's list of the settings any role may change (that of Postgres 15 to 18), and by \"A superuser\", who can always remove a setting, for any other.",
+        "serve's log then says so once, with what to do (stop serve and start it again)",
+        "`owner_unseen` and `who_can_remove_unseen`",
+    ] {
+        assert!(log.contains(words), "{words:?} is not in the CHANGELOG");
+    }
+    assert!(!log.contains("only a superuser may reset"));
+}

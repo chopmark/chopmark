@@ -1100,9 +1100,17 @@
 
   // ---- the database's health: every 5 s while the tab is visible -----------------------------
   var healthy = null;
+  // Whether the last check found serve refusing the database's sessions (ruling F1 of round P3).
+  var wasRefused = false;
   function unreachableSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
     say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. Deciding waits until it is back.');
+  }
+  // Ruling H1 of round P3: the database answers and serve refuses its sessions. Said as the bar
+  // says it, with the server's words from the check, and never as "not reachable".
+  function refusedSay(note) {
+    var ws = doc.querySelector('.side .ws[data-name]');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ': ' + note + ' You can read changes; approving and rejecting wait until serve is started again.');
   }
   // When the database comes or goes, the parts that say so are taken from the page asked for
   // again: the bar across the app, the sidebar's database, and the decision bar when nothing
@@ -1135,13 +1143,17 @@
     ask(inbox + 'health', 'application/json')
       .then(function (h) {
         var reachable = h.reachable === true;
+        var note = !reachable && typeof h.refused === 'string' ? h.refused : '';
         var bar = doc.getElementById('sysbar');
         var shownDown = !!bar && !bar.hidden;
         if (healthy !== null && reachable !== healthy) {
-          if (reachable) say('The database is reachable again.');
+          // After refused sessions the database had answered all along: "reachable again" is not true.
+          if (reachable) say(wasRefused ? 'Serve accepts sessions again.' : 'The database is reachable again.');
+          else if (note) refusedSay(note);
           else unreachableSay();
         }
         healthy = reachable;
+        wasRefused = note !== '';
         if (shownDown === reachable) return healthParts();
       })
       .catch(function () {})

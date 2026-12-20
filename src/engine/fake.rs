@@ -70,7 +70,7 @@ impl Engine for FakeEngine {
         Err("The test adapter does not start.".into())
     }
 
-    async fn ping(&self, _timeout: Duration) -> Result<Duration, String> {
+    async fn ping(&self, _timeout: Duration) -> Result<Duration, crate::engine::PingFailed> {
         Ok(Duration::ZERO)
     }
 

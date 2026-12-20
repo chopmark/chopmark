@@ -82,6 +82,9 @@ pub struct Problem {
     pub fix: Option<String>,
     /// A setting one of the roles carries (ruling C3 of round P3), rather than something it can reach.
     pub setting: bool,
+    /// Only a superuser can run the fix (ruling F6 of round P3): a setting whose context is not
+    /// `user`, which the role that ran init may not reset.
+    pub superuser_fix: bool,
 }
 
 /// A schema in which everyone may create objects, and the statement that takes that from everyone
@@ -94,10 +97,18 @@ pub struct CreateSchema {
     /// The characters of the name that do not show, as U+XXXX (ruling C8 of round P3).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<String>,
-    /// The schema's owner (ruling C7 of round P3).
+    /// The schema's owner (ruling C7 of round P3), as `schema` gives a name.
     pub owner: String,
+    /// The characters of the owner's name that do not show, as U+XXXX (rulings F5 and G4 of round P3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owner_unseen: Vec<String>,
     /// Who can run the statement so that it takes CREATE from everyone (ruling C7 of round P3).
+    /// Each character of a name in it that does not show is written as its token.
     pub who_can_remove: String,
+    /// The characters of the names in `who_can_remove` that do not show, as U+XXXX, each once
+    /// (rulings F5 and G4 of round P3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub who_can_remove_unseen: Vec<String>,
     pub statement: String,
     /// The schema's line in the terminal: the name, each character that does not show as its
     /// token (ruling C8), its owner, and who can run the statement under it.
@@ -458,12 +469,12 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
         let role_name = || quote_visible(&ident(role.clone()));
         match kind.as_str() {
             "attributes" => match cell(2).as_str() {
-                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None, setting: false }),
+                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None, setting: false, superuser_fix: false }),
                 "" => {}
                 attributes => access.problems.push(Problem {
                     text: format!("{role} has {attributes}; Chopmark will not run as such a role"),
                     fix: Some(format!("ALTER ROLE {} NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;", role_name())),
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 }),
             },
             "member" => {
@@ -473,7 +484,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
                     ),
                     fix: Some(format!("REVOKE {} FROM {};", quote_visible(&ident(granted)), role_name())),
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
             // Design section 22.2: a role that is a member of the reader or the writer can act
@@ -495,7 +506,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         quoted(operator)
                     ),
                     fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_visible(&ident(role.clone())), quote_visible(&ident(member.clone())))),
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
             "marker owner" => {
@@ -515,10 +526,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         quoted(operator)
                     ),
                     fix: None,
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
-            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None, setting: false }),
+            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None, setting: false, superuser_fix: false }),
             "relation" => {
                 let (schema, table, relkind, column) = (cell(2), cell(3), cell(4), r[5].clone());
                 let held = privileges_of(&r[6]);
@@ -542,14 +553,14 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                             access.problems.push(Problem {
                                 text: format!("{role} can {} on {label} through a grant Chopmark did not make", extra.join(", ")),
                                 fix: Some(format!("REVOKE {revoke} ON {what} {target} FROM {};", role_name())),
-                                setting: false,
+                                setting: false, superuser_fix: false,
                             });
                         }
                         if !options.is_empty() {
                             access.problems.push(Problem {
                                 text: format!("{role} holds {} on {label} WITH GRANT OPTION, which Chopmark did not give", options.join(", ")),
                                 fix: Some(format!("REVOKE GRANT OPTION FOR {} ON {what} {target} FROM {};", options.join(", "), role_name())),
-                                setting: false,
+                                setting: false, superuser_fix: false,
                             });
                         }
                     }
@@ -568,7 +579,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.problems.push(Problem {
                     text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
                     fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_visible(&ident(schema.clone()), &ident(name.clone())), role_name())),
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
             "schema" | "database" => {
@@ -590,7 +601,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         } else {
                             format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_visible(&ident(name.clone())), role_name())
                         }),
-                        setting: false,
+                        setting: false, superuser_fix: false,
                     });
                 }
             }
@@ -600,10 +611,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.problems.push(Problem {
                     text: format!("{role} can {} large object {oid} through a grant Chopmark did not make", held.join(", ")),
                     fix: Some(format!("REVOKE ALL ON LARGE OBJECT {oid} FROM {};", role_name())),
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
-            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None, setting: false }),
+            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None, setting: false, superuser_fix: false }),
             "public relation" => {
                 let label = format!("{}.{}", cell(2), cell(3));
                 let column = r[5].clone();
@@ -671,7 +682,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 qualified_visible(&ident(schema.clone()), &ident(table.clone())),
                 quote_visible(&ident(role.clone()))
             )),
-            setting: false,
+            setting: false, superuser_fix: false,
         });
     }
     // A query on a parent also reads its children's rows, and Postgres checks only the
@@ -689,7 +700,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         roles_reaching.iter().cloned().collect::<Vec<_>>().join(" and ")
                     ),
                     fix: None,
-                    setting: false,
+                    setting: false, superuser_fix: false,
                 });
             }
         } else {
@@ -719,19 +730,126 @@ pub fn only_settings(problems: &[Problem]) -> bool {
     !problems.is_empty() && problems.iter().all(|p| p.setting)
 }
 
+/// The statements that remove the problems, each once, in two groups (ruling F6 of round P3):
+/// those an administrator can run, and those only a superuser can (a setting the role that ran
+/// init may not reset). `settings_need_superuser`: every setting counts as one only a superuser
+/// can reset, as at init, after the role running it reset all it could.
+pub fn fix_groups(problems: &[Problem], settings_need_superuser: bool) -> (Vec<String>, Vec<String>) {
+    let mut administrator: Vec<String> = Vec::new();
+    let mut superuser: Vec<String> = Vec::new();
+    for p in problems {
+        let Some(fix) = &p.fix else { continue };
+        let group = if p.superuser_fix || (p.setting && settings_need_superuser) { &mut superuser } else { &mut administrator };
+        if !group.contains(fix) {
+            group.push(fix.clone());
+        }
+    }
+    // A statement a superuser runs anyway (RESET ALL) is not said twice.
+    administrator.retain(|fix| !superuser.contains(fix));
+    (administrator, superuser)
+}
+
+/// The steps under "To fix" for problems a check found (serve start; ruling F6 of round P3):
+/// what an administrator can run, then what only a superuser can.
+pub fn fix_steps(problems: &[Problem]) -> Vec<(String, Vec<String>)> {
+    let (administrator, superuser) = fix_groups(problems, false);
+    let (first, second) = fix_words(problems, &administrator, &superuser);
+    let mut steps = Vec::new();
+    if !administrator.is_empty() {
+        steps.push((format!("An administrator can remove {first}:"), administrator));
+    }
+    if !superuser.is_empty() {
+        steps.push((format!("A superuser can remove {second}:"), superuser));
+    }
+    steps
+}
+
+/// What each group of statements removes, in words (ruling K4 of round P3): beside a superuser's
+/// statements, an administrator's are "these settings" when every problem is a setting, and the
+/// superuser's are "the others"; alone, each removes "that".
+fn fix_words(problems: &[Problem], administrator: &[String], superuser: &[String]) -> (&'static str, &'static str) {
+    if administrator.is_empty() || superuser.is_empty() {
+        return ("that", "that");
+    }
+    (if only_settings(problems) { "these settings" } else { "that" }, "the others")
+}
+
 /// The problems in one paragraph, for a refusal sent to the agent or kept with a change.
 pub fn problems_sentence(problems: &[Problem]) -> String {
     let texts: Vec<&str> = problems.iter().map(|p| p.text.as_str()).collect();
-    let fixes: Vec<&str> = problems.iter().filter_map(|p| p.fix.as_deref()).collect();
     let lead = if only_settings(problems) {
         "Chopmark's roles now have settings of their own, so Chopmark refuses"
     } else {
         "Chopmark's roles can now reach more than the tables they were given, so Chopmark refuses"
     };
     let mut out = format!("{lead}: {}.", texts.join("; "));
-    if !fixes.is_empty() {
-        out.push_str(&format!(" An administrator can remove that with: {}", fixes.join(" ")));
+    // Ruling F6 of round P3: "A superuser" where only a superuser can run the statement.
+    let (administrator, superuser) = fix_groups(problems, false);
+    let (first, second) = fix_words(problems, &administrator, &superuser);
+    if !administrator.is_empty() {
+        out.push_str(&format!(" An administrator can remove {first} with: {}", administrator.join(" ")));
     }
+    if !superuser.is_empty() {
+        out.push_str(&format!(" A superuser can remove {second} with: {}", superuser.join(" ")));
+    }
+    out
+}
+
+/// Ruling F3 of round P3: a check of the roles that Postgres cancelled (SQLSTATE 57014, a
+/// statement timeout) in a session as `role`, before Chopmark set time limits of its own there.
+/// A setting on the role can do that. What to say, the statement that lists the role's settings,
+/// and those that remove them (for every database, and for `database`).
+pub fn cancelled_check(role: &str, database: &str) -> (String, String, Vec<String>) {
+    let shown = crate::sql::shown_name_unseen(role);
+    let said = format!(
+        "This ran as {shown}, under no time limit of Chopmark's own. A setting on the role can cancel it, such as statement_timeout, and Chopmark's roles must have none."
+    );
+    let list = format!(
+        "SELECT setdatabase, setconfig FROM pg_catalog.pg_db_role_setting WHERE setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {});",
+        literal_unseen(role)
+    );
+    let role_sql = crate::sql::quote_unseen(&ident(role.to_string()));
+    let remove = vec![
+        format!("ALTER ROLE {role_sql} RESET ALL;"),
+        format!("ALTER ROLE {role_sql} IN DATABASE {} RESET ALL;", crate::sql::quote_unseen(&ident(database.to_string()))),
+    ];
+    (said, list, remove)
+}
+
+/// Whether a failure is Postgres cancelling a statement (SQLSTATE 57014), as a statement timeout
+/// does (ruling F3 of round P3).
+pub fn cancelled(error: &crate::pg::PgError) -> bool {
+    error.code() == Some("57014")
+}
+
+/// Ruling F3 of round P3, for the agent: what follows a check that Postgres cancelled in a session
+/// as `role`, in one paragraph.
+pub fn cancelled_check_sentence(role: &str, database: &str) -> String {
+    let (said, list, remove) = cancelled_check(role, database);
+    format!("{said} To see the role's settings, run: {list} To remove them: {} {CANCELLED_ELSEWHERE}", remove.join(" "))
+}
+
+/// Ruling K2 of round P3: after the role's settings, where else a time limit can come from.
+pub const CANCELLED_ELSEWHERE: &str = "If that list is empty, look at statement_timeout on the database and in the server's settings.";
+
+/// A text as a string literal in SQL printed for a person: single quotes doubled, and a character
+/// that does not show, or that the terminal shows as a token, Unicode-escaped (U&'...').
+fn literal_unseen(text: &str) -> String {
+    let escaped = |c: char| crate::term::needs_token(c) || crate::page::is_unseen(c);
+    if !text.chars().any(escaped) {
+        return format!("'{}'", text.replace('\'', "''"));
+    }
+    let mut out = String::from("U&'");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            c if escaped(c) && (c as u32) <= 0xFFFF => out.push_str(&format!("\\{:04X}", c as u32)),
+            c if escaped(c) => out.push_str(&format!("\\+{:06X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
     out
 }
 
@@ -822,7 +940,7 @@ pub const CREATE_HEADING: &str = "Schemas anyone may create in";
 /// when Chopmark sees it, that Chopmark leaves the grant alone, and that who can remove it follows.
 pub fn create_note(reader: &str, writer: &str) -> String {
     format!(
-        "Everyone (PUBLIC) may create objects in these schemas, so {reader} and {writer} can create objects there too. Whoever holds either role's password can then create a function there with the name of a built-in one, and a role whose search path holds the schema, a superuser included, runs it with its own rights. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can take CREATE from everyone, and the statement to run:"
+        "Everyone (PUBLIC) may create objects in these schemas, so {reader} and {writer} can create objects there too. Whoever holds either role's password can then create a function there that the server picks instead of the built-in one of the same name, when a call's argument types fit it better, and a role whose search path holds the schema, a superuser included, runs it with its own rights when it makes such a call. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can remove the CREATE right that everyone has, and the statement to run:"
     )
 }
 
@@ -837,9 +955,23 @@ struct Creatable {
 }
 
 /// A role's name in a sentence: as Chopmark shows a name, each character that does not show as
-/// its token (ruling C8 of round P3).
+/// its token (rulings C8 and F5 of round P3), for the terminal and the agent alike.
 fn named(role: &str) -> String {
     crate::sql::shown_name_unseen(role)
+}
+
+/// The code points of the names that do not show, each once, in the order of the names (ruling
+/// F5 of round P3).
+fn names_unseen(names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        for code in crate::page::name_unseen_codes(name) {
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    out
 }
 
 /// A schema everyone may create objects in, with the statement that takes that from everyone
@@ -854,20 +986,26 @@ pub fn create_schema(name: &str, plain: bool, owner: &str, grantors: &[String], 
     let written = if plain { name.to_string() } else { crate::sql::quote_unseen(&ident(name.to_string())) };
     let schema = if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) };
     // pg_database_owner (Postgres 14 and later) is whoever owns the database.
-    let (owner_said, runs_as_owner) = if owner == "pg_database_owner" && !database_owner.is_empty() {
-        (format!("{}, that is the database's owner, {}", named(owner), named(database_owner)), named(database_owner))
+    let (owner_said, runs_as_owner, owner_raw) = if owner == "pg_database_owner" && !database_owner.is_empty() {
+        (format!("{}, that is the database's owner, {}", named(owner), named(database_owner)), named(database_owner), database_owner)
     } else {
-        (named(owner), named(owner))
+        (named(owner), named(owner), owner)
     };
-    let mut others: Vec<String> = grantors.iter().filter(|g| g.as_str() != owner).map(|g| named(g)).collect();
-    others.dedup();
+    let mut other_grantors: Vec<&str> = grantors.iter().map(String::as_str).filter(|g| *g != owner).collect();
+    other_grantors.dedup();
+    let others: Vec<String> = other_grantors.iter().map(|g| named(g)).collect();
+    // The names who_can_remove holds, as they are (ruling F5 of round P3).
+    let mut in_who: Vec<&str> = Vec::new();
     let run_by = if others.is_empty() {
+        in_who.push(owner_raw);
         format!("{runs_as_owner}, or a superuser, can run")
     } else {
         let mut gave = others.clone();
         if grantors.iter().any(|g| g == owner) {
             gave.insert(0, runs_as_owner.clone());
+            in_who.push(owner_raw);
         }
+        in_who.extend(other_grantors.iter().copied());
         let must = if gave.len() == 1 { format!("so {} must run", gave[0]) } else { "so each of them must run".to_string() };
         format!(
             "{} gave everyone CREATE here, and a REVOKE takes back only the grants of the role that runs it, {must}",
@@ -879,7 +1017,9 @@ pub fn create_schema(name: &str, plain: bool, owner: &str, grantors: &[String], 
         line: format!("{}, owned by {owner_said}: {run_by}:", crate::page::unseen_tokens(&schema)),
         schema,
         owner: crate::sql::shown_name(owner),
+        owner_unseen: crate::page::name_unseen_codes(owner),
         who_can_remove: format!("{run_by} the statement."),
+        who_can_remove_unseen: names_unseen(&in_who),
         statement: format!("REVOKE CREATE ON SCHEMA {written} FROM PUBLIC;"),
     }
 }
@@ -894,17 +1034,59 @@ fn setting_problem(role: &str, database: Option<&str>, setting: &str) -> Problem
             let b = part.as_bytes();
             !b.is_empty() && (b[0].is_ascii_lowercase() || b[0] == b'_') && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'$')
         });
+    // Ruling F5 of round P3: in the text each character that does not show is a token, and in the
+    // statement a Unicode escape, so that what a person reads is what runs.
     let (place, target) = match database {
-        Some(db) => (format!("in database {}", named(db)), format!(" IN DATABASE {}", quote_visible(&ident(db.to_string())))),
+        Some(db) => (format!("in database {}", named(db)), format!(" IN DATABASE {}", crate::sql::quote_unseen(&ident(db.to_string())))),
         None => ("for every database".to_string(), String::new()),
     };
     let shown = if plain { name.to_string() } else { quoted(&crate::page::unseen_tokens(name)) };
     Problem {
-        text: format!("{role} has a setting of its own, {shown}, {place}: a setting changes how the role's sessions run, and Chopmark's roles must have none"),
-        fix: Some(format!("ALTER ROLE {}{target} RESET {};", quote_visible(&ident(role.to_string())), if plain { name } else { "ALL" })),
+        text: format!("{} has a setting of its own, {shown}, {place}: a setting changes how the role's sessions run, and Chopmark's roles must have none", named(role)),
+        fix: Some(format!("ALTER ROLE {}{target} RESET {};", crate::sql::quote_unseen(&ident(role.to_string())), if plain { name } else { "ALL" })),
         setting: true,
+        // Ruling F6 of round P3: the role that ran init may reset only a setting whose context
+        // is `user`; any other one only a superuser may (or a role SET on it was granted to).
+        superuser_fix: !user_setting(name),
     }
 }
+
+/// Whether a setting's context is `user` (ruling F6 of round P3): whoever may change the role may
+/// reset it. Every other setting, a custom one included, only a superuser may, or a role it was
+/// granted SET on (Postgres 15 and later).
+fn user_setting(name: &str) -> bool {
+    USER_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// The settings whose context is `user` in Postgres 15, 16, 17 and 18 (`postgres --describe-config`,
+/// every setting of that context in any of them; none of them has another context in another of
+/// those versions). One left out is said to need a superuser, which is true of every setting.
+const USER_SETTINGS: [&str; 140] = [
+    "array_nulls", "backend_flush_after", "backslash_quote", "bytea_output", "check_function_bodies", "client_connection_check_interval",
+    "client_encoding", "client_min_messages", "commit_siblings", "constraint_exclusion", "cpu_index_tuple_cost", "cpu_operator_cost",
+    "cpu_tuple_cost", "createrole_self_grant", "cursor_tuple_fraction", "DateStyle", "debug_pretty_print", "debug_print_parse",
+    "debug_print_plan", "debug_print_rewritten", "default_statistics_target", "default_tablespace", "default_table_access_method", "default_text_search_config",
+    "default_toast_compression", "default_transaction_deferrable", "default_transaction_isolation", "default_transaction_read_only", "effective_cache_size", "effective_io_concurrency",
+    "enable_async_append", "enable_bitmapscan", "enable_distinct_reordering", "enable_gathermerge", "enable_group_by_reordering", "enable_hashagg",
+    "enable_hashjoin", "enable_incremental_sort", "enable_indexonlyscan", "enable_indexscan", "enable_material", "enable_memoize",
+    "enable_mergejoin", "enable_nestloop", "enable_parallel_append", "enable_parallel_hash", "enable_partitionwise_aggregate", "enable_partitionwise_join",
+    "enable_partition_pruning", "enable_presorted_aggregate", "enable_self_join_elimination", "enable_seqscan", "enable_sort", "enable_tidscan",
+    "escape_string_warning", "exit_on_error", "extra_float_digits", "file_copy_method", "from_collapse_limit", "geqo",
+    "geqo_effort", "geqo_generations", "geqo_pool_size", "geqo_seed", "geqo_selection_bias", "geqo_threshold",
+    "gin_fuzzy_search_limit", "gin_pending_list_limit", "hash_mem_multiplier", "icu_validation_level", "idle_in_transaction_session_timeout", "idle_session_timeout",
+    "IntervalStyle", "io_combine_limit", "jit", "jit_above_cost", "jit_inline_above_cost", "jit_optimize_above_cost",
+    "join_collapse_limit", "lc_monetary", "lc_numeric", "lc_time", "local_preload_libraries", "lock_timeout",
+    "logical_decoding_work_mem", "log_parameter_max_length_on_error", "maintenance_io_concurrency", "maintenance_work_mem", "max_parallel_maintenance_workers", "max_parallel_workers",
+    "max_parallel_workers_per_gather", "md5_password_warnings", "min_parallel_index_scan_size", "min_parallel_table_scan_size", "parallel_leader_participation", "parallel_setup_cost",
+    "parallel_tuple_cost", "password_encryption", "plan_cache_mode", "quote_all_identifiers", "random_page_cost", "recursive_worktable_factor",
+    "row_security", "scram_iterations", "search_path", "seq_page_cost", "standard_conforming_strings", "statement_timeout",
+    "stats_fetch_consistency", "synchronize_seqscans", "synchronous_commit", "tcp_keepalives_count", "tcp_keepalives_idle", "tcp_keepalives_interval",
+    "tcp_user_timeout", "temp_buffers", "temp_tablespaces", "TimeZone", "timezone_abbreviations", "transaction_timeout",
+    "transform_null_equals", "vacuum_buffer_usage_limit", "vacuum_cost_delay", "vacuum_cost_limit", "vacuum_cost_page_dirty", "vacuum_cost_page_hit",
+    "vacuum_cost_page_miss", "vacuum_failsafe_age", "vacuum_freeze_min_age", "vacuum_freeze_table_age", "vacuum_max_eager_freeze_failure_rate", "vacuum_multixact_failsafe_age",
+    "vacuum_multixact_freeze_min_age", "vacuum_multixact_freeze_table_age", "vacuum_truncate", "wal_sender_timeout", "wal_skip_threshold", "work_mem",
+    "xmlbinary", "xmloption",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1200,7 +1382,7 @@ mod tests {
         let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             joined.contains(
-                "Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create objects there too. Whoever holds either role's password can then create a function there with the name of a built-in one, and a role whose search path holds the schema, a superuser included, runs it with its own rights. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can take CREATE from everyone, and the statement to run:"
+                "Everyone (PUBLIC) may create objects in these schemas, so chopmark_reader and chopmark_writer can create objects there too. Whoever holds either role's password can then create a function there that the server picks instead of the built-in one of the same name, when a call's argument types fit it better, and a role whose search path holds the schema, a superuser included, runs it with its own rights when it makes such a call. Chopmark sees an object its roles own only at its next check of the roles, which runs when Chopmark is used. It does not change a schema's grants. Under each schema is who can remove the CREATE right that everyone has, and the statement to run:"
             ),
             "{text}"
         );
@@ -1232,8 +1414,8 @@ mod tests {
     #[test]
     fn problems_are_followed_by_the_sql_that_removes_them() {
         let (texts, fixes) = problem_parts(&[
-            Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()), setting: false },
-            Problem { text: "r owns public.t".into(), fix: None, setting: false },
+            Problem { text: "r is a member of club".into(), fix: Some("REVOKE \"club\" FROM \"r\";".into()), setting: false, superuser_fix: false },
+            Problem { text: "r owns public.t".into(), fix: None, setting: false, superuser_fix: false },
         ]);
         assert_eq!(texts, vec!["r is a member of club.", "r owns public.t."]);
         assert_eq!(fixes, vec!["REVOKE \"club\" FROM \"r\";"]);
@@ -1369,5 +1551,108 @@ mod tests {
         let access = classify(&rows, ("r", "w"), "op", &[]);
         assert!(access.problems.is_empty(), "{:?}", access.problems);
         assert_eq!(access.operator_member_of, vec!["w", "r"]);
+    }
+}
+
+#[cfg(test)]
+mod f_tests {
+    // Rulings F3, F5 and F6 of round P3, with G3 and G4.
+    use super::*;
+
+    fn row(cells: &[Option<&str>]) -> Vec<Cell> {
+        cells.iter().map(|c| c.map(str::to_string)).collect()
+    }
+
+    /// A character that does not show, as itself, or one the terminal writes as a token.
+    fn raw(text: &str) -> bool {
+        text.chars().any(|c| crate::term::needs_token(c) || crate::page::is_unseen(c))
+    }
+
+    #[test]
+    fn f5_describe_gives_the_owner_and_who_can_remove_with_the_characters_that_do_not_show() {
+        let owner = "ow\u{200B}n\u{E0041}\u{E0042}\u{202E}r";
+        let giver = "gv\u{202E}x\u{200B}";
+        let own = create_schema("s_own", true, owner, &[owner.to_string()], "app_owner");
+        assert!(own.unseen.is_empty(), "the schema's own name shows in full");
+        assert_eq!(own.owner_unseen, ["U+200B", "U+E0041", "U+E0042", "U+202E"]);
+        assert_eq!(own.who_can_remove_unseen, ["U+200B", "U+E0041", "U+E0042", "U+202E"]);
+        assert!(!raw(&own.who_can_remove) && own.who_can_remove.contains("\"ow<U+200B>n<U+E0041><U+E0042><U+202E>r\", or a superuser"), "{}", own.who_can_remove);
+        let gave = create_schema("s_gave", true, "app_owner", &[giver.to_string()], "app_owner");
+        assert!(gave.owner_unseen.is_empty());
+        assert_eq!(gave.who_can_remove_unseen, ["U+202E", "U+200B"], "each once, though the name is said twice");
+        assert!(!raw(&gave.who_can_remove), "{}", gave.who_can_remove);
+        // In the JSON describe gives: beside `unseen`, and absent when there is none.
+        let json = serde_json::to_string(&gave).unwrap();
+        assert!(json.contains("\"who_can_remove_unseen\":[\"U+202E\",\"U+200B\"]") && !json.contains("owner_unseen") && !json.contains("\"unseen\""), "{json}");
+        let json = serde_json::to_string(&own).unwrap();
+        assert!(json.contains("\"owner_unseen\":[\"U+200B\",\"U+E0041\",\"U+E0042\",\"U+202E\"]"), "{json}");
+        // The terminal's line has no such character as itself.
+        assert!(!raw(&own.line) && !raw(&gave.line), "{} / {}", own.line, gave.line);
+    }
+
+    #[test]
+    fn f5_a_setting_in_a_database_with_an_odd_name_is_said_with_tokens_and_escaped_in_its_statement() {
+        let db = "set\u{200B}db\u{E0041}\u{E0042}\u{202E}x";
+        let access = classify(&[row(&[Some("role setting"), Some("odb_writer"), Some(db), Some("synchronous_commit=off"), None, None, None])], ("odb_reader", "odb_writer"), "op", &[]);
+        let p = &access.problems[0];
+        assert!(!raw(&p.text), "{}", p.text);
+        for token in ["<U+200B>", "<U+E0041>", "<U+E0042>", "<U+202E>"] {
+            assert!(p.text.contains(token), "{token}: {}", p.text);
+        }
+        assert_eq!(p.fix.as_deref(), Some("ALTER ROLE \"odb_writer\" IN DATABASE U&\"set\\200Bdb\\+0E0041\\+0E0042\\202Ex\" RESET synchronous_commit;"));
+        // The agent's sentence holds none either.
+        assert!(!raw(&problems_sentence(&access.problems)));
+    }
+
+    #[test]
+    fn f6_a_superuser_is_named_where_only_a_superuser_can_reset_the_setting() {
+        let setting = |role: &str, s: &str| row(&[Some("role setting"), Some(role), None, Some(s), None, None, None]);
+        // Only a superuser may reset log_statement: "A superuser", never "An administrator" (G3).
+        let su = classify(&[setting("w", "log_statement=all")], ("r", "w"), "op", &[]);
+        assert!(su.problems[0].superuser_fix);
+        let said = problems_sentence(&su.problems);
+        assert!(said.ends_with("A superuser can remove that with: ALTER ROLE \"w\" RESET log_statement;") && !said.contains("An administrator"), "{said}");
+        let steps = fix_steps(&su.problems);
+        assert_eq!(steps, [("A superuser can remove that:".to_string(), vec!["ALTER ROLE \"w\" RESET log_statement;".to_string()])]);
+        // The role that ran init may reset a setting of context `user`: the words stay.
+        let admin = classify(&[setting("w", "synchronous_commit=off"), setting("r", "DateStyle=ISO")], ("r", "w"), "op", &[]);
+        assert!(admin.problems.iter().all(|p| !p.superuser_fix));
+        assert!(problems_sentence(&admin.problems).contains(" An administrator can remove that with: ") && !problems_sentence(&admin.problems).contains("superuser"));
+        // A custom setting, whatever its case, needs a superuser.
+        assert!(!user_setting("myext.api_key") && !user_setting("MyExt.Odd") && user_setting("datestyle") && user_setting("statement_timeout"));
+        // Both kinds: each said with who can run it, and (ruling K4) what it removes.
+        let both = classify(&[setting("w", "work_mem=2MB"), setting("w", "log_statement=all")], ("r", "w"), "op", &[]);
+        let said = problems_sentence(&both.problems);
+        assert!(said.contains(" An administrator can remove these settings with: ALTER ROLE \"w\" RESET work_mem; A superuser can remove the others with: ALTER ROLE \"w\" RESET log_statement;"), "{said}");
+        assert_eq!(fix_steps(&both.problems).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["An administrator can remove these settings:", "A superuser can remove the others:"]);
+        assert!(!said.contains("the rest"), "{said}");
+        // Beside a problem that is not a setting, the administrator's statements are not called settings.
+        let grant = Problem { text: "t".into(), fix: Some("REVOKE ALL ON TABLE \"public\".\"x\" FROM \"w\";".into()), setting: false, superuser_fix: false };
+        let mixed: Vec<Problem> = both.problems.iter().cloned().chain([grant]).collect();
+        assert_eq!(fix_steps(&mixed).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["An administrator can remove that:", "A superuser can remove the others:"]);
+        // At init every setting left after its RESET ALL needs a superuser; each statement once.
+        let odd = classify(&[setting("r", "MyExt.Odd=1"), setting("r", "Up.Case=1"), setting("w", "log_statement=all")], ("r", "w"), "op", &[]);
+        let (administrator, superuser) = fix_groups(&odd.problems, true);
+        assert!(administrator.is_empty());
+        assert_eq!(superuser, ["ALTER ROLE \"r\" RESET ALL;", "ALTER ROLE \"w\" RESET log_statement;"]);
+    }
+
+    #[test]
+    fn f3_a_cancelled_check_gives_the_statements_that_list_and_remove_the_roles_settings() {
+        let (said, list, remove) = cancelled_check("tmw_writer", "app");
+        assert_eq!(said, "This ran as tmw_writer, under no time limit of Chopmark's own. A setting on the role can cancel it, such as statement_timeout, and Chopmark's roles must have none.");
+        assert_eq!(list, "SELECT setdatabase, setconfig FROM pg_catalog.pg_db_role_setting WHERE setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'tmw_writer');");
+        assert_eq!(remove, ["ALTER ROLE \"tmw_writer\" RESET ALL;", "ALTER ROLE \"tmw_writer\" IN DATABASE \"app\" RESET ALL;"]);
+        let sentence = cancelled_check_sentence("tmw_writer", "app");
+        assert!(sentence.contains("To see the role's settings, run: SELECT ") && sentence.contains("To remove them: ALTER ROLE \"tmw_writer\" RESET ALL; ALTER ROLE \"tmw_writer\" IN DATABASE \"app\" RESET ALL;"), "{sentence}");
+        // Ruling K2 of round P3: then where else a time limit can come from.
+        assert!(sentence.ends_with(" RESET ALL; If that list is empty, look at statement_timeout on the database and in the server's settings."), "{sentence}");
+        // A database name with a character that does not show is escaped; a quote is doubled.
+        let (_, list, remove) = cancelled_check("o'w", "d\u{200B}b");
+        assert!(list.ends_with("rolname = 'o''w');"), "{list}");
+        assert_eq!(remove[1], "ALTER ROLE \"o'w\" IN DATABASE U&\"d\\200Bb\" RESET ALL;");
+        assert_eq!(literal_unseen("a\u{200B}'b"), "U&'a\\200B''b'");
+        let db = |code: &str| crate::pg::PgError::Db(crate::pg::DbError { severity: "ERROR".into(), code: code.into(), message: "m".into(), detail: None });
+        assert!(cancelled(&db("57014")) && !cancelled(&db("55P03")) && !cancelled(&crate::pg::PgError::Lost("x".into())));
     }
 }

@@ -118,7 +118,9 @@ fn too_old(version: &str, major: u32) -> Option<Refusal> {
     if major == 0 || major >= MIN_MAJOR {
         return None;
     }
-    let found = version.split_whitespace().next().map(str::to_string).unwrap_or_else(|| major.to_string());
+    // Ruling F6 of round P3: the version as every sentence shows it, so that it names the major
+    // version compared (a character that is not printable ASCII is a token).
+    let found = Some(crate::pg::shown_version(version)).filter(|v| !v.is_empty()).unwrap_or_else(|| major.to_string());
     Some(Refusal(crate::term::error(&format!("Postgres {found} is too old: Chopmark needs Postgres {MIN_MAJOR} or later."), "Nothing was changed.")))
 }
 
@@ -197,11 +199,40 @@ fn operator_membership_lines(me: &str, of: &[String], major: u32) -> Vec<Line> {
         0,
         2,
     );
+    // Ruling F5 of round P3: a character that does not show is Unicode-escaped in the statement.
     for role in of {
-        out.push(Line::command(4, format!("REVOKE {} FROM {};", quote_visible(&Ident::from_catalog(role.clone())), quote_visible(&Ident::from_catalog(me.to_string())))));
+        out.push(Line::command(
+            4,
+            format!("REVOKE {} FROM {};", crate::sql::quote_unseen(&Ident::from_catalog(role.clone())), crate::sql::quote_unseen(&Ident::from_catalog(me.to_string()))),
+        ));
     }
     out
 }
+
+/// Rulings G1 and G5 of round P3 (replacing F4): the way under "To fix" when the schema "chopmark"
+/// exists and the role running init (`me`, as shown) may not use it. Only two things work: init run
+/// as the schema's owner (`owner`, as it is), which needs CREATEROLE and CREATE on the database (init
+/// sends CREATE SCHEMA IF NOT EXISTS), or that owner dropping the schema. Granting USAGE does not:
+/// init must own the schema. `rest`: other problems remain for `me` once the schema is gone. A
+/// schema owned by pg_database_owner cannot be taken over by any role running init. Ruling K3 of
+/// round P3: the owner must be able to log in (a superuser needs neither privilege), and the drop
+/// is given as a statement, `DROP_CHOPMARK_SCHEMA`, printed below the paragraph.
+fn schema_way(owner: &str, me: &str, rest: bool) -> String {
+    let then = if rest { format!("; {me} must then fix the rest above too.") } else { ", and run init again.".to_string() };
+    if owner == "pg_database_owner" {
+        return format!(
+            "The schema \"chopmark\" belongs to pg_database_owner, that is to whoever owns the database, and init runs only on a schema \"chopmark\" its own role owns. Have the database's owner drop the schema with the statement below, which removes everything in it, a Chopmark installation made there included{then}"
+        );
+    }
+    let shown = crate::sql::shown_name_unseen(owner);
+    format!(
+        "Run init connected as {shown}, who owns the schema \"chopmark\": that role must be able to log in, and needs CREATEROLE and CREATE on the database (a superuser needs neither). Or have {shown} drop the schema with the statement below, which removes everything in it, a Chopmark installation made there included{then}"
+    )
+}
+
+/// The statement under the schema's way (ruling K3 of round P3), printed for a person and never run
+/// by Chopmark: a plain DROP SCHEMA fails while Chopmark's tables are in it.
+const DROP_CHOPMARK_SCHEMA: &str = "DROP SCHEMA chopmark CASCADE;";
 
 /// The way under "To fix" when init cannot set Chopmark up (ruling C5 of round P3). A role that
 /// exists with an attribute Chopmark refuses (`to_drop`) can be fixed only by dropping it or
@@ -213,14 +244,19 @@ fn way_to_fix(to_drop: &[String], others: bool, steps: bool) -> String {
     if to_drop.is_empty() {
         return format!("Connect as a user who can do all of this: {CONNECT}");
     }
-    let roles = match to_drop {
-        [one] => format!("the role {one}"),
-        many => format!("the roles {}", and_list(many)),
-    };
+    let roles = dropped(to_drop);
     match (others, steps) {
         (false, _) => format!("Drop {roles}, or run init again with another --role-prefix."),
         (true, false) => format!("Drop {roles}, or run init again with another --role-prefix. For the rest, connect as a user who can do it: {CONNECT}"),
         (true, true) => format!("Connect as a user who can do the rest: {CONNECT} Either way, drop {roles}, or run init again with another --role-prefix."),
+    }
+}
+
+/// "the role a" or "the roles a and b": the roles to drop (ruling C5 of round P3).
+fn dropped(to_drop: &[String]) -> String {
+    match to_drop {
+        [one] => format!("the role {one}"),
+        many => format!("the roles {}", and_list(many)),
     }
 }
 
@@ -446,9 +482,12 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     // 1. Can this user create what Chopmark needs? Said before anything else is asked.
     let me = one_row(admin, "SELECT CURRENT_USER, r.rolsuper, r.rolcreaterole FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER", &[]).await?;
     let me_name = me[0].clone().unwrap_or_default();
+    // Rulings F5 and G2 of round P3: the name in a sentence, each character that does not show as
+    // its token; `me_name` itself is what is compared and stored.
+    let me_shown = crate::page::unseen_tokens(&me_name);
     let superuser = t(&me[1]);
     if me_name == roles.reader || me_name == roles.writer {
-        return Err(Refusal(crate::term::error(&format!("init cannot run as {me_name}, one of Chopmark's own roles."), "Connect as the database owner or an administrator.")));
+        return Err(Refusal(crate::term::error(&format!("init cannot run as {me_shown}, one of Chopmark's own roles."), "Connect as the database owner or an administrator.")));
     }
     let existing = admin
         .query(
@@ -463,8 +502,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     let mut checks = Vec::new();
     if !superuser && !t(&me[2]) {
         problems.push((
-            format!("{me_name} cannot create roles."),
-            Some(("A superuser can allow it:".into(), format!("ALTER ROLE {} CREATEROLE;", quote_visible(&Ident::from_catalog(me_name.clone()))))),
+            format!("{me_shown} cannot create roles."),
+            Some(("A superuser can allow it:".into(), format!("ALTER ROLE {} CREATEROLE;", crate::sql::quote_unseen(&Ident::from_catalog(me_name.clone()))))),
         ));
     } else {
         checks.push("create roles".to_string());
@@ -500,12 +539,13 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             false
         };
         let found = ExistingRole { superuser: t(&row[2]), replication: t(&row[3]), admin_option };
-        if let Some(why) = cannot_change(&role, &me_name, admin_rule, changer, found) {
+        if let Some(why) = cannot_change(&role, &me_shown, admin_rule, changer, found) {
             problems.push((why, None));
         }
     }
     // Ruling C6 of round P3: the schema "chopmark" is looked into only when this user may use it;
     // otherwise that is a problem of its own, never the server's "permission denied".
+    let mut schema_owner: Option<String> = None;
     let schema = one_row(
         admin,
         "SELECT n.oid, CASE WHEN pg_catalog.has_schema_privilege(n.oid, 'USAGE') THEN pg_catalog.to_regclass('chopmark.applied') END,
@@ -517,18 +557,22 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     if schema[0].is_none() {
         if !t(&schema[2]) {
-            problems.push((format!("{me_name} cannot create the schema \"chopmark\" (it needs CREATE on database {}).", database.database), None));
+            problems.push((format!("{me_shown} cannot create the schema \"chopmark\" (it needs CREATE on database {}).", database.database), None));
         } else {
             checks.push("create the schema \"chopmark\"".into());
         }
     } else if !t(&schema[3]) {
+        // Rulings F5 and G1 of round P3: the owner is named with tokens, and "To fix" says the two
+        // ways that work.
+        let owner = schema[4].clone().unwrap_or_default();
         problems.push((
             format!(
-                "The schema \"chopmark\" exists, owned by {}, and {me_name} may not use it (it has no USAGE on it), so init cannot look into it or set it up.",
-                crate::sql::shown_name(schema[4].as_deref().unwrap_or(""))
+                "The schema \"chopmark\" exists, owned by {}, and {me_shown} may not use it (it has no USAGE on it), so init cannot look into it or set it up.",
+                crate::sql::shown_name_unseen(&owner)
             ),
             None,
         ));
+        schema_owner = Some(owner);
     } else {
         let own = one_row(
             admin,
@@ -537,14 +581,14 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         )
         .await?;
         if !t(&own[0]) || !t(&own[1]) {
-            problems.push((format!("The schema \"chopmark\" exists and {me_name} cannot create in it or grant on it."), None));
+            problems.push((format!("The schema \"chopmark\" exists and {me_shown} cannot create in it or grant on it."), None));
         } else {
             checks.push("use the existing schema \"chopmark\"".into());
         }
         if schema[1].is_some() {
             let grant = one_row(admin, "SELECT pg_catalog.has_table_privilege('chopmark.applied', 'INSERT WITH GRANT OPTION')", &[]).await?;
             if !t(&grant[0]) {
-                problems.push((format!("chopmark.applied exists and {me_name} cannot grant on it."), None));
+                problems.push((format!("chopmark.applied exists and {me_shown} cannot grant on it."), None));
             }
         }
     }
@@ -564,33 +608,53 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         } else {
             problems.push((
                 format!(
-                    "{me_name} cannot let the writer read the server's system identifier: pg_control_system() is not granted to everyone, and {me_name} cannot grant it. Chopmark needs it to tell this server from another."
+                    "{me_shown} cannot let the writer read the server's system identifier: pg_control_system() is not granted to everyone, and {me_shown} cannot grant it. Chopmark needs it to tell this server from another."
                 ),
                 Some(("Run init as a superuser, or have one run:".into(), "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC;".into())),
             ));
         }
     }
     if !problems.is_empty() {
+        let first = format!("{me_shown} cannot set Chopmark up in {}.", database.database);
+        // Rulings G1 and G5 of round P3: a schema "chopmark" this user may not use is fixed only by
+        // its owner, so "To fix" says that first; the rest follows as what remains once it is gone.
+        if let Some(owner) = &schema_owner {
+            let rest = problems.len() > 1;
+            let way = schema_way(owner, &me_shown, rest);
+            let mut said = crate::term::error(&first, "");
+            for (text, _) in &problems {
+                said.extend(wrap(text, 2, 4));
+            }
+            said.extend(wrap("Nothing was changed.", 2, 2));
+            said.extend([Line::blank(), Line::heading("To fix")]);
+            said.extend(wrap(&way, 2, 2));
+            // Ruling K3 of round P3: the statement the way names, right under it.
+            said.push(Line::command(4, DROP_CHOPMARK_SCHEMA));
+            if !to_drop.is_empty() {
+                said.extend(wrap(&format!("Either way, drop {}, or run init again with another --role-prefix.", dropped(&to_drop)), 2, 2));
+            }
+            let steps: Vec<(String, Vec<String>)> = problems.iter().filter_map(|(_, fix)| fix.clone()).map(|(text, sql)| (text, vec![sql])).collect();
+            if !steps.is_empty() {
+                // The heading `fix` begins with is said once, above.
+                said.extend(crate::term::fix(&steps).into_iter().skip(2));
+            }
+            return Err(Refusal(said));
+        }
         // Every problem but those of the roles to drop (each begins "The role <role> already
         // exists") is one another user could fix.
         let others_could_fix = problems.iter().any(|(text, _)| !to_drop.iter().any(|role| text.starts_with(&format!("The role {role} already exists "))));
         let steps = problems.iter().any(|(_, fix)| fix.is_some());
-        return Err(Refusal(stops(
-            &format!("{me_name} cannot set Chopmark up in {}.", database.database),
-            &problems,
-            "Nothing was changed.",
-            &way_to_fix(&to_drop, others_could_fix, steps),
-        )));
+        return Err(Refusal(stops(&first, &problems, "Nothing was changed.", &way_to_fix(&to_drop, others_could_fix, steps))));
     }
     // An existing schema is a fact, not an ability: said after the abilities.
     let existing = "use the existing schema \"chopmark\"";
     let schema_exists = checks.iter().any(|c| c == existing);
     checks.retain(|c| c != existing);
     let connected = match (checks.is_empty(), schema_exists) {
-        (false, true) => format!("Connected as {me_name}, who can {}; the schema \"chopmark\" exists.", and_list(&checks)),
-        (false, false) => format!("Connected as {me_name}, who can {}.", and_list(&checks)),
-        (true, true) => format!("Connected as {me_name}; the schema \"chopmark\" exists."),
-        (true, false) => format!("Connected as {me_name}."),
+        (false, true) => format!("Connected as {me_shown}, who can {}; the schema \"chopmark\" exists.", and_list(&checks)),
+        (false, false) => format!("Connected as {me_shown}, who can {}.", and_list(&checks)),
+        (true, true) => format!("Connected as {me_shown}; the schema \"chopmark\" exists."),
+        (true, false) => format!("Connected as {me_shown}."),
     };
     out.lines(&wrap(&connected, 2, 2));
     // Ruling C4 of round P3: on Postgres 14 and 15 any role with CREATEROLE may change Chopmark's
@@ -696,7 +760,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             &[Some(&info.oid)],
         )
         .await?;
-        let mut cannot = |what: String| grant_problems.push((format!("{me_name} cannot grant {what}."), None));
+        let mut cannot = |what: String| grant_problems.push((format!("{me_shown} cannot grant {what}."), None));
         if !t(&p[0]) {
             cannot(format!("SELECT on {label}"));
         }
@@ -714,7 +778,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                 )
                 .await?;
                 if !t(&q[0]) {
-                    grant_problems.push((format!("{me_name} cannot grant {} on the sequence {}.{}.", grant.privilege, grant.schema, grant.name), None));
+                    grant_problems.push((format!("{me_shown} cannot grant {} on the sequence {}.{}.", grant.privilege, grant.schema, grant.name), None));
                 }
             }
         }
@@ -728,7 +792,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .await?;
         if !t(&usage[0]) {
             if !t(&usage[1]) {
-                grant_problems.push((format!("{me_name} cannot grant USAGE on schema {}.", settings.schema), None));
+                grant_problems.push((format!("{me_shown} cannot grant USAGE on schema {}.", settings.schema), None));
             }
             schemas_needing_usage.insert(settings.schema.clone(), info.schema.clone());
         }
@@ -743,11 +807,11 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     let grant_connect = !t(&connect[0]);
     if grant_connect && !t(&connect[1]) {
-        grant_problems.push((format!("{me_name} cannot grant CONNECT on database {}.", database.database), None));
+        grant_problems.push((format!("{me_shown} cannot grant CONNECT on database {}.", database.database), None));
     }
     if !grant_problems.is_empty() {
         return Err(Refusal(stops(
-            &format!("{me_name} cannot grant what Chopmark's roles need."),
+            &format!("{me_shown} cannot grant what Chopmark's roles need."),
             &grant_problems,
             "Nothing was changed.",
             "Run init as the owner of these tables, or as a user who holds these privileges WITH GRANT OPTION.",
@@ -824,7 +888,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     let lead = SqlLead {
         database: database.database.clone(),
-        me: me_name.clone(),
+        me: me_shown.clone(),
         roles: roles.clone(),
         new_roles: [&roles.reader, &roles.writer].iter().filter(|r| !existing_roles.contains(r)).count(),
         takes_back: statements.iter().any(|s| s.run.starts_with("REVOKE ALL ON TABLE ") && !s.run.contains(" chopmark.")),
@@ -922,7 +986,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
     };
     if !access.problems.is_empty() {
-        let (texts, fixes) = problem_parts(&access.problems);
+        let (texts, _) = problem_parts(&access.problems);
         // Ruling C3 of round P3: a setting init could not reset is said as a setting.
         let settings = crate::privileges::only_settings(&access.problems);
         let mut said = crate::term::error(
@@ -930,17 +994,32 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             "",
         );
         said.extend(texts.iter().flat_map(|t| wrap(t, 2, 4)));
-        said.extend(wrap(
-            if settings {
-                "This is what Postgres records for the roles. Nothing was changed: the SQL was rolled back."
-            } else {
-                "This is what Postgres says the roles can reach. Nothing was changed: the SQL was rolled back."
-            },
-            2,
-            2,
-        ));
-        let remove = if fixes.is_empty() { "Remove what is listed above.".to_string() } else { "Remove what is listed above. An administrator can run:".to_string() };
-        said.extend(crate::term::fix(&[(remove, fixes), ("Run init again:".into(), vec![next_init_command(options, &rerun_tables)])]));
+        let mut after = if settings { "This is what Postgres records for the roles." } else { "This is what Postgres says the roles can reach." }.to_string();
+        // Ruling F6 of round P3: init ran RESET ALL, which resets what the role running it may; a
+        // setting still listed is one it may not, and init does not claim it removed it.
+        if access.problems.iter().any(|p| p.setting) {
+            after.push_str(" The settings listed are still there: the role running init may not reset them.");
+            // Ruling K4 of round P3. (A list without a setting keeps the words of before, which
+            // the conformance suite asserts.)
+            after.push_str(" Nothing was changed in the database: the SQL was rolled back.");
+        } else {
+            after.push_str(" Nothing was changed: the SQL was rolled back.");
+        }
+        said.extend(wrap(&after, 2, 2));
+        // Each statement once, said by who can run it (ruling F6 of round P3).
+        let (administrator, superuser) = crate::privileges::fix_groups(&access.problems, true);
+        let mut steps: Vec<(String, Vec<String>)> = Vec::new();
+        match (administrator.is_empty(), superuser.is_empty()) {
+            (true, true) => steps.push(("Remove what is listed above.".into(), Vec::new())),
+            (false, true) => steps.push(("Remove what is listed above. An administrator can run:".into(), administrator)),
+            (true, false) => steps.push(("Remove what is listed above. A superuser can run:".into(), superuser)),
+            (false, false) => {
+                steps.push(("Remove what is listed above. An administrator can run:".into(), administrator));
+                steps.push(("For the settings, a superuser can run:".into(), superuser));
+            }
+        }
+        steps.push(("Run init again:".into(), vec![next_init_command(options, &rerun_tables)]));
+        said.extend(crate::term::fix(&steps));
         return Err(Refusal(said));
     }
     // The roles must be able to log in, with the connection strings built at the start,
@@ -1257,7 +1336,7 @@ async fn end_old_sessions(admin: &mut Conn, roles: &Roles, me: &str, own: &[i32]
     }
     let by_role = left.iter().filter(|(_, n)| *n > 0).map(|(role, n)| format!("{role}: {n}")).collect::<Vec<_>>().join(", ");
     let why = match &asked {
-        Asked::Denied => format!("{} may not end them", crate::sql::shown_name(me)),
+        Asked::Denied => format!("{} may not end them", crate::sql::shown_name_unseen(me)),
         Asked::Failed(e) => format!("the statement that asks them to end failed ({e})"),
         Asked::Yes(_) => "they were still open after Chopmark asked them to end".to_string(),
     };
@@ -1298,6 +1377,12 @@ fn sql_section(lead: &SqlLead, statements: &[Statement]) -> Vec<Line> {
         0 => format!("give the existing roles new passwords: {both}"),
         _ => format!("create or give new passwords to {both}"),
     }];
+    // Ruling F6 of round P3: what init's SQL does to a role that exists already, besides its password.
+    match lead.new_roles {
+        2 => {}
+        0 => items.push("remove the roles' own settings and limits (each setting, the connection limit, the date the password stops working): Chopmark's roles must have none".into()),
+        _ => items.push("remove the existing role's own settings and limits (each setting, the connection limit, the date the password stops working): Chopmark's roles must have none".into()),
+    }
     items.push(if lead.takes_back {
         "take back what the roles were granted before, then grant them what they need on the tables above".into()
     } else {
@@ -1852,6 +1937,51 @@ To fix
     }
 
     #[test]
+    fn f6_init_s_summary_says_it_removes_the_roles_own_settings_and_limits() {
+        let joined = |lead: &SqlLead| crate::term::render(&sql_section(lead, &[]), Style::PLAIN).split_whitespace().collect::<Vec<_>>().join(" ");
+        let replace = joined(&SqlLead { new_roles: 0, takes_back: true, schema_exists: true, ..lead() });
+        assert!(
+            replace.contains("- remove the roles' own settings and limits (each setting, the connection limit, the date the password stops working): Chopmark's roles must have none -"),
+            "{replace}"
+        );
+        assert!(joined(&SqlLead { new_roles: 1, ..lead() }).contains("- remove the existing role's own settings and limits"));
+        // Roles made now have none to remove.
+        assert!(!joined(&lead()).contains("settings and limits"));
+    }
+
+    #[test]
+    fn g1_a_schema_chopmark_the_operator_may_not_use_is_fixed_by_its_owner_and_said_with_tokens() {
+        // Rulings G1 and G5 of round P3 (replacing F4), with K3: the owner must be able to log in, a
+        // superuser needs neither privilege, and the drop is the statement printed below.
+        let way = schema_way("squatter", "app_owner", false);
+        assert_eq!(
+            way,
+            "Run init connected as squatter, who owns the schema \"chopmark\": that role must be able to log in, and needs CREATEROLE and CREATE on the database (a superuser needs neither). Or have squatter drop the schema with the statement below, which removes everything in it, a Chopmark installation made there included, and run init again."
+        );
+        assert_eq!(DROP_CHOPMARK_SCHEMA, "DROP SCHEMA chopmark CASCADE;");
+        assert!(!way.contains("onnect as a user") && !way.contains("USAGE") && !way.to_lowercase().contains("grant"), "{way}");
+        assert!(schema_way("squatter", "plain_op", true).ends_with("which removes everything in it, a Chopmark installation made there included; plain_op must then fix the rest above too."));
+        // An owner whose name holds characters that do not show is named with their tokens (F5).
+        let odd = schema_way("own\u{200B}\u{E0041}\u{E0042}\u{202E}er", "app_owner", false);
+        assert!(odd.contains("connected as \"own<U+200B><U+E0041><U+E0042><U+202E>er\", who owns"), "{odd}");
+        assert!(!odd.chars().any(|c| crate::term::needs_token(c) || crate::page::is_unseen(c)), "{odd}");
+        // A schema pg_database_owner owns cannot be taken over by the role running init.
+        let shared = schema_way("pg_database_owner", "app_owner", false);
+        assert!(shared.contains("Have the database's owner drop the schema with the statement below") && !shared.contains("Run init connected as"), "{shared}");
+    }
+
+    #[test]
+    fn f5_the_operator_s_name_is_written_with_tokens_and_escaped_in_the_revoke() {
+        // Rulings F5 and G2 of round P3.
+        let me = "op\u{200B}\u{E0041}\u{E0042}\u{202E}x";
+        let text = crate::term::render(&operator_membership_lines(me, &["oop_writer".to_string()], 15), Style::PLAIN);
+        assert!(text.contains("REVOKE \"oop_writer\" FROM U&\"op\\200B\\+0E0041\\+0E0042\\202Ex\";"), "{text}");
+        assert!(!text.chars().any(|c| crate::page::is_unseen(c) || (crate::term::needs_token(c) && c != '\n')), "{text:?}");
+        let sql = crate::term::render(&sql_section(&SqlLead { me: crate::page::unseen_tokens(me), ..lead() }, &[]), Style::PLAIN);
+        assert!(sql.contains("statements as op<U+200B><U+E0041><U+E0042><U+202E>x on shop."), "{sql}");
+    }
+
+    #[test]
     fn a_wrong_table_answer_says_in_one_short_line_what_was_wrong() {
         let listed = |schema: &str, name: &str| crate::catalog::ListedTable { schema: schema.into(), name: name.into(), relkind: "r".into() };
         let visible = vec![listed("public", "customers"), listed("a.b", "c"), listed("a", "b.c"), listed("public", "notes")];
@@ -1909,6 +2039,9 @@ To fix
         // Not known: init goes on, and the version read with the identity decides.
         assert!(said("", 0).is_none());
         assert_eq!(MIN_MAJOR, 14);
+        // Ruling F6 of round P3: white space around it left out, and a character that does not
+        // show written as its token.
+        assert!(said(" 13.2\u{200B}", 13).unwrap().starts_with("chopmark: Postgres 13.2<U+200B> is too old: "));
     }
 
     #[test]

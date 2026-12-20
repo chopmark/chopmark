@@ -156,6 +156,8 @@ pub fn first_run_split(shell: &Shell, mcp_url: &str, commands: &Commands) -> Str
     let db = &shell.database;
     let state = match &shell.health {
         Some(h) if h.reachable => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span> is connected</span>", text_markup(&db.database)),
+        // Ruling F1 of round P3: serve refuses the sessions until it is started again.
+        Some(h) if h.refused.is_some() => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span>: restart serve</span>", text_markup(&db.database)),
         Some(_) => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span> is not reachable</span>", text_markup(&db.database)),
         None => String::new(),
     };
@@ -514,6 +516,13 @@ pub fn database_page(d: &DatabaseView) -> String {
             icon::OK_CIRCLE_SM,
             esc(&hm_day(h.answering_since.unwrap_or(h.checked), d.now_ms))
         ),
+        // Ruling F1 of round P3: the database answers, and serve refuses its sessions until it is
+        // started again; the page says what serve's log says.
+        Some(h) if h.refused.is_some() => format!(
+            "<span class=\"chip warn\">{}Restart serve</span><span>{}</span>",
+            icon::WARN_SM,
+            esc(h.refused.as_deref().unwrap_or(""))
+        ),
         Some(h) => format!(
             "<span class=\"chip warn\">{}Not reachable</span><span>since {}<span class=\"js-only\"> · Chopmark checks again every 5 s</span></span>",
             icon::WARN_SM,
@@ -526,6 +535,7 @@ pub fn database_page(d: &DatabaseView) -> String {
             let ms = h.round_trip_ms.unwrap_or(0);
             format!("{}, checked {}", if ms == 0 { "under 1 ms".to_string() } else { format!("{ms} ms") }, hm(h.checked))
         }
+        Some(h) if h.refused.is_some() => format!("Sessions refused, checked {}", hm(h.checked)),
         Some(h) => format!("No answer, checked {}", hm(h.checked)),
         None => "Not checked yet".into(),
     };
@@ -553,9 +563,11 @@ pub fn database_page(d: &DatabaseView) -> String {
             )
         }
         Err(why) => format!(
-            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}Chopmark could not read the tables just now: {} Reload this page to try again.</p>",
+            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}Chopmark could not read the tables just now: {} {}</p>",
             icon::WARN_SM,
-            text_markup(why)
+            text_markup(why),
+            // Ruling K1 of round P3: while serve refuses the sessions, a reload alone reads nothing.
+            if d.health.is_some_and(|h| h.refused.is_some()) { "Reload this page after serve is started again." } else { "Reload this page to try again." }
         ),
     };
     // The seal column of the marker table, when it lacks one (ruling P2-2): one sentence.
@@ -631,7 +643,7 @@ mod tests {
     }
 
     fn healthy(now: i64) -> Health {
-        Health { reachable: true, round_trip_ms: Some(2), since: None, checked: now, answering_since: Some(now - 60_000) }
+        Health { reachable: true, refused: None, round_trip_ms: Some(2), since: None, checked: now, answering_since: Some(now - 60_000) }
     }
 
     #[test]
@@ -742,11 +754,18 @@ mod tests {
         assert!(html.contains("Set when you ran <span class=\"mono\">npx chopmark init</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">npx chopmark init --replace</span>."));
         assert!(html.contains("<div class=\"fact-l\">Waiting at once</div><div class=\"fact-v plain\">Up to 50 changes</div>"));
         // Unreachable: what it is, and no tables read.
-        let down = Health { reachable: false, round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None };
+        let down = Health { reachable: false, refused: None, round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None };
         let body = database_page(&DatabaseView { health: Some(&down), tables: Err("app is not reachable at h:1."), ..view });
         assert!(body.contains("Not reachable</span><span>since ") && body.contains("No answer, checked "));
         assert!(body.contains("Chopmark could not read the tables just now: app is not reachable at h:1. Reload this page to try again."));
         assert!(!body.contains("<table"));
+        // Rulings F1 and K1 of round P3: serve refuses the database's sessions. The page says serve's
+        // words, and to reload once serve was started again, not that a reload alone tries again.
+        let note = crate::pg::version_changed_note(Some("14.12"), 15);
+        let refused = Health { reachable: false, refused: Some(note.clone()), round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None };
+        let body = database_page(&DatabaseView { health: Some(&refused), tables: Err(&note), ..view });
+        assert!(body.contains("Restart serve</span><span>") && body.contains("Sessions refused, checked "), "{body}");
+        assert!(body.contains("Reload this page after serve is started again.</p>") && !body.contains("Reload this page to try again.") && !body.contains("not reachable"), "{body}");
         // One is one: "1 row", "1 change".
         let body = database_page(&DatabaseView { max_rows: 1, max_pending: 1, ..view });
         assert!(body.contains("<td>Up to 1 row per change</td>") && body.contains("<div class=\"fact-v plain\">Up to 1 change</div>"), "singular");

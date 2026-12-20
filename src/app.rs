@@ -263,6 +263,10 @@ pub struct Shell<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Health {
     pub reachable: bool,
+    /// The database answered, and serve refuses its sessions until it is started again (ruling
+    /// F1 of round P3): what serve's log said. The page says it in place of "not reachable";
+    /// approving and rejecting wait, as when the database does not answer.
+    pub refused: Option<String>,
     /// How long the check took, when it answered.
     pub round_trip_ms: Option<u64>,
     /// Since when it has not answered, in milliseconds since the epoch.
@@ -276,17 +280,22 @@ pub struct Health {
 
 impl Health {
     /// The health after a check: `checked` is the round trip, or why it failed.
-    pub fn after(previous: Option<&Health>, checked: Result<u64, String>, now_ms: i64) -> Health {
+    pub fn after(previous: Option<&Health>, checked: Result<u64, crate::engine::PingFailed>, now_ms: i64) -> Health {
         match checked {
             Ok(ms) => Health {
                 reachable: true,
+                refused: None,
                 round_trip_ms: Some(ms),
                 since: None,
                 checked: now_ms,
                 answering_since: previous.filter(|p| p.reachable).and_then(|p| p.answering_since).or(Some(now_ms)),
             },
-            Err(_) => Health {
+            Err(failed) => Health {
                 reachable: false,
+                refused: match failed {
+                    crate::engine::PingFailed::Refused(note) => Some(note),
+                    crate::engine::PingFailed::NoAnswer(_) => None,
+                },
                 round_trip_ms: None,
                 since: previous.filter(|p| !p.reachable).and_then(|p| p.since).or(Some(now_ms)),
                 checked: now_ms,
@@ -317,7 +326,9 @@ fn sidebar(shell: &Shell) -> String {
         name = text_markup(&db.database),
         // What the live region says of the database, with text tokens (design section 26.14).
         name_text = esc(&crate::page::plain_tokens(&db.database)),
+        // Ruling F1 of round P3: sessions refused for the server's version are not "not reachable".
         state = match &shell.health {
+            Some(h) if h.refused.is_some() => "<span class=\"ws-s warn\">Restart serve</span>".to_string(),
             Some(h) if !h.reachable => "<span class=\"ws-s warn\">Not reachable</span>".to_string(),
             _ => format!("<span class=\"ws-s\">{}:{}</span>", esc(&db.host), esc(&db.port)),
         },
@@ -408,6 +419,10 @@ fn hhmm(ms: i64) -> String {
     format!("{:02}:{:02}", t.hour, t.minute)
 }
 
+/// What the bar says after serve's words while serve refuses the database's sessions (rulings F1
+/// and K1 of round P3). The script says the same after the same words (ruling H1).
+pub const REFUSED_BAR_TAIL: &str = "You can read changes; approving and rejecting wait until serve is started again.";
+
 /// The bar across the app while the database does not answer (design section 26.12). The
 /// script's health poll removes it when the database answers again; without the script,
 /// "Try now" reloads the page.
@@ -415,6 +430,17 @@ fn sysbar(shell: &Shell) -> String {
     let Some(h) = shell.health.as_ref().filter(|h| !h.reachable) else {
         return "<div class=\"sysbar\" id=\"sysbar\" role=\"status\" hidden></div>".into();
     };
+    // Ruling F1 of round P3: the database answers, and serve refuses its sessions until it is
+    // started again. The bar says what serve's log says (and ruling K1: until serve is started
+    // again, not "until then"). The script says the same words aloud (ruling H1).
+    if let Some(note) = &h.refused {
+        return format!(
+            "<div class=\"sysbar\" id=\"sysbar\" role=\"status\">{}<span><b class=\"mono\"><span class=\"v\">{}</span></b>: {} {REFUSED_BAR_TAIL}</span></div>",
+            icon::WARN,
+            text_markup(&shell.database.database),
+            esc(note)
+        );
+    }
     let since = h.since.map(|ms| format!(" since {}", hhmm(ms))).unwrap_or_default();
     format!(
         "<div class=\"sysbar\" id=\"sysbar\" role=\"status\">{}<span><b class=\"mono\"><span class=\"v\">{}</span></b> is not reachable at <span class=\"mono\">{}:{}</span>{since}. You can read changes; approving and rejecting wait until it is back.<span class=\"sb-dim js-only\"> Chopmark checks again every 5 s.</span></span><a class=\"btn sm\" href=\"\" data-act=\"try-now\">Try now</a></div>",
@@ -1192,6 +1218,7 @@ mod tests {
             fresh,
             next_waiting: None,
             reachable: true,
+            refused: None,
             lock_timeout_ms: 3000,
             dismissed: None,
             rows_estimate: None,
@@ -1326,9 +1353,10 @@ mod tests {
 
     #[test]
     fn health_remembers_since_when_and_the_app_bar_says_it() {
-        let down = Health::after(None, Err("refused".into()), 1_000);
-        assert_eq!((down.reachable, down.since), (false, Some(1_000)));
-        let still = Health::after(Some(&down), Err("refused".into()), 9_000);
+        let no_answer = || Err(crate::engine::PingFailed::NoAnswer("refused".into()));
+        let down = Health::after(None, no_answer(), 1_000);
+        assert_eq!((down.reachable, down.since, down.refused.as_deref()), (false, Some(1_000), None));
+        let still = Health::after(Some(&down), no_answer(), 9_000);
         assert_eq!(still.since, Some(1_000), "since the first failure");
         let up = Health::after(Some(&still), Ok(7), 12_000);
         assert_eq!((up.reachable, up.round_trip_ms, up.since), (true, Some(7), None));
@@ -1342,6 +1370,65 @@ mod tests {
         let ok = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(up), ends: None, agent: AgentSide::default() };
         let html = app_page("Inbox", &ok, "", "<div></div>", "");
         assert!(html.contains("<div class=\"sysbar\" id=\"sysbar\" role=\"status\" hidden></div>") && html.contains("<span class=\"dot sm ok\""));
+    }
+
+    #[test]
+    fn f1_sessions_refused_for_the_servers_version_are_not_said_as_not_reachable() {
+        // Ruling F1 of round P3: the bar and the sidebar's label say what serve's log says.
+        let note = crate::pg::version_changed_note(Some("14.12"), 15);
+        let refused = Health::after(None, Err(crate::engine::PingFailed::Refused(note.clone())), 1_000);
+        assert_eq!((refused.reachable, refused.refused.as_deref()), (false, Some(note.as_str())));
+        let db = db();
+        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(refused.clone()), ends: None, agent: AgentSide::default() };
+        let html = app_page("Inbox", &shell, "", "<div></div>", "");
+        assert!(!html.to_lowercase().contains("not reachable"), "{html}");
+        assert!(html.contains("<span class=\"ws-s warn\">Restart serve</span>"), "{html}");
+        assert!(
+            html.contains("The server named Postgres 14.12 at login, but serve found Postgres 15 when it started, so serve refuses each session whose login does not name Postgres 15. Stop serve and start it again: it reads the server&#39;s version again when it starts. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server&#39;s version. You can read changes; approving and rejecting wait until serve is started again."),
+            "{html}"
+        );
+        // Ruling K1 of round P3: "until serve is started again", not "until then".
+        assert!(!html.contains("wait until then"), "{html}");
+        // The database answering again ends it.
+        let up = Health::after(Some(&refused), Ok(3), 2_000);
+        assert_eq!((up.reachable, up.refused), (true, None));
+    }
+
+    #[test]
+    fn h1_the_scripts_spoken_notice_says_what_the_bar_says_when_sessions_are_refused() {
+        // Ruling H1 of round P3, completing F1: while serve refuses the database's sessions for the
+        // server's version, the script says aloud what the bar shows: the words the check gives
+        // ("refused" in /health), then the bar's own end (ruling K1). It says "not reachable" only
+        // when the database does not answer. Whether a browser says it is for a browser to see;
+        // this pins the words and the states they are said in.
+        let code: String = crate::style::SCRIPT.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        // Each notice in one place.
+        assert_eq!(code.matches(" is not reachable. Deciding waits until it is back.');").count(), 1);
+        assert_eq!(code.matches(&format!(" + ': ' + note + ' {REFUSED_BAR_TAIL}');")).count(), 1);
+        assert_eq!(code.matches("refusedSay(").count(), 2, "defined once, said once");
+        // Their states: the server's words when the check says "refused", "not reachable" when it
+        // does not answer; when the state ends, "reachable again" only after a database that did not
+        // answer, since a database whose sessions serve refused had answered all along.
+        assert!(code.contains("var note = !reachable && typeof h.refused === 'string' ? h.refused : '';"));
+        assert!(code.contains(
+            "if (reachable) say(wasRefused ? 'Serve accepts sessions again.' : 'The database is reachable again.');\n          else if (note) refusedSay(note);\n          else unreachableSay();\n        }\n        healthy = reachable;\n        wasRefused = note !== '';"
+        ));
+        // The two other places that say "not reachable" are a press of a decision bar's button, or
+        // its key, with data-act="off": the buttons carry it only when the database does not answer
+        // (detail.rs); while sessions are refused they carry data-act="refused", which says nothing.
+        assert_eq!(code.matches("unreachableSay();").count(), 3);
+        assert!(!code.contains("act === 'refused'") && !code.contains("data-act=refused"));
+        // The bar says the same words in that state: serve's words, then the same end.
+        let note = crate::pg::version_changed_note(Some("14.12"), 15);
+        let refused = Health::after(None, Err(crate::engine::PingFailed::Refused(note.clone())), 1_000);
+        let db = db();
+        let shell = Shell { root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(refused), ends: None, agent: AgentSide::default() };
+        let bar = sysbar(&shell);
+        assert!(bar.contains(&format!("</span></b>: {} {REFUSED_BAR_TAIL}</span>", esc(&note))) && !bar.contains("not reachable"), "{bar}");
+        // A database that does not answer: the bar says "not reachable", as the script does.
+        let down = Health::after(None, Err(crate::engine::PingFailed::NoAnswer("no answer".into())), 1_000);
+        let shell = Shell { health: Some(down), ..shell };
+        assert!(sysbar(&shell).contains("</span></b> is not reachable at "));
     }
 
     #[test]

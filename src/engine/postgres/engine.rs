@@ -5,8 +5,8 @@ use crate::catalog::{compatibility, identity_difference, read_identity, read_ins
 use crate::config::{Config, Limits, TableSettings};
 use crate::engine::rows::PreviewInput;
 use crate::engine::{
-    ActionState, ApplyOutcome, Described, Engine, FieldSummary, Family, ListedObject, ObjectSummary, Operations, PreviewOptions, Promise, ProposalInput, ReadAnswer, Reason,
-    RecoveryOutcome, StartReport, Work, answer_text,
+    ActionState, ApplyOutcome, Described, Engine, FieldSummary, Family, ListedObject, ObjectSummary, Operations, PingFailed, PreviewOptions, Promise, ProposalInput, ReadAnswer,
+    Reason, RecoveryOutcome, StartReport, Work, answer_text,
 };
 use crate::model::{Action, Attempt, Cell, Change, DatabaseIdentity, Operation, OrderedMap, TableName, key_text};
 use crate::pg::{Conn, ConnInfo};
@@ -71,6 +71,23 @@ impl PostgresEngine {
 fn start_version_refusal(logins: &[Option<&str>], num: u32) -> Option<crate::term::Refusal> {
     let first = if num == 0 { crate::pg::VERSION_UNREAD.to_string() } else { logins.iter().find_map(|login| crate::pg::version_disagreement(*login, num))? };
     Some(crate::term::Refusal(crate::term::error(&first, &format!("Chopmark will not start. {}", crate::pg::VERSION_HINT))))
+}
+
+/// Ruling F3 of round P3, at serve start: Postgres cancelled a check in a session as `role`
+/// (SQLSTATE 57014) before Chopmark set time limits of its own there. A setting on the role can do
+/// that: the refusal says so, with the statement that lists the role's settings and those that
+/// remove them, and (ruling K2) where else to look when the role has none.
+fn start_cancelled(error: &crate::pg::PgError, role: &str, database: &str) -> crate::term::Refusal {
+    let (said, list, remove) = crate::privileges::cancelled_check(role, database);
+    // Ruling K2 of round P3: the cancelled statement need not be the check of the roles.
+    let mut out = crate::term::error(&format!("Postgres cancelled one of serve's start-up checks: {error}. Chopmark will not start."), &said);
+    out.extend(crate::term::fix(&[
+        ("See the role's settings (setdatabase 0: for every database):".to_string(), vec![list]),
+        ("Remove them:".to_string(), remove),
+        (crate::privileges::CANCELLED_ELSEWHERE.to_string(), Vec::new()),
+        ("Start serve again.".to_string(), Vec::new()),
+    ]));
+    crate::term::Refusal(out)
 }
 
 /// The Database page's summary of one table describe gives the agent.
@@ -148,17 +165,22 @@ impl Engine for PostgresEngine {
     /// identity compared, the marker refusal, the reach refusal.
     async fn check_at_start(&self, config: &Config) -> Result<StartReport, crate::term::Refusal> {
         let limits = &self.limits;
-        let mut reader =
-            Conn::connect(&self.reader, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.reader))?;
+        // Ruling F3 of round P3: a check Postgres cancelled (a statement timeout on the role, most
+        // likely) is said with the statements that list and remove the role's settings.
+        let database = self.reader.database.as_str();
+        let connect_failed = |e: crate::pg::PgError, role: &str| -> crate::term::Refusal {
+            if crate::privileges::cancelled(&e) { start_cancelled(&e, role, database) } else { format!("Could not connect as {role}: {e}").into() }
+        };
+        let mut reader = Conn::connect(&self.reader, "serve check", Duration::from_secs(10)).await.map_err(|e| connect_failed(e, &config.roles.reader))?;
         reader.set_catalog_budget(limits.catalog_max_bytes);
         // Ruling C2 of round P3: what each role's login named as the server's version, compared
         // below with server_version_num before what the roles can reach is asked.
         let reader_login = reader.parameter("server_version").map(str::to_string);
         let mut summary: Vec<ListedObject> = Vec::new();
         let chosen: Vec<(String, String)> = config.tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
-        let checked: Result<(), String> = async {
+        let checked: Result<(), crate::pg::PgError> = async {
             for settings in &config.tables {
-                let info = read_table(&mut reader, &settings.schema, &settings.name).await.map_err(|e| e.to_string())?;
+                let info = read_table(&mut reader, &settings.schema, &settings.name).await?;
                 let compat = compatibility(info.as_ref(), &chosen);
                 let (can, why) = crate::catalog::serve_state(&compat, settings);
                 summary.push(ListedObject { label: table_label(&settings.schema, &settings.name), can, why, found: info.is_some() });
@@ -167,9 +189,8 @@ impl Engine for PostgresEngine {
         }
         .await;
         reader.close().await;
-        checked?;
-        let mut writer =
-            Conn::connect(&self.writer, "serve check", Duration::from_secs(10)).await.map_err(|e| format!("Could not connect as {}: {e}", config.roles.writer))?;
+        checked.map_err(|e| if crate::privileges::cancelled(&e) { start_cancelled(&e, &config.roles.reader, database) } else { e.to_string().into() })?;
+        let mut writer = Conn::connect(&self.writer, "serve check", Duration::from_secs(10)).await.map_err(|e| connect_failed(e, &config.roles.writer))?;
         writer.set_catalog_budget(limits.catalog_max_bytes);
         let writer_login = writer.parameter("server_version").map(str::to_string);
         // The identity as the writer reads it (the writer applies changes, and only it may read
@@ -208,7 +229,8 @@ impl Engine for PostgresEngine {
         writer.close().await;
         // A standby is never the judge (design section 22.6); nor is a server whose version is
         // not known (ruling C2 of round P3).
-        let (mut identity, access, checked, fit) = checked.map_err(|e| e.to_string())??;
+        let (mut identity, access, checked, fit) =
+            checked.map_err(|e| if crate::privileges::cancelled(&e) { start_cancelled(&e, &config.roles.writer, database) } else { e.to_string().into() })??;
         let marker = checked.differences;
         // Not read: the marker or reach refusal below says why; the other values still count here.
         if !fit {
@@ -222,8 +244,8 @@ impl Engine for PostgresEngine {
             return Err(crate::term::Refusal(crate::marker::serve_refusal(&marker)));
         }
         if !access.problems.is_empty() {
-            let (texts, fixes) = problem_parts(&access.problems);
-            return Err(crate::term::Refusal(crate::term::listed_error(
+            let (texts, _) = problem_parts(&access.problems);
+            let mut said = crate::term::listed_error(
                 if crate::privileges::only_settings(&access.problems) {
                     "Chopmark's roles have settings of their own, so it will not start."
                 } else {
@@ -231,9 +253,15 @@ impl Engine for PostgresEngine {
                 },
                 &texts,
                 "",
-                if fixes.is_empty() { "" } else { "An administrator can remove that:" },
-                &fixes,
-            )));
+                "",
+                &[],
+            );
+            // Ruling F6 of round P3: "A superuser" for what only a superuser can run.
+            let steps = crate::privileges::fix_steps(&access.problems);
+            if !steps.is_empty() {
+                said.extend(crate::term::fix(&steps));
+            }
+            return Err(crate::term::Refusal(said));
         }
         // What describe tells the agent everyone may reach, until the next check; and the
         // next read's check of the roles counts from now, as release 0.3.0's did from the
@@ -257,19 +285,29 @@ impl Engine for PostgresEngine {
     /// Whether the database answers: a new connection as the reader role, `SELECT 1`, within
     /// `timeout` (design section 26.12). The time it took, or why not. Read only; the web
     /// layer bounds how often it runs.
-    async fn ping(&self, timeout: Duration) -> Result<Duration, String> {
+    async fn ping(&self, timeout: Duration) -> Result<Duration, PingFailed> {
         let started = Instant::now();
         let work = async {
-            let mut conn = Conn::connect(&self.reader, "health", timeout).await.map_err(|e| e.to_string())?;
+            let mut conn = match Conn::connect(&self.reader, "health", timeout).await {
+                Ok(conn) => conn,
+                // Ruling F1 of round P3: the server answered, and its login named another version
+                // than serve start found. The page says what serve's log said, not "not reachable".
+                Err(e) => {
+                    return Err(match self.reader.serve.as_ref().and_then(|s| s.version_note_for(&e)) {
+                        Some(note) => PingFailed::Refused(note),
+                        None => PingFailed::NoAnswer(e.to_string()),
+                    });
+                }
+            };
             conn.set_reply_timeout(Some(timeout));
-            let r = conn.simple("SELECT 1").await.map_err(|e| e.to_string());
+            let r = conn.simple("SELECT 1").await.map_err(|e| PingFailed::NoAnswer(e.to_string()));
             conn.close().await;
             r.map(|_| ())
         };
         match tokio::time::timeout(timeout, work).await {
             Ok(Ok(())) => Ok(started.elapsed()),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err("no answer".into()),
+            Err(_) => Err(PingFailed::NoAnswer("no answer".into())),
         }
     }
 
@@ -582,5 +620,19 @@ mod tests {
         assert!(joined.starts_with("chopmark: The server named Postgres 14.12 at login, but its server_version_num is 160015 (Postgres 16)."), "{stale}");
         // Either role's login counts.
         assert!(said(&[Some("16.15"), None], 160015).unwrap().contains("named no version at login"));
+    }
+
+    #[test]
+    fn k2_a_cancelled_start_up_check_names_no_check_it_cannot_know_and_says_where_else_to_look() {
+        let error = crate::pg::PgError::Db(crate::pg::DbError { severity: "ERROR".into(), code: "57014".into(), message: "canceling statement due to statement timeout".into(), detail: None });
+        let text = crate::term::render(&start_cancelled(&error, "chopmark_writer", "app").0, crate::term::Style::PLAIN);
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.starts_with("chopmark: Postgres cancelled one of serve's start-up checks: canceling statement due to statement timeout"), "{text}");
+        assert!(!joined.contains("check of Chopmark's roles"), "{text}");
+        // After the role-setting fix, one sentence on where else a time limit can come from.
+        assert!(
+            joined.contains("IN DATABASE \"app\" RESET ALL; 3. If that list is empty, look at statement_timeout on the database and in the server's settings. 4. Start serve again."),
+            "{text}"
+        );
     }
 }

@@ -250,7 +250,7 @@ impl ChangeService {
 
     /// Whether the database answers, within `timeout` (design section 26.12). The time it
     /// took, or why not. Read only; the web layer bounds how often it runs.
-    pub async fn ping(&self, timeout: Duration) -> Result<Duration, String> {
+    pub async fn ping(&self, timeout: Duration) -> Result<Duration, crate::engine::PingFailed> {
         self.engine.ping(timeout).await
     }
 

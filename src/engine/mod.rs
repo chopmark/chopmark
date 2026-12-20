@@ -254,6 +254,16 @@ pub fn answer_text<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("Chopmark could not encode its answer: {e}"))
 }
 
+/// Why a health check failed (design section 26.12).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PingFailed {
+    /// The database did not answer, or not in time: a sentence for the page.
+    NoAnswer(String),
+    /// The database answered, and serve refuses its sessions until it is started again (ruling
+    /// F1 of round P3): what serve's log said, which the page says in place of "not reachable".
+    Refused(String),
+}
+
 /// One database engine. The core asks a database for nothing except through this.
 pub trait Engine: Send + Sync + Sized {
     /// Built once at serve start from the configuration. Parses the role URLs (refusing any
@@ -275,8 +285,8 @@ pub trait Engine: Send + Sync + Sized {
     async fn check_at_start(&self, config: &Config) -> Result<StartReport, crate::term::Refusal>;
 
     /// Health: a new connection as the reader and the cheapest round trip, within
-    /// `timeout`, connecting included. Read only. Err is a sentence for the page.
-    async fn ping(&self, timeout: Duration) -> Result<Duration, String>;
+    /// `timeout`, connecting included. Read only. Err says why, for the page.
+    async fn ping(&self, timeout: Duration) -> Result<Duration, PingFailed>;
 
     /// The agent's describe, and the Database page's summary. Runs no agent text; holds
     /// answers to catalogMaxBytes; gives every reason an action is not possible.
@@ -412,7 +422,7 @@ impl AnyEngine {
         }
     }
 
-    pub async fn ping(&self, timeout: Duration) -> Result<Duration, String> {
+    pub async fn ping(&self, timeout: Duration) -> Result<Duration, PingFailed> {
         match self {
             #[cfg(feature = "postgres")]
             AnyEngine::Postgres(e) => e.ping(timeout).await,

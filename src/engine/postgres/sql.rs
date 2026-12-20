@@ -132,11 +132,12 @@ pub fn quote_unseen(name: &Ident) -> String {
     out
 }
 
-/// A name as the terminal shows it in a sentence (ruling C8 of round P3): as `shown_name`, with
-/// each character that does not show written as its token, `<U+XXXX>`. The agent gets a name as
-/// it is, with the list of such characters beside it.
+/// A name in a sentence (rulings C8 and F5 of round P3): as `shown_name`, with each character that
+/// does not show, and each the terminal writes as a token (a control character, one that reorders
+/// text), written as its token, `<U+XXXX>`; for the terminal and the agent alike. Where the agent
+/// gets a name as a field of its own, it gets it as it is, with the list of such characters beside it.
 pub fn shown_name_unseen(name: &str) -> String {
-    crate::page::unseen_tokens(&shown_name(name))
+    crate::term::visible(&crate::page::unseen_tokens(&shown_name(name)))
 }
 
 /// `schema.name`, each part by `quote_visible`.

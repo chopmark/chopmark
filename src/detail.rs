@@ -116,6 +116,9 @@ pub struct DetailContext<'a> {
     pub next_waiting: Option<String>,
     /// Whether the database answered its last health check (design section 26.12).
     pub reachable: bool,
+    /// The database answered, and serve refuses its sessions until it is started again (ruling
+    /// F1 of round P3): what serve's log said.
+    pub refused: Option<String>,
     /// How long apply waits for a row lock, for the words of a change the lock stopped.
     pub lock_timeout_ms: u64,
     /// When the person dismissed it from the Inbox, from the record.
@@ -2030,8 +2033,16 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
                 // The database does not answer: the choices are shown off, and say why (design
                 // section 26.12). The script's health poll brings them back.
                 let db = text_markup(&view.database_identity.database);
+                // Ruling F1 of round P3: serve refuses the database's sessions until it is started
+                // again, and says what serve's log says (ruling K1: "until serve is started again").
+                // The buttons' act is "off" only where the script's own words fit: it says the
+                // database "is not reachable" when one is pressed.
+                let (why, act) = match &cx.refused {
+                    Some(note) => (format!("<b><span class=\"v\">{db}</span>:</b> {} You can read this change; deciding waits until serve is started again.", esc(note)), "refused"),
+                    None => (format!("<b><span class=\"v\">{db}</span> is not reachable.</b> You can read this change; deciding waits until it is back."), "off"),
+                };
                 format!(
-                    "<div class=\"decide\" data-mode=\"idle\" data-unreachable=\"true\"><div class=\"decide-in\"><div class=\"decide-info warn\">{}<span class=\"one\" id=\"offWhy\"><b><span class=\"v\">{db}</span> is not reachable.</b> You can read this change; deciding waits until it is back.</span></div><div class=\"decide-actions\"><button class=\"btn lg\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">Reject</button><button class=\"btn lg {}\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">{approve}</button></div></div></div>",
+                    "<div class=\"decide\" data-mode=\"idle\" data-unreachable=\"true\"><div class=\"decide-in\"><div class=\"decide-info warn\">{}<span class=\"one\" id=\"offWhy\">{why}</span></div><div class=\"decide-actions\"><button class=\"btn lg\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"{act}\">Reject</button><button class=\"btn lg {}\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"{act}\">{approve}</button></div></div></div>",
                     icon::WARN,
                     if destroy { "destroy" } else { "primary" },
                 )
@@ -2285,6 +2296,7 @@ mod tests {
             fresh: false,
             next_waiting: None,
             reachable: true,
+            refused: None,
             lock_timeout_ms: 3000,
             dismissed: None,
             rows_estimate: None,
@@ -3122,6 +3134,16 @@ mod tests {
         // (accessibility review, at risk 7).
         assert!(html.contains("<button class=\"btn lg\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">Reject</button>") && !html.contains("?decide=approve"));
         assert!(html.contains("<span class=\"one\" id=\"offWhy\"><b>"));
+        // Ruling F1 of round P3: serve refuses the sessions for the server's version. The bar says
+        // what serve's log says, never "not reachable", and pressing a button says nothing else.
+        let mut cx = context(Asked::default(), None);
+        cx.reachable = false;
+        cx.refused = Some(crate::pg::version_changed_note(Some("14.12"), 15));
+        let html = render(&pending, &cx);
+        assert!(!html.contains("not reachable") && html.contains("so serve refuses each session whose login does not name Postgres 15. Stop serve and start it again"), "{html}");
+        // Ruling K1 of round P3: until serve is started again, not "until then".
+        assert!(html.contains("You can read this change; deciding waits until serve is started again.</span>") && !html.contains("waits until then"), "{html}");
+        assert!(html.contains("data-act=\"refused\">Reject</button>") && !html.contains("data-act=\"off\""), "{html}");
         // The row estimate is a fact about the table when the change was proposed.
         let mut cx = context(Asked::default(), None);
         cx.rows_estimate = Some(3214);

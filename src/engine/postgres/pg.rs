@@ -212,27 +212,73 @@ pub struct ConnInfo {
 pub struct ServeSessions {
     /// The server's major version, as serve start found it: the login and server_version_num agreed.
     pub major: std::sync::OnceLock<u32>,
+    /// Ruling F1 of round P3: the last session refused because its login named another version
+    /// than serve start found, until a session names the same again.
+    refused: std::sync::Mutex<Option<VersionRefused>>,
+}
+
+/// A session of serve refused for the version its login named (ruling F1 of round P3).
+#[derive(Clone, Debug, PartialEq)]
+struct VersionRefused {
+    /// Why the session was refused, as the caller is told.
+    why: String,
+    /// What serve's log and the review page say.
+    note: String,
+}
+
+impl ServeSessions {
+    /// A session was refused for its version: the note is written to serve's log once, and
+    /// again only after a session that named the version serve start found, or with other words.
+    fn refused_for_version(&self, why: &str, note: &str) {
+        let mut last = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref().map(|r| r.note.as_str()) != Some(note) {
+            crate::util::log_line(&format!("chopmark: {}", crate::util::for_the_log(note)));
+        }
+        *last = Some(VersionRefused { why: why.to_string(), note: note.to_string() });
+    }
+
+    /// A session named the version serve start found.
+    fn version_agreed(&self) {
+        *self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// What serve's log said when `error` is the refusal of a session for its version (ruling F1
+    /// of round P3), or None for any other failure.
+    pub fn version_note_for(&self, error: &PgError) -> Option<String> {
+        let PgError::Refused(why) = error else { return None };
+        let last = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.as_ref().filter(|r| r.why == *why).map(|r| r.note.clone())
+    }
+}
+
+/// The version text a login gave, as Chopmark reads it (ruling F6 of round P3): its first word,
+/// white space around it left out ("16.15" of " 16.15 (Homebrew)").
+fn login_word(version: &str) -> &str {
+    version.split_whitespace().next().unwrap_or("")
 }
 
 /// The major version a server_version text names (16 for "16.15 (Homebrew)", 9 for "9.6.3"), or
-/// None when it does not start with a digit.
+/// None when it does not start with a digit. The text is read as `login_word` reads it, so that
+/// it is the text a sentence shows.
 pub fn major_of(version: &str) -> Option<u32> {
-    let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
+    let digits: String = login_word(version).chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok().filter(|n| *n > 0)
 }
 
-/// A version text from the server, as a sentence shows it: up to its first space ("16.15", not
-/// "16.15 (Homebrew)"), only printable ASCII, at most 32 characters.
+/// A version text from the server, as a sentence shows it: its first word ("16.15", not
+/// "16.15 (Homebrew)"), at most 32 characters, each that is not printable ASCII written as its
+/// token, `<U+XXXX>` (ruling F6 of round P3). It starts with the digits `major_of` reads, so a
+/// sentence that shows it cannot name another major version than the one Chopmark compared.
 pub fn shown_version(version: &str) -> String {
-    version.split_whitespace().next().unwrap_or("").chars().filter(|c| c.is_ascii_graphic()).take(32).collect()
+    login_word(version).chars().take(32).map(|c| if c.is_ascii_graphic() { c.to_string() } else { format!("<U+{:04X}>", c as u32) }).collect()
 }
 
 /// Ruling C2 of round P3: what the server said of its version at login, as a clause.
 fn at_login(login: Option<&str>) -> String {
-    match login.map(shown_version).filter(|v| !v.is_empty()) {
+    match login.filter(|v| !login_word(v).is_empty()) {
         None => "The server named no version at login".to_string(),
-        Some(v) if major_of(&v).is_none() => format!("The server gave {} as its version at login, which names none", crate::term::quoted(&v)),
-        Some(v) => format!("The server named Postgres {v} at login"),
+        Some(v) if major_of(v).is_none() => format!("The server gave {} as its version at login, which names none", crate::term::quoted(&shown_version(v))),
+        Some(v) => format!("The server named Postgres {} at login", shown_version(v)),
     }
 }
 
@@ -247,6 +293,21 @@ pub fn version_disagreement(login: Option<&str>, num: u32) -> Option<String> {
     }
     Some(format!("{}, but its server_version_num is {num} (Postgres {major}).", at_login(login)))
 }
+
+/// Ruling F1 of round P3: what serve's log says, once, and the review page says in place of "not
+/// reachable", when serve's sessions are refused because the server's login names another major
+/// version than serve start found (`major`), or none. Ruling K1 of round P3: serve refuses each such
+/// session, not every session.
+pub fn version_changed_note(login: Option<&str>, major: u32) -> String {
+    format!(
+        "{}, but serve found Postgres {major} when it started, so serve refuses each session whose login does not name Postgres {major}. {VERSION_RESTART}",
+        at_login(login)
+    )
+}
+
+/// Ruling F1 of round P3: what to do once the server's version changed under a running serve, and
+/// (ruling K1) what it means when serve then does not start.
+pub const VERSION_RESTART: &str = "Stop serve and start it again: it reads the server's version again when it starts. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version.";
 
 /// What a check that differs between versions asks as when the server's version is not known
 /// (ruling C2 of round P3): newer than any, so that no check is left out.
@@ -1259,12 +1320,20 @@ impl Conn {
         conn.flush().await?;
         conn.authenticate(info, verified).await?;
         // Ruling C2 of round P3: a later session of serve whose login names another major version
-        // than serve start found, or none, is refused before anything is sent on it.
-        if let Some(major) = info.serve.as_ref().and_then(|s| s.major.get())
-            && let Some(why) = later_session_disagreement(conn.parameter("server_version"), *major)
+        // than serve start found, or none, is refused before anything is sent on it; and serve's
+        // log says so once, with what to do (ruling F1).
+        if let Some(sessions) = info.serve.as_ref()
+            && let Some(major) = sessions.major.get()
         {
-            conn.close().await;
-            return Err(PgError::Refused(why));
+            let login = conn.parameter("server_version").map(str::to_string);
+            match later_session_disagreement(login.as_deref(), *major) {
+                Some(why) => {
+                    sessions.refused_for_version(&why, &version_changed_note(login.as_deref(), *major));
+                    conn.close().await;
+                    return Err(PgError::Refused(why));
+                }
+                None => sessions.version_agreed(),
+            }
         }
         // Fixed settings, then a check of every one the server reports back.
         let sql: Vec<String> = SESSION_SETTINGS.iter().map(|s| format!("SET {} = {}", s.name, s.sql)).collect();
@@ -2889,9 +2958,14 @@ mod version_tests {
         assert_eq!(major_of("18beta1"), Some(18));
         assert_eq!(major_of(""), None);
         assert_eq!(major_of("PgBouncer"), None);
-        assert_eq!(major_of(" 16"), None);
+        // Ruling F6 of round P3: white space around the text is left out, as a sentence shows it.
+        assert_eq!(major_of(" 16"), Some(16));
+        assert_eq!(major_of("\u{1}16"), None);
         assert_eq!(shown_version("16.15 (Homebrew)"), "16.15");
-        assert_eq!(shown_version("1\u{1b}[2J6"), "1[2J6");
+        // A character that is not printable ASCII is a token, never dropped: what is shown starts
+        // with the digits major_of read.
+        assert_eq!(shown_version("1\u{1b}[2J6"), "1<U+001B>[2J6");
+        assert_eq!(shown_version("\u{1}15.20"), "<U+0001>15.20");
         assert_eq!(shown_version(&"9".repeat(100)).len(), 32);
         // Unknown, a check asks as the newest version: no part is left out.
         assert!(NEWEST_MAJOR > 100);
@@ -2944,5 +3018,58 @@ mod version_tests {
         // A line holds no control character, whatever the server said.
         let line = refused_login_line("r", &db("28P01", "bad\n\u{1b}[2Jline")).unwrap();
         assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+
+    /// Whether a sentence shows the login version as one that names `major` and still says that
+    /// it differs: the contradiction ruling F6 of round P3 removes.
+    fn contradicts(text: &str, major: u32) -> bool {
+        let Some(at) = text.find("named Postgres ") else { return false };
+        let shown = &text[at + "named Postgres ".len()..];
+        major_of(shown) == Some(major) && text.contains(" but ")
+    }
+
+    #[test]
+    fn f6_a_version_text_is_trimmed_and_filtered_so_its_sentence_cannot_contradict_itself() {
+        // A leading space: read as the server's own version, so no refusal at all.
+        assert_eq!(version_disagreement(Some(" 15.20"), 150020), None);
+        assert_eq!(later_session_disagreement(Some(" 15.20"), 15), None);
+        // A control character first: refused, and shown with its token, as a version that names none.
+        let said = version_disagreement(Some("\u{1}15.20"), 150020).unwrap();
+        assert_eq!(said, "The server gave \"<U+0001>15.20\" as its version at login, which names none, but its server_version_num is 150020 (Postgres 15).");
+        assert!(!said.chars().any(char::is_control) && !contradicts(&said, 15), "{said}");
+        let later = later_session_disagreement(Some("\u{1}15.20"), 15).unwrap();
+        assert!(later.starts_with("The server gave \"<U+0001>15.20\" as its version at login, which names none, but serve found Postgres 15"), "{later}");
+        // A character inside: the digits before it are the major version, and they are what is shown first.
+        for login in ["1\u{1}6.1", "16\u{200B}.1", "\u{200B}16.1", "\t16.1\u{1}", "1\u{1b}[2J6"] {
+            for num in [160001_u32, 10001] {
+                if let Some(said) = version_disagreement(Some(login), num) {
+                    assert!(!contradicts(&said, num / 10000) && !said.chars().any(|c| c.is_control() || crate::page::is_unseen(c)), "{login:?} {num}: {said}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f1_a_session_refused_for_its_version_is_logged_once_and_the_page_gets_the_same_words() {
+        let note = version_changed_note(Some("14.12 (Homebrew)"), 15);
+        assert_eq!(
+            note,
+            "The server named Postgres 14.12 at login, but serve found Postgres 15 when it started, so serve refuses each session whose login does not name Postgres 15. Stop serve and start it again: it reads the server's version again when it starts. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version."
+        );
+        // Ruling K1 of round P3: each such session, not every session.
+        assert!(!note.contains("every session"));
+        assert!(version_changed_note(None, 16).starts_with("The server named no version at login, but serve found Postgres 16 when it started, so serve refuses each session whose login does not name Postgres 16."));
+        let sessions = ServeSessions::default();
+        let why = later_session_disagreement(Some("14.12"), 15).unwrap();
+        let refused = PgError::Refused(why.clone());
+        assert_eq!(sessions.version_note_for(&refused), None, "nothing refused yet");
+        sessions.refused_for_version(&why, &note);
+        assert_eq!(sessions.version_note_for(&refused).as_deref(), Some(note.as_str()));
+        // Another failure is not the version's.
+        assert_eq!(sessions.version_note_for(&PgError::Refused("Could not encode the startup message".into())), None);
+        assert_eq!(sessions.version_note_for(&PgError::Lost(why.clone())), None);
+        // A session that names the version serve start found ends it.
+        sessions.version_agreed();
+        assert_eq!(sessions.version_note_for(&refused), None);
     }
 }

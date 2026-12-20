@@ -177,14 +177,20 @@ pub async fn preview_change(
             .ok_or_else(|| Refusal(format!("Table {} is no longer given to Chopmark.", json_string(&table_label(schema, name)))))?,
         None => resolve_table(ctx.tables, &input.table)?,
     };
-    let mut conn = Conn::connect(ctx.writer, "preview", Duration::from_secs(10))
-        .await
-        .map_err(|e| Refusal(format!("Chopmark could not connect to the database to preview the change: {e}")))?;
+    // Ruling F3 of round P3: Postgres cancelling a statement before the preview's own time limits
+    // are set is most likely a setting on the writer; said with the statements that list and
+    // remove the role's settings.
+    let role_hint = || crate::privileges::cancelled_check_sentence(&ctx.writer.user, &ctx.writer.database);
+    let mut conn = Conn::connect(ctx.writer, "preview", Duration::from_secs(10)).await.map_err(|e| {
+        let hint = if crate::privileges::cancelled(&e) { format!(". {}", role_hint()) } else { String::new() };
+        Refusal(format!("Chopmark could not connect to the database to preview the change: {e}{hint}"))
+    })?;
     conn.set_reply_timeout(Some(crate::pg::reply_deadline(ctx.limits.statement_timeout_ms.max(ctx.limits.lock_timeout_ms))));
     conn.set_catalog_budget(ctx.limits.catalog_max_bytes);
     let guard = crate::pg::CancelGuard::new(conn.cancel_key(), permit);
     let mut took = false;
-    let result = preview_in(&mut conn, ctx, settings, input, &options, &mut took).await;
+    let mut own_limits = false;
+    let result = preview_in(&mut conn, ctx, settings, input, &options, &mut took, &mut own_limits).await;
     if conn.is_open() && conn.transaction_status() != b'I' {
         let _ = conn.execute("ROLLBACK").await;
     }
@@ -201,6 +207,7 @@ pub async fn preview_change(
             Step::Refused(r) => r,
             Step::Db(e) if e.code() == Some("55P03") => Refusal("The target rows are locked by another session. Try again shortly.".into()),
             Step::Db(e) if e.code() == Some("40001") => Refusal("The target rows changed while the preview ran. Try again.".into()),
+            Step::Db(e) if crate::privileges::cancelled(&e) && !own_limits => Refusal(format!("The preview failed: {e}. {}", role_hint())),
             Step::Db(PgError::Refused(why)) => Refusal(format!("The preview failed: {why}.")),
             Step::Db(e) => Refusal(format!("The preview failed: {e}")),
         };
@@ -282,6 +289,7 @@ async fn preview_in(
     input: PreviewInput,
     options: &PreviewOptions,
     took: &mut bool,
+    own_limits: &mut bool,
 ) -> Result<Change, Step> {
     let label = table_label(&settings.schema, &settings.name);
     // Lock before looking (design section 22.11). The transaction's snapshot is taken by
@@ -296,6 +304,8 @@ async fn preview_in(
     let partners = key_partners(conn, &target, &ctx.expected.chosen).await?;
     conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
     set_local_timeouts(conn, ctx.limits.lock_timeout_ms, ctx.limits.statement_timeout_ms).await?;
+    // From here a statement timeout is Chopmark's own (ruling F3 of round P3).
+    *own_limits = true;
     let mut to_lock = vec![target.clone()];
     to_lock.extend(partners.iter().cloned());
     crate::rows::lock_tables(conn, &to_lock).await?;

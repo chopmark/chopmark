@@ -563,7 +563,7 @@ impl Engine for MySqlEngine {
         Ok(report)
     }
 
-    async fn ping(&self, timeout: Duration) -> Result<Duration, String> {
+    async fn ping(&self, timeout: Duration) -> Result<Duration, crate::engine::PingFailed> {
         let started = Instant::now();
         let work = async {
             // As the writer: the reader's connections may all be in use by the agent's reads, and
@@ -576,8 +576,8 @@ impl Engine for MySqlEngine {
         };
         match tokio::time::timeout(timeout, work).await {
             Ok(Ok(())) => Ok(started.elapsed()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("no answer".into()),
+            Ok(Err(e)) => Err(crate::engine::PingFailed::NoAnswer(e)),
+            Err(_) => Err(crate::engine::PingFailed::NoAnswer("no answer".into())),
         }
     }
 
