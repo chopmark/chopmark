@@ -1,8 +1,9 @@
 # Checks every push and pull request on Linux: the unit tests, a release build,
 # the conformance suite against PostgreSQL 16, and the npm launcher test; then
 # the same release binary against PostgreSQL 14, 15, 17 and 18, and against 13
-# only the case that init refuses it; and that the files the MCP directories
-# read name the version in Cargo.toml.
+# only the case that init refuses it; the Linux steps of docs/SEPARATE-USER.md,
+# run as written on the runner; and that the files the MCP directories read name
+# the version in Cargo.toml.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -185,6 +186,43 @@ jobs:
           # The case ran and passed: one test, none skipped.
           grep -qx '# pass 1' "$RUNNER_TEMP/minimum-version.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/minimum-version.tap"
+
+  separate-user:
+    # docs/SEPARATE-USER.md, "Running Chopmark as a separate user": its Linux steps,
+    # from start to end, on a real machine, with the release binary built by the
+    # first job in place of a downloaded release archive. tools/separate-user-linux.sh
+    # takes each command from the guide itself and fails if one changed shape; it
+    # checks each claim of the guide a machine can check, and ends with a table of
+    # them and of the steps it cannot run here. The runner's passwordless sudo is the
+    # administrator; the script makes a user without it to stand for the agent. It
+    # changes the machine (users, a system service, files under /opt, /var/lib, /etc).
+    name: Separate-user guide, Linux steps (x86_64 Linux, PostgreSQL 16)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL 16 and jq
+        # From PostgreSQL's own apt repository, as for the other jobs. The guide asks
+        # for a database server that runs as a service of its own user: this one runs
+        # as postgres. jq is for the stand-in agent's MCP client.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-16 jq
+
+      - name: Follow the guide's Linux steps
+        run: tools/separate-user-linux.sh "$RUNNER_TEMP/dist/chopmark-ci.tar.gz"
 
   listings:
     name: Listing files name the version in Cargo.toml
