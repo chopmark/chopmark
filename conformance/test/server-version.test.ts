@@ -24,13 +24,30 @@
 // starts); PG-C2-05 fails on 15 and later (the settings group is left out of the check). PG-C2-02
 // states what the ruling requires of serve; whether it fails before the build is said in the
 // test author's report. PG-C2-05 is skipped before 15: Postgres 14 has no grants on settings.
+//
+// Rulings F1 and F6 (Addendum 6; re-check findings P3R-1 and P3R-8), written by the test author
+// before the build of that pass:
+//
+//   PG-F1-01  the login version changes under a running serve (the proxy starts naming another
+//             major version): serve's log says so once, and says to stop serve and start it again;
+//             the review page, asked in that state, does not say the database is not reachable, and
+//             says what the log says (key words: the version, and stop and start, or restart)
+//   PG-F6-03  a login version with a leading space, or with a control character, before the
+//             server's own: at init, at serve start and on a later session, a refusal never shows it
+//             as the server's own major version while saying that it differs, and holds no control
+//             character (the text is trimmed and shown through the filter for names). Either
+//             outcome is right: refused with a true sentence, or accepted once trimmed.
+//
+// Before that build: PG-F1-01 fails on every version (the log says nothing; the page says the
+// database "is not reachable"); PG-F6-03 fails on every version ("The server named Postgres 15.20
+// at login, but its server_version_num is 150020 (Postgres 15).").
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { connectAgent, runCli, startServer, type CliResult } from './helpers/chopmark.ts';
+import { Browser, connectAgent, decodeHtml, runCli, sleep, startServer, waitFor, type CliResult } from './helpers/chopmark.ts';
 import { PG_MAJOR, createAppDatabase, freePort, skipBefore, startCluster, type Cluster } from './helpers/cluster.ts';
 import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 import { VersionProxy } from './helpers/version-proxy.ts';
@@ -239,3 +256,173 @@ test(
     }
   },
 );
+
+const READ = { sql: 'SELECT v FROM public.t ORDER BY id' };
+
+/** The review page checks the database at most once every 5 seconds (design section 26.12). */
+const HEALTH_EVERY_MS = 5000;
+
+/** Says to stop serve and start it again, or to restart it (ruling F1). */
+const saysRestart = (text: string) => /\brestart/i.test(text) || (/\bstop\b/i.test(text) && /\bstart\b/i.test(text));
+
+/** serve's log as messages: a line at column 0 with the indented lines under it, wrapped lines joined. */
+function messages(output: string): string[] {
+  const out: string[] = [];
+  for (const line of output.split('\n')) {
+    if (line.trim() === '') continue;
+    if (/^\s/.test(line) && out.length > 0) out[out.length - 1] += `\n${line}`;
+    else out.push(line);
+  }
+  return out.map((m) => unwrapped(m));
+}
+
+/**
+ * The text of a page in blocks, as a person reads it: scripts and styles left out, split at every
+ * block element (a bar, a paragraph, an item), tags taken off, white space joined.
+ */
+function pageBlocks(html: string): string[] {
+  return html
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+    .split(/<\/?(?:div|p|li|ul|ol|section|header|footer|main|aside|nav|h[1-6]|br|tr|td|th|table|form|dl|dt|dd)\b[^>]*>/i)
+    .map((block) => decodeHtml(block.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+}
+
+test(`PG-F1-01 (F1): the login version changes (to ${STALE}) under a running serve: serve's log says so once, and says to stop serve and start it again; the review page does not say the database is not reachable, and says what the log says`, async () => {
+  const made = await init('changed');
+  assert.equal(made.result.code, 0, said(made.result));
+  const problems: string[] = [];
+  const server = await startServer({ cwd: project, dir: made.dir, port: made.port });
+  try {
+    const agent = await connectAgent(server.base, tokenIn(made.client));
+    try {
+      const browser = await Browser.unlocked(made.port, PASSPHRASE);
+      // Before: a session as the server tells it, and a page whose check found the database answering.
+      const plain = await agent.raw('read', READ);
+      assert.equal(plain.isError, false, plain.text.slice(0, 300));
+      const first = await browser.get(browser.path('/'));
+      assert.equal(first.status, 200, first.text.slice(0, 300));
+      const checked = Date.now();
+      assert.deepEqual(pageBlocks(first.text).filter((b) => /not reachable/i.test(b)), [], 'the state before the case: the page found the database answering');
+      const mark = server.output().length;
+      proxy.set({ login: STALE });
+      try {
+        const refused = await agent.raw('read', READ);
+        assert.equal(refused.isError, true, `the state the case is about: a session whose login names ${STALE} is refused (ruling C2): ${refused.text.slice(0, 300)}`);
+        await agent.raw('read', READ);
+        await agent.raw('propose', { table: 'public.t', reason: 'A change after the version changed.', operations: [{ key: { id: '1' }, set: { v: 'uno' } }] });
+        await agent.raw('describe', {});
+        // The page's next check runs once the last is 5 seconds old: asked after that, it checks in this state.
+        await sleep(Math.max(0, checked + HEALTH_EVERY_MS + 700 - Date.now()));
+        const page = await browser.get(browser.path('/'));
+        // One more refused session after the page's check: the log still says it once.
+        await agent.raw('read', READ);
+        const aboutVersion = () => messages(server.output().slice(mark)).filter((m) => /\bversion/i.test(m));
+        await waitFor('a message in serve\'s log about the server\'s version', async () => aboutVersion().length > 0, 3000).catch(() => {});
+        const logged = aboutVersion();
+        if (logged.length !== 1) {
+          problems.push(`serve's log says it ${logged.length} times, not once; after the change it said:\n${server.output().slice(mark)}`);
+        }
+        if (logged.length > 0 && !saysRestart(logged[0]!)) problems.push(`serve's log does not say to stop serve and start it again: ${JSON.stringify(logged[0])}`);
+        const blocks = pageBlocks(page.text);
+        const unreachable = blocks.filter((b) => /not reachable/i.test(b));
+        if (unreachable.length > 0) problems.push(`the review page says the database is not reachable: ${JSON.stringify(unreachable)}`);
+        if (!blocks.some((b) => /\bversion/i.test(b) && saysRestart(b))) {
+          problems.push(`the review page does not say what the log says (the server's version, and to stop serve and start it again); what it says: ${JSON.stringify(blocks.slice(0, 40))}`);
+        }
+      } finally {
+        proxy.set({});
+      }
+    } finally {
+      await agent.close();
+    }
+  } finally {
+    await server.stop();
+  }
+  assert.deepEqual(problems, []);
+});
+
+/**
+ * The sentences of a text that show the version given at login as one that names the server's own
+ * major version, and still say that it differs ("but"): "The server named Postgres 15.20 at login,
+ * but its server_version_num is 150020 (Postgres 15)." A version shown as it was given (quoted with
+ * its space, or with a token for a character that does not show) does not start with the major
+ * version, and is not one of them.
+ */
+function contradictions(text: string): string[] {
+  return unwrapped(text)
+    .split(/(?<=\.)\s+/)
+    .filter((sentence) => {
+      const shown = /\bnamed (?:Postgres )?(.+?) at login\b/.exec(sentence)?.[1];
+      const major = shown === undefined ? undefined : /^(\d+)(?!\d)/.exec(shown)?.[1];
+      return major !== undefined && Number(major) === PG_MAJOR && /\bbut\b/.test(sentence);
+    });
+}
+
+/** serve started on a configuration: whether it started (it is stopped again), and what it said. */
+async function serveOutcome(dir: string, port: number): Promise<{ started: boolean; output: string }> {
+  try {
+    const server = await startServer({ cwd: project, dir, port });
+    const output = server.output();
+    await server.stop();
+    return { started: true, output };
+  } catch (error) {
+    const e = error as { output?: string; message: string };
+    if (e.output === undefined) throw error;
+    return { started: false, output: e.output };
+  }
+}
+
+test('PG-F6-03 (F6): a login version with a leading space, or a control character, before the server\'s own: at init, at serve start and on a later session, a refusal does not name it as the server\'s own major version while saying it differs, and holds no control character', async () => {
+  const own = (await su.query('SHOW server_version')).rows[0].server_version as string;
+  const made = await init('oddlogin');
+  assert.equal(made.result.code, 0, said(made.result));
+  const problems: string[] = [];
+  const check = (where: string, text: string) => {
+    for (const sentence of contradictions(text)) problems.push(`${where}: the sentence contradicts itself: ${JSON.stringify(sentence)}`);
+    if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) problems.push(`${where}: a control character reached the text: ${JSON.stringify(text.slice(0, 600))}`);
+  };
+  for (const [n, what, login] of [
+    [1, 'a leading space', ` ${own}`],
+    [2, 'a control character (U+0001) first', `\x01${own}`],
+  ] as const) {
+    proxy.set({ login });
+    let run;
+    try {
+      run = await init(`oddinit${n}`);
+    } finally {
+      proxy.set({});
+    }
+    // The refusal itself is on standard error; the Database section printed before it does not count.
+    if (run.result.code !== 0) check(`init, with ${what} in the login version`, run.result.stderr.trim() ? run.result.stderr : run.result.stdout);
+    proxy.set({ login });
+    try {
+      const start = await serveOutcome(made.dir, made.port);
+      if (!start.started) {
+        const at = start.output.indexOf('chopmark:');
+        check(`serve start, with ${what} in the login version`, at >= 0 ? start.output.slice(at) : start.output);
+      }
+    } finally {
+      proxy.set({});
+    }
+    const server = await startServer({ cwd: project, dir: made.dir, port: made.port });
+    try {
+      const agent = await connectAgent(server.base, tokenIn(made.client));
+      try {
+        assert.equal((await agent.raw('read', READ)).isError, false, 'a session as the server tells it');
+        proxy.set({ login });
+        try {
+          const answer = await agent.raw('read', READ);
+          if (answer.isError) check(`a later session, with ${what} in the login version`, answer.text);
+        } finally {
+          proxy.set({});
+        }
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  }
+  assert.deepEqual(problems, []);
+});

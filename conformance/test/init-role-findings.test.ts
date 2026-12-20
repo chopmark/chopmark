@@ -22,6 +22,30 @@
 //
 // Before the build: PG-C4-01 and PG-C10-01 fail on 14 and 15 and pass from 16 on (what they ask
 // there is what the build does now); PG-C5-01 and PG-C6-01 fail on every version.
+//
+// Rulings F4 (as G1 of Addendum 7 replaced it) and F5 (Addendum 6; re-check findings P3R-4 and
+// P3R-5; G2), written by the test author before the build of that pass:
+//
+//   PG-F4-01  the schema "chopmark" exists, owned by another role, and the operator (the database's
+//             owner, with CREATEROLE) may not use it: the paragraph under "To fix" names the
+//             schema's owner and gives the two things that work: run init connected as that owner,
+//             which needs CREATE on the database (ruling G5: the words "CREATE" and "database"), or
+//             have that owner drop the schema. It does not say "Connect as a user who can do all
+//             of this", and does not tell anyone to grant USAGE and CREATE on it (the test author
+//             tried that: init still refuses, as it must own the schema). Run as the owner, init
+//             works; dropped by its owner, the schema no longer stops init.
+//   PG-F5-02  the same, with an owner whose name holds a zero-width space, two tag characters and
+//             a bidi control (U+202E): no such character reaches init's output as itself; the
+//             sentence about the schema shows each as a token
+//   PG-F5-04  On Postgres 14 and 15, an operator whose name holds those characters, made a member of
+//             the writer by hand: init's REVOKE writes the name as a U&"..." escape, no such
+//             character reaches the output as itself (also not in "Connected as <operator>" and
+//             "N statements as <operator>": ruling G2), and the statement, run by the operator, ends
+//             the membership. Skipped from 16 on, where init gives no such statement (ruling C10).
+//
+// Before that build: PG-F4-01 fails on every version ("Connect as a user who can do all of this");
+// PG-F5-02 fails on every version (the owner's name is printed as it is); PG-F5-04 fails on 14 and
+// 15 (the REVOKE holds the zero-width space and the tag characters as themselves).
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -272,3 +296,144 @@ test('PG-C10-01 (C10): on Postgres 14 and 15, the operator made a member of the 
   }
   assert.deepEqual(problems, [], `${problems.join('\n')}\n\ninit said:\n${replaced.stdout}${replaced.stderr}`);
 });
+
+const KEEPER = 'schema_keeper';
+const KEEPER_PASSWORD = 'schema-keeper-password';
+
+test('PG-F4-01 (F4, G1): the schema "chopmark" exists, owned by another role, and the operator (the database\'s owner, with CREATEROLE) may not use it: "To fix" names the schema\'s owner and gives the two ways that work: run init connected as that owner, or have it drop the schema; not "Connect as a user who can do all of this", nor a grant of USAGE and CREATE; both ways work', async () => {
+  const database = 'ownerdb';
+  const url = await createAppDatabase(cluster, database, SCHEMA);
+  const c = await cluster.connect(database);
+  try {
+    await c.query('CREATE SCHEMA chopmark AUTHORIZATION squatter');
+  } finally {
+    await c.end();
+  }
+  const before = await rolesAndSchemas(database);
+  const result = await init(url, 'ownerdb_first');
+  const text = said(result);
+  assert.equal(result.code, 1, text);
+  assert.match(text, /Nothing was changed\./, text);
+  const fix = fixParagraph(result.stdout + result.stderr);
+  const problems: string[] = [];
+  if (!word('squatter').test(fix)) problems.push('"To fix" does not name the schema\'s owner, squatter');
+  if (!/\bconnect(?:ed|ing)?\s+as\s+"?squatter\b/i.test(fix) && !/\binit\b[^.]*\bas\s+"?squatter\b/i.test(fix)) problems.push('"To fix" does not say to run init connected as squatter, the schema\'s owner');
+  // Ruling G5: that owner needs CREATE on the database too (init sends CREATE SCHEMA IF NOT EXISTS).
+  if (!/\bCREATE\b/.test(fix) || !/\bdatabase\b/i.test(fix)) problems.push('"To fix" does not say that the owner, to run init, needs CREATE on the database');
+  if (!/\bdrop/i.test(fix)) problems.push('"To fix" does not say that squatter can drop the schema');
+  if (/connect as a user who can do all of this/i.test(fix)) problems.push(`"To fix" says "Connect as a user who can do all of this", though ${APP_OWNER} owns the database and holds CREATEROLE already`);
+  const grants = sentences(fix).filter((s) => /\bgrant/i.test(s) && /\bUSAGE\b/.test(s) && !/\bnot\b|\bno\b|n't\b/i.test(s));
+  if (grants.length > 0) problems.push(`"To fix" tells someone to grant USAGE on the schema, which does not let init go on (it must own the schema): ${JSON.stringify(grants)}`);
+  if ((await rolesAndSchemas(database)) !== before) problems.push('a role or a schema was made');
+  // Run as the schema's owner, init works: here an owner that can log in, create roles, grant on the
+  // table, and create in the database (CREATE SCHEMA IF NOT EXISTS asks for that even when the
+  // schema exists).
+  await su.query(`CREATE ROLE ${KEEPER} LOGIN CREATEROLE PASSWORD '${KEEPER_PASSWORD}'`);
+  await createAppDatabase(cluster, 'keeperdb', SCHEMA);
+  await su.query(`GRANT CREATE ON DATABASE keeperdb TO ${KEEPER}`);
+  const k = await cluster.connect('keeperdb');
+  try {
+    await k.query(`CREATE SCHEMA chopmark AUTHORIZATION ${KEEPER}; GRANT SELECT, INSERT, UPDATE, DELETE ON t TO ${KEEPER} WITH GRANT OPTION;`);
+  } finally {
+    await k.end();
+  }
+  const asOwner = await init(cluster.url(KEEPER, KEEPER_PASSWORD, 'keeperdb'), 'keeperdb_owner');
+  if (asOwner.code !== 0) problems.push(`init run as the schema's owner, ${KEEPER}, failed:\n${said(asOwner)}`);
+  // Dropped by its owner, the schema no longer stops init.
+  const owner = await cluster.connect(database);
+  try {
+    await owner.query('SET ROLE squatter; DROP SCHEMA chopmark; RESET ROLE');
+  } finally {
+    await owner.end();
+  }
+  const again = await init(url, 'ownerdb_after');
+  if (again.code !== 0) problems.push(`init failed once squatter had dropped the schema:\n${said(again)}`);
+  assert.deepEqual(problems, [], `${problems.join('\n')}\n\n"To fix" says: ${fix}\n\ninit said:\n${result.stdout}${result.stderr}`);
+});
+
+const quoteIdent = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/** A character that does not show, as itself: an invisible format character, a bidi control, a tag character. */
+const UNSEEN = /[​-‏‪-‮⁠-⁤⁦-⁩﻿]|[\u{E0000}-\u{E007F}]/u;
+
+/** A text with each such character written as <raw U+XXXX>, for the test's own messages. */
+const visible = (text: string) => text.replace(new RegExp(UNSEEN.source, 'gu'), (c) => `<raw U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}>`);
+
+/** A name with a zero-width space, two tag characters and a bidi control (U+202E) between `start` and `end`. */
+const hidden = (start: string, end: string) => `${start}​${String.fromCodePoint(0xe0041, 0xe0042)}‮${end}`;
+
+/** The tokens Chopmark writes for those characters. */
+const HIDDEN_TOKENS = ['<U+200B>', '<U+E0041>', '<U+E0042>', '<U+202E>'];
+
+/** The lines of an output that hold such a character as itself. */
+const rawLines = (output: string) => output.split('\n').filter((line) => UNSEEN.test(line));
+
+test('PG-F5-02 (F5): the schema "chopmark" owned by a role whose name holds characters that do not show, and the operator may not use it: none reaches init\'s output as itself; the sentence about the schema shows each as a token', async () => {
+  const name = hidden('own', 'er');
+  await su.query(`CREATE ROLE ${quoteIdent(name)} NOLOGIN`);
+  const database = 'hiddenownerdb';
+  const url = await createAppDatabase(cluster, database, SCHEMA);
+  const c = await cluster.connect(database);
+  try {
+    await c.query(`CREATE SCHEMA chopmark AUTHORIZATION ${quoteIdent(name)}`);
+  } finally {
+    await c.end();
+  }
+  const result = await init(url, 'hiddenowner');
+  const output = result.stdout + result.stderr;
+  assert.equal(result.code, 1, visible(output));
+  const problems: string[] = [];
+  const raw = rawLines(output);
+  if (raw.length > 0) problems.push(`init's output holds a character that does not show as itself, in these lines (each written here as <raw U+XXXX>): ${visible(JSON.stringify(raw))}`);
+  const about = sentences(said(result)).filter((s) => /schema "?chopmark"?/.test(s) && /\b(?:use|usage)\b/i.test(s));
+  if (about.length === 0) problems.push('no sentence says that the operator may not use the schema "chopmark"');
+  for (const token of HIDDEN_TOKENS) if (about.length > 0 && !about.some((s) => s.includes(token))) problems.push(`the sentence about the schema does not write ${token} in its owner's name: ${visible(JSON.stringify(about))}`);
+  assert.deepEqual(problems, [], `${problems.join('\n')}\n\ninit said (each such character written here as <raw U+XXXX>):\n${visible(output)}`);
+});
+
+test(
+  'PG-F5-04 (F5): on Postgres 14 and 15, an operator whose name holds characters that do not show, made a member of the writer by hand: init\'s REVOKE writes the name as a U&"..." escape, none reaches the output as itself, and the statement, run by the operator, ends the membership',
+  { skip: BEFORE_16 ? false : `Postgres ${PG_MAJOR} makes the operator a member of the roles it creates, and init gives no REVOKE there (ruling C10)` },
+  async () => {
+    const operator = hidden('op', 'x');
+    const password = 'odd-operator-password';
+    await su.query(`CREATE ROLE ${quoteIdent(operator)} LOGIN CREATEROLE PASSWORD '${password}'`);
+    await su.query(`CREATE DATABASE oddopdb OWNER ${quoteIdent(operator)}`);
+    const c = await cluster.connect('oddopdb', operator, password);
+    try {
+      await c.query(SCHEMA);
+    } finally {
+      await c.end();
+    }
+    const url = cluster.url(operator, password, 'oddopdb');
+    const first = await init(url, 'oop');
+    assert.equal(first.code, 0, visible(said(first)));
+    await su.query(`GRANT oop_writer TO ${quoteIdent(operator)}`);
+    const replaced = await init(url, 'oop', ['--replace']);
+    const output = replaced.stdout + replaced.stderr;
+    assert.equal(replaced.code, 0, visible(output));
+    const problems: string[] = [];
+    const raw = rawLines(output);
+    if (raw.length > 0) problems.push(`init's output holds a character that does not show as itself, in these lines (each written here as <raw U+XXXX>): ${visible(JSON.stringify(raw))}`);
+    const statements = [...unwrapped(output).matchAll(/REVOKE\s+"?oop_writer"?\s+FROM\s+(?:U&"(?:[^"]|"")*"(?:\s+UESCAPE\s+'[^']')?|"(?:[^"]|"")+"|[^\s;]+)\s*;/g)].map((m) => m[0]);
+    if (statements.length !== 1) problems.push(`init gives REVOKE "oop_writer" FROM <the operator> ${statements.length} times, not once`);
+    const statement = statements[0];
+    if (statement !== undefined) {
+      if (!/\bFROM\s+U&"/.test(statement)) problems.push(`the REVOKE does not write the operator's name as a U&"..." escape: ${visible(statement)}`);
+      const op = await cluster.connect('oddopdb', operator, password);
+      try {
+        await op.query(statement);
+      } catch (error) {
+        problems.push(`${visible(statement)}, run by the operator, failed: ${String(error)}`);
+      } finally {
+        await op.end();
+      }
+      const left = await su.query(
+        `SELECT 1 FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles r ON r.oid = am.roleid JOIN pg_catalog.pg_roles m ON m.oid = am.member WHERE r.rolname = 'oop_writer' AND m.rolname = $1`,
+        [operator],
+      );
+      if ((left.rowCount ?? 0) > 0) problems.push(`after ${visible(statement)}, the operator is still a member of oop_writer`);
+    }
+    assert.deepEqual(problems, [], `${problems.join('\n')}\n\ninit said (each such character written here as <raw U+XXXX>):\n${visible(output)}`);
+  },
+);

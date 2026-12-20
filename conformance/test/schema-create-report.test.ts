@@ -35,11 +35,26 @@
 //   boot      public owned by the superuser root_admin, which granted CREATE to everyone
 //   hidden    "zw<U+200B>space" (usable and open) and "tag" followed by six tag characters (open,
 //             not usable)
-// On Postgres 14 everyone may create in public by default; where public must not be open (granted,
-// hidden does not care), the case takes it back first.
+// On Postgres 14 everyone may create in public by default, and public belongs to the bootstrap
+// superuser, not to the database's owner. Where public must not be open (granted, oddowner; hidden
+// does not care), the setup takes CREATE back from everyone once the database's tables are made,
+// before init (ruling G6): taken back before, the database's owner could not make its tables on 14.
 //
 // Before the build: PG-C1-01, -02, PG-C7-01, -02, PG-C8-01, -02 and PG-C9-01 fail on every
 // version. PG-C9-02 passes before and after.
+//
+// Ruling F5 (Addendum 6; re-check finding P3R-5), written by the test author before the build of
+// that pass:
+//   PG-F5-01  in describe, a schema entry's `owner` and `who_can_remove` carry the characters of the
+//             names in them that do not show, as U+XXXX, in the form `schema` does with `unseen`:
+//             exactly `owner_unseen` and `who_can_remove_unseen` (ruling G4), beside `unseen` for
+//             the schema's own name (absent, or empty, when there is none);
+//             and none of those characters reaches init's or serve's output as itself
+// Its state, a database of its own:
+//   oddowner  s_own, owned by "ow<U+200B>n<U+E0041><U+E0042><U+202E>r", which (through a
+//             superuser's grant) gave everyone CREATE; s_gave, owned by app_owner, which gave
+//             "gv<U+202E>x<U+200B>" CREATE WITH GRANT OPTION, and that role gave it to everyone
+// Before that build: PG-F5-01 fails on every version (no such field).
 
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -73,6 +88,16 @@ const RAW = /[​]|[\u{E0000}-\u{E007F}]/u;
 
 const quoteIdent = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
+/** Ruling F5: a schema's owner, and a role that gave everyone CREATE, whose names hold characters that do not show. */
+const ODD_OWNER = `ow​n${String.fromCodePoint(0xe0041, 0xe0042)}‮r`;
+const ODD_GIVER = 'gv‮x​';
+/** A character that does not show, as itself: an invisible format character, a bidi control, a tag character. */
+const UNSEEN = /[​-‏‪-‮⁠-⁤⁦-⁩﻿]|[\u{E0000}-\u{E007F}]/u;
+/** The characters of a name that do not show, as U+XXXX. */
+const unseenOf = (name: string) => [...name].filter((c) => UNSEEN.test(c)).map((c) => code(c.codePointAt(0)!));
+/** A text with each such character written as <raw U+XXXX>, for the test's own messages. */
+const shownRaw = (text: string) => text.replace(new RegExp(UNSEEN.source, 'gu'), (c) => `<raw ${code(c.codePointAt(0)!)}>`);
+
 interface Setup {
   database: string;
   url: string;
@@ -102,6 +127,20 @@ async function setUp(database: string, schema: string, superuser: string, prefix
   return { database, url, prefix, dir, port, client, init };
 }
 
+/**
+ * Takes CREATE on the schema public back from everyone, as the cluster's superuser. Run after the
+ * database's tables are made (ruling G6): on Postgres 14 public belongs to the bootstrap superuser,
+ * so the database's owner creates there only because everyone may.
+ */
+async function closePublic(database: string): Promise<void> {
+  const c = await cluster.connect(database);
+  try {
+    await c.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+  } finally {
+    await c.end();
+  }
+}
+
 before(async () => {
   cluster = await startCluster();
   su = await cluster.connect();
@@ -124,9 +163,10 @@ before(async () => {
     `${CHOSEN}
      CREATE SCHEMA s2;
      GRANT CREATE ON SCHEMA s2 TO ${HELPER} WITH GRANT OPTION;`,
-    'REVOKE CREATE ON SCHEMA public FROM PUBLIC',
+    '',
     'granted',
     async () => {
+      await closePublic('granteddb');
       const helper = await cluster.connect('granteddb', HELPER, HELPER_PASSWORD);
       try {
         await helper.query('GRANT CREATE ON SCHEMA s2 TO PUBLIC');
@@ -145,6 +185,21 @@ before(async () => {
      GRANT CREATE ON SCHEMA ${quoteIdent(TAG)} TO PUBLIC;`,
     '',
     'hidden',
+  );
+  await su.query(`CREATE ROLE ${quoteIdent(ODD_OWNER)} NOLOGIN; CREATE ROLE ${quoteIdent(ODD_GIVER)} NOLOGIN;`);
+  setups.oddowner = await setUp(
+    'oddownerdb',
+    CHOSEN,
+    `CREATE SCHEMA s_own AUTHORIZATION ${quoteIdent(ODD_OWNER)};
+     GRANT CREATE ON SCHEMA s_own TO PUBLIC;
+     CREATE SCHEMA s_gave AUTHORIZATION ${APP_OWNER};
+     SET ROLE ${APP_OWNER};
+     GRANT CREATE ON SCHEMA s_gave TO ${quoteIdent(ODD_GIVER)} WITH GRANT OPTION;
+     SET ROLE ${quoteIdent(ODD_GIVER)};
+     GRANT CREATE ON SCHEMA s_gave TO PUBLIC;
+     RESET ROLE;`,
+    'oddowner',
+    () => closePublic('oddownerdb'),
   );
 });
 
@@ -466,4 +521,51 @@ test('PG-C9-02 (C9): with a function listed, init and serve say "The agent\'s re
   await withServe(setups.reach!, async (server) => {
     assert.match(unwrapped(server.output()), FUNCTIONS_SENTENCE);
   });
+});
+
+/** The keys of a schema entry that list characters that do not show (ruling G4): `unseen` for the schema's own name, and these two. */
+const UNSEEN_KEYS = ['unseen', 'owner_unseen', 'who_can_remove_unseen'];
+
+test('PG-F5-01 (F5, G4): in describe, a schema entry\'s owner and who_can_remove carry, as U+XXXX, the characters of the names in them that do not show, in owner_unseen and who_can_remove_unseen, beside unseen for the schema; none reaches init\'s or serve\'s output as itself', async () => {
+  const { init } = setups.oddowner!;
+  assert.equal(init.code, 0, shownRaw(said(init)));
+  const problems: string[] = [];
+  const outputs: [string, string][] = [["init's output", said(init)]];
+  await withServe(setups.oddowner!, async (server, agent) => {
+    outputs.push(["serve's start-up output", server.output()]);
+    const entries = schemaEntries(await agent.call('describe', {})) as unknown as Record<string, unknown>[];
+    for (const [schema, wanted] of [
+      ['s_own', { owner: unseenOf(ODD_OWNER), who_can_remove: unseenOf(ODD_OWNER) }],
+      ['s_gave', { owner: [] as string[], who_can_remove: unseenOf(ODD_GIVER) }],
+    ] as const) {
+      const entry = entries.find((e) => bare(e.schema as string) === schema);
+      if (!entry) {
+        problems.push(`describe has no entry for the schema ${schema}: ${shownRaw(JSON.stringify(entries))}`);
+        continue;
+      }
+      // The schema's own name shows in full: its `unseen` stays absent (ruling C8), whatever the owner's name holds.
+      if (Array.isArray(entry.unseen) && entry.unseen.length > 0) problems.push(`the entry for ${schema}, whose name shows in full, has unseen ${JSON.stringify(entry.unseen)}: ${shownRaw(JSON.stringify(entry))}`);
+      const otherKeys = Object.keys(entry).filter((k) => /unseen/i.test(k) && !UNSEEN_KEYS.includes(k));
+      if (otherKeys.length > 0) problems.push(`the entry for ${schema} has keys other than ${UNSEEN_KEYS.join(', ')} for characters that do not show: ${otherKeys.join(', ')}`);
+      for (const field of ['owner', 'who_can_remove'] as const) {
+        const want = wanted[field];
+        const key = `${field}_unseen`;
+        const value = entry[key];
+        if (want.length === 0) {
+          if (Array.isArray(value) && value.length > 0) problems.push(`the entry for ${schema} lists characters that do not show in ${field} (${key}), though there are none: ${shownRaw(JSON.stringify(entry))}`);
+          continue;
+        }
+        if (!Array.isArray(value)) {
+          problems.push(`the entry for ${schema} does not list the characters of its ${field} that do not show (${field}_unseen, as the schema's name has unseen; want ${JSON.stringify(want)}): ${shownRaw(JSON.stringify(entry))}`);
+        } else if (JSON.stringify([...(value as string[])].sort()) !== JSON.stringify([...want].sort())) {
+          problems.push(`the entry for ${schema} has ${key} ${JSON.stringify(value)}, not ${JSON.stringify(want)}: ${shownRaw(JSON.stringify(entry))}`);
+        }
+      }
+    }
+  });
+  for (const [where, text] of outputs) {
+    const raw = text.split('\n').filter((line) => UNSEEN.test(line));
+    if (raw.length > 0) problems.push(`${where} holds a character that does not show as itself, in these lines (each written here as <raw U+XXXX>): ${shownRaw(JSON.stringify(raw))}`);
+  }
+  assert.deepEqual(problems, []);
 });
