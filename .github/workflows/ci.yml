@@ -1,9 +1,10 @@
 # Checks every push and pull request on Linux: the unit tests, a release build,
 # the conformance suite against PostgreSQL 16, and the npm launcher test; then
 # the same release binary against PostgreSQL 14, 15, 17 and 18, and against 13
-# only the case that init refuses it; the Linux steps of docs/SEPARATE-USER.md,
-# run as written on the runner; and that the files the MCP directories read name
-# the version in Cargo.toml.
+# only the case that init refuses it; a release build with MySQL support against
+# the MySQL conformance suite on MySQL 26.10; the Linux steps of
+# docs/SEPARATE-USER.md, run as written on the runner; and that the files the MCP
+# directories read name the version in Cargo.toml.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -186,6 +187,63 @@ jobs:
           # The case ran and passed: one test, none skipped.
           grep -qx '# pass 1' "$RUNNER_TEMP/minimum-version.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/minimum-version.tap"
+
+  mysql:
+    # The MySQL conformance suite (conformance/test/mysql) against a release build with
+    # MySQL support (cargo feature mysql), on MySQL 26.10: the version docs/NOTES.md says
+    # that build serves and the suite runs. Ubuntu 26.04 has MySQL 8.4 only, so 26.10
+    # comes from MySQL's own apt repository; tools/ci-mysql.sh says how it is put on the
+    # runner (the image's MySQL and its AppArmor profile removed first, no service) and
+    # runs the suite as it is run on the laptop: the four heaviest files each alone, then
+    # every other file in one run, and the totals of all runs in one line at the end. The
+    # default build from the first job, which refuses MySQL, is
+    # CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (case MY-INIT-06); release 0.3.0 is
+    # CHOPMARK_TEST_EARLIER_COMMAND (MY-INIT-05). The build with MySQL support is made
+    # here, not in the first job: it takes about two minutes either way, and here it holds
+    # back no other job. It is not checked for the build machine's paths, as
+    # tools/build-release.sh checks the default build: it is only tested, never published.
+    # The MySQL runner prints Node's report when each run ends, not test by test.
+    name: MySQL conformance (x86_64 Linux, MySQL 26.10)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Release build with MySQL support
+        run: cargo build --release --locked --features mysql
+
+      - name: Install MySQL 26.10
+        run: tools/ci-mysql.sh install
+
+      - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
+        run: tools/ci-earlier-releases.sh
+
+      - name: Conformance suite, MySQL
+        # Ruling P3-7: a suite that hangs is stopped. The local run takes about 20 minutes.
+        timeout-minutes: 60
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$PWD/target/release/chopmark"
+          export CHOPMARK_TEST_POSTGRES_ONLY_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.3.0"
+          openssl version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          tools/ci-mysql.sh run
 
   separate-user:
     # docs/SEPARATE-USER.md, "Running Chopmark as a separate user": its Linux steps,
