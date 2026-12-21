@@ -2573,3 +2573,79 @@ says the notice). The docs, the listing files, the release build and CI: `src/r8
 The Postgres side: `../close-outage.test.ts` (PG-R27-01 to 03) and PG-R30-01 in `../close-unknown.test.ts`.
 Unit pins of R28 to R30 on the drawing functions and the view: `src/page_states_tests.rs` (`r28_…`,
 `r29_…`, `r30_…`).
+
+### The owner's decisions, Addendum 9 (R33 and R34, after audit A17 of R12's build; written by T35 before the build)
+
+R33: holding a change's lock does not take "cannot decide" away. A recovery round that could not read
+a change whose record already says Chopmark cannot decide it gives no verdict and saves no reason; the
+change stays under Needs a look and can be closed. The lock is taken as the audit's P1 takes it: a
+session of an account with no privilege calls GET_LOCK with the change's lock name (SHA-256 of the
+mark's token and the change id; R13 states the token can be read). Rounds are counted at the fault
+proxy (each round sends `SELECT GET_LOCK('<name>', 0)` first). R34: while a change is still being
+checked, neither the agent's status (reason, next step) nor the page promises what R12 took away. The
+words MySQL says instead are fixed in `checking-words.test.ts`:
+
+- in the reason, after what happened: "If chopmark.applied holds no marker row for this change and its
+  rows are as they were before it, Chopmark marks it not applied. If it holds one, a person must look."
+- the next step: "Do not propose this change again. Tell the person what status_reason says. Chopmark
+  keeps reading the database. If chopmark.applied holds no marker row for this change and its rows are
+  as they were before it, status will say not applied. If it holds one, a person must look."
+- the page holds both sentences of the reason (in any capitals, so that it may name the status "Not
+  applied"), and never "marks this change Applied".
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R33-01 | close-lock-held.test.ts | A change "cannot decide" under R12 (lost reply, COMMIT committed); an account with no privilege holds its lock through at least two recovery rounds: the saved reason byte for byte as it was; under Needs a look; the three closing actions offered; the agent's status says cannot decide and its next step not that status shows the outcome once Chopmark can tell; a close posted while the lock is held is answered 303 and recorded, Chopmark's status and reason unchanged | R33 |
+| MY-R33-02 | close-lock-held.test.ts | The control: a change still being checked (lost reply; the lock held from before recovery's first round, so it never reaches "cannot decide"): no closing action, not under Needs a look, a posted close refused (4xx) and not recorded | R33 |
+| MY-R33-03 | close-lock-held.test.ts | Once the lock is let go, the change closed while it was held stays closed, its reason as it was, and recovery does not ask for its lock again | R33 |
+| MY-R34-01 | checking-words.test.ts | A lost reply to COMMIT (`commit_unknown`): the reason, the next step and the page say none of "will find out whether it committed", "will find out from the marker table", "once it can tell", "marks this change Applied"; they say R34's sentences | R34 |
+| MY-R34-02 | checking-words.test.ts | An ERR packet in reply to COMMIT (the server committed): the same | R34 |
+| MY-R34-03 | checking-words.test.ts | chopmark.applied could not be read before anything was written (`unreadable`: the connection lost at the apply's `SELECT 1 FROM chopmark.applied WHERE FALSE`): the same | R34 |
+| MY-R34-04 | checking-words.test.ts | serve stopped while applying (`mark_interrupted`: serve killed while its COMMIT was held at the proxy, MySQL rolled back, serve started again), read while recovery's first round waits at the proxy before its GET_LOCK: the same | R34 |
+
+The Postgres side: `../close-lock-held.test.ts` (PG-R33-01 to 03: a role with no privilege reads the
+change's advisory key in pg_locks, which every role can read, while a round of recovery holds it, and
+holds it with pg_advisory_lock; recovery's round then says "The original transaction may still be open:
+its lock is held. Chopmark will try again.", which B19 saves over "cannot decide"), and PG-R34-01 in
+`../close-outage.test.ts` (Postgres keeps its own sentence after a lost reply to COMMIT: "Chopmark will
+find out whether it committed once it can take this change's lock.").
+
+### The owner's decisions, Addendum 10 (R39 to R42, R44, R45 and R34 on the Timeline, after the capture of the final build; written by T35 before the build)
+
+Layout rulings R36, R37, R38 and R43 are checked on images, not here. Shared helpers in
+`../helpers/closing.ts`: `needsALookOrderProblems` (R39), `closedInHistoryProblems` (R40),
+`beingCheckedProblems` (R41), `historyNoteProblems` (R42); `closeAndCheck` now also returns serve's
+answer to the close and where its form was posted.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R39-01 | inbox-order.test.ts | Four changes under Needs a look, proposed at different times and brought there in another order (two stale, two "cannot decide" under R12): on five reloads one order, by proposal time then id (newest or oldest first) | R39 |
+| MY-R40-01 | close-unknown.test.ts | After each of the three closes: a 303 whose page shows History's list with the change selected; no closed change in the Inbox list (`/`, `/?pane=list`); the change's Inbox address (`/changes/<id>`, one redirect followed) shows it in History | R40 |
+| MY-R6-01 (changed) | page-states.test.ts | The change still being checked sits in a group headed "Being checked" with its count, between "Needs a look" and "Waiting for you"; "Waiting for you" holds the three changes a person can decide, and its count equals the header's "N waiting" and the sidebar's badge (it asserted only that the change was somewhere in the Inbox) | R41 |
+| MY-R42-01 | close-unknown.test.ts | History's note for a closed change reads exactly "Recorded: written", "Recorded: not written" or "Dismissed", without the long sentences; the change's own page keeps "a person recorded that it was written." (and the other two) | R42 |
+| MY-R44-01 | page-states.test.ts | The Database page holds "MySQL support in this release is a preview." once, in the paragraph that says this build takes no deletes on MySQL | R44 |
+| MY-R45-01 | page-states.test.ts | An update of qty (order 1001) and status (order 1002) of app.orders, where MySQL computes total: Checked says "No hidden characters or look-alike letters in 2 changed cells" | R45 |
+| MY-R34-05 | page-states.test.ts | The Timeline of a change still being checked and of one Chopmark cannot decide, after an unsure COMMIT: an entry reads "Chopmark did not learn whether it was written", and none says "to find out" | R34 |
+
+The Postgres side: PG-R39-01 in `../inbox-order.test.ts`; PG-R40-01 and PG-R42-01 in
+`../close-unknown.test.ts`; R41 in `../review-pages.test.ts` ("every change page …", changed: it read
+"Waiting for you" without the change Chopmark is still settling and asserted only that the change was
+in the Inbox; now `beingCheckedProblems` and "Waiting for you" holds the four that wait, no other);
+PG-R44-01 in `../setup-pages.test.ts` (the Postgres Database page never says "preview").
+
+### Runs (Addenda 9 and 10, before the build, on the build of R12 `chopmark-ship`)
+
+- MySQL: MY-R33-01 and MY-R33-03 fail as audit A17-2 shows (the reason becomes "Unknown. Recovery cannot
+  read this change yet: a session of another account ... Before this round, Chopmark could not decide
+  ..."; out of Needs a look; no close offered; the close answered 409 "... Chopmark is still finding
+  out whether it was written."; the next step "status shows the outcome once it can tell"). MY-R33-02,
+  the control, passes. MY-R34-01 to -04 fail on the four sentences and the page's "marks this change
+  Applied or Not applied". MY-R39-01 fails: the two "cannot decide" changes swap places between reloads.
+  MY-R40-01: the close leads to the Inbox view, and the Inbox address shows the Inbox list. MY-R42-01:
+  the notes are the long ones. MY-R6-01 (R41): no "Being checked"; "Waiting for you" says 4, the header
+  and the badge 3. MY-R44-01: the sentence is not on the page. MY-R45-01: "in 3 changed cells".
+  MY-R34-05: "Chopmark did not learn whether it was written; it reads app to find out".
+- Postgres: PG-R33-01 and PG-R33-03 fail (the reason becomes "Unknown. The original transaction may
+  still be open: its lock is held. Chopmark will try again."; out of Needs a look; the close answered
+  409); PG-R33-02, the control, passes. PG-R39-01, PG-R40-01, PG-R42-01 and review-pages' "every change
+  page …" (R41) fail as on MySQL. PG-R34-01 and PG-R44-01 pass (they keep Postgres as it is).

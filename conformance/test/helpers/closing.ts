@@ -479,14 +479,155 @@ export async function afterClose(w: World, id: string, act: Act, was: Before): P
   return problems;
 }
 
-/** Closes a change with `act` and checks what follows. `closed`: whether serve took the close. */
-export async function closeAndCheck(w: World, id: string, act: Act, passphrase: string): Promise<{ closed: boolean; problems: string[] }> {
+/**
+ * Closes a change with `act` and checks what follows. `closed`: whether serve took the close;
+ * `response` and `action`: serve's answer to the close and where the form was posted (ruling R40
+ * reads where the answer leads).
+ */
+export async function closeAndCheck(w: World, id: string, act: Act, passphrase: string): Promise<{ closed: boolean; problems: string[]; response?: HttpResponse; action?: string }> {
   const was = await beforeClose(w, id);
   const form = await openClose(w.browser(), id, act);
   if (typeof form === 'string') return { closed: false, problems: [form] };
   const r = await postClose(w.browser(), form, passphrase);
-  if (r.status >= 400) return { closed: false, problems: [`"${ACT_WORDS[act]}" with the passphrase is answered ${r.status}: ${JSON.stringify(P.text(r.text).slice(0, 300))}`] };
-  return { closed: true, problems: await afterClose(w, id, act, was) };
+  if (r.status >= 400) return { closed: false, problems: [`"${ACT_WORDS[act]}" with the passphrase is answered ${r.status}: ${JSON.stringify(P.text(r.text).slice(0, 300))}`], response: r, action: form.action };
+  return { closed: true, problems: await afterClose(w, id, act, was), response: r, action: form.action };
+}
+
+// ---- rulings R40 to R42 of the owner's decisions (Addendum 10, the capture of the final build) ----------
+
+/** The kind of list a page shows beside the change ("inbox" or "history"), from #list's data-list. */
+export function listKind(html: string): string | undefined {
+  return /<div class="list" id="list" data-list="([a-z]+)"/.exec(html)?.[1];
+}
+
+/** Whether a page shows History's list with this change's item selected. Problems, or none. */
+function inHistoryProblems(html: string, id: string, where: string): string[] {
+  const kind = listKind(html);
+  if (kind !== 'history') return [`${where}: the list beside the change is ${kind === undefined ? 'none' : `the ${kind === 'inbox' ? 'Inbox' : kind} list`}, not History's`];
+  const it = itemOf(listOf(html), id);
+  if (!it) return [`${where}: History's list does not hold the change`];
+  if (!/^<a\b[^>]*\saria-current="true"/.test(it)) return [`${where}: History's list holds the change, but not selected (no aria-current="true")`];
+  return [];
+}
+
+/** A path with its query, from a Location read against the path the request went to. */
+export function located(location: string, from: string): string {
+  const to = new URL(location, `http://localhost${from}`);
+  return to.pathname + to.search;
+}
+
+/**
+ * Ruling R40: a closed change is not shown in the Inbox list. The answer to the close (`response`,
+ * to the form posted at `action`) is a 303 that leads to the change in History: the page it leads
+ * to shows History's list with the change selected. The Inbox's list holds no closed change.
+ * Opening the change through its Inbox address (/changes/<id>, following one redirect if serve
+ * answers with one) shows it in History too.
+ */
+export async function closedInHistoryProblems(w: World, id: string, act: Act, response: HttpResponse | undefined, action: string | undefined): Promise<string[]> {
+  const what = `after "${ACT_WORDS[act]}"`;
+  const b = w.browser();
+  const problems: string[] = [];
+  if (!response || !action) return [`${what}: the close was not posted (see its case)`];
+  const location = response.headers.location;
+  if (response.status !== 303 || typeof location !== 'string') problems.push(`${what}: the close was answered ${response.status} with ${JSON.stringify(location ?? null)}, not a 303 that leads somewhere`);
+  else {
+    const to = located(location, action);
+    const r = await b.get(to);
+    if (r.status !== 200) problems.push(`${what}: the close leads to ${to}, which answers ${r.status}`);
+    else problems.push(...inHistoryProblems(r.text, id, `${what}, the page the close leads to (${to})`));
+  }
+  for (const path of ['/', '/?pane=list']) {
+    const inbox = await b.get(b.path(path));
+    if (listKind(inbox.text) === 'inbox' && itemOf(listOf(inbox.text), id)) problems.push(`${what}: the Inbox list (${path}) holds the closed change`);
+  }
+  const inboxAddress = b.path(`/changes/${id}`);
+  let opened = await b.get(inboxAddress);
+  let at = inboxAddress;
+  if (opened.status >= 300 && opened.status < 400 && typeof opened.headers.location === 'string') {
+    at = located(opened.headers.location, inboxAddress);
+    opened = await b.get(at);
+  }
+  if (opened.status !== 200) problems.push(`${what}: its Inbox address ${inboxAddress} leads to ${at}, which answers ${opened.status}`);
+  else {
+    problems.push(...inHistoryProblems(opened.text, id, `${what}, its Inbox address (${at})`));
+    if (listKind(opened.text) === 'inbox' && itemOf(listOf(opened.text), id)) problems.push(`${what}: its Inbox address shows it in the Inbox list`);
+  }
+  return problems;
+}
+
+/** Ruling R42: History's note for a closed change, word for word. */
+export const HISTORY_NOTE: Record<Act, string> = { written: 'Recorded: written', 'not written': 'Recorded: not written', dismiss: 'Dismissed' };
+/** What the change's own page keeps saying of the person's act (detail.rs, the closed banner). */
+export const PAGE_SENTENCE: Record<Act, string> = {
+  written: 'a person recorded that it was written.',
+  'not written': 'a person recorded that it was not written.',
+  dismiss: 'a person closed it without recording whether it was written.',
+};
+
+/**
+ * Ruling R42: History's list item for a closed change holds a note that reads exactly
+ * HISTORY_NOTE[act], and none of the long sentences; the change's own page (History's view of it)
+ * keeps the full sentence.
+ */
+export async function historyNoteProblems(w: World, id: string, act: Act): Promise<string[]> {
+  const what = `after "${ACT_WORDS[act]}"`;
+  const problems: string[] = [];
+  const history = await pageOf(w, '/history');
+  const it = itemOf(listOf(history), id);
+  if (!it) return [`${what}: History's list does not hold the change`];
+  const notes = P.byClass(it, 'i-note', 'span').map((n) => P.text(n));
+  if (!notes.includes(HISTORY_NOTE[act])) problems.push(`${what}: History's note does not read ${JSON.stringify(HISTORY_NOTE[act])}: the item's notes are ${JSON.stringify(notes)} (the item says ${JSON.stringify(P.text(it))})`);
+  for (const long of ['a person recorded', 'closed without an outcome', 'without recording']) {
+    if (P.text(it).includes(long)) problems.push(`${what}: History's item still says ${JSON.stringify(long)}: ${JSON.stringify(P.text(it))}`);
+  }
+  const page = P.text(paneOf(await pageOf(w, `/changes/${id}?in=history`)));
+  if (!page.includes(PAGE_SENTENCE[act])) problems.push(`${what}: the change's own page no longer says ${JSON.stringify(PAGE_SENTENCE[act])}`);
+  return problems;
+}
+
+/**
+ * Ruling R41: a change being checked has a group of its own, headed "Being checked" with its count,
+ * between "Needs a look" (when there is one) and "Waiting for you"; "Waiting for you" holds and
+ * counts only changes a person can decide, and its count equals the header's "N waiting" and the
+ * sidebar's badge. `checking`: the changes being checked; `waiting`, when given: every change a
+ * person can decide.
+ */
+export function beingCheckedProblems(html: string, checking: string[], waiting?: string[]): string[] {
+  const problems: string[] = [];
+  const groups = groupsOf(html);
+  const names = groups.map((g) => g.name);
+  const look = groups.findIndex((g) => /^needs? a look$/i.test(g.name));
+  const at = groups.findIndex((g) => g.name === 'Being checked');
+  const wait = groups.findIndex((g) => g.name === 'Waiting for you');
+  if (at < 0) problems.push(`no group named "Being checked": the groups are ${JSON.stringify(names)}`);
+  else {
+    const g = groups[at]!;
+    if (JSON.stringify([...g.ids].sort()) !== JSON.stringify([...checking].sort())) problems.push(`"Being checked" holds ${JSON.stringify(g.ids)}, not the changes being checked ${JSON.stringify(checking)}`);
+    if (g.said !== g.ids.length) problems.push(`"Being checked" says ${g.said} for ${g.ids.length} changes`);
+    const list = listOf(html);
+    const start = list.search(/<div role="group" aria-label="Being checked, /);
+    const el = start >= 0 ? P.outer(list, start) : '';
+    if (!new RegExp(`<div class="grp[^"]*" aria-hidden="true"><span>Being checked</span><span class="n">${g.ids.length}</span></div>`).test(el)) {
+      problems.push(`"Being checked" is not headed as the other groups are ("Being checked" and its count, ${g.ids.length}): ${JSON.stringify(el.slice(0, 300))}`);
+    }
+    if (look >= 0 && !(look < at)) problems.push(`"Being checked" is not after "Needs a look": ${JSON.stringify(names)}`);
+    if (wait >= 0 && !(at < wait)) problems.push(`"Being checked" is not before "Waiting for you": ${JSON.stringify(names)}`);
+  }
+  for (const g of groups) {
+    if (g.name !== 'Being checked') for (const id of checking) if (g.ids.includes(id)) problems.push(`a change being checked (${id}) is under "${g.name}"`);
+  }
+  if (wait < 0) {
+    if (waiting && waiting.length > 0) problems.push(`no group named "Waiting for you": the groups are ${JSON.stringify(names)}`);
+  } else {
+    const g = groups[wait]!;
+    if (waiting && JSON.stringify([...g.ids].sort()) !== JSON.stringify([...waiting].sort())) problems.push(`"Waiting for you" holds ${JSON.stringify(g.ids)}, not the changes a person can decide ${JSON.stringify(waiting)}`);
+    if (g.said !== g.ids.length) problems.push(`"Waiting for you" says ${g.said} for ${g.ids.length} changes`);
+    const header = /<span class="sub" id="waitSub">(\d+) waiting<\/span>/.exec(html)?.[1];
+    const badge = /<span>Inbox<\/span><span class="count"><span aria-hidden="true">(\d+)<\/span><span class="vh">(\d+) waiting<\/span><\/span>/.exec(html);
+    if (Number(header) !== g.said) problems.push(`"Waiting for you" says ${g.said}, the header says ${header ?? 'nothing'} waiting`);
+    if (!badge || Number(badge[1]) !== g.said || Number(badge[2]) !== g.said) problems.push(`"Waiting for you" says ${g.said}, the sidebar's badge says ${badge ? `${badge[1]} (${badge[2]} waiting)` : 'nothing'}`);
+  }
+  return problems;
 }
 
 /** The sentences of a text. */
@@ -547,6 +688,29 @@ export async function submitProblems(w: World, id: string): Promise<string[]> {
     }
     const want = SUBMIT_WORDS[act]!;
     if (form.submitWords.length !== 1 || form.submitWords[0] !== want) problems.push(`"${ACT_WORDS[act]}": the form's submit reads ${JSON.stringify(form.submitWords)}, not ${JSON.stringify(want)}`);
+  }
+  return problems;
+}
+
+/**
+ * Ruling R39: "Needs a look" keeps one order, by the time each change was proposed, then by its
+ * id. `reloads`: the group's ids on each reload of the Inbox; `created`: each change's proposal time
+ * (its record's createdAt). The ruling does not say newest or oldest first: either is taken, the
+ * same on every reload.
+ */
+export function needsALookOrderProblems(reloads: string[][], created: Record<string, string>): string[] {
+  const problems: string[] = [];
+  const shown = reloads.map((ids) => JSON.stringify(ids));
+  if (new Set(shown).size !== 1) problems.push(`the order of "Needs a look" moved between reloads: ${shown.join(' / ')}`);
+  const ids = Object.keys(created);
+  const oldest = [...ids].sort((a, b) => (created[a]! < created[b]! ? -1 : created[a]! > created[b]! ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  const newest = [...oldest].reverse();
+  for (const [i, order] of reloads.entries()) {
+    const mine = order.filter((id) => ids.includes(id));
+    if (mine.length !== ids.length) problems.push(`reload ${i + 1}: "Needs a look" holds ${mine.length} of the ${ids.length} changes: ${JSON.stringify(order)}`);
+    else if (JSON.stringify(mine) !== JSON.stringify(newest) && JSON.stringify(mine) !== JSON.stringify(oldest)) {
+      problems.push(`reload ${i + 1}: "Needs a look" is not ordered by the time each change was proposed, then its id: ${JSON.stringify(mine)}; by proposal, newest first ${JSON.stringify(newest)} (or oldest first)`);
+    }
   }
   return problems;
 }

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, rawRequest, startServer } from './helpers/chopmark.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
-import { groupsOf, offered } from './helpers/closing.ts';
+import { beingCheckedProblems, groupsOf, offered } from './helpers/closing.ts';
 import { attrsOfElement, byClass, outer } from './helpers/page-states.ts';
 
 /** The small warning mark before a cell's "Now ..., was ... when proposed" line (design section 26.6). */
@@ -654,9 +654,15 @@ test('every change page, in every status and mode, keeps the rules and is titled
   assert.ok(needs && waiting && groups.indexOf(needs) < groups.indexOf(waiting), `Needs a look, then Waiting for you: ${JSON.stringify(groups.map((g) => g.name))}`);
   assert.match(list, /<div role="group" aria-label="Needs a look, 2 changes"><div class="grp look" aria-hidden="true"><span>Needs a look<\/span><span class="n">2<\/span><\/div>/);
   assert.deepEqual([...needs.ids].sort(), [stale, notApplied].sort(), 'Needs a look holds the two that were not applied, not the change Chopmark is still settling');
-  assert.ok(groups.some((g) => g.ids.includes(unknown)), 'the change Chopmark is still settling is in the Inbox');
-  const waitingIds = waiting.ids.filter((id) => id !== unknown);
-  assert.equal(waitingIds.length, 4, 'Waiting for you holds the four changes that wait');
+  // Ruling R41 of the owner's decisions (Addendum 10, 22 December 2026) changed what stood here
+  // (the change Chopmark is still settling was only asserted to be in the Inbox, in any group, and
+  // "Waiting for you" was read without it: it held and counted five, "Waiting for you, 5 changes",
+  // while the header and the badge said 4): it has a group of its own, headed "Being checked" with
+  // its count, between "Needs a look" and "Waiting for you"; "Waiting for you" holds and counts only
+  // the four changes that wait, as the header and the badge do.
+  assert.deepEqual(beingCheckedProblems(inbox, [unknown]), [], 'R41: the change being checked has a group of its own');
+  const waitingIds = waiting.ids;
+  assert.equal(waitingIds.length, 4, 'Waiting for you holds the four changes that wait, and no other');
   // One status chip on each item that needs a look, with a short note; none on a change that waits (design section 24.14, D4).
   const item = (part: string, id: string) => new RegExp(`<a class="item" id="opt-${id}"[^>]*>[\\s\\S]*?</a>`).exec(part)?.[0] ?? '';
   assert.equal(needs.ids.map((id) => count(item(list, id), /<span class="chip(?: [a-z]+)?"><svg/)).reduce((a, b) => a + b, 0), 2);

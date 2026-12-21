@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { Browser, rawRequest } from './helpers/chopmark.ts';
+import { Browser, decodeHtml, rawRequest } from './helpers/chopmark.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `CREATE TABLE things (id integer PRIMARY KEY, v text);
@@ -94,6 +94,17 @@ test('the Database page without the script: each table, its three action slots, 
   const again = await browser.get(browser.path('/database'));
   assert.equal(again.status, 200);
   assert.equal(/<tbody>[\s\S]*?<\/tbody>/.exec(again.text)![0], /<tbody>[\s\S]*?<\/tbody>/.exec(html)![0]);
+});
+
+// Ruling R44 of the owner's decisions (Addendum 10): the MySQL Database page says that MySQL support
+// in this release is a preview (mysql/page-states.test.ts, MY-R44-01); the Postgres one never says
+// "preview".
+test('PG-R44-01 (R44): the Postgres Database page never says "preview"', async () => {
+  const r = await browser.get(browser.path('/database'));
+  assert.equal(r.status, 200);
+  const text = decodeHtml(r.text.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+  const at = text.search(/\bpreview/i);
+  assert.equal(at, -1, `the Postgres Database page says "preview": ${JSON.stringify(text.slice(Math.max(0, at - 120), at + 80))}`);
 });
 
 test('the Setup pages are an unlocked session\'s own: locked, another session, and outside paths show nothing about the database or the agent', async () => {

@@ -15,6 +15,9 @@
 //              for it is refused, nothing is recorded, and the refusal does not say that Chopmark is
 //              still finding out
 //   PG-R27-03  the database back: the change closed in the outage stays closed, its reason as it was
+//   PG-R34-01  (ruling R34, Addendum 9) the change still being checked keeps Postgres's own sentence
+//              after a lost reply to COMMIT: "Chopmark will find out whether it committed once it can
+//              take this change's lock." (R34 changes MySQL's words only)
 //
 // How the outage is made: serve reaches Postgres through the fault proxy (helpers/proxy.ts). The
 // proxy is sent to a listener of this file (DeadEnd), which reads each session's startup packet,
@@ -205,6 +208,15 @@ test('PG-R27-02 (R27): in the outage, a close of a change Chopmark is still sett
   const added = Object.keys(recordOf(id)).filter((k) => !keysBefore.includes(k));
   if (added.length > 0) problems.push(`the refused close added ${JSON.stringify(added)} to the record`);
   assert.deepEqual(problems, []);
+});
+
+// Ruling R34 (Addendum 9, audit A17-3) changes MySQL's words only: on Postgres recovery does find out
+// whether a COMMIT whose reply was lost took effect (Postgres reports the attempt's transaction), so
+// the sentence the apply saved stays Postgres's own. The change still being checked here has kept it
+// through the outage (no round could reach the database, so none saved a reason).
+test('PG-R34-01 (R34, Postgres unchanged): a change whose reply to COMMIT was lost still says Postgres\'s own sentence: Chopmark will find out whether it committed once it can take this change\'s lock', () => {
+  const reason = String(recordOf(ids.checking).statusReason);
+  assert.match(reason, /^The reply to COMMIT was lost or could not be trusted \(.+\)\. Chopmark will find out whether it committed once it can take this change's lock\.$/s);
 });
 
 test('PG-R27-03 (R27): once the database answers again, the change closed in the outage stays closed, with its reason as it was', async () => {

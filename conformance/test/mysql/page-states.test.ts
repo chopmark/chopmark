@@ -41,7 +41,10 @@
 //   MY-R4-03  the receipt of an applied insert says so with no undo control and no undo arrow
 //   MY-R6-01  a change Chopmark is still settling is not under "Needs a look" and not in its count,
 //             and its decision bar's icon is neutral; (R1) it offers none of the three actions that
-//             close a change Chopmark cannot decide (the rest of R1: close-unknown.test.ts)
+//             close a change Chopmark cannot decide (the rest of R1: close-unknown.test.ts); (R41,
+//             Addendum 10) it sits in a group of its own, "Being checked" with its count, between
+//             "Needs a look" and "Waiting for you", and "Waiting for you" counts only the changes a
+//             person can decide, as the header and the sidebar's badge do
 //   MY-R6-02  the "cannot decide" page names the row to look at outside the long box and marks it
 //             in the table; it says no "Checking", nothing of looking again, no "not known yet";
 //             the box of what Chopmark found says it is for the person, not the agent
@@ -49,6 +52,16 @@
 //   MY-R6-04  the note on computed columns opens with short sentences (at most 25 words each)
 //   MY-R6-05  the Database page's note on deletes says "this build" and points at nothing ("this
 //             one"), and does not say "release"
+//
+// Addendum 10 of the owner's decisions (the capture of the final build, 22 December 2026):
+//
+//   MY-R44-01  the Database page says once "MySQL support in this release is a preview.", in the
+//              paragraph that states this build's limits (no deletes on MySQL)
+//   MY-R45-01  an update of two cells of app.orders, where MySQL computes total: the Checked fact says
+//              "in 2 changed cells", not 3 (the column MySQL computes is not a cell the agent changes)
+//   MY-R34-05  (R34 on the Timeline) the Timeline of a change after an unsure COMMIT, still being
+//              checked or one Chopmark cannot decide, says "Chopmark did not learn whether it was
+//              written" and never that Chopmark reads the database "to find out"
 //
 // The states are reached as the capture of 20 December did (ui-states/scripts/groupA.ts): init
 // through the fault proxy; a lost reply to COMMIT, then the row changed by another session, read
@@ -606,7 +619,7 @@ test('MY-R4-03 (R4): the receipt of an applied insert says that it cannot be und
   assert.deepEqual(problems, []);
 });
 
-test('MY-R6-01 (R6, R1): a change Chopmark is still settling ("Checking") is not under "Needs a look" and not in its count, its decision bar\'s icon is neutral, and it offers none of the three actions that close a change Chopmark cannot decide', async () => {
+test('MY-R6-01 (R6, R1, R41): a change Chopmark is still settling ("Checking") is not under "Needs a look" and not in its count; (R41) it sits in a group of its own, "Being checked", between "Needs a look" and "Waiting for you", which counts only the changes a person can decide, as the header and the badge do; its decision bar\'s icon is neutral, and it offers none of the three actions that close a change Chopmark cannot decide', async () => {
   const problems: string[] = [];
   for (const q of ['', '?in=history', '?decide=approve']) {
     const o = C.offered((await s.browser.open(ids.checking, q)).html);
@@ -616,7 +629,11 @@ test('MY-R6-01 (R6, R1): a change Chopmark is still settling ("Checking") is not
   const look = C.needsALook(inbox);
   if (look.ids.includes(ids.checking)) problems.push('the change Chopmark is still settling is under Needs a look');
   if (look.said !== look.ids.length || look.header !== look.ids.length) problems.push(`Needs a look counts ${look.said} (the header ${look.header}) for ${look.ids.length} changes`);
-  if (!C.groupsOf(inbox).some((g) => g.ids.includes(ids.checking))) problems.push('the change Chopmark is still settling is not in the Inbox');
+  // Ruling R41 (Addendum 10) changed what stood here (the change was only asserted to be in the
+  // Inbox, in any group; B19 lists it under "Waiting for you", which then counts it, while the
+  // header and the badge do not): it has a group of its own, and "Waiting for you" holds the three
+  // changes a person can decide.
+  problems.push(...C.beingCheckedProblems(inbox, [ids.checking], [ids.pending, ids.waitingInsert, ids.computed]));
   if (!look.ids.includes(ids.cannot)) problems.push('the change Chopmark cannot decide is not under Needs a look');
   const info = P.attrsOfElement(P.byClass(await page(`/changes/${ids.checking}`), 'decide-info')[0] ?? '<div>').class ?? '';
   if (/\b(?:warn|bad)\b/.test(info)) problems.push(`the decision bar's icon is not neutral: class "${info}"`);
@@ -696,6 +713,45 @@ test('MY-R6-05 (R6): the Database page\'s note on deletes says "this build", poi
     if (!/\bthis build\b/i.test(x)) problems.push(`the note on deletes does not say "this build": ${JSON.stringify(x)}`);
     if (/\bthis one\b/i.test(x)) problems.push(`the note on deletes says "this one", which points at nothing: ${JSON.stringify(x)}`);
     if (/\brelease\b/i.test(x)) problems.push(`the note on deletes says "release": ${JSON.stringify(x)}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// ---- Addendum 10 of the owner's decisions (the capture of the final build, 22 December 2026) ----------
+
+/** Ruling R44: the sentence the MySQL Database page holds once, beside this build's limits. */
+const PREVIEW = 'MySQL support in this release is a preview.';
+
+test('MY-R44-01 (R44): the Database page says once "MySQL support in this release is a preview.", in the paragraph that states this build\'s limits', async () => {
+  const html = await page('/database');
+  const problems: string[] = [];
+  const times = P.text(html).split(PREVIEW).length - 1;
+  if (times !== 1) problems.push(`the page says ${JSON.stringify(PREVIEW)} ${times} times, not once`);
+  const paragraphs = [...html.matchAll(/<p\b[^>]*>/g)].map((m) => P.outer(html, m.index!)).filter((x) => P.text(x).includes(PREVIEW));
+  const limits = (x: string) => /\bthis build\b/i.test(P.text(x)) && /\bdeletes?\b/i.test(P.text(x));
+  if (paragraphs.length > 0 && !paragraphs.some(limits)) problems.push(`the sentence is not in the paragraph that states this build's limits (no deletes on MySQL): it stands in ${JSON.stringify(paragraphs.map((x) => P.text(x)))}`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R45-01 (R45): an update of two cells of app.orders, where MySQL computes total: the Checked fact says "in 2 changed cells", not 3', async () => {
+  const html = await page(`/changes/${ids.computed}`);
+  const checked = /<div class="fact"><div class="fact-l[^"]*">(?:<svg[\s\S]*?<\/svg>)?Checked<\/div><div class="fact-v[^"]*">([\s\S]*?)<\/div><\/div>/.exec(C.paneOf(html))?.[1];
+  assert.ok(checked !== undefined, 'the page has a Checked fact');
+  assert.equal(P.text(checked), 'No hidden characters or look-alike letters in 2 changed cells');
+});
+
+/** R34 on the Timeline: what an unsure COMMIT's entry says on MySQL, word for word. */
+const TIMELINE_UNSURE = 'Chopmark did not learn whether it was written';
+
+test('MY-R34-05 (R34, Timeline): after an unsure COMMIT, the Timeline of a change still being checked, and of one Chopmark cannot decide, says "Chopmark did not learn whether it was written", and never that Chopmark reads the database "to find out"', async () => {
+  const problems: string[] = [];
+  for (const [what, id] of [['still being checked', ids.checking], ['cannot decide', ids.cannot]] as const) {
+    const timeline = P.byClass(await page(`/changes/${id}`), 'timeline', 'ol')[0] ?? '';
+    const entries = P.byClass(timeline, 'tl-x', 'span').map((x) => P.text(x));
+    if (entries.length === 0) problems.push(`${what}: the page has no Timeline`);
+    const found = entries.filter((x) => /\bto find out\b/i.test(x));
+    if (found.length > 0) problems.push(`${what}: the Timeline says Chopmark reads the database to find out: ${JSON.stringify(found)}`);
+    if (!entries.includes(TIMELINE_UNSURE)) problems.push(`${what}: no Timeline entry reads ${JSON.stringify(TIMELINE_UNSURE)}: ${JSON.stringify(entries)}`);
   }
   assert.deepEqual(problems, []);
 });

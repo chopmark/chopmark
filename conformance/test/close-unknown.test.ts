@@ -25,6 +25,11 @@
 //             counting rounds for it, while it goes on reading the change left open
 //   PG-R30-01 (ruling R30, Addendum 8) the submit buttons of the two recording actions read
 //             "Record: it was written" and "Record: it was not written"
+//   PG-R40-01 (ruling R40, Addendum 10) after each close the answer leads to the change in History
+//             (History's list, the change selected); the Inbox list holds no closed change; its
+//             Inbox address shows it in History
+//   PG-R42-01 (ruling R42) History's note for a closed change reads exactly "Recorded: written",
+//             "Recorded: not written" or "Dismissed"; the change's own page keeps the full sentence
 //
 // How "cannot decide" is reached (as PG-E1-05 in two-witnesses.test.ts): the change commits and
 // the reply to COMMIT is lost (the fault proxy), recovery's first look is paused, the change's
@@ -116,9 +121,13 @@ test('PG-R1-02 (R1): each action is taken like a decision: refused without the a
 
 // ---- R1-03 to R1-05: each action, and what follows ------------------------------------------------
 
+/** The answer to each close and where its form was posted, for ruling R40. */
+const answers = new Map<string, { act: C.Act; response?: import('./helpers/chopmark.ts').HttpResponse; action?: string }>();
+
 async function closeAndCheck(id: string, act: C.Act): Promise<string[]> {
-  const { closed, problems } = await C.closeAndCheck(world, id, act, PASSPHRASE);
+  const { closed, problems, response, action } = await C.closeAndCheck(world, id, act, PASSPHRASE);
   if (closed) closedAt.set(id, Date.now());
+  answers.set(id, { act, response, action });
   return problems;
 }
 
@@ -132,6 +141,24 @@ test('PG-R1-04 (R1): "It was not written": as PG-R1-03, and the agent may propos
 
 test('PG-R1-05 (R1): "Dismiss": as PG-R1-03, closed without an outcome', async () => {
   assert.deepEqual(await closeAndCheck(ids.dismissed, 'dismiss'), []);
+});
+
+// ---- R40, R42 (Addendum 10, the capture of the final build): where a close leads, History's note ----
+
+test('PG-R40-01 (R40): after each of the three closes, the answer leads to that change in History (History\'s list, the change selected), the Inbox list holds no closed change, and the change\'s Inbox address shows it in History', async () => {
+  const problems: string[] = [];
+  for (const id of [ids.written, ids.notWritten, ids.dismissed]) {
+    const a = answers.get(id);
+    if (!a) problems.push(`${id} was not closed (PG-R1-03 to PG-R1-05)`);
+    else problems.push(...(await C.closedInHistoryProblems(world, id, a.act, a.response, a.action)));
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('PG-R42-01 (R42): History\'s note for a closed change reads exactly "Recorded: written", "Recorded: not written" or "Dismissed"; the change\'s own page keeps the full sentence', async () => {
+  const problems: string[] = [];
+  for (const [id, act] of [[ids.written, 'written'], [ids.notWritten, 'not written'], [ids.dismissed, 'dismiss']] as const) problems.push(...(await C.historyNoteProblems(world, id, act)));
+  assert.deepEqual(problems, []);
 });
 
 // ---- R1-06, R1-07: what the page says first, and no second close ----------------------------------
