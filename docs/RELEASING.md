@@ -151,6 +151,8 @@ It cannot prove:
 
 ## How a user checks a download
 
+No install scripts run: no npm package of Chopmark has one, and the archives hold the binary and its licence.
+
 An archive from the GitHub release: download `SHA256SUMS` from the same release and run
 
 ```sh

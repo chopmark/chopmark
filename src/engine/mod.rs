@@ -625,14 +625,15 @@ pub fn product(engine_id: &str) -> &str {
     }
 }
 
-/// The engines this build was made with, as `help` names them.
+/// The engines this build was made with, as `help` names them: MySQL as a preview (ruling R8 of the
+/// owner's decisions).
 pub fn built_in() -> Vec<&'static str> {
     let mut out = Vec::new();
     if cfg!(feature = "postgres") {
         out.push(product(POSTGRESQL));
     }
     if cfg!(feature = "mysql") {
-        out.push(product(MYSQL));
+        out.push("MySQL (preview)");
     }
     out
 }

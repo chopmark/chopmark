@@ -1,7 +1,8 @@
-# Checks every push and pull request on Linux: the unit tests, a release build,
-# the conformance suite against PostgreSQL 16, and the npm launcher test; then
-# the same release binary against PostgreSQL 14, 15, 17 and 18, and against 13
-# only the case that init refuses it; a release build with MySQL support against
+# Checks every push and pull request on Linux: the unit tests, with and without
+# MySQL support, the release build (with MySQL support, as a preview: ruling R8 of
+# the owner's decisions), the conformance suite against PostgreSQL 16, and the npm
+# launcher test; then the same release binary against PostgreSQL 14, 15, 17 and 18,
+# and against 13 only the case that init refuses it; the same release binary against
 # the MySQL conformance suite on MySQL 26.10; the Linux steps of
 # docs/SEPARATE-USER.md, run as written on the runner; and that the files the MCP
 # directories read name the version in Cargo.toml. The MySQL job installs PostgreSQL
@@ -45,7 +46,11 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
 
+      - name: Unit tests with MySQL support
+        run: cargo test --locked --features mysql
+
       - name: Release build
+        # With MySQL support (ruling R8): the binary that ships, which every job below tests.
         run: tools/build-release.sh
 
       - name: Pack the release binary for the other PostgreSQL versions
@@ -190,20 +195,19 @@ jobs:
           grep -qx '# skipped 0' "$RUNNER_TEMP/minimum-version.tap"
 
   mysql:
-    # The MySQL conformance suite (conformance/test/mysql) against a release build with
-    # MySQL support (cargo feature mysql), on MySQL 26.10: the version docs/NOTES.md says
-    # that build serves and the suite runs. Ubuntu 26.04 has MySQL 8.4 only, so 26.10
-    # comes from MySQL's own apt repository; tools/ci-mysql.sh says how it is put on the
-    # runner (the image's MySQL and its AppArmor profile removed first, no service) and
-    # runs the suite as it is run on the laptop: the four heaviest files each alone, then
-    # every other file in one run, and the totals of all runs in one line at the end. The
-    # default build from the first job, which refuses MySQL, is
-    # CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (case MY-INIT-06); release 0.3.0 is
-    # CHOPMARK_TEST_EARLIER_COMMAND (MY-INIT-05). The build with MySQL support is made
-    # here, not in the first job: it takes about two minutes either way, and here it holds
-    # back no other job. It is not checked for the build machine's paths, as
-    # tools/build-release.sh checks the default build: it is only tested, never published.
-    # The MySQL runner prints Node's report when each run ends, not test by test.
+    # The MySQL conformance suite (conformance/test/mysql) against the release binary the
+    # first job built with tools/build-release.sh, which has MySQL support (ruling R8):
+    # the binary that ships, on MySQL 26.10, the version docs/NOTES.md says it serves and
+    # the suite runs. Ubuntu 26.04 has MySQL 8.4 only, so 26.10 comes from MySQL's own apt
+    # repository; tools/ci-mysql.sh says how it is put on the runner (the image's MySQL and
+    # its AppArmor profile removed first, no service) and runs the suite as it is run on
+    # the laptop: the four heaviest files each alone, then every other file in one run,
+    # and the totals of all runs in one line at the end. A release build without the cargo
+    # feature, made here, is CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (cases MY-INIT-06 and
+    # MY-R8-04: a build from source without the feature refuses MySQL by name); it takes
+    # about two minutes, and here it holds back no other job. It is only tested, never
+    # published. Release 0.3.0 is CHOPMARK_TEST_EARLIER_COMMAND (MY-INIT-05). The MySQL
+    # runner prints each test as it ends (ruling R10).
     # PostgreSQL 16 is installed too: no MySQL test starts a cluster, but every file loads
     # conformance/test/helpers/cluster.ts, which runs postgres --version as it loads.
     name: MySQL conformance (x86_64 Linux, MySQL 26.10)
@@ -226,8 +230,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: Release build with MySQL support
-        run: cargo build --release --locked --features mysql
+      - name: Release build without MySQL support
+        run: cargo build --release --locked
 
       - name: Install PostgreSQL 16
         # From PostgreSQL's own apt repository, as for the other jobs. Before MySQL: its
@@ -249,8 +253,8 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
-          export CHOPMARK_TEST_COMMAND="$PWD/target/release/chopmark"
-          export CHOPMARK_TEST_POSTGRES_ONLY_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_POSTGRES_ONLY_COMMAND="$PWD/target/release/chopmark"
           export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.3.0"
           export CHOPMARK_TEST_PG_BIN=/usr/lib/postgresql/16/bin
           openssl version

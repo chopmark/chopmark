@@ -212,6 +212,9 @@ pub struct ConnInfo {
 pub struct ServeSessions {
     /// The server's major version, as serve start found it: the login and server_version_num agreed.
     pub major: std::sync::OnceLock<u32>,
+    /// The server's version as serve start read it (`server_version`), for the Database page's
+    /// Server fact while serve refuses its sessions (ruling R25 of the owner's decisions).
+    pub version: std::sync::OnceLock<String>,
     /// Ruling F1 of round P3: the last session refused because its login named another version
     /// than serve start found, until a session names the same again.
     refused: std::sync::Mutex<Option<VersionRefused>>,
@@ -311,12 +314,26 @@ pub fn version_changed_note(login: Option<&str>, major: u32) -> String {
 /// both versions, the one the login names now first: "Postgres 14.12 at login now; Postgres 16
 /// when serve started".
 pub fn version_changed_server(login: Option<&str>, major: u32) -> String {
-    let now = match login.filter(|v| !login_word(v).is_empty()) {
+    format!("{}; Postgres {major} when serve started", at_login_now(login))
+}
+
+/// Ruling R25 of the owner's decisions: the same, naming the version serve start read in full,
+/// as it read it ("Postgres 14.12 at login now; Postgres 16.15 when serve started"), when it is of
+/// the major version serve start found; otherwise as `version_changed_server`.
+pub fn version_changed_server_found(login: Option<&str>, major: u32, found: Option<&str>) -> String {
+    match found.filter(|v| major_of(v) == Some(major)) {
+        Some(v) => format!("{}; Postgres {} when serve started", at_login_now(login), shown_version(v)),
+        None => version_changed_server(login, major),
+    }
+}
+
+/// The first half of the Server fact: what the login names now.
+fn at_login_now(login: Option<&str>) -> String {
+    match login.filter(|v| !login_word(v).is_empty()) {
         None => "No version at login now".to_string(),
         Some(v) if major_of(v).is_none() => format!("{} at login now, which names no version", crate::term::quoted(&shown_version(v))),
         Some(v) => format!("Postgres {} at login now", shown_version(v)),
-    };
-    format!("{now}; Postgres {major} when serve started")
+    }
 }
 
 /// Ruling F1 of round P3: what to do once the server's version changed under a running serve, and
@@ -1350,7 +1367,7 @@ impl Conn {
             let login = conn.parameter("server_version").map(str::to_string);
             match later_session_disagreement(login.as_deref(), *major) {
                 Some(why) => {
-                    sessions.refused_for_version(&why, &version_changed_note(login.as_deref(), *major), &version_changed_server(login.as_deref(), *major));
+                    sessions.refused_for_version(&why, &version_changed_note(login.as_deref(), *major), &version_changed_server_found(login.as_deref(), *major, sessions.version.get().map(String::as_str)));
                     conn.close().await;
                     return Err(PgError::Refused(why));
                 }
@@ -3096,5 +3113,16 @@ mod version_tests {
         // A session that names the version serve start found ends it.
         sessions.version_agreed();
         assert_eq!(sessions.version_note_for(&refused), None);
+    }
+
+    #[test]
+    fn r25_the_refused_server_fact_names_the_version_serve_start_read() {
+        // Ruling R25 of the owner's decisions (B19's own test): the version serve itself read at
+        // its start, as the banner names it, in full when it is of the major version serve found.
+        assert_eq!(version_changed_server_found(Some("14.12 (Homebrew)"), 16, Some("16.15 (Homebrew)")), "Postgres 14.12 at login now; Postgres 16.15 when serve started");
+        // Of another major version than serve found, or not read: the major alone, as before.
+        assert_eq!(version_changed_server_found(Some("14.12"), 15, Some("16.15")), "Postgres 14.12 at login now; Postgres 15 when serve started");
+        assert_eq!(version_changed_server_found(Some("14.12"), 15, None), version_changed_server(Some("14.12"), 15));
+        assert_eq!(version_changed_server_found(None, 16, Some("16.4")), "No version at login now; Postgres 16.4 when serve started");
     }
 }

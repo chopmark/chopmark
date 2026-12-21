@@ -213,6 +213,8 @@ impl Engine for PostgresEngine {
             }
             if let Some(sessions) = &writer_info.serve {
                 let _ = sessions.major.set(version_num / 10000);
+                // Ruling R25: the version serve start read, for the refused state's Server fact.
+                let _ = sessions.version.set(identity.server_version.clone());
             }
             // The owners and the shape of the marker tables are read from the catalogs first;
             // chopmark.installation itself is read only when both are as init made them, so

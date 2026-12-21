@@ -1,7 +1,7 @@
 {
   "name": "chopmark",
   "version": "0.3.0",
-  "description": "Postgres MCP server: the agent reads and proposes row changes, and a person approves every write.",
+  "description": "Postgres and MySQL (preview) MCP server: the agent reads and proposes row changes, and a person approves every write.",
   "mcpServers": {
     "chopmark": {
       "command": "npx",

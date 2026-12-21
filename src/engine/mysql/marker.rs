@@ -574,6 +574,71 @@ pub fn confirm_read(verdict: Verdict, attempted: bool, unsent: bool, read: &Read
     }
 }
 
+// ---- ruling R12 of the owner's decisions (audit M7): no witness on MySQL ----------------------
+//
+// The truth rules above say what the marker row and the rows show. `Verdict::Applied` after
+// `confirm_read` is what a committed write leaves: the marker row with Chopmark's seal, an attempt
+// on record, and the cells the change writes holding its values. On MySQL none of that is proof:
+// the seal is in the text of the marker INSERT, which accounts that see Chopmark's statements can
+// copy, and an account with RELOAD can make COMMIT fail at will while another account holds the
+// change's lock. So wherever apply.rs turns a verdict into an outcome, `no_witness` turns that
+// verdict into "cannot decide", with R12's findings. "Applied" comes only from the server's OK to
+// COMMIT, received by this process in this attempt (apply.rs, `apply`). With no marker row the
+// truth rules stay as they were ("not applied" from the before values, M5-81 a stated limit).
+
+/// A phrase that begins a sentence, as the middle of one: its first letter in lower case, unless the
+/// first word is a name such as "MySQL's".
+fn lower_first(text: &str) -> String {
+    let word = text.split(' ').next().unwrap_or("");
+    let mut chars = text.chars();
+    match chars.next() {
+        // A name has a capital after its first letter ("MySQL's"); a plain word has none.
+        Some(first) if !word.chars().skip(1).any(char::is_uppercase) => first.to_lowercase().chain(chars).collect(),
+        _ => text.to_string(),
+    }
+}
+
+/// The reason of a change whose marker row and rows show what a committed write leaves
+/// (`Verdict::Applied` after `confirm_read`), when the change's COMMIT was not answered with the
+/// server's OK that Chopmark itself received (ruling R12). It begins with
+/// `words::CANNOT_DECIDE` (ruling R29: the state is read from the reason's fixed start) and says
+/// R12's three findings word for word (`words::MYSQL_SEALED`, `words::MYSQL_NO_PROOF`, the rows to
+/// look at), what the cells the change writes hold, and what a person can read. `unsent`: the
+/// caller is an apply that sent no COMMIT of its own and met the marker row of an earlier attempt
+/// (Addendum 6, point 3): it writes nothing.
+pub fn no_witness_reason(change: &crate::model::Change, read: &Read, unsent: bool) -> String {
+    use crate::engine::words::{CANNOT_DECIDE, MYSQL_NO_PROOF, MYSQL_SEALED, mysql_commit_said, mysql_rows_to_look_at};
+    let lead = if unsent {
+        "an earlier attempt to apply this change did not get the server's OK to COMMIT.".to_string()
+    } else {
+        format!("{}, so Chopmark did not get the server's OK to COMMIT itself.", lower_first(mysql_commit_said(&change.history, true)))
+    };
+    let mut cells = if change.action() == crate::model::Action::Insert {
+        "The rows this change inserts are there, and the cells it gives hold its values.".to_string()
+    } else {
+        "The cells this change writes hold its values.".to_string()
+    };
+    // Ruling F2: the cells, never the whole row.
+    if read.others_differ {
+        cells.push_str(" Other columns of its rows hold other values now.");
+    }
+    let keys: Vec<String> = change.rows.iter().map(|r| crate::model::key_text(&change.primary_key, &r.key)).collect();
+    let rows = mysql_rows_to_look_at(&super::sql::table_label(&change.table.schema, &change.table.name), &keys);
+    let this = if unsent { format!(" {THIS_ATTEMPT}") } else { String::new() };
+    format!("{CANNOT_DECIDE}: {lead} {MYSQL_SEALED} {MYSQL_NO_PROOF} {cells} {rows}{this} {LOOK}")
+}
+
+/// Ruling R12: a verdict as an outcome may take it on MySQL. `Verdict::Applied` (what a committed
+/// write leaves) becomes "cannot decide", saying what was found (`no_witness_reason`); every other
+/// verdict is given back as it is. Every place in apply.rs that makes an outcome from a verdict
+/// passes it through here first.
+pub fn no_witness(verdict: Verdict, change: &crate::model::Change, read: &Read, unsent: bool) -> Verdict {
+    match verdict {
+        Verdict::Applied(_) => Verdict::Unknown(no_witness_reason(change, read, unsent)),
+        other => other,
+    }
+}
+
 /// The verdict when chopmark.applied, trusted for the change, holds no marker row for it.
 /// `unsent`: the caller is the apply that never sent COMMIT (ruling R3-3). A "not applied"
 /// says what was seen, never that nothing was written (audit M5-81).
@@ -642,7 +707,11 @@ pub const MARKED_AGAIN: &str = "The marker table chopmark.applied was marked aga
 /// What a marker row says of a change (M2-3, M2-8).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// Proof: the change was applied, at this time.
+    /// The marker row (and, after `confirm`, the rows) show what a committed write leaves, at this
+    /// time. On MySQL that is never an outcome by itself (ruling R12 of the owner's decisions,
+    /// audit M7): other accounts can read the seal and make COMMIT fail at will, so `no_witness`
+    /// turns it into "cannot decide" wherever apply.rs makes an outcome. A change is applied on
+    /// MySQL only from the server's OK to COMMIT that Chopmark itself received.
     Applied(String),
     NotApplied(String),
     Unknown(String),
@@ -1289,5 +1358,102 @@ mod tests {
         assert!(mark_id(SECRET).len() <= 36 && mark_id(SECRET).starts_with("mark-"));
         assert_ne!(mark_id(SECRET), mark_id("another secret"));
         assert!(recovery_cannot("x").contains("does not show that the change was not applied"));
+    }
+
+    // ---- ruling R12 of the owner's decisions (B19's own tests) --------------------------------
+
+    #[test]
+    fn r12_what_a_committed_write_leaves_is_cannot_decide_on_mysql_never_applied() {
+        use crate::engine::words::{CANNOT_DECIDE, MYSQL_NO_PROOF, MYSQL_SEALED};
+        let c = change("b", false, true);
+        let read = rows_read(&c, &now(Some("b")));
+        assert_eq!(read.rows, Rows::After);
+        let sealed = row(DIGEST, Some(seal(SECRET, ID, DIGEST)));
+        for unsent in [false, true] {
+            // The truth rules are as they were: the marker row and the rows show what a committed
+            // write leaves.
+            let (v, _) = confirm_read(judge(&sealed, ID, DIGEST, true, unsent, SECRET), true, unsent, &read);
+            assert!(matches!(v, Verdict::Applied(_)), "{v:?}");
+            // R12: on MySQL that is never an outcome by itself.
+            let Verdict::Unknown(said) = no_witness(v, &c, &read, unsent) else { panic!("R12: never applied") };
+            assert!(said.starts_with(&format!("{CANNOT_DECIDE}: ")), "R29: the state is read from the start: {said}");
+            assert!(said.contains(MYSQL_SEALED) && said.contains(MYSQL_NO_PROOF), "{said}");
+            assert!(said.contains("Rows to look at in app.t, by primary key: [\"1\"]."), "{said}");
+            assert!(said.contains("The cells this change writes hold its values.") && said.ends_with(LOOK), "{said}");
+            assert!(said.contains("server's OK to COMMIT"), "{said}");
+            // Inside the apply (Addendum 6, point 3): it wrote nothing, and says so.
+            assert_eq!(said.contains(THIS_ATTEMPT), unsent, "{said}");
+            assert_eq!(said.contains("an earlier attempt to apply this change did not get the server's OK to COMMIT."), unsent, "{said}");
+            // Nothing of a recovery "applied", of looking again, or of the whole row (F2), and
+            // nothing that the cells do not hold the after values.
+            for gone in ["found it, sealed by Chopmark", "less and less often", "looks again", "not known yet", "do not hold the after values", "whole row", "sets every value to what it already was"] {
+                assert!(!said.contains(gone), "{gone}: {said}");
+            }
+            assert!(crate::engine::words::cannot_decide(Some(crate::engine::MYSQL), Some(&said)));
+            assert!(crate::engine::words::cannot_decide(Some(crate::engine::MYSQL), Some(&format!("Unknown. {said}"))));
+        }
+        // Every other verdict is given back as it is.
+        for v in [Verdict::NotApplied("n".into()), Verdict::Unknown("u".into())] {
+            assert_eq!(no_witness(v.clone(), &c, &read, false), v);
+            assert_eq!(no_witness(v.clone(), &c, &read, true), v);
+        }
+        // Every row of the state table that was "applied" is "cannot decide" now; no other row moves.
+        let other = row(&"f".repeat(64), None);
+        for unsent in [false, true] {
+            for attempted in [true, false] {
+                for m in [Some(&sealed), Some(&other), None] {
+                    for rows in [Rows::After, Rows::Before, Rows::Same, Rows::Other("x".into()), Rows::Unreadable("y".into())] {
+                        let read = Read { rows: rows.clone(), before: String::new(), others_differ: false };
+                        let v = match m {
+                            Some(m) => match judge(m, ID, DIGEST, attempted, unsent, SECRET) {
+                                Verdict::Unknown(u) => Verdict::Unknown(u),
+                                v => confirm_read(v, attempted, unsent, &read).0,
+                            },
+                            None => missing(attempted, unsent, &rows),
+                        };
+                        let was = v.clone();
+                        let now = no_witness(v, &c, &read, unsent);
+                        assert!(!matches!(now, Verdict::Applied(_)), "{m:?} {attempted} {unsent} {rows:?}");
+                        if !matches!(was, Verdict::Applied(_)) {
+                            assert_eq!(now, was, "{m:?} {attempted} {unsent} {rows:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r12_the_reason_says_how_commit_went_names_every_row_and_claims_only_the_cells() {
+        use crate::model::{HistoryEntry, Status};
+        let entry = |status, note: &str| HistoryEntry { at: "t".into(), status, note: Some(note.into()) };
+        let mut c = change("b", false, true);
+        // A second row, key 2.
+        let mut second = c.rows[0].clone();
+        second.key = crate::model::OrderedMap(vec![("id".into(), "2".into())]);
+        second.after_key = second.key.clone();
+        c.rows.push(second);
+        c.attempt.as_mut().unwrap().read_back = Some(vec![vec![Some("1".into()), Some("b".into())], vec![Some("1".into()), Some("b".into())]]);
+        let read = Read { rows: Rows::After, before: String::new(), others_differ: false };
+        let said = no_witness_reason(&c, &read, false);
+        assert!(said.contains("Rows to look at in app.t, by primary key: [\"1\"], [\"2\"]."), "{said}");
+        // How COMMIT went, from the apply's own outcome in the history (ruling E8), never "lost"
+        // where a reply came.
+        assert!(said.contains(": the apply did not learn whether its transaction committed, so Chopmark did not get the server's OK to COMMIT itself."), "{said}");
+        c.history = vec![entry(Status::Pending, "proposed"), entry(Status::Approved, "Approved; applying now."), entry(Status::Unknown, &format!("{} (x). y.", crate::engine::words::COMMIT_LOST))];
+        assert!(no_witness_reason(&c, &read, false).contains(": the reply to COMMIT was lost, so Chopmark did not get the server's OK to COMMIT itself."));
+        c.history[2] = entry(Status::Unknown, &format!("{} (x). y.", crate::engine::words::COMMIT_UNTRUSTED));
+        let untrusted = no_witness_reason(&c, &read, false);
+        assert!(untrusted.contains(": MySQL's reply to COMMIT could not be trusted, so") && !untrusted.contains("was lost"), "{untrusted}");
+        // Another column of the rows moved on: the cells are named, never the whole row.
+        let moved = no_witness_reason(&c, &Read { rows: Rows::After, before: String::new(), others_differ: true }, false);
+        assert!(moved.contains("The cells this change writes hold its values. Other columns of its rows hold other values now."), "{moved}");
+        // An insert says its rows are there, with the cells it gives.
+        let ins = change("b", true, true);
+        assert!(no_witness_reason(&ins, &read, false).contains("The rows this change inserts are there, and the cells it gives hold its values."));
+        // The first letter of a phrase in the middle of a sentence; a name keeps its capitals.
+        assert_eq!(lower_first("The reply"), "the reply");
+        assert_eq!(lower_first("MySQL's reply"), "MySQL's reply");
+        assert_eq!(lower_first(""), "");
     }
 }

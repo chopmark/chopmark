@@ -266,8 +266,9 @@ mod tests {
                 assert!(line.chars().count() <= 78, "{} columns: {line}", line.chars().count());
             }
             // Which databases this build supports, on a line of its own (plan section 4).
-            // The engines of this build: PostgreSQL alone by default, with MySQL when its feature is on.
-            let supported = if cfg!(feature = "mysql") { "PostgreSQL, MySQL" } else { "PostgreSQL" };
+            // The engines of this build: PostgreSQL alone by default, with MySQL when its feature is on,
+            // named as a preview (ruling R8 of the owner's decisions, 21 December 2026; it said "MySQL").
+            let supported = if cfg!(feature = "mysql") { "PostgreSQL, MySQL (preview)" } else { "PostgreSQL" };
             assert!(text.ends_with(&format!("\n  Databases this build supports: {supported}.\n")), "{text}");
             let before_release = text.split("In this release").next().unwrap();
             assert!(!before_release.lines().any(|l| l.starts_with("      ")), "a help row wrapped: {before_release}");

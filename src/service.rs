@@ -7,6 +7,10 @@
 //   approved -> applied | not applied        (recovery: no apply is working on it, and
 //                                             its outcome was never saved)
 //
+// An unknown change Chopmark cannot decide from the database may be closed by a person (ruling
+// R1 of the owner's decisions): its status stays unknown, the person's record is kept beside it
+// (`Change::closed`), and recovery no longer reads it. Nothing reopens it.
+//
 // Section 15.1, finding 10: an outcome that could not be saved is kept in
 // memory, saved again by every recovery round, and recovery also looks at
 // approved records that no apply holds. Finding 13: changes waiting for
@@ -73,8 +77,10 @@ pub enum Decision {
 }
 
 /// Why deciding is off, as serve last found it (ruling U2 of the page states): the last health
-/// check, made as the writer, failed (rulings X1 and Y1). Approving and rejecting wait, on every
-/// engine. The reader alone never turns deciding off.
+/// check, made as the writer, failed (rulings X1 and Y1). Approving waits, on every engine; a
+/// rejection, which needs no database, is taken in as at any other time (ruling R2 of the owner's
+/// decisions), and so is a person's close of a change Chopmark cannot decide (ruling R1). The
+/// reader alone never turns deciding off.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecidingOff {
     /// The database did not answer the writer, or refused its login.
@@ -266,8 +272,13 @@ impl ChangeService {
     pub fn view(&self, change: &Change) -> ChangeView {
         let mut view = change_view(change, self.review_url(&change.id));
         // An unknown change whose last recovery round could not ask the database (ruling G1): its
-        // reason says so while that lasts; its record is unchanged.
+        // reason says so while that lasts; its record is unchanged. Not once a person closed it
+        // (ruling R1): recovery no longer reads it.
+        // Ruling R27 of the owner's decisions (audit A16-1): nor for a change Chopmark could not
+        // decide, which stays so, with what Chopmark found, while the database cannot be reached.
         if view.status == Status::Unknown
+            && change.closed.is_none()
+            && !crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref())
             && let Some(said) = self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).get(&change.id)
         {
             view.status_reason = Some(format!("Unknown. {said}"));
@@ -446,6 +457,13 @@ impl ChangeService {
         let original = self.store.get(id).map_err(Refusal)?.ok_or_else(|| Refusal("No such change.".into()))?;
         self.room_for_one_more()?;
         let permit = self.agent_permit()?;
+        // Ruling R1 of the owner's decisions: a change Chopmark could not decide holds no proof
+        // that it was written, whatever a person recorded of it.
+        if original.status == Status::Unknown && original.closed.is_some() {
+            return Err(Refusal(
+                "Only an applied change can be undone. Chopmark has no proof that this change was written: it could not decide this from the database, and a person closed it. Nothing was proposed.".into(),
+            ));
+        }
         if original.status != Status::Applied {
             return Err(Refusal(format!("Only an applied change can be undone; this one is {}.", original.status.as_str())));
         }
@@ -562,6 +580,11 @@ impl ChangeService {
             ),
             other => other,
         };
+        // Ruling R12 of the owner's decisions (audit M7), a backstop above the engine: on MySQL a
+        // change is applied only from the server's OK to COMMIT that Chopmark itself received. The
+        // MySQL engine gives no other "applied"; were it ever to, the change would not be taken as
+        // applied.
+        let outcome = no_mysql_applied_but_from_commit(change.engine.as_deref(), outcome);
         if saved.is_some() {
             change.attempt = saved;
         }
@@ -623,14 +646,59 @@ impl ChangeService {
     }
 
     /// Rejects, with the person's message to the agent when there is one (design section
-    /// 24). The caller has already checked the passphrase and the message's length.
+    /// 24). The caller has already checked the passphrase and the message's length. A rejection
+    /// needs no database: it saves the record and nothing else, so it is taken in while deciding
+    /// is off as at any other time (ruling R2 of the owner's decisions).
     pub async fn reject(&self, id: &str, digest: &str, message: Option<String>) -> Result<Change, Decision> {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let mut change = self.pending_with_digest(id, digest, "rejected")?;
-        self.deciding_on()?;
         change.reject_message = message;
         self.set_status(&mut change, Status::Rejected, Some("Rejected by a person. Nothing was written.".into())).map_err(Decision::Failed)?;
+        Ok(change)
+    }
+
+    /// A person closes a change Chopmark cannot decide from the database (ruling R1 of the owner's
+    /// decisions): "It was written", "It was not written" or "Dismiss". The caller has already
+    /// checked the passphrase. Under the change's lock, the record is read again: only an unknown
+    /// change whose reason says Chopmark cannot decide it, and that no person has closed, is
+    /// taken; a change recovery settled meanwhile keeps recovery's answer. Chopmark's own status
+    /// and reason stay as they are; what is added is the person's record and its time. Nothing is
+    /// sent to the database, so it works while deciding is off. Nothing reopens it.
+    pub async fn close(&self, id: &str, digest: &str, recorded: crate::model::Recorded) -> Result<Change, Decision> {
+        // An id with no record leaves no lock behind (design section 26.14, A4).
+        if self.store.get(id).map_err(Decision::Failed)?.is_none() {
+            return Err(Decision::NotFound);
+        }
+        let lock = self.lock_for(id);
+        let _guard = lock.lock().await;
+        let mut change = self.store.get(id).map_err(Decision::Failed)?.ok_or(Decision::NotFound)?;
+        if let Some(closed) = &change.closed {
+            return Err(Decision::Conflict(format!("A person already closed this change: they recorded {}. It cannot be reopened.", closed_words(closed.recorded))));
+        }
+        if change.status != Status::Unknown || !crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref()) {
+            // Ruling R27: while Chopmark cannot reach the database it is not finding anything out.
+            let unreached = self.deciding_off().is_some() || self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id);
+            let now = match change.status {
+                Status::Unknown if unreached => "Chopmark could not reach the database just now to find out whether it was written".to_string(),
+                Status::Unknown => "Chopmark is still finding out whether it was written".to_string(),
+                other => format!("it is {}", other.as_str()),
+            };
+            return Err(Decision::Conflict(format!("Only a change Chopmark cannot decide can be closed, and {now}.")));
+        }
+        if digest != change.digest {
+            return Err(Decision::Conflict("This page showed a different version of the change. Reload it and look again.".into()));
+        }
+        // An outcome kept in memory because saving it failed is newer than this record.
+        if self.unsaved.lock().expect("unsaved").contains_key(id) {
+            return Err(Decision::Conflict("Chopmark holds a newer outcome of this change that it has not saved yet. Reload it and look again.".into()));
+        }
+        let at = now_iso();
+        change.closed = Some(crate::model::Closed { recorded, at: at.clone() });
+        change.updated_at = at;
+        self.store.save(&change).map_err(Decision::Failed)?;
+        self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.engine.forget_proposed(id);
         Ok(change)
     }
 
@@ -676,10 +744,15 @@ impl ChangeService {
             }
         }
         for candidate in self.store.with_status(Status::Unknown)? {
+            // A change a person closed is not read again (ruling R1 of the owner's decisions).
+            if candidate.closed.is_some() {
+                continue;
+            }
             let lock = self.lock_for(&candidate.id);
             let _guard = lock.lock().await;
+            // Read again under the lock: a close that took the lock first stands.
             let Some(change) = self.store.get(&candidate.id)? else { continue };
-            if change.status != Status::Unknown {
+            if change.status != Status::Unknown || change.closed.is_some() {
                 continue;
             }
             if let Err(e) = self.resolve_caught(change).await {
@@ -721,13 +794,20 @@ impl ChangeService {
         {
             let _until_saved = UntilSaved { engine: &self.engine, id: change.id.clone() };
             let outcome = self.engine.recover(&change).await;
+            // Ruling R12 of the owner's decisions, a backstop above the engine: recovery never makes
+            // a MySQL change applied (it did not get the server's OK to COMMIT itself).
+            let outcome = no_mysql_recovered_applied(change.engine.as_deref(), outcome);
             // No verdict (Postgres, ruling G1: Chopmark could not ask the database): nothing is
             // saved, the change's record stays as it is, and its sentence is shown while it lasts.
             if let RecoveryOutcome::NoVerdict(said) = &outcome {
                 self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).insert(change.id.clone(), said.clone());
                 return Ok(());
             }
-            self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).remove(&change.id);
+            // A round that was not due (MySQL's pace: Later) read nothing, so the sentence of the
+            // last round that could not reach the database still holds (ruling R27).
+            if !matches!(outcome, RecoveryOutcome::Later) {
+                self.no_verdict.lock().unwrap_or_else(|e| e.into_inner()).remove(&change.id);
+            }
             // The record changed while this round read the database (by hand, or by another
             // program): the verdict rests on the record as it was when the round began, the
             // attempt's transaction id among it (ruling E1), so it is not taken, and nothing is
@@ -799,6 +879,38 @@ impl ChangeService {
             }
         }
         Ok(())
+    }
+}
+
+/// Ruling R12 of the owner's decisions (audit M7): an apply's outcome as the service takes it for a
+/// change of `engine`. On MySQL an "applied" that was not learned from the server's OK to COMMIT,
+/// received by Chopmark itself in that apply, is taken as "cannot decide" (the engine never gives
+/// one; this is a backstop). Every other outcome, and every outcome of another engine, as it is.
+fn no_mysql_applied_but_from_commit(engine: Option<&str>, outcome: ApplyOutcome) -> ApplyOutcome {
+    match outcome {
+        ApplyOutcome::Applied { execution, .. } if engine == Some(crate::engine::MYSQL) && execution.learned_from != "commit reply" => {
+            ApplyOutcome::Unknown(format!("Unknown. {}", crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER))
+        }
+        other => other,
+    }
+}
+
+/// The same for a recovery round: on MySQL recovery never gives "applied" (ruling R12); were it
+/// ever to, the change stays "cannot decide".
+fn no_mysql_recovered_applied(engine: Option<&str>, outcome: RecoveryOutcome) -> RecoveryOutcome {
+    match outcome {
+        RecoveryOutcome::Applied { .. } if engine == Some(crate::engine::MYSQL) => RecoveryOutcome::Unknown(crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER.into()),
+        other => other,
+    }
+}
+
+/// "that it was written", "that it was not written", "no outcome": what a person recorded, for a
+/// sentence (ruling R1 of the owner's decisions).
+pub fn closed_words(recorded: crate::model::Recorded) -> &'static str {
+    match recorded {
+        crate::model::Recorded::Written => "that it was written",
+        crate::model::Recorded::NotWritten => "that it was not written",
+        crate::model::Recorded::Dismissed => "no outcome",
     }
 }
 
@@ -1164,5 +1276,35 @@ mod tests {
         for (path, text) in texts {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{} was written again", path.display());
         }
+    }
+
+    #[test]
+    fn r12_the_service_never_takes_a_mysql_applied_that_did_not_come_from_the_commit_reply() {
+        // Ruling R12 of the owner's decisions (B19's own test), the backstop above the engines.
+        let mysql = Some(crate::engine::MYSQL);
+        let from = |learned: &str| ApplyOutcome::Applied {
+            execution: Execution { outcome: "applied".into(), transaction_id: String::new(), transaction_time: "t".into(), row_digests: vec![], learned_from: learned.into() },
+            applied_rows: Some(vec![]),
+        };
+        for learned in ["marker from an earlier attempt", "recovery", ""] {
+            match no_mysql_applied_but_from_commit(mysql, from(learned)) {
+                ApplyOutcome::Unknown(s) => {
+                    assert_eq!(s, format!("Unknown. {}", crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER));
+                    assert!(crate::engine::words::cannot_decide(mysql, Some(&s)), "{s}");
+                }
+                _ => panic!("{learned}: another outcome"),
+            }
+        }
+        assert!(matches!(no_mysql_applied_but_from_commit(mysql, from("commit reply")), ApplyOutcome::Applied { .. }));
+        // Postgres keeps its witnesses: unchanged.
+        for engine in [None, Some(crate::engine::POSTGRESQL)] {
+            assert!(matches!(no_mysql_applied_but_from_commit(engine, from("marker from an earlier attempt")), ApplyOutcome::Applied { .. }));
+            assert!(matches!(no_mysql_recovered_applied(engine, RecoveryOutcome::Applied { transaction_id: "7".into(), transaction_time: "t".into(), note: String::new() }), RecoveryOutcome::Applied { .. }));
+        }
+        assert!(matches!(
+            no_mysql_recovered_applied(mysql, RecoveryOutcome::Applied { transaction_id: String::new(), transaction_time: "t".into(), note: String::new() }),
+            RecoveryOutcome::Unknown(s) if s == crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER
+        ));
+        assert!(matches!(no_mysql_recovered_applied(mysql, RecoveryOutcome::NotApplied("n".into())), RecoveryOutcome::NotApplied(_)));
     }
 }

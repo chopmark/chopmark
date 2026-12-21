@@ -179,7 +179,11 @@ pub const CANNOT_DECIDE: &str = "Chopmark cannot decide this from the database";
 /// engine writes the phrase (review R6b-19).
 pub fn cannot_decide(engine_id: Option<&str>, reason: Option<&str>) -> bool {
     match engine_id {
-        Some(crate::engine::MYSQL) => reason.is_some_and(|r| r.contains(CANNOT_DECIDE)),
+        // Ruling R29 of the owner's decisions (audit A16-3): read from the fixed start of
+        // Chopmark's own reason ("Unknown. " where the service or the apply puts it, then the
+        // phrase), never from the phrase found anywhere in it, since a reason quotes key text the
+        // agent can choose.
+        Some(crate::engine::MYSQL) => reason.is_some_and(|r| r.strip_prefix("Unknown. ").unwrap_or(r).starts_with(CANNOT_DECIDE)),
         None | Some(crate::engine::POSTGRESQL) => reason.is_some_and(postgres_cannot_decide),
         Some(_) => false,
     }
@@ -194,6 +198,56 @@ pub fn cannot_decide(engine_id: Option<&str>, reason: Option<&str>) -> bool {
 fn postgres_cannot_decide(reason: &str) -> bool {
     let rest = reason.strip_prefix("Unknown. ").and_then(|r| r.strip_prefix(CANNOT_DECIDE)).and_then(|r| r.strip_prefix(": "));
     rest.is_some_and(|r| r.starts_with("chopmark.applied ") || r.starts_with("Postgres "))
+}
+
+/// The first sentence of MySQL's pace once it has read a change several rounds in a row and it did
+/// not decide it (engine.rs, `cannot_decide`), said right after `CANNOT_DECIDE` and ": ".
+pub const PACE_READ: &str = "recovery read chopmark.applied (and, where they could decide it, the change's rows) several rounds in a row, and what it read does not show whether the change was written.";
+
+/// The pace's sentence of looking again, said right after PACE_READ.
+pub const PACE_LOOKS_AGAIN: &str = "It looks again less and less often, at most every 5 minutes.";
+
+/// What a closed change says of recovery (ruling R28 of the owner's decisions, audit A16-2).
+pub const NO_LONGER_READS: &str = "Recovery no longer reads this change.";
+
+/// The sentences of what recovery does next that end a reason of MySQL's recovery
+/// (`marker::recovery_cannot`, and every "Recovery cannot decide" round), as it writes them.
+const TRY_AGAIN: &str = "Chopmark will try again.";
+const PUT_BACK: &str = "If chopmark.applied was emptied or replaced by mistake, putting back its rows as they were just before that lets Chopmark decide.";
+
+/// A reason without the pace's sentence that says recovery looks again (ruling R6 of the owner's
+/// decisions): for the page of a change Chopmark cannot decide, where a person must look. Ruling
+/// R29 (audit A16-4): only Chopmark's own sentence, whole, where the pace writes it (right after its
+/// fixed start: "Unknown. ", the phrase and ": ", then PACE_READ, each where the reason has it), is
+/// taken out; nothing is ever filtered by words found elsewhere, since a reason quotes key text the
+/// agent can choose. Any other reason is given back as it is.
+pub fn without_looking_again(reason: &str) -> String {
+    let mut head = 0;
+    if reason.starts_with("Unknown. ") {
+        head += "Unknown. ".len();
+    }
+    let lead = format!("{CANNOT_DECIDE}: ");
+    if reason[head..].starts_with(&lead) {
+        head += lead.len();
+    }
+    match reason[head..].strip_prefix(&format!("{PACE_READ} {PACE_LOOKS_AGAIN}")) {
+        Some(after) => format!("{}{PACE_READ}{after}", &reason[..head]),
+        None => reason.to_string(),
+    }
+}
+
+/// The reason of a change a person closed, as the agent and the page are given it (rulings R1, R28
+/// and R29): what Chopmark found stays; the pace's sentence of looking again (`without_looking_again`)
+/// and the sentences of what recovery does next, each whole where recovery writes it at the end
+/// (TRY_AGAIN, then PUT_BACK), go; NO_LONGER_READS ends it. The record keeps its reason as it is.
+pub fn closed_reason(reason: &str) -> String {
+    let mut kept = without_looking_again(reason).trim_end().to_string();
+    for tail in [TRY_AGAIN, PUT_BACK] {
+        if let Some(before) = kept.strip_suffix(tail) {
+            kept = before.trim_end().to_string();
+        }
+    }
+    if kept.is_empty() { NO_LONGER_READS.to_string() } else { format!("{kept} {NO_LONGER_READS}") }
 }
 
 /// How a MySQL apply whose COMMIT outcome it could not know begins its sentence (ruling E8): no
@@ -233,6 +287,41 @@ pub const AS_SEEN: &str = "most likely not written";
 /// chopmark.applied that is not its proof, for a record read from disk (ruling E7): known of this
 /// attempt only. The page and the agent's next step key on it.
 pub const THIS_ATTEMPT: &str = "This attempt wrote nothing, and Chopmark left that row as it is.";
+
+// ---- ruling R12 of the owner's decisions (audit M7): no witness on MySQL ----------------------
+//
+// MySQL gives this build no witness that only the server writes: the seal travels in the text of
+// the marker INSERT, which other accounts can read, and an account with RELOAD can make COMMIT fail
+// at will. So on MySQL a change is applied only when Chopmark itself got the server's OK to COMMIT.
+// A marker row with the right seal, after a COMMIT whose answer was an error, was lost or was never
+// recorded, makes the change "cannot decide", and what Chopmark found says these three things, word
+// for word (the conformance suite pins them: conformance/test/mysql/helpers/no-witness.ts). Here,
+// always compiled, so that the page can name the rows of any MySQL record.
+
+/// R12: the marker row is there with the right seal, which is what a committed write leaves.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub const MYSQL_SEALED: &str = "chopmark.applied holds this change's marker row with the right seal, which is what a committed write leaves.";
+
+/// R12: on MySQL this build cannot prove who wrote that row.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub const MYSQL_NO_PROOF: &str = "On MySQL this build cannot prove who wrote that row.";
+
+/// How R12's sentence that names the rows to look at begins: "Rows to look at in app.t, by primary
+/// key: " (then each key as Chopmark shows a key, ["1"], joined by ", ", and a full stop).
+pub fn mysql_rows_to_look_at_start(table: &str) -> String {
+    format!("Rows to look at in {table}, by primary key: ")
+}
+
+/// R12's sentence that names the rows to look at: every row of the change, by its primary key.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub fn mysql_rows_to_look_at(table: &str, keys: &[String]) -> String {
+    format!("{}{}.", mysql_rows_to_look_at_start(table), keys.join(", "))
+}
+
+/// The service's backstop (R12): what a MySQL change says if an engine ever gave an "applied" that
+/// does not come from the server's OK to COMMIT, received by Chopmark itself. The MySQL engine never
+/// gives one; this keeps such an outcome from ever being taken.
+pub const MYSQL_NO_OUTCOME_FROM_MARKER: &str = "Chopmark cannot decide this from the database: the engine said this change was applied, but not from the server's OK to COMMIT that Chopmark itself received, and on MySQL this build takes nothing else as proof that a change was written. A person must look: MySQL's binary log, where it is kept, shows which transactions wrote the change's rows and its marker row.";
 
 /// Whether a MySQL change is "not applied" by such an apply, and its rows do not show that it was
 /// most likely not written: whether it was written before is not known (ruling E7). The page
@@ -445,14 +534,15 @@ fn listed(items: &[String]) -> String {
     }
 }
 
-/// The page's one line on a change to a table with expressions of its owner (rulings H3, H4):
-/// what they are, and that their cost is the table's own. One sentence holds the computing, the
-/// write, the cost and whose it is; none for a table with no such expression.
+/// The page's note on a change to a table with expressions of its owner (rulings H3, H4): what
+/// they are, and that their cost is the table's own. Its first sentence holds the computing, every
+/// write, the cost and whose it is; ruling R6 of the owner's decisions: it opens with short
+/// sentences, and the list comes last. None for a table with no such expression.
 pub fn mysql_computed_on_write(shape: &str) -> Option<String> {
     let named = mysql_owner_expressions(shape);
     (!named.is_empty()).then(|| {
         format!(
-            "MySQL computes expressions of this table's owner when it writes the table's rows, for this change (its preview and its apply) as for every other write, at a cost that is the table's own and that Chopmark cannot bound: {}.",
+            "MySQL computes some of this table's values every time it writes its rows, at a cost that is the table's own and Chopmark cannot bound. The agent did not ask for these values, and this change's preview and apply are writes too. They are: {}.",
             listed(&named)
         )
     })
@@ -493,6 +583,22 @@ fn mysql_auto_updated(shape: &str) -> Vec<String> {
         .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(str::to_string))
         .collect()
 }
+
+/// How the Database page says a reason of serve's (ruling R6 of the owner's decisions): MySQL's
+/// sentence that it takes no deletes, which the agent is given as it is, names "this build" and
+/// no other table on the page. Any other reason is said as serve says it.
+pub fn page_reason(reason: &str) -> Option<&'static str> {
+    (reason == MYSQL_DELETES).then_some(MYSQL_DELETES_PAGE)
+}
+
+/// MySQL's reason for every table that it takes no deletes, as serve, describe and propose say it.
+pub const MYSQL_DELETES: &str = "Deletes are not possible on MySQL in this release: Chopmark cannot see which other tables refer to this one.";
+
+/// The same on the Database page, said once (rulings R4 and R6 of the owner's decisions).
+pub const MYSQL_DELETES_PAGE: &str = "this build takes no deletes on MySQL, since Chopmark cannot see which other tables refer to a table's rows.";
+
+/// The Database page's sentence on inserts on MySQL, said once beside it (ruling R4).
+pub const MYSQL_INSERTS_PAGE: &str = "An insert cannot be undone through Chopmark: undoing it would delete rows.";
 
 fn mysql_auto_summary(column: &str, rows: usize) -> String {
     match rows {
@@ -855,5 +961,25 @@ In read, name tables with their schema (public.customers): read runs with search
         assert!(!said.contains(".."), "{said}");
         assert_eq!((POSTGRES.computed_on_write)(&computed), None);
         assert_eq!((MYSQL.computed_on_write)(&computed).as_deref(), Some(said.as_str()));
+    }
+
+    #[test]
+    fn r29_r12_a_mysql_reason_says_cannot_decide_only_at_its_start() {
+        // Rulings R29 (audit A16-3) and R12 (B19's own test): the state is read from the fixed start
+        // of Chopmark's own reason, never from the phrase quoted inside it (key text the agent chose).
+        let mysql = Some(crate::engine::MYSQL);
+        for start in ["", "Unknown. "] {
+            assert!(cannot_decide(mysql, Some(&format!("{start}{CANNOT_DECIDE}: x"))));
+            assert!(cannot_decide(mysql, Some(&format!("{start}{MYSQL_NO_OUTCOME_FROM_MARKER}"))));
+            let quoted = format!("{start}Recovery cannot decide: the row with primary key [\"{CANNOT_DECIDE}\"] changed since.");
+            assert!(!cannot_decide(mysql, Some(&quoted)), "{quoted}");
+            assert!(unknown_while_reading(mysql, crate::model::Status::Unknown, Some(&quoted)));
+        }
+        assert!(!cannot_decide(mysql, Some("Unknown. Unknown. Chopmark cannot decide this from the database: x")));
+        // R12's sentences are fixed text, and the rows' sentence is built from its start.
+        assert_eq!(mysql_rows_to_look_at("app.t", &["[\"1\"]".into(), "[\"2\"]".into()]), "Rows to look at in app.t, by primary key: [\"1\"], [\"2\"].");
+        assert!(mysql_rows_to_look_at("app.t", &[]).starts_with(&mysql_rows_to_look_at_start("app.t")));
+        assert!(MYSQL_SEALED.ends_with("which is what a committed write leaves.") && MYSQL_NO_PROOF == "On MySQL this build cannot prove who wrote that row.");
+        assert!(MYSQL_NO_OUTCOME_FROM_MARKER.starts_with(CANNOT_DECIDE));
     }
 }

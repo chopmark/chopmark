@@ -511,6 +511,59 @@ pub struct Change {
     /// by the digest.
     #[serde(rename = "agentName", default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// What a person recorded when they closed a change Chopmark could not decide from the
+    /// database (ruling R1 of the owner's decisions): "written", "not written", or closed without
+    /// an outcome, and when. Chopmark's own status stays "unknown": this is the person's record
+    /// beside it, never a verdict of Chopmark's. Absent on every other change and in earlier
+    /// records. Not covered by the digest: it is written after the review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+}
+
+/// What a person recorded when they closed a change Chopmark could not decide (ruling R1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recorded {
+    /// "It was written".
+    #[serde(rename = "written")]
+    Written,
+    /// "It was not written".
+    #[serde(rename = "not written")]
+    NotWritten,
+    /// "Dismiss": closed without an outcome.
+    #[serde(rename = "dismissed")]
+    Dismissed,
+}
+
+impl Recorded {
+    /// The word the record keeps.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Recorded::Written => "written",
+            Recorded::NotWritten => "not written",
+            Recorded::Dismissed => "dismissed",
+        }
+    }
+
+    /// The word a page's address and form carry (`?decide=written`, `recorded=not-written`).
+    pub fn form_word(self) -> &'static str {
+        match self {
+            Recorded::Written => "written",
+            Recorded::NotWritten => "not-written",
+            Recorded::Dismissed => "dismiss",
+        }
+    }
+
+    pub fn from_form_word(word: &str) -> Option<Recorded> {
+        [Recorded::Written, Recorded::NotWritten, Recorded::Dismissed].into_iter().find(|r| r.form_word() == word)
+    }
+}
+
+/// A person's record of a change Chopmark could not decide (ruling R1): what they recorded, and
+/// when (UTC, as every time in a record).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    pub recorded: Recorded,
+    pub at: String,
 }
 
 /// How many changed cells of each stale row the record keeps (design section 24.13, M3).

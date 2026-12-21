@@ -1,6 +1,6 @@
 # Running Chopmark as a separate user
 
-> These steps have been checked against the manual pages and the code. They have not yet been run end to end on a real machine. This notice is removed when they have been.
+> These steps have been checked against the manual pages and the code. The Linux steps of this guide are run from start to end by a job of this repository's CI on every push, with the script `tools/separate-user-linux.sh`. The macOS steps have not yet been run by a person.
 
 Chopmark keeps the passwords of its two database roles in `config.json`, in its data directory. That file is readable only by the operating-system user who ran `chopmark init`, and by an administrator. An agent that runs as that same user can read it too, and then connect to the database directly, around Chopmark. File permissions do not stop it.
 

@@ -688,6 +688,7 @@ async fn preview_in(
         dismissed_at: None,
         table_rows_estimate: None,
         agent_name: None,
+        closed: None,
     })
 }
 

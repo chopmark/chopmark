@@ -396,9 +396,13 @@
       load(t.href, { push: true, focus: 'item' });
       return;
     }
-    if (act === 'approve' || act === 'reject' || act === 'cancel') {
+    // The bar's modes: Approve, Reject, and the three actions that close a change Chopmark cannot
+    // decide (ruling R1 of the owner's decisions); Cancel goes back to the button it came from.
+    if (act === 'approve' || act === 'reject' || act === 'cancel' || (act && act.indexOf('close-') === 0)) {
       e.preventDefault();
-      load(t.href, { mode: true, back: act === 'cancel' ? (location.search.indexOf('decide=reject') >= 0 ? 'reject' : 'approve') : null });
+      var from = /[?&]decide=([a-z-]+)/.exec(location.search);
+      var back = !from || from[1] === 'approve' ? 'approve' : from[1] === 'reject' ? 'reject' : 'close-' + from[1];
+      load(t.href, { mode: true, back: act === 'cancel' ? back : null });
       return;
     }
     if (act === 'only') {
@@ -449,7 +453,7 @@
       return;
     }
     if (act === 'off' || act === 'refused') {
-      // A greyed Approve or Reject while deciding is off says why: the bar's own sentence.
+      // The greyed Approve while deciding is off says why: the bar's own sentence.
       offSay(t);
       return;
     }
@@ -866,7 +870,9 @@
     } else if (key === 'k' || key === 'K') {
       e.preventDefault();
       step(-1);
-    } else if ((key === 'a' || key === 'A' || key === 'r' || key === 'R') && doc.querySelector('.decide [aria-disabled=true]')) {
+    } else if ((key === 'a' || key === 'A') && doc.querySelector('.decide [aria-disabled=true]')) {
+      // Ruling R2 of the owner's decisions: while deciding is off only Approve is greyed; R still
+      // opens the rejection.
       e.preventDefault();
       offSay(doc.querySelector('.decide [aria-disabled=true]'));
     } else if (key === 'a' || key === 'A') {
@@ -1079,7 +1085,7 @@
   var unknownTimer = null;
   function watchUnknown() {
     window.clearTimeout(unknownTimer);
-    if (!doc.querySelector('.decide[data-mode=checking]')) return;
+    if (!doc.querySelector('.decide[data-mode=checking],.decide[data-mode=cannot]')) return;
     unknownTimer = window.setTimeout(function () {
       var before = doc.querySelector('#detail .d-meta');
       if (!idle() || !before) return watchUnknown();
@@ -1114,7 +1120,7 @@
   }
   function unreachableSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
-    say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. Deciding waits until it is back.');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. You can read and reject; approving waits until it is back.');
   }
   // Ruling X2 of the page states: said once, when the state begins; deciding stays on.
   function readerSay() {
@@ -1125,9 +1131,9 @@
   // state begins; the bar is not a live region of its own (ruling V1).
   function refusedSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
-    say((ws ? ws.getAttribute('data-name') : 'The database') + ": the server's version changed. Deciding waits until serve is started again.");
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ": the server's version changed. You can read and reject; approving waits until serve is started again.");
   }
-  // A greyed button of the decision bar, pressed or asked for with A or R: the sentence that
+  // The greyed Approve of the decision bar, pressed or asked for with A: the sentence that
   // describes it (aria-describedby), which says why deciding is off, in either state.
   function offSay(button) {
     var why = button && doc.getElementById(button.getAttribute('aria-describedby') || 'offWhy');
@@ -1222,7 +1228,7 @@
     // never the form's address (design section 26.14, B8).
     var pane = doc.getElementById('detail');
     var here = pane && pane.getAttribute('data-here');
-    if (here && /\/(approve|reject|dismiss)$/.test(location.pathname)) {
+    if (here && /\/(approve|reject|dismiss|close)$/.test(location.pathname)) {
       var to = new URL(here, location.href);
       if (to.origin === location.origin && to.pathname !== location.pathname) history.replaceState(null, '', to.href + location.hash);
     }

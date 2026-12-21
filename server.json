@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.chopmark/chopmark",
   "title": "Chopmark",
-  "description": "Postgres MCP server: agents read and propose row changes, and a person approves every write.",
+  "description": "Postgres and MySQL (preview) MCP server: agents propose row changes; a person approves each write.",
   "websiteUrl": "https://chopmark.dev",
   "repository": {
     "url": "https://github.com/chopmark/chopmark",

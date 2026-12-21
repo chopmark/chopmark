@@ -49,6 +49,9 @@ pub struct ChangeSummary {
     /// An unknown change Chopmark cannot decide from the database: a person must look (ruling U5
     /// of the page states; `engine::words::cannot_decide`).
     pub cannot_decide: bool,
+    /// What a person recorded when they closed it (ruling R1 of the owner's decisions): it has left
+    /// the Inbox, and recovery no longer reads it.
+    pub closed: Option<crate::model::Closed>,
     /// Its record is of a format this build reads (format 1). Another format's is listed and
     /// shown as unreadable, and never read by recovery or at start-up (audit R1-5, R1-6, R1-9).
     pub readable: bool,
@@ -93,6 +96,7 @@ impl ChangeSummary {
             other_engine: was_other_engine(change.status, change.status_reason.as_deref()),
             read_note: crate::engine::words::not_applied_note(change.engine.as_deref(), change.status, change.status_reason.as_deref()),
             cannot_decide: change.status == Status::Unknown && crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref()),
+            closed: change.closed.clone(),
             readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
@@ -143,6 +147,8 @@ struct Record {
     document_count: Option<usize>,
     #[serde(default)]
     execution: Option<ExecutionId>,
+    #[serde(default)]
+    closed: Option<crate::model::Closed>,
 }
 
 /// The one field of a receipt's execution the index keeps.
@@ -188,8 +194,9 @@ pub enum Listing {
     #[allow(dead_code)]
     All,
     Status(Status),
-    /// As the Inbox's Needs attention: unknown and approved changes, and changes that went
-    /// stale or were not applied in the last 24 hours.
+    /// As the Inbox's Needs a look: unknown changes Chopmark cannot decide and no person has
+    /// closed, and changes that went stale or were not applied in the last 24 hours (rulings R1
+    /// and R6 of the owner's decisions).
     Attention,
     /// Every change of any of these statuses, most recently updated first (History's filters,
     /// design section 26.5).
@@ -259,18 +266,20 @@ impl Index {
         self.by_status.get(&status).into_iter().flat_map(|s| s.iter().rev())
     }
 
-    /// What needs attention, most recently updated first, and how many there are: the
-    /// first `take` after `skip`, merged from the sorted sets, so the work is bounded by
-    /// what is asked for and by the changes that need attention (design section 24.12).
+    /// What needs a look, most recently updated first, and how many there are: the first `take`
+    /// after `skip`, merged from the sorted sets, so the work is bounded by what is asked for and
+    /// by the changes that need a look (design section 24.12). Ruling R6 of the owner's decisions:
+    /// a change Chopmark is still settling ("Checking") is not here (`checking`); ruling R1: nor is
+    /// one a person closed.
     fn attention(&self, now_ms: i64, skip: usize, take: usize) -> (usize, Vec<String>) {
         let recent = |o: &&Order| ms_from_iso(&o.0).is_some_and(|at| now_ms - at <= 86_400_000);
         let wanted = skip.saturating_add(take);
         let mut candidates: Vec<&Order> = Vec::new();
         let mut total = 0;
-        for status in [Status::Unknown, Status::Approved] {
-            total += self.by_status.get(&status).map_or(0, |s| s.len());
-            candidates.extend(self.newest(status).take(wanted));
-        }
+        let open = |o: &&Order| self.entries.get(&o.1).is_some_and(|e| e.cannot_decide && e.closed.is_none());
+        let undecided: Vec<&Order> = self.newest(Status::Unknown).filter(open).collect();
+        total += undecided.len();
+        candidates.extend(undecided.into_iter().take(wanted));
         for status in [Status::Stale, Status::NotApplied] {
             // A change the person dismissed has left the Inbox; History keeps it.
             let shown = |o: &&Order| !self.entries.get(&o.1).is_some_and(|e| e.dismissed);
@@ -295,6 +304,17 @@ impl Index {
         }
         candidates.sort_by(|a, b| b.cmp(a));
         (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
+    }
+
+    /// The changes Chopmark is still settling by itself ("Checking", ruling R6 of the owner's
+    /// decisions), most recently updated first: approved ones being written, and unknown ones it
+    /// has not given up on. The Inbox shows them with the changes that wait, as the approved mock
+    /// does.
+    fn checking(&self) -> Vec<String> {
+        let settling = |o: &&Order| self.entries.get(&o.1).is_some_and(|e| e.status == Status::Approved || (!e.cannot_decide && e.closed.is_none()));
+        let mut out: Vec<&Order> = self.newest(Status::Approved).chain(self.newest(Status::Unknown)).filter(settling).collect();
+        out.sort_by(|a, b| b.cmp(a));
+        out.into_iter().map(|o| o.1.clone()).collect()
     }
 
     fn summaries(&self, ids: impl IntoIterator<Item = String>) -> Vec<ChangeSummary> {
@@ -357,6 +377,7 @@ impl ChangeStore {
                 other_engine: was_other_engine(record.status, record.status_reason.as_deref()),
                 read_note: crate::engine::words::not_applied_note(record.engine.as_deref(), record.status, record.status_reason.as_deref()),
                 cannot_decide: record.status == Status::Unknown && crate::engine::words::cannot_decide(record.engine.as_deref(), record.status_reason.as_deref()),
+                closed: record.closed,
                 readable,
                 agent_name: record.agent_name,
                 flags,
@@ -433,12 +454,14 @@ impl ChangeStore {
 
     /// What the Inbox shows (design sections 24.6 and 24.12): every change waiting for
     /// review, newest first (at most maxPendingChanges); up to ATTENTION_SHOWN changes that
-    /// need attention, most recently updated first; and how many need attention in all.
-    /// From the index alone.
+    /// need a look, most recently updated first, then every change Chopmark is still settling
+    /// (ruling R6 of the owner's decisions: the Inbox shows those with the changes that wait);
+    /// and how many need a look in all. From the index alone.
     pub fn inbox(&self, now_ms: i64) -> Result<(Vec<ChangeSummary>, Vec<ChangeSummary>, usize), String> {
         let index = self.index.lock().expect("index");
         let waiting: Vec<String> = index.newest(Status::Pending).map(|o| o.1.clone()).collect();
-        let (total, attention) = index.attention(now_ms, 0, ATTENTION_SHOWN);
+        let (total, mut attention) = index.attention(now_ms, 0, ATTENTION_SHOWN);
+        attention.extend(index.checking());
         Ok((index.summaries(waiting), index.summaries(attention), total))
     }
 
@@ -685,6 +708,7 @@ pub mod tests {
             dismissed_at: None,
             table_rows_estimate: None,
             agent_name: None,
+            closed: None,
         }
     }
 

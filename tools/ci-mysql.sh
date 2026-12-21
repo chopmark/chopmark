@@ -12,8 +12,8 @@
 #   tools/ci-mysql.sh run
 #       Runs the suite as it is run on the laptop: the four heaviest files one after the other,
 #       each alone with CHOPMARK_TEST_MYSQL_CONCURRENCY=1, then every other file in one run, three
-#       at a time. It needs CHOPMARK_TEST_COMMAND (the build with MySQL support),
-#       CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (the default build, for MY-INIT-06) and
+#       at a time. It needs CHOPMARK_TEST_COMMAND (the release binary, which has MySQL support),
+#       CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (a build without the mysql feature, for MY-INIT-06) and
 #       CHOPMARK_TEST_EARLIER_COMMAND (release 0.3.0, for MY-INIT-05). A failed run does not stop
 #       the next, so one CI run shows every failure. At the end it prints the totals of all runs in
 #       one line, and exits 1 when a run failed or printed no totals, or when MY-INIT-05 or
@@ -193,8 +193,8 @@ run_suite() {
 
   node --version
   "$CHOPMARK_TEST_MYSQLD" --version
-  echo "With MySQL support: $("$CHOPMARK_TEST_COMMAND" version) ($("$CHOPMARK_TEST_COMMAND" help 2>&1 | tail -n 1))"
-  echo "Default build: $("$CHOPMARK_TEST_POSTGRES_ONLY_COMMAND" version) ($("$CHOPMARK_TEST_POSTGRES_ONLY_COMMAND" help 2>&1 | tail -n 1))"
+  echo "Release binary: $("$CHOPMARK_TEST_COMMAND" version) ($("$CHOPMARK_TEST_COMMAND" help 2>&1 | tail -n 1))"
+  echo "Build without MySQL support: $("$CHOPMARK_TEST_POSTGRES_ONLY_COMMAND" version) ($("$CHOPMARK_TEST_POSTGRES_ONLY_COMMAND" help 2>&1 | tail -n 1))"
   echo "Earlier release: $("$CHOPMARK_TEST_EARLIER_COMMAND" version)"
 
   # Each heavy file picks itself alone, and no other file picks a heavy one, so each runs once.

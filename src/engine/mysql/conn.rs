@@ -338,9 +338,57 @@ pub fn binlog_refusal(log_bin: &str, sync_binlog: &str) -> Option<String> {
     ))
 }
 
+/// Ruling R14 of the owner's decisions (audit M7A-5): why init and serve stop on a server whose
+/// binary log is on in STATEMENT format, word for word (conformance mysql/binlog-format.test.ts).
+pub const STATEMENT_REFUSED: &str = "MySQL refuses Chopmark's writes when the binary log is on and binlog_format is STATEMENT.";
+
+/// R14: what to set.
+pub const SET_ROW: &str = "Set binlog_format to ROW, for example with SET PERSIST binlog_format = 'ROW', then try again.";
+
+/// R14: why MySQL refuses them, said after STATEMENT_REFUSED.
+pub const STATEMENT_WHY: &str = "Chopmark writes at READ COMMITTED, and InnoDB logs such writes only as rows, so MySQL refuses each of them in that format.";
+
+/// R14: whether a server refuses Chopmark's writes, from `@@global.log_bin` and
+/// `@@global.binlog_format` as read (pure). ROW and MIXED go on (MIXED logs these writes as rows);
+/// so does a server whose binary log is off, or one that has no binlog_format (None). A log_bin
+/// that cannot be read counts as on, as in `binlog_refusal`.
+pub fn statement_format(log_bin: &str, binlog_format: Option<&str>) -> bool {
+    log_bin != "0" && binlog_format.is_some_and(|f| f.trim().eq_ignore_ascii_case("STATEMENT"))
+}
+
+/// R14: reads `@@global.log_bin` and `@@global.binlog_format` (any account may), and says whether
+/// the server refuses Chopmark's writes. A server that knows no binlog_format (MySQL error 1193,
+/// an unknown system variable) does not.
+pub async fn refuses_statement_format(conn: &mut Conn) -> Result<bool, WireError> {
+    match rows(conn, super::sql::binlog_format().text()).await {
+        Ok(found) => {
+            let row = found.into_iter().next().unwrap_or_default();
+            let log_bin = row.first().cloned().flatten().unwrap_or_default();
+            Ok(statement_format(&log_bin, row.get(1).cloned().flatten().as_deref()))
+        }
+        Err(WireError::Server(e)) if e.code == 1193 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r14_only_a_binary_log_on_in_statement_format_refuses() {
+        // Ruling R14 (B19's own test).
+        for format in ["STATEMENT", "statement", " STATEMENT "] {
+            assert!(statement_format("1", Some(format)), "{format}");
+            assert!(statement_format("", Some(format)), "a value that cannot be read counts as the binary log on");
+            assert!(!statement_format("0", Some(format)), "the binary log off: the format does not matter");
+        }
+        for format in [Some("ROW"), Some("MIXED"), None] {
+            assert!(!statement_format("1", format), "{format:?}");
+        }
+        assert!(STATEMENT_REFUSED.ends_with("binlog_format is STATEMENT.") && SET_ROW.contains("SET PERSIST binlog_format = 'ROW'"));
+        assert_eq!(super::super::sql::binlog_format().text(), "SELECT @@global.log_bin, @@global.binlog_format");
+    }
 
     #[test]
     fn read_only_and_durability_are_named_with_their_values() {

@@ -1120,9 +1120,13 @@ pub async fn apply_change(
 /// Decides the outcome of a change whose COMMIT reply was lost, under the same
 /// database lock `key` its apply took (lock_key).
 pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change, seal: &Seal<'_>, key: &str) -> RecoveryOutcome {
+    // Ruling R27 of the owner's decisions (audit A16-1): a round that could not reach the database
+    // (no connection, or one that broke) gives no verdict and saves no reason, as one that could not
+    // ask it does (ruling G1), so a change Chopmark could not decide stays so while the database is
+    // away. The service shows the sentence while it lasts.
     let mut conn = match Conn::connect(writer, "recovery", Duration::from_secs(5)).await {
         Ok(c) => c,
-        Err(e) => return RecoveryOutcome::Unknown(format!("Recovery could not connect: {e}")),
+        Err(e) => return RecoveryOutcome::NoVerdict(format!("Recovery could not connect: {e}")),
     };
     conn.set_reply_timeout(Some(reply_deadline(limits.statement_timeout_ms.max(limits.recovery_lock_timeout_ms))));
     conn.set_catalog_budget(limits.catalog_max_bytes);
@@ -1133,6 +1137,7 @@ pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change,
     conn.close().await;
     match outcome {
         Ok(o) => o,
+        Err(e @ PgError::Lost(_)) => RecoveryOutcome::NoVerdict(format!("Recovery failed: {e}. Chopmark will try again.")),
         Err(e) => RecoveryOutcome::Unknown(format!("Recovery failed: {e}. Chopmark will try again.")),
     }
 }

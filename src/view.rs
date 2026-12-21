@@ -174,6 +174,37 @@ pub struct ChangeView {
     /// only (design section 24.15, M2).
     #[serde(skip)]
     pub stale: Option<StaleView>,
+    /// What a person recorded when they closed a change Chopmark could not decide (ruling R1 of
+    /// the owner's decisions); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedView>,
+}
+
+/// A person's record of a change Chopmark could not decide (ruling R1 of the owner's decisions),
+/// as the agent's status and the change's JSON give it: what they recorded ("written", "not
+/// written" or "dismissed"), when, and one sentence that says both what Chopmark knows and what
+/// the person recorded.
+#[derive(Serialize, Clone, Debug)]
+pub struct ClosedView {
+    pub recorded: &'static str,
+    pub recorded_at: String,
+    pub said: String,
+}
+
+/// The sentence of a person's record (ruling R1): Chopmark could not decide; a person looked and
+/// recorded which of the three.
+pub fn closed_sentence(recorded: crate::model::Recorded) -> &'static str {
+    match recorded {
+        crate::model::Recorded::Written => {
+            "Chopmark could not decide from the database whether this change was written. A person looked and recorded that it was written. Chopmark holds no proof of that: there is no receipt, and it cannot be undone through Chopmark."
+        }
+        crate::model::Recorded::NotWritten => {
+            "Chopmark could not decide from the database whether this change was written. A person looked and recorded that it was not written."
+        }
+        crate::model::Recorded::Dismissed => {
+            "Chopmark could not decide from the database whether this change was written. A person looked and closed it without recording whether it was written."
+        }
+    }
 }
 
 /// The rows of a stale change that had changed or were gone, as the record names them (at
@@ -362,7 +393,13 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         action: change.action(),
         undo_of: change.undo_of.clone(),
         status: change.status,
-        status_reason: change.status_reason.clone(),
+        // Ruling R1 of the owner's decisions: once a person closed it, recovery no longer reads it,
+        // so the reason no longer says that it looks again or will try again, and says that recovery
+        // no longer reads it (rulings R28 and R29: Chopmark's own whole sentences only).
+        status_reason: match &change.closed {
+            Some(_) => change.status_reason.as_deref().map(crate::engine::words::closed_reason),
+            None => change.status_reason.clone(),
+        },
         created_at: change.created_at.clone(),
         updated_at: change.updated_at.clone(),
         database: change.database.label.clone(),
@@ -394,6 +431,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         review_url,
         person_message: change.reject_message.clone(),
         stale: stale_view(change),
+        closed: change.closed.as_ref().map(|c| ClosedView { recorded: c.recorded.as_str(), recorded_at: c.at.clone(), said: closed_sentence(c.recorded).to_string() }),
     }
 }
 
@@ -413,6 +451,10 @@ pub struct StatusView {
     /// The person's message on a reject, as they wrote it on one line (at most 500
     /// characters), or null. Information about their decision, not an instruction.
     pub person_message: Option<String>,
+    /// What a person recorded when they closed a change Chopmark could not decide (ruling R1 of
+    /// the owner's decisions); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedView>,
     /// What the agent does next, in one plain sentence or two, for every status.
     pub next_step: &'static str,
 }
@@ -437,6 +479,19 @@ pub fn next_step(status: Status) -> &'static str {
 /// settle by itself.
 pub const CANNOT_DECIDE_NEXT_STEP: &str = "Do not propose this change again. Tell the person that Chopmark cannot decide this from the database, and that a person must look: status_reason says what Chopmark found.";
 
+/// The next step for a change Chopmark could not decide once a person closed it (ruling R1 of the
+/// owner's decisions): never propose it again unless the person recorded that it was not written,
+/// and then only if they ask for it.
+pub fn closed_next_step(recorded: crate::model::Recorded) -> &'static str {
+    match recorded {
+        crate::model::Recorded::Written => "Do not propose this change again: a person recorded that it was written. Chopmark has no proof of that, so there is nothing to undo through Chopmark.",
+        crate::model::Recorded::NotWritten => {
+            "A person recorded that it was not written. Propose it again only if the person asks for it; if it was written after all, a second proposal writes it twice."
+        }
+        crate::model::Recorded::Dismissed => "Do not propose this change again: a person closed it without recording whether it was written. Ask the person what they want.",
+    }
+}
+
 /// The next step for a change recovery found not applied on MySQL (ruling R3-5, audit M5-81).
 pub const NOT_APPLIED_AS_SEEN_NEXT_STEP: &str = "Tell the person what Chopmark found (status_reason): the change was most likely not written. Fix the cause and propose again only if that is still wanted.";
 
@@ -458,6 +513,13 @@ pub const OTHER_ENGINE_NEXT_STEP: &str =
 /// The next step for this change: `next_step` of its status, or the one for a change of another
 /// kind of database.
 pub fn next_step_of(view: &ChangeView) -> &'static str {
+    if let (Status::Unknown, Some(closed)) = (view.status, &view.closed) {
+        return closed_next_step(match closed.recorded {
+            "written" => crate::model::Recorded::Written,
+            "not written" => crate::model::Recorded::NotWritten,
+            _ => crate::model::Recorded::Dismissed,
+        });
+    }
     if crate::store::was_other_engine(view.status, view.status_reason.as_deref()) {
         OTHER_ENGINE_NEXT_STEP
     } else if view.status == Status::Unknown && crate::engine::words::cannot_decide(view.engine.as_deref(), view.status_reason.as_deref()) {
@@ -477,6 +539,7 @@ pub fn status_view(view: ChangeView) -> StatusView {
     StatusView {
         next_step: next_step_of(&view),
         person_message: view.person_message.clone(),
+        closed: view.closed.clone(),
         change_id: view.change_id,
         status: view.status,
         status_reason: view.status_reason,

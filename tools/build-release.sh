@@ -8,6 +8,9 @@
 # The C of the cryptography (aws-lc-sys) maps its own source paths when it is
 # built; the check below covers it too.
 #
+# The release binary has MySQL support (the cargo feature mysql), as a preview (ruling R8 of the
+# owner's decisions). A build from source without the feature serves Postgres alone.
+#
 #   tools/build-release.sh          builds target/release/chopmark (or $CARGO_TARGET_DIR/release/chopmark)
 set -eu
 cd "$(dirname "$0")/.."
@@ -17,7 +20,7 @@ rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 sep=$(printf '\037')
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo$sep--remap-path-prefix=$rustup_home=/rustup$sep--remap-path-prefix=$here=/chopmark"
 export CARGO_ENCODED_RUSTFLAGS
-cargo build --release --locked
+cargo build --release --locked --features mysql
 binary=${CARGO_TARGET_DIR:-$here/target}/release/chopmark
 found=0
 for path in "$here" "$cargo_home" "$rustup_home" "$HOME"; do

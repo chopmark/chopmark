@@ -121,38 +121,39 @@ fn unreadable(e: &WireError) -> String {
     )
 }
 
-/// An apply's outcome from a marker row found before anything was written (marker::judge).
-fn outcome_of(change: &Change, verdict: Verdict) -> ApplyOutcome {
+/// An apply's outcome from a marker row found before anything was written (marker::judge), once
+/// `witnessed` has passed it through `marker::no_witness` (ruling R12, Addendum 6 point 3): an
+/// approval that meets the marker row of an earlier attempt writes nothing and is never "applied"
+/// on MySQL. A "cannot decide" begins its reason as the Postgres apply does ("Unknown. ", ruling
+/// R29). The Applied arm is a backstop: no verdict reaches it.
+fn outcome_of(verdict: Verdict) -> ApplyOutcome {
     match verdict {
-        Verdict::Applied(applied_at) => {
-            let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
-            ApplyOutcome::Applied {
-                execution: Execution {
-                    outcome: "applied".into(),
-                    transaction_id: String::new(),
-                    transaction_time: applied_at,
-                    row_digests: row_digests_of(change, read_back.as_ref()),
-                    learned_from: "marker from an earlier attempt".into(),
-                },
-                applied_rows: read_back,
-            }
-        }
+        Verdict::Applied(_) => ApplyOutcome::Unknown(format!("Unknown. {}", crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER)),
         Verdict::NotApplied(said) => ApplyOutcome::NotApplied(said),
+        Verdict::Unknown(said) if said.starts_with(crate::engine::words::CANNOT_DECIDE) => ApplyOutcome::Unknown(format!("Unknown. {said}")),
         Verdict::Unknown(said) => ApplyOutcome::Unknown(said),
     }
 }
 
-/// Recovery's outcome from the same judgement.
+/// Recovery's outcome from the same judgement, once passed through `marker::no_witness` (ruling
+/// R12): on MySQL recovery never says "applied". The Applied arm is a backstop: no verdict reaches it.
 fn recovered(verdict: Verdict) -> RecoveryOutcome {
-    recovered_noting(verdict, None)
-}
-
-/// Recovery's outcome, with what its "applied" sentence adds (ruling F2: the cells, never the whole row).
-fn recovered_noting(verdict: Verdict, note: Option<&str>) -> RecoveryOutcome {
     match verdict {
-        Verdict::Applied(applied_at) => RecoveryOutcome::Applied { transaction_id: String::new(), transaction_time: applied_at, note: note.map(|n| format!(" {n}")).unwrap_or_default() },
+        Verdict::Applied(_) => RecoveryOutcome::Unknown(crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER.into()),
         Verdict::NotApplied(said) => RecoveryOutcome::NotApplied(said),
         Verdict::Unknown(said) => RecoveryOutcome::Unknown(said),
+    }
+}
+
+/// An apply's outcome when recovery's reading, on its behalf, gave no verdict: `account` is what
+/// the apply itself saw (no full stop), `read` what the reading said. A reading that says Chopmark
+/// cannot decide (ruling R12) comes first, so that the reason begins with it (ruling R29); any
+/// other reading follows the apply's account, as before.
+fn unknown_after_reading(account: &str, read: &str) -> ApplyOutcome {
+    if read.starts_with(crate::engine::words::CANNOT_DECIDE) {
+        ApplyOutcome::Unknown(format!("Unknown. {read} {account}."))
+    } else {
+        ApplyOutcome::Unknown(format!("{account}. Whether the change was written is not known yet: {read}"))
     }
 }
 
@@ -243,14 +244,16 @@ async fn rows_now(conn: &mut Conn, engine: &MySqlEngine, change: &Change, review
     Ok(marker::rows_read(change, &now))
 }
 
-/// A marker row's verdict in apply, with the rows as its second witness (audit M4-1).
+/// A marker row's verdict in apply, with the rows as its second witness (audit M4-1), as an
+/// outcome may take it: what a committed write leaves is "cannot decide" on MySQL (ruling R12,
+/// Addendum 6 point 3; `marker::no_witness`), and this apply writes nothing.
 async fn witnessed(conn: &mut Conn, engine: &MySqlEngine, change: &Change, reviewed: &RecordShape, verdict: Verdict) -> Result<Verdict, Stop> {
     if matches!(verdict, Verdict::Unknown(_)) {
         return Ok(verdict);
     }
     let attempted = change.attempt.is_some();
     match rows_now(conn, engine, change, reviewed, false, attempted).await {
-        Ok(read) => Ok(marker::confirm_read(verdict, attempted, true, &read).0),
+        Ok(read) => Ok(marker::no_witness(marker::confirm_read(verdict, attempted, true, &read).0, change, &read, true)),
         Err(e) if !attempted => Ok(marker::confirm(verdict, false, true, &marker::Rows::Unreadable(e.to_string()))),
         Err(e) => Err(Stop::Unknown(format!("Chopmark could not read the change's rows to check the marker row it found ({e}). Nothing was written by this attempt"))),
     }
@@ -264,7 +267,7 @@ async fn judged_row(conn: &mut Conn, engine: &MySqlEngine, change: &Change, revi
         Err(e) => return Err(Stop::Unknown(unreadable(&e))),
     };
     let verdict = marker::judge_here(&row, &change.id, &change.digest, change.attempt.is_some(), true, first, &engine.lock_secret);
-    Ok(outcome_of(change, witnessed(conn, engine, change, reviewed, verdict).await?))
+    Ok(outcome_of(witnessed(conn, engine, change, reviewed, verdict).await?))
 }
 
 /// The mark, then an earlier attempt's marker row, as apply reads them (step 3).
@@ -1146,17 +1149,9 @@ async fn past_time_limit(engine: &MySqlEngine, change: &Change, key: &CancelKey,
             // Ruling K4: a row was there; recovery's own sentence says what it is.
             Some(read) => format!("{why}. {ended} Chopmark then took the change's lock in MySQL, which that session held until it ended, and read chopmark.applied: {read}"),
         }),
-        RecoveryOutcome::Applied { transaction_time, .. } => ApplyOutcome::Applied {
-            execution: Execution {
-                outcome: "applied".into(),
-                transaction_id: String::new(),
-                transaction_time,
-                row_digests: row_digests_of(change, change.attempt.as_ref().and_then(|a| a.read_back.as_ref())),
-                learned_from: "marker from an earlier attempt".into(),
-            },
-            applied_rows: change.attempt.as_ref().and_then(|a| a.read_back.clone()),
-        },
-        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => ApplyOutcome::Unknown(format!("{why}. {ended} Whether the change was written is not known yet: {r}")),
+        // Ruling R12: MySQL's recovery never gives "applied" (`recovered`); a backstop all the same.
+        RecoveryOutcome::Applied { .. } => ApplyOutcome::Unknown(format!("Unknown. {} {why}. {ended}", crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER)),
+        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => unknown_after_reading(&format!("{why}. {}", ended.trim_end_matches('.')), &r),
         RecoveryOutcome::Later => ApplyOutcome::Unknown(format!("{why}. {ended} Whether the change was written is not known yet; recovery will read it.")),
     }
 }
@@ -1292,18 +1287,10 @@ async fn end_before_commit(engine: &MySqlEngine, change: &Change, mut conn: Conn
                 Settled::Waited(e) => ApplyOutcome::NotApplied(waited_before_commit(&e, &ended, found.as_deref())),
             }
         }
-        RecoveryOutcome::Applied { transaction_time, .. } => ApplyOutcome::Applied {
-            execution: Execution {
-                outcome: "applied".into(),
-                transaction_id: String::new(),
-                transaction_time,
-                row_digests: row_digests_of(change, change.attempt.as_ref().and_then(|a| a.read_back.as_ref())),
-                learned_from: "marker from an earlier attempt".into(),
-            },
-            applied_rows: change.attempt.as_ref().and_then(|a| a.read_back.clone()),
-        },
-        // NoVerdict is Postgres's only; MySQL's recovery never gives it.
-        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => ApplyOutcome::Unknown(format!("{}. Whether the change was written is not known yet: {r}", capitalise(why.trim_end_matches('.')))),
+        // Ruling R12: MySQL's recovery never gives "applied" (`recovered`); a backstop all the same.
+        RecoveryOutcome::Applied { .. } => ApplyOutcome::Unknown(format!("Unknown. {} {}.", crate::engine::words::MYSQL_NO_OUTCOME_FROM_MARKER, capitalise(why.trim_end_matches('.')))),
+        // NoVerdict: MySQL's recovery gives it only from `recover` (ruling R27), never here.
+        RecoveryOutcome::Unknown(r) | RecoveryOutcome::NoVerdict(r) => unknown_after_reading(&capitalise(why.trim_end_matches('.')), &r),
         RecoveryOutcome::Later => ApplyOutcome::Unknown(format!("{}. Whether the change was written is not known yet; recovery will read it.", capitalise(why.trim_end_matches('.')))),
     }
 }
@@ -1339,7 +1326,12 @@ pub async fn recover(engine: &MySqlEngine, change: &Change) -> RecoveryOutcome {
     match outcome {
         RecoveryOutcome::Unknown(reason) => {
             let said = super::engine::undecided_before(change.engine.as_deref(), change.status_reason.as_deref());
-            RecoveryOutcome::Unknown(engine.pace.judged(&change.id, round, reason, said))
+            let reason = engine.pace.judged(&change.id, round, reason, said);
+            // Ruling R27 of the owner's decisions (audit A16-1): a round that could not reach MySQL
+            // gives no verdict and saves no reason, so a change Chopmark could not decide stays so,
+            // and can be closed, while the database is away. The service shows the sentence while
+            // it lasts.
+            if round == Round::Unreachable { RecoveryOutcome::NoVerdict(reason) } else { RecoveryOutcome::Unknown(reason) }
         }
         other => {
             engine.pace.forget(&change.id);
@@ -1492,10 +1484,9 @@ async fn recover_in(conn: &mut Conn, engine: &MySqlEngine, change: &Change, unse
     };
     let _ = conn.rollback().await;
     let outcome = match row {
-        Some(_) => {
-            let (verdict, note) = marker::confirm_read(verdict, attempted, unsent, &read);
-            recovered_noting(verdict, note)
-        }
+        // Ruling R12: what a committed write leaves is "cannot decide" on MySQL, never "applied";
+        // the rows are still read, and what they hold is still said.
+        Some(_) => recovered(marker::no_witness(marker::confirm_read(verdict, attempted, unsent, &read).0, change, &read, unsent)),
         None => match marker::missing(attempted, unsent, &read.rows) {
             Verdict::Unknown(why) => RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why} Chopmark will try again.")),
             other => recovered(other),
@@ -1677,5 +1668,99 @@ mod tests {
             assert!(!said.contains("another apply of this change may hold it"), "{said}");
             assert_eq!(said.contains("Chopmark rolled the transaction back"), matches!(ended, Ended::RolledBack), "{said}");
         }
+    }
+
+    // ---- ruling R12 of the owner's decisions (B19's own tests) --------------------------------
+
+    #[test]
+    fn r12_no_verdict_becomes_applied_on_mysql_and_a_cannot_decide_reason_begins_with_it() {
+        use crate::engine::words::{CANNOT_DECIDE, MYSQL_NO_OUTCOME_FROM_MARKER};
+        // The backstops: a verdict of what a committed write leaves, were it ever to reach the
+        // outcome makers unconverted, is "cannot decide", never "applied".
+        match outcome_of(Verdict::Applied("2026-12-21 16:31:05.523881".into())) {
+            ApplyOutcome::Unknown(s) => assert_eq!(s, format!("Unknown. {MYSQL_NO_OUTCOME_FROM_MARKER}")),
+            _ => panic!("another outcome"),
+        }
+        match recovered(Verdict::Applied("t".into())) {
+            RecoveryOutcome::Unknown(s) => assert!(s.starts_with(CANNOT_DECIDE), "{s}"),
+            _ => panic!("another outcome"),
+        }
+        assert!(crate::engine::words::cannot_decide(Some(crate::engine::MYSQL), Some(&format!("Unknown. {MYSQL_NO_OUTCOME_FROM_MARKER}"))));
+        // An approval that meets an earlier attempt's marker row (Addendum 6, point 3): its "cannot
+        // decide" begins "Unknown. ", as the Postgres apply's does; other unknowns as they were.
+        let r12 = format!("{CANNOT_DECIDE}: x.");
+        assert!(matches!(outcome_of(Verdict::Unknown(r12.clone())), ApplyOutcome::Unknown(s) if s == format!("Unknown. {r12}")));
+        assert!(matches!(outcome_of(Verdict::Unknown("Chopmark could not read x".into())), ApplyOutcome::Unknown(s) if s == "Chopmark could not read x"));
+        assert!(matches!(outcome_of(Verdict::NotApplied("n".into())), ApplyOutcome::NotApplied(s) if s == "n"));
+        // An apply whose reading on its behalf says "cannot decide": that comes first (ruling R29),
+        // then the apply's own account; any other reading as before, byte for byte.
+        match unknown_after_reading("The connection was lost before COMMIT was sent (x)", &r12) {
+            ApplyOutcome::Unknown(s) => {
+                assert_eq!(s, format!("Unknown. {r12} The connection was lost before COMMIT was sent (x)."));
+                assert!(crate::engine::words::cannot_decide(Some(crate::engine::MYSQL), Some(&s)));
+                assert!(!s.contains("not known yet"), "{s}");
+            }
+            _ => panic!("another outcome"),
+        }
+        match unknown_after_reading("This apply reached its time limit. Chopmark ended its session (KILL CONNECTION)", "Recovery failed: y. Chopmark will try again.") {
+            ApplyOutcome::Unknown(s) => assert_eq!(
+                s,
+                "This apply reached its time limit. Chopmark ended its session (KILL CONNECTION). Whether the change was written is not known yet: Recovery failed: y. Chopmark will try again."
+            ),
+            _ => panic!("another outcome"),
+        }
+    }
+
+    /// The text of a source file before its tests.
+    fn code_of(source: &str) -> &str {
+        source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(source)
+    }
+
+    #[test]
+    fn r12_the_mysql_engine_makes_applied_only_from_the_commit_reply() {
+        // Ruling R12 (audit M7): every path of the MySQL engine that can end in "applied" is read
+        // here from the source. Exactly one ApplyOutcome::Applied is built, in `apply`, from
+        // TxOutcome::Committed, with learned_from "commit reply"; RecoveryOutcome::Applied is never
+        // built (only matched, to be turned into "cannot decide"); no other Execution is made.
+        let files = [
+            ("apply.rs", include_str!("apply.rs")),
+            ("auth.rs", include_str!("auth.rs")),
+            ("catalog.rs", include_str!("catalog.rs")),
+            ("conn.rs", include_str!("conn.rs")),
+            ("describe.rs", include_str!("describe.rs")),
+            ("engine.rs", include_str!("engine.rs")),
+            ("grants.rs", include_str!("grants.rs")),
+            ("init.rs", include_str!("init.rs")),
+            ("marker.rs", include_str!("marker.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+            ("narrow.rs", include_str!("narrow.rs")),
+            ("preview.rs", include_str!("preview.rs")),
+            ("read.rs", include_str!("read.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("sql.rs", include_str!("sql.rs")),
+            ("tls.rs", include_str!("tls.rs")),
+            ("url.rs", include_str!("url.rs")),
+            ("wire.rs", include_str!("wire.rs")),
+        ];
+        let mut applied = Vec::new();
+        for (name, source) in files {
+            let code = code_of(source);
+            for (at, _) in code.match_indices("ApplyOutcome::Applied") {
+                applied.push((name, at));
+            }
+            for (at, _) in code.match_indices("RecoveryOutcome::Applied") {
+                assert!(code[at..].starts_with("RecoveryOutcome::Applied { .. } =>"), "{name}: RecoveryOutcome::Applied is built at byte {at}: {}", &code[at..(at + 120).min(code.len())]);
+            }
+            assert_eq!(code.matches("Execution {").count(), if name == "apply.rs" { 1 } else { 0 }, "{name}: an Execution is made");
+            assert!(!code.contains("\"marker from an earlier attempt\"") && !code.contains("learned_from: \"recovery\""), "{name}");
+        }
+        assert_eq!(applied.len(), 1, "one ApplyOutcome::Applied on MySQL: {applied:?}");
+        let (name, at) = applied[0];
+        assert_eq!(name, "apply.rs");
+        let code = code_of(include_str!("apply.rs"));
+        let before = &code[..at];
+        let block = &code[at..(at + 600).min(code.len())];
+        assert!(before.trim_end().ends_with("TxOutcome::Committed(_) => {\n            let rows = Some(prepared.read_back);"), "the one Applied follows the server's OK to COMMIT: {}", &before[before.len().saturating_sub(200)..]);
+        assert!(block.contains("learned_from: \"commit reply\".into()"), "{block}");
     }
 }

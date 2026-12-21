@@ -32,7 +32,7 @@ use crate::model::{Action, NOT_IN_THIS_RELEASE};
 use serde::{Deserialize, Serialize};
 
 /// Why no delete is possible on MySQL tonight (plan 6.12, exactly).
-pub const DELETES: &str = "Deletes are not possible on MySQL in this release: Chopmark cannot see which other tables refer to this one.";
+pub const DELETES: &str = crate::engine::words::MYSQL_DELETES;
 
 /// Why a column in any index cannot change tonight (plan 6.12).
 pub const INDEXED: &str = "part of an index";

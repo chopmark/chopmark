@@ -456,7 +456,7 @@ pre.sql .cm{color:var(--text-3)}
 .pass input{background:none;border:0;flex:1;height:100%;outline:none;min-width:0;font-size:var(--fs-14)}
 .pass.err{border-color:var(--red);box-shadow:none;background:linear-gradient(var(--red-tint),var(--red-tint)),var(--bg)}
 .pass.off{opacity:.6}
-.decide[data-mode=approve].enter .pass{animation:passin var(--t-enter) var(--ease)}
+.decide[data-mode=approve].enter .pass,.decide[data-mode=close].enter .pass{animation:passin var(--t-enter) var(--ease)}
 @keyframes passin{from{opacity:.3;transform:translateX(-6px)}}
 .decide.reject{height:auto;padding-top:var(--s-16);padding-bottom:var(--s-16)}
 .decide.reject .decide-in{align-items:flex-start}
@@ -630,9 +630,10 @@ table.grid{border-collapse:separate;border-spacing:0;width:100%}
  .decide-actions .btn{flex:1}
  .decide-actions .btn.primary,.decide-actions .btn.destroy,.decide-actions [data-act=reject]{min-width:0}
  .decide-actions kbd{display:none}
- .decide[data-mode=approve] .pass{flex:1 1 0;min-width:0}
- .decide[data-mode=approve] .decide-actions{width:auto;flex:none}
- .decide[data-mode=approve] .dk-cancel{display:none}
+ .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{flex:1 1 0;min-width:0}
+ .decide[data-mode=approve] .decide-actions,.decide[data-mode=close] .decide-actions{width:auto;flex:none}
+ .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}
+ .decide[data-mode=cannot] .decide-actions{flex-wrap:wrap}
  .ph-cancel{display:inline;margin-left:auto;font-size:var(--fs-12)}
  .rej{max-width:none;flex-basis:100%}
  .receipt{grid-template-columns:minmax(0,1fr);gap:var(--s-12)}

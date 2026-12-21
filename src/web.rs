@@ -344,6 +344,13 @@ impl Web {
     /// asks (design section 26.13).
     async fn tables(&self) -> Result<Arc<crate::engine::Described>, String> {
         let mut last = self.tables.lock().await;
+        // Ruling X2 of the page states: the tables are read as the reader, whose login the server
+        // refused at the last check; the page says that, once, without another refused login. Said
+        // before a list kept from an earlier read (ruling R5 of the owner's decisions): the agent
+        // cannot read them now.
+        if self.health_now().is_some_and(|h| h.reader_locked_out()) {
+            return Err(READER_TABLES.into());
+        }
         if tables_fresh(last.as_ref())
             && let Some(t) = last.as_ref()
         {
@@ -357,11 +364,6 @@ impl Web {
             }
             let db = &self.service.config.database;
             return Err(format!("{} is not reachable at {}.", db.database, crate::app::address(db)));
-        }
-        // Ruling X2 of the page states: the tables are read as the reader, whose login the server
-        // refused at the last check; the page says that, once, without another refused login.
-        if self.health_now().is_some_and(|h| h.reader_locked_out()) {
-            return Err(READER_TABLES.into());
         }
         let result = match tokio::time::timeout(TABLES_TIMEOUT, self.service.describe_for_page()).await {
             Ok(Ok(d)) => Ok(Arc::new(d)),
@@ -664,7 +666,7 @@ impl Web {
         }
         let Some(rest) = inner.strip_prefix("/changes/") else { return not_found(&method) };
         if let Some((id, action)) = rest.split_once('/') {
-            if action == "approve" || action == "reject" || action == "dismiss" {
+            if action == "approve" || action == "reject" || action == "dismiss" || action == "close" {
                 if method != Method::POST {
                     return with_header(text(405, "Use POST."), "Allow", "POST");
                 }
@@ -673,6 +675,9 @@ impl Web {
                 }
                 if action == "dismiss" {
                     return self.dismiss(req, segment, id.to_string()).await;
+                }
+                if action == "close" {
+                    return self.close(req, segment, id.to_string()).await;
                 }
                 return self.decide(req, segment, id.to_string(), action == "approve").await;
             }
@@ -814,8 +819,8 @@ impl Web {
     /// The change the Inbox draws when none is chosen: the first of its list (needs a look,
     /// then waiting).
     fn inbox_first(&self) -> Option<String> {
-        let (waiting, attention, _) = self.service.store.inbox(now_ms()).ok()?;
-        attention.first().or(waiting.first()).map(|c| c.id.clone())
+        let (waiting, attention, needing) = self.service.store.inbox(now_ms()).ok()?;
+        InboxList { attention: &attention, needing, waiting: &waiting, extra: None, last_applied: None }.ids().into_iter().next()
     }
 
     /// The change History draws when none is chosen: the first of the page asked for.
@@ -1315,14 +1320,15 @@ impl Web {
             Ok((_, body)) => html(status, body),
             Err(r) => r,
         };
-        // Ruling U2 of the page states: while deciding is off, a decision posted anyway is
+        // Ruling U2 of the page states: while deciding is off, an approval posted anyway is
         // answered "nothing was decided" and why, before the passphrase is asked for (no try is
         // used up) and before anything of the change is touched. Ruling X1: serve asks the writer
         // itself now, rather than take what an open page last saw. Ruling X3: only of a change
         // that still waits; any other gets the answer that says what happened to it, as before.
-        // The service takes the same rule where the decision is taken in
-        // (`ChangeService::approve` and `reject`).
-        if change.status == Status::Pending {
+        // The service takes the same rule where the approval is taken in (`ChangeService::approve`).
+        // Ruling R2 of the owner's decisions: a rejection needs no database, and is taken in as at
+        // any other time; no health check is made for it, so nothing is sent to the database.
+        if approve && change.status == Status::Pending {
             let health = self.health_for_decision().await;
             if deciding_off(&health).is_some() {
                 return self.nothing_decided(&sid, segment, &id, &csrf, mode, health, typed);
@@ -1393,6 +1399,66 @@ impl Web {
                 crate::term::Printer::err().error(&format!("{e}"));
                 text(500, "Chopmark failed while handling this request.")
             }
+        }
+    }
+}
+
+impl Web {
+    /// A person closes a change Chopmark cannot decide (ruling R1 of the owner's decisions),
+    /// posted to /s/<segment>/changes/<id>/close with `recorded` (written, not-written, dismiss):
+    /// taken like a decision, with the same checks in the same order (no agent token, an allowed
+    /// Origin, the session's anti-forgery token, its own private path) and the passphrase, with
+    /// the decisions' limit on wrong tries. It sends nothing to the database, so it is taken in
+    /// while deciding is off, as a rejection is (ruling R2).
+    async fn close(&self, req: Request<Incoming>, segment: &str, id: String) -> Response<Body> {
+        let (sid, csrf, own_segment, form) = match self.form_post(req, "The agent token cannot close changes.").await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        if segment.is_empty() || !own_segment.is_some_and(|mine| same_secret(mine.as_bytes(), segment.as_bytes())) {
+            return text(403, UNLOCK_FIRST);
+        }
+        let Some(recorded) = form.get("recorded").and_then(|w| crate::model::Recorded::from_form_word(w)) else {
+            return text(400, "Say what you found: written, not-written or dismiss. Nothing was recorded.");
+        };
+        match self.service.store.get(&id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return text(404, "No such change."),
+            Err(e) => return text(500, &e),
+        }
+        let mode = Mode::Close(recorded);
+        let page = |status: u16, error: BarError| match self.decide_page(&sid, segment, &id, &csrf, mode, error, String::new(), None) {
+            Ok((_, body)) => html(status, body),
+            Err(r) => r,
+        };
+        match self.try_passphrase(form.get("passphrase").cloned().unwrap_or_default()).await {
+            Err(wait) => return with_header(page(429, BarError::Try(TryError::Wait { seconds: wait })), "Retry-After", &wait.to_string()),
+            Ok(false) => return page(401, BarError::Try(self.wrong())),
+            Ok(true) => {}
+        }
+        let digest = form.get("digest").cloned().unwrap_or_default();
+        match self.service.close(&id, &digest, recorded).await {
+            Ok(_) => {
+                if let Some(s) = self.sessions.lock().expect("sessions").get_mut(&sid) {
+                    s.say = Some(crate::detail::closed_say(recorded).to_string());
+                }
+                // To the change's own page, from .../changes/<id>/close.
+                let mut r = text(303, "Recorded.");
+                r.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("../{id}")).expect("ASCII path"));
+                r
+            }
+            Err(Decision::NotFound) => text(404, "No such change."),
+            // Closed already (another tab), settled by recovery meanwhile, or not a change
+            // Chopmark cannot decide: the page as it is now, with why at the top.
+            Err(Decision::Conflict(message)) => match self.inbox_html(Some(&sid), &csrf, &format!("/s/{segment}/"), Some(&id), Asked::default(), Some(BarError::Top(message)), String::new(), Some(FormAnswer::at(segment, &id, None, None))) {
+                Ok((_, body)) => html(409, body),
+                Err(r) => r,
+            },
+            Err(Decision::Failed(e)) => {
+                crate::term::Printer::err().error(&e);
+                text(500, "Chopmark could not record that in its data directory.")
+            }
+            Err(_) => text(500, "Chopmark failed while handling this request."),
         }
     }
 }

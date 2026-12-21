@@ -1941,7 +1941,7 @@ pub fn standby_sentence(label: &str) -> String {
 /// identifier, and the installation id init wrote. A value missing on either
 /// side is a difference, never a match (design section 16.1, "Identity"). A
 /// byte-for-byte copy of the whole cluster carries all of them, and cannot be
-/// told from the original (the README says so).
+/// told from the original (docs/NOTES.md says so).
 pub fn identity_difference(stored: &DatabaseIdentity, now: &DatabaseIdentity) -> Option<String> {
     if stored.database != now.database {
         return Some(format!("database name is {}, expected {}", now.database, stored.database));

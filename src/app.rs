@@ -464,7 +464,11 @@ fn hhmm(ms: i64) -> String {
 /// What the bar says after the database's name while serve refuses the database's sessions
 /// (ruling U1 of the page states): one short line, as the bar of a database that does not answer.
 /// The whole explanation stands once, on the Database page; serve's log keeps the full sentence.
-pub const REFUSED_BAR: &str = "serve must be started again because the server's version changed. You can read changes; approving and rejecting wait.";
+/// Ruling R2 of the owner's decisions: Reject works meanwhile; approving waits.
+pub const REFUSED_BAR: &str = "serve must be started again because the server's version changed. You can read and reject; approving waits until then.";
+
+/// What the bar says after where the database is, while it does not answer the writer (ruling R2).
+pub const DOWN_BAR: &str = "You can read and reject; approving waits until it is back.";
 
 /// What the bar says after the database's name while the database answers the writer and the
 /// server refuses the reader's login (ruling X2 of the page states): one short line, as the other
@@ -472,8 +476,9 @@ pub const REFUSED_BAR: &str = "serve must be started again because the server's 
 /// the writer, so the bar does not say the agent cannot propose.
 pub const READER_BAR: &str = "Chopmark's reading role cannot log in. Until it can, the agent cannot read the tables. You can still decide changes.";
 
-/// The sidebar's amber label in that state (ruling X2 of the page states).
-pub const READER_LABEL: &str = "Reader cannot log in";
+/// The sidebar's amber label in that state (ruling X2 of the page states): it names the reading
+/// role, so it cannot be read as being about the person (ruling R5 of the owner's decisions).
+pub const READER_LABEL: &str = "Reading role cannot log in";
 
 /// The bar across the app while deciding is off (design section 26.12): the writer gets no
 /// answer, or serve refuses its sessions; and, with deciding on, while the reader cannot log in
@@ -499,11 +504,14 @@ fn sysbar(shell: &Shell) -> String {
         );
     }
     let since = h.since.map(|ms| format!(" since {}", hhmm(ms))).unwrap_or_default();
+    // Ruling R26 of the owner's decisions: a socket is named as the sidebar names it, by its engine
+    // and the word "socket" (ruling U4 of the page states); its path stands on the Database page,
+    // so the bar keeps the bound of the Postgres bar.
+    let at = if is_socket(&shell.database.host) { format!("through its {} socket", esc(shell.product)) } else { format!("at <span class=\"mono\">{}</span>", esc(&address(shell.database))) };
     format!(
-        "<div class=\"sysbar\" id=\"sysbar\" data-state=\"down\">{}<span><b class=\"mono\"><span class=\"v\">{}</span></b> is not reachable at <span class=\"mono\">{}</span>{since}. You can read changes; approving and rejecting wait until it is back.<span class=\"sb-dim js-only\"> Chopmark checks again every 5 s.</span></span><a class=\"btn sm\" href=\"{}\" data-act=\"try-now\">Try now</a></div>",
+        "<div class=\"sysbar\" id=\"sysbar\" data-state=\"down\">{}<span><b class=\"mono\"><span class=\"v\">{}</span></b> is not reachable {at}{since}. {DOWN_BAR}<span class=\"sb-dim js-only\"> Chopmark checks again every 5 s.</span></span><a class=\"btn sm\" href=\"{}\" data-act=\"try-now\">Try now</a></div>",
         icon::WARN,
         text_markup(&shell.database.database),
-        esc(&address(shell.database)),
         esc(shell.try_href.as_deref().unwrap_or(""))
     )
 }
@@ -645,6 +653,14 @@ pub fn chip_parts(status: Status) -> (&'static str, &'static str, &'static str) 
 
 /// The short note a list item gives a change that needs a look.
 fn look_note(c: &ChangeSummary) -> &'static str {
+    // Ruling R1 of the owner's decisions: what the person recorded, beside "Cannot decide".
+    if let Some(closed) = &c.closed {
+        return match closed.recorded {
+            crate::model::Recorded::Written => "a person recorded it was written",
+            crate::model::Recorded::NotWritten => "a person recorded it was not written",
+            crate::model::Recorded::Dismissed => "closed without an outcome",
+        };
+    }
     match c.status {
         Status::Stale if c.other_engine => "made for another kind of database",
         Status::Stale => "rows changed first",
@@ -678,8 +694,11 @@ fn list_item(c: &ChangeSummary, href: &str, selected: bool, time: &str, time_tit
     )
 }
 
-/// The Inbox's lists: what needs a look (unknown, being applied, and stale or not applied in
-/// the last 24 hours) and what waits for the person, newest first. `extra` is a change that
+/// The Inbox's lists: what needs a look (unknown changes Chopmark cannot decide and no person
+/// closed, and stale or not applied in the last 24 hours), and what waits for the person, newest
+/// first. `attention` also holds, after those, the changes Chopmark is still settling ("Checking":
+/// being applied, or unknown and not given up on), which the Inbox shows with the changes that
+/// wait, as the approved mock does (ruling R6 of the owner's decisions). `extra` is a change that
 /// was just decided and is still the selected one: it keeps its place among the waiting ones
 /// until the person moves on.
 pub struct InboxList<'a> {
@@ -691,23 +710,43 @@ pub struct InboxList<'a> {
     pub last_applied: Option<&'a ChangeSummary>,
 }
 
+/// A change Chopmark is still settling by itself, shown "Checking" (ruling R6 of the owner's
+/// decisions): being applied, or unknown and not given up on.
+pub fn is_checking(c: &ChangeSummary) -> bool {
+    c.status == Status::Approved || (c.status == Status::Unknown && !c.cannot_decide && c.closed.is_none())
+}
+
 impl InboxList<'_> {
     /// Every item in the order the list shows them: needs a look, then waiting.
     pub fn ids(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.attention.iter().take(ATTENTION_SHOWN).map(|c| c.id.clone()).collect();
+        let mut out: Vec<String> = self.look().iter().map(|c| c.id.clone()).collect();
         out.extend(self.waiting_group().iter().map(|c| c.id.clone()));
         out
     }
 
-    /// The waiting group, with the just-decided change in its place by when it was proposed.
+    /// What needs a look, as the list shows it: at most ATTENTION_SHOWN.
+    fn look(&self) -> Vec<&ChangeSummary> {
+        self.attention.iter().filter(|c| !is_checking(c)).take(ATTENTION_SHOWN).collect()
+    }
+
+    /// The waiting group: the changes that wait and those Chopmark is still settling, newest
+    /// first, with the just-decided change in its place by when it was proposed.
     fn waiting_group(&self) -> Vec<&ChangeSummary> {
         let mut out: Vec<&ChangeSummary> = self.waiting.iter().collect();
-        if let Some(x) = self.extra
-            && !self.attention.iter().any(|c| c.id == x.id)
-            && !out.iter().any(|c| c.id == x.id)
-        {
+        fn place<'b>(out: &mut Vec<&'b ChangeSummary>, x: &'b ChangeSummary) {
             let at = out.iter().position(|c| c.created_at < x.created_at).unwrap_or(out.len());
             out.insert(at, x);
+        }
+        for x in self.attention.iter().filter(|c| is_checking(c)) {
+            if !out.iter().any(|c| c.id == x.id) {
+                place(&mut out, x);
+            }
+        }
+        if let Some(x) = self.extra
+            && !self.look().iter().any(|c| c.id == x.id)
+            && !out.iter().any(|c| c.id == x.id)
+        {
+            place(&mut out, x);
         }
         out
     }
@@ -724,7 +763,7 @@ pub const TIME_GROUPS_OVER: usize = 20;
 /// hints bar. `selected` is the change shown beside it.
 pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_ms: i64) -> String {
     let root = esc(shell.root);
-    let attention = &list.attention[..list.attention.len().min(ATTENTION_SHOWN)];
+    let attention = list.look();
     let needing = list.needing.max(attention.len());
     let look = if needing > 0 { format!("<span class=\"sub look\">· {needing} {}</span>", if needing == 1 { "needs a look" } else { "need a look" }) } else { String::new() };
     let head = format!(
@@ -760,7 +799,11 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
         let items_list: Vec<String> = waiting
             .iter()
             .map(|c| {
-                let third = if c.status != Status::Pending {
+                let third = if is_checking(c) && list.attention.iter().any(|a| a.id == c.id) {
+                    // Ruling R6 of the owner's decisions: a change Chopmark is still settling,
+                    // with its neutral chip and its note, among the changes that wait.
+                    format!("{}<span class=\"i-note\">{}</span>", status_chip(c.status, c.cannot_decide), look_note(c))
+                } else if c.status != Status::Pending {
                     // The change just decided keeps its place until the person moves on.
                     status_chip(c.status, c.cannot_decide)
                 } else {
@@ -779,7 +822,8 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
             })
             .collect();
         let items = items_list.concat();
-        let n = list.waiting.len();
+        // The changes that wait and those Chopmark is still settling (ruling R6).
+        let n = list.waiting.len() + list.attention.iter().filter(|c| is_checking(c)).count();
         if waiting.len() > TIME_GROUPS_OVER {
             // A long list is grouped by when each change was proposed (design section 26.12).
             let today = local_time(now_ms);
@@ -970,7 +1014,10 @@ pub fn history_pane(shell: &Shell, list: &HistoryList, selected: Option<&str>, n
                     }
                     let note = look_note(c);
                     if !note.is_empty() && c.status != Status::Approved {
-                        third.push_str(&format!("<span class=\"i-note\">{note}</span>"));
+                        // A closed change's note is a sentence of its own after the chip (ruling R1
+                        // of the owner's decisions); white space between the line's items is not drawn.
+                        let gap = if c.closed.is_some() { " " } else { "" };
+                        third.push_str(&format!("{gap}<span class=\"i-note\">{note}</span>"));
                     }
                     if let Some(of) = &c.undo_of {
                         third.push_str(&format!("<span class=\"i-note\">undoes <span class=\"mono\">{}</span></span>", esc(&of.chars().take(8).collect::<String>())));
@@ -1459,6 +1506,8 @@ mod tests {
         // Ruling F1 of round P3: not "not reachable"; the sidebar's label is "Restart serve". Ruling
         // U1 of the page states: the bar is one short line, the database's name in bold, that serve
         // must be started again and that the version changed, and a button to the Database page.
+        // Ruling R2 of the owner's decisions (21 December 2026): Reject works meanwhile, approving
+        // waits; the bar says so in one short sentence (it said that approving and rejecting wait).
         let refused = Health::after(None, Err(crate::engine::PingFailed::Refused(refused_for("14.12", 15))), None, 1_000);
         assert_eq!((refused.reachable, refused.refused.as_ref().map(|r| r.server.as_str())), (false, Some("Postgres 14.12 at login now; Postgres 15 when serve started")));
         let db = db();
@@ -1469,8 +1518,9 @@ mod tests {
         let bar = sysbar(&shell);
         assert_eq!(
             bar,
-            format!("<div class=\"sysbar\" id=\"sysbar\" data-state=\"refused\">{}<span><b class=\"mono\"><span class=\"v\">app</span></b>: serve must be started again because the server's version changed. You can read changes; approving and rejecting wait.</span><a class=\"btn sm\" href=\"/s/x/database\">Open Database</a></div>", icon::WARN)
+            format!("<div class=\"sysbar\" id=\"sysbar\" data-state=\"refused\">{}<span><b class=\"mono\"><span class=\"v\">app</span></b>: serve must be started again because the server's version changed. You can read and reject; approving waits until then.</span><a class=\"btn sm\" href=\"/s/x/database\">Open Database</a></div>", icon::WARN)
         );
+        assert!(!bar.contains("rejecting wait") && !bar.contains("Deciding waits"), "R2: a rejection does not wait");
         let words = format!("app: {REFUSED_BAR} Open Database");
         assert!(words.chars().count() <= 160, "{} characters", words.chars().count());
         // Neither the long explanation nor the versions: they stand on the Database page.
@@ -1492,9 +1542,15 @@ mod tests {
         // short words (never the server's text from /health); a greyed button, or A or R, says the
         // decision bar's own sentence; the parts that show the state are taken again on any move.
         // Whether a browser says it is for a browser to see; this pins the words and the states.
+        // Ruling R2 of the owner's decisions (21 December 2026): Reject works while deciding is off
+        // and approving waits, so the script says that (it said that deciding waits), and only the
+        // greyed Approve, or A, says the decision bar's sentence: R opens the rejection as usual.
         let code: String = crate::style::SCRIPT.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert_eq!(code.matches(" is not reachable. Deciding waits until it is back.');").count(), 1);
-        assert_eq!(code.matches("\": the server's version changed. Deciding waits until serve is started again.\");").count(), 1);
+        assert_eq!(code.matches(" is not reachable. You can read and reject; approving waits until it is back.');").count(), 1);
+        assert_eq!(code.matches("\": the server's version changed. You can read and reject; approving waits until serve is started again.\");").count(), 1);
+        assert!(!code.contains("Deciding waits"), "R2: a rejection does not wait");
+        assert!(code.contains("} else if ((key === 'a' || key === 'A') && doc.querySelector('.decide [aria-disabled=true]')) {"), "A says why approving waits");
+        assert!(!code.contains("key === 'r' || key === 'R') && doc.querySelector('.decide [aria-disabled=true]')"), "R2: R is not held back while deciding is off");
         assert_eq!(code.matches("refusedSay(").count(), 2, "defined once, said once");
         assert_eq!(code.matches("unreachableSay(").count(), 2, "defined once, said once");
         assert!(!code.contains("h.refused +") && !code.contains("+ h.refused") && !code.contains("say(h.refused") && !code.contains("refusedSay(note"), "the server's text is never said");
@@ -1512,6 +1568,9 @@ mod tests {
         let db = db();
         let shell = Shell { product: "Postgres", root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(down), ends: None, agent: AgentSide::default(), try_href: None };
         assert!(sysbar(&shell).contains("</span></b> is not reachable at <span class=\"mono\">h:1</span>"), "{}", sysbar(&shell));
+        // Ruling R2: its one short sentence says Reject works and approving waits.
+        assert_eq!(DOWN_BAR, "You can read and reject; approving waits until it is back.");
+        assert!(sysbar(&shell).contains(&format!(". {DOWN_BAR}<span class=\"sb-dim js-only\"> Chopmark checks again every 5 s.</span></span>")), "{}", sysbar(&shell));
     }
 
     #[test]
@@ -1537,8 +1596,12 @@ mod tests {
         for never in ["not reachable", "wait", "propose"] {
             assert!(!READER_BAR.contains(never), "{never}");
         }
+        // Ruling R5 of the owner's decisions (21 December 2026): the label names the reading role,
+        // so it cannot be read as being about the person (it was "Reader cannot log in").
         let side = sidebar(&shell);
-        assert!(side.contains("<span class=\"ws-s warn\">Reader cannot log in</span>") && side.contains("<span class=\"dot sm warn\" aria-hidden=\"true\"></span>") && !side.contains(", reachable"), "{side}");
+        assert_eq!(READER_LABEL, "Reading role cannot log in");
+        assert!(side.contains("<span class=\"ws-s warn\">Reading role cannot log in</span>") && side.contains("<span class=\"dot sm warn\" aria-hidden=\"true\"></span>") && !side.contains(", reachable"), "{side}");
+        assert!(!side.contains("Reader cannot log in"), "{side}");
         assert!(!sysbar(&Shell { place: Place::Database, ..shell }).contains("Open Database"));
         // A reader that logs in, or whose state is not known, leaves the bar hidden.
         for reader in [Some(true), None] {
@@ -1573,6 +1636,34 @@ mod tests {
         assert_eq!(address(&db), "/var/run/a/rather/long/socket/directory/for/the/database");
         db.port = "5432".into();
         assert_eq!(address(&db), "/var/run/a/rather/long/socket/directory/for/the/database:5432");
+    }
+
+    #[test]
+    fn r26_the_bar_names_a_socket_as_the_sidebar_does_and_never_carries_its_path() {
+        // Ruling R26 of the owner's decisions (B19's own test).
+        let mut db = db();
+        db.host = "/private/var/folders/xy/a-rather-long-test-directory-name/mysql/proxy-socket-directory/mysqld.sock".into();
+        db.port = String::new();
+        let down = Health::after(None, Err(crate::engine::PingFailed::NoAnswer("no answer".into())), None, 1_000);
+        let shell = Shell { product: "MySQL", root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(down.clone()), ends: None, agent: AgentSide::default(), try_href: Some("./".into()) };
+        let bar = sysbar(&shell);
+        assert!(bar.contains("</span></b> is not reachable through its MySQL socket since ") && !bar.contains("/private") && !bar.contains("mysqld.sock"), "{bar}");
+        let mut text = String::new();
+        let mut tag = false;
+        for c in bar.chars() {
+            match c {
+                '<' => tag = true,
+                '>' => tag = false,
+                _ if !tag => text.push(c),
+                _ => {}
+            }
+        }
+        assert!(text.chars().count() <= 160, "{} characters: {text}", text.chars().count());
+        // A host and port as before.
+        db.host = "h".into();
+        db.port = "1".into();
+        let shell = Shell { product: "MySQL", root: "./", csrf: "t", database: &db, waiting: 0, place: Place::Inbox, health: Some(down), ends: None, agent: AgentSide::default(), try_href: None };
+        assert!(sysbar(&shell).contains("</span></b> is not reachable at <span class=\"mono\">h:1</span>"), "{}", sysbar(&shell));
     }
 
     #[test]

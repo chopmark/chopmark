@@ -408,6 +408,10 @@ fn reason_markup(reason: &Reason) -> String {
         let tail = format!(" runs on {event} ({}); changing a table with a trigger that runs on {event} is {}", trigger.kind, crate::model::NOT_IN_THIS_RELEASE);
         return format!("trigger {}{}", shown_markup(&trigger.shown), esc(&tail));
     }
+    // Rulings R4 and R6 of the owner's decisions: MySQL's sentence on deletes, in the page's words.
+    if let Some(said) = crate::engine::words::page_reason(&reason.text) {
+        return esc(said);
+    }
     text_markup(&reason.text)
 }
 
@@ -559,8 +563,12 @@ fn table_row(t: &ObjectSummary, max_rows: u64, shared: &[String]) -> String {
 }
 
 /// The Database page's sentence after what serve's log says, while serve refuses the sessions
-/// (ruling U1 of the page states).
+/// (ruling U1 of the page states); ruling R6 of the owner's decisions puts it before what to do.
 pub const REFUSED_ANOTHER: &str = "If you did not change the database, find out why its version changed before you start serve again: another server may be answering.";
+
+/// The heading of the Database page's banner while serve refuses the sessions: what happened
+/// first (ruling R6 of the owner's decisions).
+pub const REFUSED_HEADING: &str = "The server's version changed.";
 
 /// The first run's line after the database's name while the server refuses the reader's login
 /// (ruling X2 of the page states).
@@ -570,16 +578,40 @@ pub const READER_FIRST: &str = "Chopmark's reading role cannot log in";
 /// login (ruling X2 of the page states): its heading, and its last sentence. Between them, which
 /// role it is and that deciding works (`reader_banner`).
 pub const READER_HEADING: &str = "Chopmark's reading role cannot log in.";
-pub const READER_FIND: &str = "Find out what changed for that role: its password, whether it may log in, or the database's rules for logins.";
+pub const READER_FIND: &str = "Find out what changed for that role: its password, whether it may log in, or the database's rules for logins. Something changed it.";
+/// Ruling R5 of the owner's decisions: then how to set both roles up again.
+pub const READER_REPLACE: &str = "Then, to set both roles up again, stop serve and run npx chopmark init --replace: it gives both roles new passwords.";
 
-/// The banner's middle: the reader's name, what does not work, and what still does.
-fn reader_banner(reader: &str, writer: &str) -> String {
+/// The banner's middle: the reader's name, what does not work, and what still does; then what to
+/// find out, and how to set both roles up again (ruling R5 of the owner's decisions), with the
+/// exact command of this setup to copy.
+fn reader_banner(reader: &str, writer: &str, replace: &str) -> String {
     format!(
-        "<section class=\"banner warn\" aria-labelledby=\"rdH\">{}<div><h3 id=\"rdH\">{READER_HEADING}</h3><p>The database refused the login of <span class=\"mono\"><span class=\"name\">{}</span></span>, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as <span class=\"mono\"><span class=\"name\">{}</span></span>.</p><p>{READER_FIND}</p></div></section>",
+        "<section class=\"banner warn\" aria-labelledby=\"rdH\">{}<div><h3 id=\"rdH\">{READER_HEADING}</h3><p>The database refused the login of <span class=\"mono\"><span class=\"name\">{}</span></span>, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as <span class=\"mono\"><span class=\"name\">{}</span></span>.</p><p>{READER_FIND}</p><p>{READER_REPLACE}</p>{}</div></section>",
         icon::WARN,
         text_markup(reader),
-        text_markup(writer)
+        text_markup(writer),
+        command_block("The command for this setup", replace)
     )
+}
+
+/// The table list's line while the reading role cannot log in (ruling R5 of the owner's decisions).
+pub const READER_TABLES_LINE: &str = "Chopmark cannot read the tables until its reading role can log in.";
+
+/// The Server fact while serve refuses the sessions (ruling R6 of the owner's decisions): what the
+/// login names now, then the version serve itself found at its start, the one the banner names
+/// (ruling R25: never the version init recorded), both in the product's own naming, as the normal
+/// page names the server. `said`: the engine's fact ("Postgres 14.12 at login now; Postgres 15 when
+/// serve started"). `normal`: the server as the normal page names it, for a fact that does not say
+/// what serve found.
+fn refused_server(said: &str, normal: &str) -> String {
+    let product = |t: &str| t.strip_prefix("Postgres ").map(|v| format!("PostgreSQL {v}")).unwrap_or_else(|| t.to_string());
+    let mut parts = said.splitn(2, "; ");
+    let now = product(parts.next().unwrap_or(said));
+    match parts.next().filter(|t| t.ends_with(" when serve started")) {
+        Some(then) => format!("{now}; {}", product(then)),
+        None => format!("{now}; {normal} when serve started"),
+    }
 }
 
 /// The Database page (design section 26.13): the database, whether it answers, the roles,
@@ -605,7 +637,9 @@ pub fn database_page(d: &DatabaseView) -> String {
         // Ruling F1 of round P3: the database answers, and serve refuses its sessions until it is
         // started again. Ruling U1 of the page states: a short line here, as for "not reachable";
         // the banner below says the whole of what serve's log says.
-        Some(h) if h.refused.is_some() => format!("<span class=\"chip warn\">{}Restart serve</span><span>since {} · the server's version changed</span>", icon::WARN_SM, esc(&hm(h.since.unwrap_or(h.checked)))),
+        // Ruling R6 of the owner's decisions: the bar and the banner's heading say what happened;
+        // this line says since when, so the problem is not said three times at the top.
+        Some(h) if h.refused.is_some() => format!("<span class=\"chip warn\">{}Restart serve</span><span>since {}</span>", icon::WARN_SM, esc(&hm(h.since.unwrap_or(h.checked)))),
         Some(h) => format!(
             "<span class=\"chip warn\">{}Not reachable</span><span>since {}<span class=\"js-only\"> · Chopmark checks again every 5 s</span></span>",
             icon::WARN_SM,
@@ -625,8 +659,9 @@ pub fn database_page(d: &DatabaseView) -> String {
     let reader_out = d.health.is_some_and(Health::reader_locked_out);
     // Ruling U1 of the page states: while serve refuses the sessions, the Server fact shows both
     // versions, not the old one as current. Ruling U4: a socket is named so, its path whole.
+    // Ruling R6 of the owner's decisions: the server as the normal page names it.
     let server = match d.health.and_then(|h| h.refused.as_ref()) {
-        Some(refused) => format!("<div class=\"fact-v plain warn\">{}</div>", esc(&refused.server)),
+        Some(refused) => format!("<div class=\"fact-v plain warn\">{}</div>", esc(&refused_server(&refused.server, &(d.words.server_line)(&db.server_version)))),
         None => format!("<div class=\"fact-v plain\">{}</div>", esc(&(d.words.server_line)(&db.server_version))),
     };
     let facts = format!(
@@ -651,13 +686,23 @@ pub fn database_page(d: &DatabaseView) -> String {
             let reads = if found == all.len() && found > 1 { format!("it can read all {found}") } else { format!("it can read {found}") };
             let shared = shared_reasons(&changeable);
             let rows: String = changeable.iter().chain(read_only.iter()).map(|t| table_row(t, d.max_rows, &shared)).collect();
-            let once: String = shared.iter().map(|line| format!("<p class=\"cfg\">{}<span>{line}</span></p>", icon::WARN_SM)).collect();
+            let mut once: String = shared.iter().map(|line| format!("<p class=\"cfg\">{}<span>{line}</span></p>", icon::WARN_SM)).collect();
+            // Ruling R4 of the owner's decisions: on MySQL, once, that an insert cannot be undone.
+            if d.words.product == crate::engine::words::MYSQL.product && changeable.iter().any(|t| t.action(Action::Insert).possible) {
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_INSERTS_PAGE));
+            }
             format!(
                 "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3><span class=\"sub\">{} of {} · {reads}</span></div><div class=\"tbl rows\"><table class=\"grid\" aria-label=\"Tables the agent may change\"><thead><tr><th scope=\"col\">Table</th><th scope=\"col\">Agent may propose</th><th scope=\"col\">Limits</th></tr></thead><tbody>{rows}</tbody></table></div>{once}",
                 changeable.len(),
                 all.len()
             )
         }
+        // Ruling R5 of the owner's decisions: the tables are read as the reading role, and cannot
+        // be read until it can log in; a reload does not help.
+        Err(_) if reader_out => format!(
+            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}{READER_TABLES_LINE}</p>",
+            icon::WARN_SM
+        ),
         Err(why) => format!(
             "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}Chopmark could not read the tables just now: {} {}</p>",
             icon::WARN_SM,
@@ -673,20 +718,27 @@ pub fn database_page(d: &DatabaseView) -> String {
         .map(|(said, at)| format!("<p class=\"cfg\">{}<span>{} This is as Chopmark saw it when last checked, at {}.</span></p>", icon::WARN_SM, esc(said), esc(&crate::app::full_time_ms(at))))
         .unwrap_or_default();
     // Ruling U1 of the page states: the whole explanation of refused sessions stands once, here.
+    // Ruling R6 of the owner's decisions: what happened, then to find out why if the person did
+    // not change the database, then to stop serve and start it again.
     let refused = d
         .health
         .and_then(|h| h.refused.as_ref())
         .map(|r| {
+            let (happened, todo) = match r.note.find(crate::pg::VERSION_RESTART) {
+                Some(at) => (r.note[..at].trim_end(), crate::pg::VERSION_RESTART),
+                None => (r.note.as_str(), ""),
+            };
+            let todo = if todo.is_empty() { String::new() } else { format!("<p>{}</p>", esc(todo)) };
             format!(
-                "<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">Restart serve. The server's version changed.</h3><p>{}</p><p>{REFUSED_ANOTHER}</p></div></section>",
+                "<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">{REFUSED_HEADING}</h3><p>{}</p><p>{REFUSED_ANOTHER}</p>{todo}</div></section>",
                 icon::WARN,
-                esc(&r.note)
+                esc(happened)
             )
         })
         .unwrap_or_default();
     // Ruling X2 of the page states: the database answers the writer and refused the reader's
     // login; the page says what that stops and what it does not, once, in the same place.
-    let refused = if reader_out { reader_banner(d.reader_role, d.writer_role) } else { refused };
+    let refused = if reader_out { reader_banner(d.reader_role, d.writer_role, &d.commands.change) } else { refused };
     let body = format!(
         "<div class=\"d-meta\">{meta}</div><div class=\"p-title\"><h2><span class=\"v\">{name}</span></h2></div><p class=\"p-sub\">The database Chopmark guards. Your agent reads through Chopmark and can only propose changes. Each change is written when you approve it here, as the writer role below.</p>{refused}{facts}{seal}<section class=\"sec\" aria-labelledby=\"tblH\">{tables}<p class=\"cfg\">{file}<span>Set when you ran <span class=\"mono\">{init}</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">{change}</span>.</span></p></section><section class=\"sec\" aria-labelledby=\"ruleH\"><div class=\"sec-h\"><h3 id=\"ruleH\">Safety rules</h3><span class=\"sub\">the same for every table</span></div><div class=\"facts\">{r1}{r2}{r3}{r4}</div></section>",
         name = text_markup(&db.database),
@@ -873,19 +925,43 @@ mod tests {
         // Rulings F1 and K1 of round P3: serve refuses the database's sessions; to reload once serve
         // was started again, not that a reload alone tries again. Ruling U1 of the page states: a
         // short line beside the chip, the whole of serve's words once, in a banner, with one sentence
-        // more, and the Server fact with both versions.
+        // more, and the Server fact with both versions. Ruling R6 of the owner's decisions (21
+        // December 2026): the banner says what happened, then to find out why if the person did not
+        // change the database, then to stop serve and start it again (serve's words were whole,
+        // then that sentence); the status line says since when only (it said the version changed
+        // too: the problem is not said three times at the top); the Server fact names the server in
+        // the product's own naming, as the normal page does ("PostgreSQL"; it said "Postgres").
+        // Ruling R25 (Addendum 7, 22 December 2026): "when serve started" is the version serve
+        // itself found at its start, the one the banner names, never the version init recorded. So
+        // the three differ here: init recorded Postgres 16 (the configuration this page is drawn
+        // from), serve found 15 when it started, and the login names 14.12 now.
+        assert_eq!(db.server_version, "16", "the version init recorded");
         let note = crate::pg::version_changed_note(Some("14.12"), 15);
         let server = crate::pg::version_changed_server(Some("14.12"), 15);
         let refused = Health { reachable: false, refused: Some(crate::engine::SessionsRefused { note: note.clone(), server }), round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None, reader_can_log_in: None, reader_since: None };
         let body = database_page(&DatabaseView { health: Some(&refused), tables: Err("the server's version changed."), ..view });
-        assert!(body.contains("Restart serve</span><span>since ") && body.contains(" · the server's version changed</span></div>") && body.contains("Sessions refused, checked "), "{body}");
+        assert!(body.contains(&format!("<div class=\"d-meta\"><span class=\"chip warn\">{}Restart serve</span><span>since {}</span></div>", icon::WARN_SM, esc(&hm(now - 5_000)))), "{body}");
+        assert!(!body.contains(" · the server's version changed</span>") && body.contains("Sessions refused, checked "), "{body}");
         assert!(body.contains("Chopmark could not read the tables just now: the server&#39;s version changed. Reload this page after serve is started again.</p>") && !body.contains("Reload this page to try again.") && !body.contains("not reachable"), "{body}");
         assert_eq!(body.matches("pooler").count(), 1, "{body}");
-        assert!(body.contains(&format!("<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">Restart serve. The server's version changed.</h3><p>{}</p><p>{}</p></div></section>", icon::WARN, esc(&note), esc(REFUSED_ANOTHER))), "{body}");
-        assert!(body.contains("<div class=\"fact-l\">Server</div><div class=\"fact-v plain warn\">Postgres 14.12 at login now; Postgres 15 when serve started</div>"), "{body}");
+        assert_eq!(REFUSED_HEADING, "The server's version changed.");
+        let happened = "The server named Postgres 14.12 at login, but serve found Postgres 15 when it started, so serve refuses each session whose login does not name Postgres 15.";
+        assert_eq!(note, format!("{happened} {}", crate::pg::VERSION_RESTART), "the log's words: what happened, then what to do");
+        assert!(
+            body.contains(&format!("<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">The server's version changed.</h3><p>{}</p><p>{}</p><p>{}</p></div></section>", icon::WARN, esc(happened), esc(REFUSED_ANOTHER), esc(crate::pg::VERSION_RESTART))),
+            "{body}"
+        );
+        // Ruling R25: the version serve found at its start (15, as the banner says), not init's (16).
+        assert!(body.contains("<div class=\"fact-l\">Server</div><div class=\"fact-v plain warn\">PostgreSQL 14.12 at login now; PostgreSQL 15 when serve started</div>"), "{body}");
+        let label = "<div class=\"fact-l\">Server</div>";
+        let value = &body[body.find(label).unwrap() + label.len()..];
+        let value = &value[..value.find("</div>").unwrap()];
+        assert!(!value.contains("16"), "the Server fact names the version init recorded: {value}");
+        assert!(!body.contains("16 when serve started"), "the page names init's version as serve's: {body}");
         let meta = &body[body.find("<div class=\"d-meta\">").unwrap()..];
         let meta = &meta[..meta.find("</div>").unwrap()];
         assert!(text_len(meta) <= 80, "{meta}");
+        assert!(!meta.contains("version"), "{meta}");
         // One is one: "1 row", "1 change".
         let body = database_page(&DatabaseView { max_rows: 1, max_pending: 1, ..view });
         assert!(body.contains("<td>Up to 1 row per change</td>") && body.contains("<div class=\"fact-v plain\">Up to 1 change</div>"), "singular");

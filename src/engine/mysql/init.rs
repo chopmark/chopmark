@@ -300,6 +300,13 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     result
 }
 
+/// What init says on MySQL before the SQL (ruling R8 of the owner's decisions), word for word
+/// (conformance/test/helpers/build.ts, MYSQL_PREVIEW).
+pub const PREVIEW_NOTICE: &str = "MySQL support in this release is a preview. Its limits are written in docs/NOTES.md and at https://chopmark.dev/docs/mysql/.";
+
+/// Whether this process has said PREVIEW_NOTICE.
+static PREVIEW_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn wire(e: super::wire::WireError) -> Refusal {
     Refusal(crate::term::error("A statement init sent to read the server failed.", &format!("{e} Nothing was changed.")))
 }
@@ -321,6 +328,11 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         )
         .into());
     }
+    // Ruling R14 of the owner's decisions (audit M7A-5): a server that would refuse every write
+    // Chopmark makes is named before anything is changed.
+    if conn::refuses_statement_format(admin).await.map_err(wire)? {
+        return Err(Refusal(crate::term::error(conn::STATEMENT_REFUSED, &format!("{} {} Nothing was changed.", conn::STATEMENT_WHY, conn::SET_ROW))));
+    }
     if identity.database.is_empty() {
         return Err(Refusal(crate::term::error("The connection string names no database.", "Name it after the host, as in mysql://user:password@localhost/app?socket=... Nothing was changed.")));
     }
@@ -330,6 +342,12 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         out.lines(&[Line::blank(), Line::heading("Database")]);
     }
     out.line(Line::plain(format!("  {label}, MySQL {}", identity.version)));
+    // Ruling R8 of the owner's decisions: MySQL ships in the download as a preview. Said once, in
+    // one paragraph, on standard output, before the SQL and before init asks for apply.
+    if !PREVIEW_SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        out.lines(&[Line::blank()]);
+        out.lines(&wrap(PREVIEW_NOTICE, 2, 2));
+    }
     let host = seen_as.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or_default();
     if host.is_empty() {
         return Err(format!("MySQL did not say which host init connected from (USER() is {}). Nothing was changed.", crate::refusal::json_string(&seen_as)).into());
@@ -1036,11 +1054,31 @@ async fn writers_lines(admin: &mut super::wire::Conn, reader: &str, writer: &str
         out.extend(crate::term::plain_lines(&format!("  {a}")));
     }
     out.extend(wrap(
-        "These accounts can write in chopmark.applied, where Chopmark records each change it applies. A marker row there is evidence, not proof: Chopmark also checks the change's rows, and anything it cannot match stays unknown. Two cases it cannot see, each needing a reply to COMMIT that was lost: an account that can write the table and can also read a marker row's seal can copy that seal and write the reviewed after values itself, and Chopmark then says the change was applied, at the time that row gives (the seal can be read in two ways: in other sessions' statements, through performance_schema or the general log; or in the marker table itself before COMMIT, by an account with SELECT on it, at READ UNCOMMITTED); an account that can delete a change's marker row and put the rows' before values back makes Chopmark say a change it did commit was not applied. The mark catches only an accident: an account that can empty or replace the table can copy the mark back. This is what init's account can read in mysql.user, mysql.db, mysql.tables_priv, mysql.columns_priv, mysql.role_edges and mysql.proxies_priv now: an account given such a right later is not in it, and an administrator of the server can always do this.",
+        "These accounts can write in chopmark.applied, where Chopmark records each change it applies. A marker row there is evidence, not proof: Chopmark also checks the change's rows, and anything it cannot match stays unknown. On MySQL a marker row is never proof that a change was written, as the next part says. One case Chopmark cannot see: an account that can delete a change's marker row and put the rows' before values back makes Chopmark say a change it did commit was not applied. The mark catches only an accident: an account that can empty or replace the table can copy the mark back. This is what init's account can read in mysql.user, mysql.db, mysql.tables_priv, mysql.columns_priv, mysql.role_edges and mysql.proxies_priv now: an account given such a right later is not in it, and an administrator of the server can always do this.",
         2,
         2,
     ));
+    out.extend(seal_lines());
     Ok(out)
+}
+
+/// What is true of the seal on MySQL (ruling R13 of the owner's decisions, audit M7), under a
+/// heading of its own in init's closing text: the ten sentences NOTES and DESIGN section 28 say,
+/// each whole in one string literal (src/m7_docs_tests.rs reads them from this source), then what
+/// it means for a change (ruling R12).
+fn seal_lines() -> Vec<Line> {
+    let mut out = vec![Line::blank(), Line::heading("What a marker row proves on MySQL")];
+    out.extend(wrap(
+        "This build never takes a marker row as proof on MySQL. The seal travels in the text of the marker INSERT, so any account that can see Chopmark's statements can copy it. Those statements are in performance_schema's statement tables, and the digest summary keeps a sample after the session ends. They are in the process list and SHOW ENGINE INNODB STATUS, for an account with PROCESS. They are in the general log, the slow query log, and any audit or proxy log. An account with SELECT on chopmark.applied can read the seal before COMMIT, at READ UNCOMMITTED. An account with RELOAD can make COMMIT fail at will, with FLUSH TABLES WITH READ LOCK. Any account can hold a change's lock, and so keep recovery waiting. The mark's token and seal are in the server's logs from init on. So a change is applied only when Chopmark itself got the server's OK to COMMIT.",
+        2,
+        2,
+    ));
+    out.extend(wrap(
+        "When the reply to COMMIT is an error or is lost, or serve stops before it records the outcome, a change whose marker row is there is one Chopmark cannot decide. A person looks at its rows and closes it on its review page.",
+        2,
+        2,
+    ));
+    out
 }
 
 /// The chosen tables that have expressions of their owner (ruling H4), each with them named, for

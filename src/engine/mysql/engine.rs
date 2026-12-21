@@ -222,6 +222,13 @@ impl MySqlEngine {
                 )
                 .into()));
             }
+            // Ruling R14 of the owner's decisions (audit M7A-5): MySQL would refuse every write.
+            if conn::refuses_statement_format(&mut writer).await? {
+                return Ok(Err(crate::term::Refusal(crate::term::error(
+                    &format!("{} So Chopmark will not start.", conn::STATEMENT_REFUSED),
+                    &format!("{} {}", conn::STATEMENT_WHY, conn::SET_ROW),
+                ))));
+            }
             let marker = super::marker::check(&mut writer).await?;
             if !marker.is_empty() {
                 return Ok(Err(crate::term::Refusal(super::marker::serve_refusal(&marker))));
@@ -427,6 +434,13 @@ impl Pace {
             p.due = Some(now + p.gap);
         }
         match kind {
+            // Ruling R12 of the owner's decisions: a reason that says by itself, at its start, that
+            // Chopmark cannot decide (a marker row with the right seal after a COMMIT Chopmark did
+            // not see answered with the server's OK) says so from the first round, as it is.
+            Round::Read if reason.starts_with(crate::engine::words::CANNOT_DECIDE) => {
+                p.cannot = true;
+                reason
+            }
             Round::Read if p.same >= 3 || p.cannot => {
                 p.cannot = true;
                 cannot_decide(&reason)
@@ -450,7 +464,9 @@ pub const WAS_UNDECIDED: &str = "Before this round, Chopmark could not decide th
 /// Whether a MySQL change's record says that Chopmark could not decide it: in a round that read
 /// (CANNOT_DECIDE), or before a round that could not (WAS_UNDECIDED).
 pub fn undecided_before(engine_id: Option<&str>, reason: Option<&str>) -> bool {
-    crate::engine::words::cannot_decide(engine_id, reason) || (engine_id == Some(crate::engine::MYSQL) && reason.is_some_and(|r| r.contains(WAS_UNDECIDED)))
+    // Ruling R29: WAS_UNDECIDED is read where the pace writes it, at the reason's end, never from
+    // the words found anywhere in a reason that quotes key text.
+    crate::engine::words::cannot_decide(engine_id, reason) || (engine_id == Some(crate::engine::MYSQL) && reason.is_some_and(|r| r.ends_with(WAS_UNDECIDED)))
 }
 
 /// An unknown change's reason once recovery has read its marker row and its rows three rounds in
@@ -458,10 +474,10 @@ pub fn undecided_before(engine_id: Option<&str>, reason: Option<&str>) -> bool {
 /// going to settle it by waiting, and a person must look.
 fn cannot_decide(reason: &str) -> String {
     let look = if reason.contains("A person must look") { "" } else { " A person must look at what stops it, named below." };
-    format!(
-        "{}: recovery read chopmark.applied (and, where they could decide it, the change's rows) several rounds in a row, and what it read does not show whether the change was written. It looks again less and less often, at most every 5 minutes.{look} {reason}",
-        crate::engine::words::CANNOT_DECIDE
-    )
+    // The words are words.rs's, so the page and a closed change take out exactly this sentence of
+    // looking again (ruling R29).
+    use crate::engine::words::{CANNOT_DECIDE, PACE_LOOKS_AGAIN, PACE_READ};
+    format!("{CANNOT_DECIDE}: {PACE_READ} {PACE_LOOKS_AGAIN}{look} {reason}")
 }
 
 /// What serve says when the reader's connection limit is too small for the permits it runs with
@@ -903,5 +919,30 @@ mod tests {
         // What could not be read is refused, and says only that.
         let (first, read, fix) = reader_limit_refusal("r", None, 4).unwrap();
         assert!(first.contains("could not read") && read.contains("gave no number") && fix.is_empty());
+    }
+
+    #[test]
+    fn r12_a_reason_that_says_cannot_decide_at_its_start_is_said_from_the_first_round_as_it_is() {
+        // Ruling R12 (B19's own test): a sealed marker row after a COMMIT Chopmark did not see
+        // answered with the server's OK is "cannot decide" from the first round, in its own words,
+        // never wrapped in the pace's sentence about rounds in a row and looking again.
+        let base = Duration::from_secs(1);
+        let pace = Pace::new(base);
+        let at = Instant::now();
+        let r12 = format!("{}: the reply to COMMIT was lost. y", crate::engine::words::CANNOT_DECIDE);
+        assert_eq!(pace.judged_at("c", Round::Read, r12.clone(), false, at), r12);
+        assert_eq!(pace.judged_at("c", Round::Read, r12.clone(), false, at + base), r12, "and every round after, as it is");
+        // Once said, a round that cannot read keeps that it could not be decided before (M7-15),
+        // and a later round of reads with another reason says "cannot decide" at once.
+        let between = pace.judged_at("c", Round::Waiting, "Recovery cannot read this change yet".into(), false, at + base * 2);
+        assert!(between.ends_with(WAS_UNDECIDED) && undecided_before(Some("mysql"), Some(&between)), "{between}");
+        assert!(pace.judged_at("c", Round::Read, "x".into(), false, at + base * 3).starts_with(crate::engine::words::CANNOT_DECIDE));
+        // A reason that only quotes the phrase (key text the agent chose) is not taken as saying it
+        // (ruling R29): the first round of reads keeps it as it is, not "cannot decide".
+        let quoted = format!("Recovery cannot decide: the row with primary key [\"{}\"] changed since", crate::engine::words::CANNOT_DECIDE);
+        let fresh = Pace::new(base);
+        assert_eq!(fresh.judged_at("d", Round::Read, quoted.clone(), false, at), quoted);
+        assert!(!crate::engine::words::cannot_decide(Some(crate::engine::MYSQL), Some(&format!("Unknown. {quoted}"))));
+        assert!(!undecided_before(Some("mysql"), Some(&format!("Unknown. the row with primary key [\"{WAS_UNDECIDED}\"] changed since"))));
     }
 }

@@ -242,6 +242,12 @@ pub fn identity() -> Sql {
     Sql("SELECT @@server_uuid, @@version, DATABASE(), @@global.read_only, @@global.super_read_only, @@global.innodb_flush_log_at_trx_commit, @@global.log_bin, @@global.sync_binlog".into())
 }
 
+/// The binary log's state and format (ruling R14 of the owner's decisions), as init and the start
+/// of serve read them.
+pub fn binlog_format() -> Sql {
+    Sql("SELECT @@global.log_bin, @@global.binlog_format".into())
+}
+
 /// CURRENT_USER() and every fixed session setting (settings.rs, from constants only).
 pub fn session_check() -> Sql {
     Sql(super::settings::check_sql())
