@@ -85,7 +85,7 @@ The files below list Chopmark in MCP directories, as a server that an agent's cl
 
 ### The listing files
 
-Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `listings` job) checks that they do. Today they name 0.3.0, which has no `chopmark mcp`: their formats need a version, and 0.4.0 is not in `Cargo.toml` yet. Release step 1 sets the new version in each:
+Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `listings` job) checks that they do. Today they name 0.4.0, the version in `Cargo.toml` and the first with `chopmark mcp`; until 0.4.0 is public on npm, the command they give does not work yet. Release step 1 sets the new version in each:
 
 - `server.json`: `version` and `packages[0].version`. The registry never takes the same version twice: a fix to metadata alone needs a new version, such as `0.4.0-1`.
 - `gemini-extension.json`: `version`, and `chopmark@<version>` in `args`.

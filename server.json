@@ -8,7 +8,7 @@
     "url": "https://github.com/chopmark/chopmark",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "icons": [
     {
       "src": "https://chopmark.dev/favicon.svg",
@@ -26,7 +26,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "chopmark",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

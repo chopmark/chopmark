@@ -3,7 +3,7 @@
     "chopmark": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "chopmark@0.3.0", "mcp"],
+      "args": ["-y", "chopmark@0.4.0", "mcp"],
       "env": {
         "CHOPMARK_AGENT_TOKEN": "${user_config.agent_token}",
         "CHOPMARK_MCP_URL": "${user_config.mcp_url}"
