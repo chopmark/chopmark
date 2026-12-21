@@ -4,7 +4,8 @@
 # only the case that init refuses it; a release build with MySQL support against
 # the MySQL conformance suite on MySQL 26.10; the Linux steps of
 # docs/SEPARATE-USER.md, run as written on the runner; and that the files the MCP
-# directories read name the version in Cargo.toml.
+# directories read name the version in Cargo.toml. The MySQL job installs PostgreSQL
+# 16 as well, since the shared test helpers read its version when they load.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -203,6 +204,8 @@ jobs:
     # back no other job. It is not checked for the build machine's paths, as
     # tools/build-release.sh checks the default build: it is only tested, never published.
     # The MySQL runner prints Node's report when each run ends, not test by test.
+    # PostgreSQL 16 is installed too: no MySQL test starts a cluster, but every file loads
+    # conformance/test/helpers/cluster.ts, which runs postgres --version as it loads.
     name: MySQL conformance (x86_64 Linux, MySQL 26.10)
     needs: linux
     if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
@@ -226,6 +229,14 @@ jobs:
       - name: Release build with MySQL support
         run: cargo build --release --locked --features mysql
 
+      - name: Install PostgreSQL 16
+        # From PostgreSQL's own apt repository, as for the other jobs. Before MySQL: its
+        # packages are not among those tools/ci-mysql.sh purges, and that script's checks
+        # then run on the machine as the suite finds it.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-16
+
       - name: Install MySQL 26.10
         run: tools/ci-mysql.sh install
 
@@ -241,7 +252,9 @@ jobs:
           export CHOPMARK_TEST_COMMAND="$PWD/target/release/chopmark"
           export CHOPMARK_TEST_POSTGRES_ONLY_COMMAND="$RUNNER_TEMP/bin/chopmark"
           export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.3.0"
+          export CHOPMARK_TEST_PG_BIN=/usr/lib/postgresql/16/bin
           openssl version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
           (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
           tools/ci-mysql.sh run
 
