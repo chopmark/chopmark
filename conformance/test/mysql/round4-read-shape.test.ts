@@ -381,10 +381,25 @@ test('MY-R4-LIT-W02 (PD-5): a refusal quotes the agent\'s own number, however la
   }
 });
 
-// Fails when: a table or database name in another case is refused on a server that folds names (B5), or Chopmark sends the agent's spelling instead of the configuration's.
-test('MY-R4-LIT-W03 (B5): a table and a database name in another case are read, and Chopmark writes the configuration\'s names', async () => {
+// Fails when: a table or database name in another case is refused on a server that folds names (B5), or Chopmark sends the agent's spelling instead of the configuration's;
+// or, on a server that keeps names as written (0, Linux), such a name is read as the table of the configuration, or the refusal does not say plainly that the name is not one of the tables.
+// Ruling R9 of the owner's decisions (21 December 2026): the value is read from the server and this case states what holds for it. Before R9 it asserted that the server folds names, and failed on Linux.
+test('MY-R4-LIT-W03 (B5, R9): a table and a database name in another case are read where the server folds names (1, 2), and Chopmark writes the configuration\'s names; where it keeps them as written (0), they are not one of the tables', async () => {
   await serveAnswers();
-  assert.notEqual(await s.db.value('SELECT @@lower_case_table_names'), '0', 'this server folds table names');
+  const lower = await s.db.value('SELECT @@lower_case_table_names');
+  if (lower === '0') {
+    // MySQL itself reads no table T here: the configuration's table is t.
+    for (const [sql, named] of [
+      ["SELECT id FROM T WHERE s = 'case_tok_1'", /`T`/],
+      ["SELECT x.id FROM APP.T AS x JOIN App.U AS y ON y.t_id = x.id WHERE x.s = 'case_tok_2'", /`APP`\.`T`|`App`\.`U`/],
+      ['SELECT ID FROM T WHERE A = 1 ORDER BY ID', /`T`/],
+    ] as const) {
+      const text = await refusedBeforeAnyConnection(s, sql, anchor, { why: 'with 0 a name in other capitals is another name' });
+      assert.match(text, /is not one of the tables this installation reads/, `the refusal does not say plainly that the name is not one of the tables: ${text.slice(0, 400)}`);
+      assert.match(text, named, `the refusal does not name the table as the agent wrote it: ${text.slice(0, 400)}`);
+    }
+    return;
+  }
   for (const [sql, token] of [["SELECT id FROM T WHERE s = 'case_tok_1'", 'case_tok_1'], ["SELECT x.id FROM APP.T AS x JOIN App.U AS y ON y.t_id = x.id WHERE x.s = 'case_tok_2'", 'case_tok_2']] as const) {
     const mark = (await generalLogOf(s.db, READER)).length;
     const answer = await within(30_000, 'the read', s.agent.raw('read', { sql }));

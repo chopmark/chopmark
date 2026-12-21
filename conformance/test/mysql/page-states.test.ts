@@ -25,6 +25,31 @@
 //   MY-U8-04  the Database page: a table's limits are one short line (at most 80 characters), and
 //             the long sentence about deletes stands once
 //
+// The rulings of the owner's decisions (21 December 2026, R1-rulings-owner-decisions.md), on the
+// same pages:
+//
+//   MY-R3-01  an update of a table with an ON UPDATE time: the column MySQL sets is not a flagged
+//             value, not in "Columns that change", not in the subtitle, not in the flag count; one
+//             plain line names it, says the database sets it and that the agent did not ask for it
+//   MY-R3-02  the same for a stored generated column
+//   MY-R3-03  an insert: the "Filled in by the database" chips are still there, and the time the
+//             database fills is not a flagged value
+//   MY-R4-01  the Database page says once that this build takes no deletes on MySQL, and once that
+//             an insert cannot be undone through Chopmark
+//   MY-R4-02  a waiting insert says, before it is approved (and before the passphrase), that once
+//             written it cannot be undone through Chopmark
+//   MY-R4-03  the receipt of an applied insert says so with no undo control and no undo arrow
+//   MY-R6-01  a change Chopmark is still settling is not under "Needs a look" and not in its count,
+//             and its decision bar's icon is neutral; (R1) it offers none of the three actions that
+//             close a change Chopmark cannot decide (the rest of R1: close-unknown.test.ts)
+//   MY-R6-02  the "cannot decide" page names the row to look at outside the long box and marks it
+//             in the table; it says no "Checking", nothing of looking again, no "not known yet";
+//             the box of what Chopmark found says it is for the person, not the agent
+//   MY-R6-03  a "Not applied" heading gives its cause: two causes, two headings, each more than the result
+//   MY-R6-04  the note on computed columns opens with short sentences (at most 25 words each)
+//   MY-R6-05  the Database page's note on deletes says "this build" and points at nothing ("this
+//             one"), and does not say "release"
+//
 // The states are reached as the capture of 20 December did (ui-states/scripts/groupA.ts): init
 // through the fault proxy; a lost reply to COMMIT, then the row changed by another session, read
 // by recovery until it says "cannot decide"; a COMMIT that never reached the server; a marker row
@@ -38,6 +63,7 @@ import assert from 'node:assert/strict';
 import { dirname } from 'node:path';
 import { after, before, test } from 'node:test';
 import { decodeHtml, waitFor } from '../helpers/chopmark.ts';
+import * as C from '../helpers/closing.ts';
 import * as P from '../helpers/page-states.ts';
 import { hexText } from './helpers/inspect.ts';
 import { PASSPHRASE, restartServe, startMysqlScenario, type MysqlScenario } from './helpers/scenario.ts';
@@ -89,7 +115,7 @@ const BANNER_MAX = 400;
 const LIMITS_MAX = 80;
 
 let s: MysqlScenario;
-const ids: Record<'applied' | 'inserted' | 'forged' | 'cannot' | 'seen' | 'pending' | 'computed' | 'checking', string> = {} as never;
+const ids: Record<'applied' | 'inserted' | 'forged' | 'cannot' | 'seen' | 'pending' | 'computed' | 'checking' | 'waitingInsert', string> = {} as never;
 
 async function status(id: string): Promise<any> {
   return s.agent.call('status', { change_id: id });
@@ -137,6 +163,7 @@ before(async () => {
     { key: { id: '42' }, set: { plan: 'pro', note: null } },
     { key: { id: '44' }, set: { plan: 'pro', Region: 'South' } },
   ]);
+  ids.waitingInsert = await propose('app.customers', 'Add the florist who signed up at the market.', [{ insert: { name: 'Quay Street Florist', plan: 'free', Region: 'East' } }]);
   ids.computed = await propose('app.orders', 'Order 1001 is for four boxes; order 1002 was cancelled.', [
     { key: { id: '1001' }, set: { qty: '4' } },
     { key: { id: '1002' }, set: { status: 'cancelled' } },
@@ -472,6 +499,203 @@ test(`MY-U8-04 (U8): the Database page: a table's limits are one short line (at 
     const limits = P.text(cells.at(-1) ?? '');
     if (limits.includes(DELETES)) problems.push(`${table}: its limits repeat the long sentence about deletes`);
     if (table !== 'app.orders' && limits.length > LIMITS_MAX) problems.push(`${table}: its limits are ${limits.length} characters, more than ${LIMITS_MAX}: ${JSON.stringify(limits)}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+// ---- the rulings of 21 December 2026 ----------------------------------------------------------------
+
+/** Class words of the parts of a change's page that are not a plain line: the flags, the rows, the details, the subtitle, the facts, the bars. A note's banner may hold the line. */
+const NOT_PLAIN = ['flags', 'flag-row', 'diff', 'tw', 'twrap', 'd-sub', 'd-title', 'tech', 'fact', 'facts', 'chip', 'msgbox', 'decide', 'receipt', 'timeline'];
+
+/** Problems with a pending change's page where `column` is set by MySQL itself (ruling R3). `asked`: a column the agent asked for, which stays. */
+function setByDatabaseProblems(html: string, column: string, asked: string): string[] {
+  const pane = C.paneOf(html);
+  const problems: string[] = [];
+  const name = new RegExp(`<span class="name">${column}</span>`);
+  const flags = P.byClass(pane, 'flag-row');
+  if (flags.some((f) => name.test(f))) problems.push(`${column} is listed with the flagged values: ${JSON.stringify(flags.filter((f) => name.test(f)).map((f) => P.text(f)))}`);
+  for (const m of pane.matchAll(new RegExp(`<td\\b[^>]*\\sdata-col="${column}"[^>]*>`, 'g'))) {
+    if (/\bflag\b/.test(P.attrsOfElement(m[0]).class ?? '')) problems.push(`a cell of ${column} is marked flagged: ${m[0]}`);
+  }
+  // Every count of flagged values on the page counts only what is listed.
+  for (const m of P.text(pane).matchAll(/\b(\d+) flagged values?\b/g)) {
+    if (Number(m[1]) !== flags.length) problems.push(`the page says "${m[0]}", but ${flags.length} values are listed with the flagged values`);
+  }
+  const columns = P.byClass(pane, 'fact', 'div').find((f) => /^Columns that change\b/.test(P.text(P.byClass(f, 'fact-l')[0] ?? '')));
+  if (!columns) problems.push('the page has no "Columns that change"');
+  else {
+    if (name.test(columns)) problems.push(`"Columns that change" names ${column}: ${JSON.stringify(P.text(columns))}`);
+    if (!new RegExp(`<span class="name">${asked}</span>`).test(columns)) problems.push(`"Columns that change" lost ${asked}, which the agent asked for`);
+  }
+  const sub = P.byClass(pane, 'd-sub')[0] ?? '';
+  if (name.test(sub) || new RegExp(`\\b${column}\\b`).test(P.text(sub))) problems.push(`the subtitle names ${column}: ${JSON.stringify(P.text(sub))}`);
+  const lines = C.blocksSaying(pane, new RegExp(`\\b${column}\\b`)).filter((b) => {
+    const at = pane.indexOf(b);
+    return !P.ancestorsAt(pane, at + 1).some((el) => ['table', 'details', 'pre', 'summary'].includes(el.name) || (el.attrs.class ?? '').split(/\s+/).some((c) => NOT_PLAIN.includes(c)));
+  });
+  const plain = lines.filter((b) => {
+    const t = P.text(b);
+    return /\b(?:MySQL|the database)\b[^.]*\b(?:sets?|computes?|fills?|changes?)\b/i.test(t) && /\bagent\b/i.test(t) && /\bnot\b[^.]{0,30}\bask|\bask\w*\b[^.]{0,30}\bnot\b|\bunasked\b|\bwithout being asked\b/i.test(t);
+  });
+  if (plain.length === 0) problems.push(`no plain line names ${column}, says the database sets it and that the agent did not ask for it: ${JSON.stringify(lines.map((b) => P.text(b)))}`);
+  return problems;
+}
+
+test('MY-R3-01 (R3): an update of a table with an ON UPDATE time: updated_at is not a flagged value, not in "Columns that change", not in the subtitle, not in the flag count; one plain line names it, says the database sets it and that the agent did not ask for it', async () => {
+  assert.deepEqual(setByDatabaseProblems(await page(`/changes/${ids.pending}`), 'updated_at', 'plan'), []);
+});
+
+test('MY-R3-02 (R3): an update of a table with a stored generated column: total is not a flagged value, not in "Columns that change", not in the subtitle, not in the flag count; one plain line names it, says the database sets it and that the agent did not ask for it', async () => {
+  assert.deepEqual(setByDatabaseProblems(await page(`/changes/${ids.computed}`), 'total', 'qty'), []);
+});
+
+test('MY-R3-03 (R3): an insert: the "Filled in by the database" chips are still there, and the time the database fills (updated_at) is not a flagged value', async () => {
+  const pane = C.paneOf(await page(`/changes/${ids.waitingInsert}`));
+  const problems: string[] = [];
+  const filled = P.byClass(pane, 'fact', 'div').find((f) => /^Filled in by the database\b/.test(P.text(P.byClass(f, 'fact-l')[0] ?? '')));
+  if (!filled) problems.push('the insert has no "Filled in by the database"');
+  else {
+    const chips = P.byClass(filled, 'chip').map((c) => P.text(c));
+    if (!P.byClass(filled, 'chip').some((c) => /<span class="name">id<\/span>/.test(c) && /AUTO_INCREMENT/.test(P.text(c)))) problems.push(`"Filled in by the database" has no chip for id from AUTO_INCREMENT: ${JSON.stringify(chips)}`);
+  }
+  const flagged = P.byClass(pane, 'flag-row').filter((f) => /<span class="name">updated_at<\/span>/.test(f));
+  if (flagged.length > 0) problems.push(`updated_at, which MySQL fills, is listed with the flagged values: ${JSON.stringify(flagged.map((f) => P.text(f)))}`);
+  assert.deepEqual(problems, []);
+});
+
+/** The sentences of a text. */
+const sentences = (text: string) => text.split(/(?<=[.!?])\s+/).filter(Boolean);
+/** Says that an insert cannot be undone through Chopmark. */
+const saysInsertNoUndo = (x: string) => /\binsert/i.test(x) && /\b(?:cannot|can't|can not)\b[^.]*\bundone\b/i.test(x) && /\bChopmark\b/.test(x);
+
+test('MY-R4-01 (R4): the Database page says once that this build takes no deletes on MySQL, and once that an insert cannot be undone through Chopmark', async () => {
+  const text = P.text(await page('/database'));
+  const problems: string[] = [];
+  const deletes = sentences(text).filter((x) => /\bdelet/i.test(x) && /\bthis build\b/i.test(x) && /\bMySQL\b/.test(x));
+  if (deletes.length !== 1) problems.push(`the page says ${deletes.length} times that this build takes no deletes on MySQL, not once: ${JSON.stringify(deletes)}`);
+  const inserts = sentences(text).filter(saysInsertNoUndo);
+  if (inserts.length !== 1) problems.push(`the page says ${inserts.length} times that an insert cannot be undone through Chopmark, not once: ${JSON.stringify(inserts)}`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R4-02 (R4): a waiting insert says, before it is approved and before the passphrase, that once written it cannot be undone through Chopmark', async () => {
+  const problems: string[] = [];
+  const said = sentences(P.text(C.paneOf(await page(`/changes/${ids.waitingInsert}`)))).filter((x) => /\b(?:cannot|can't|can not)\b[^.]*\bundone\b/i.test(x) && /\bChopmark\b/.test(x));
+  if (said.length === 0) problems.push('the waiting insert does not say that it cannot be undone through Chopmark once written');
+  const approving = C.paneOf((await s.browser.open(ids.waitingInsert, '?decide=approve')).html);
+  const at = approving.search(/<input\b[^>]*\btype="password"/);
+  assert.ok(at >= 0, 'the approval asks for the passphrase');
+  if (!sentences(P.text(approving.slice(0, at))).some((x) => /\b(?:cannot|can't|can not)\b[^.]*\bundone\b/i.test(x) && /\bChopmark\b/.test(x))) problems.push('before the passphrase, the approval does not say that the insert cannot be undone through Chopmark');
+  assert.deepEqual(problems, []);
+});
+
+/** The undo arrow: the icon beside the undo request on an update's receipt (and its path, as the icon is drawn). */
+const UNDO_PATH = 'M9 14.5 4.5 10 9 5.5';
+
+test('MY-R4-03 (R4): the receipt of an applied insert says that it cannot be undone through Chopmark, with no undo control and no undo arrow', async () => {
+  const update = P.byClass(await page(`/changes/${ids.applied}?in=history`), 'receipt', 'section')[0] ?? '';
+  const arrow = /<p class="rc-undo">\s*(<svg\b[\s\S]*?<\/svg>)/.exec(update)?.[1];
+  const problems: string[] = [];
+  for (const q of ['?in=history', '']) {
+    const receipt = P.byClass(await page(`/changes/${ids.inserted}${q}`), 'receipt', 'section')[0] ?? '';
+    if (!sentences(P.text(receipt)).some(saysInsertNoUndo)) problems.push(`${q || 'Inbox'}: the receipt does not say that the insert cannot be undone through Chopmark`);
+    if ((arrow && receipt.includes(arrow)) || receipt.includes(UNDO_PATH)) problems.push(`${q || 'Inbox'}: the receipt draws the undo arrow`);
+    if (/data-copy-label="Undo request"|<code class="ask">Undo/.test(receipt)) problems.push(`${q || 'Inbox'}: the receipt has an undo control`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R6-01 (R6, R1): a change Chopmark is still settling ("Checking") is not under "Needs a look" and not in its count, its decision bar\'s icon is neutral, and it offers none of the three actions that close a change Chopmark cannot decide', async () => {
+  const problems: string[] = [];
+  for (const q of ['', '?in=history', '?decide=approve']) {
+    const o = C.offered((await s.browser.open(ids.checking, q)).html);
+    if (o.length > 0) problems.push(`${q || 'the Inbox'}: it offers ${JSON.stringify(o)} (R1: never on a change Chopmark is still settling)`);
+  }
+  const inbox = await page('/');
+  const look = C.needsALook(inbox);
+  if (look.ids.includes(ids.checking)) problems.push('the change Chopmark is still settling is under Needs a look');
+  if (look.said !== look.ids.length || look.header !== look.ids.length) problems.push(`Needs a look counts ${look.said} (the header ${look.header}) for ${look.ids.length} changes`);
+  if (!C.groupsOf(inbox).some((g) => g.ids.includes(ids.checking))) problems.push('the change Chopmark is still settling is not in the Inbox');
+  if (!look.ids.includes(ids.cannot)) problems.push('the change Chopmark cannot decide is not under Needs a look');
+  const info = P.attrsOfElement(P.byClass(await page(`/changes/${ids.checking}`), 'decide-info')[0] ?? '<div>').class ?? '';
+  if (/\b(?:warn|bad)\b/.test(info)) problems.push(`the decision bar's icon is not neutral: class "${info}"`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R6-02 (R6): the "cannot decide" page names the row to look at outside the long box and marks it in the table; no "Checking", nothing of looking again, no "not known yet"; the box of what Chopmark found says it is for the person, not the agent', async () => {
+  const html = await page(`/changes/${ids.cannot}`);
+  const pane = C.paneOf(html);
+  const banner = bannerOf(html);
+  const problems: string[] = [];
+  // Row id 1 holds neither its value from before nor the one the change writes (it was set to held).
+  const outside = P.text(P.without(banner, 'msgbox'));
+  if (!/\b(?:id|row)\b\W{0,4}1\b/i.test(outside)) problems.push(`outside the box of what Chopmark found, the banner does not name the row to look at (id 1): ${JSON.stringify(outside)}`);
+  const table = P.byClass(pane, 'diff', 'table')[0] ?? '';
+  const rows = [...table.matchAll(/<tr\b[^>]*\bid="row-\d+"[^>]*>/g)].map((m) => P.outer(table, m.index!));
+  const keyOf = (row: string) => P.text(/<th\b[^>]*\bclass="k"[^>]*>[\s\S]*?<\/th>/.exec(row)?.[0] ?? '');
+  const marks = (row: string) => new Set([...row.matchAll(/<[a-zA-Z][^>]*>/g)].flatMap((m) => {
+    const a = P.attrsOfElement(m[0]);
+    return [...(a.class ?? '').split(/\s+/).filter(Boolean), ...Object.keys(a).filter((k) => !['id', 'class', 'href', 'title', 'tabindex', 'data-col', 'data-text', 'aria-hidden', 'scope'].includes(k)).map((k) => `@${k}`)];
+  }));
+  const one = rows.find((r) => keyOf(r) === '1');
+  const two = rows.find((r) => keyOf(r) === '2');
+  if (!one || !two) problems.push(`the table does not show rows 1 and 2: ${JSON.stringify(rows.map(keyOf))}`);
+  else {
+    const two_ = marks(two);
+    const own = [...marks(one)].filter((x) => !two_.has(x));
+    if (own.length === 0) problems.push('the table does not mark row 1 apart from row 2 (row 1 holds neither value; row 2 holds the one written)');
+  }
+  const words = P.text(pane);
+  for (const [what, re] of [['"Checking"', /\bchecking\b/i], ['that Chopmark looks again', /\blooks? again\b|\bkeeps? looking\b|\bless and less often\b|\bstill (?:looks|checks)\b/i], ['"not known yet"', /\bnot known yet\b/i]] as const) {
+    const m = re.exec(words);
+    if (m) problems.push(`the page says ${what}: ${JSON.stringify(words.slice(Math.max(0, m.index - 80), m.index + 80))}`);
+  }
+  const box = P.byClass(banner, 'msgbox').find((b) => P.text(b).includes(FOUND));
+  if (!box) problems.push('what Chopmark found is not in a box');
+  else {
+    const at = banner.indexOf(box);
+    const before = [...banner.slice(0, at).matchAll(/<(p|h[3-5]|div)\b[^>]*>/g)].map((m) => P.outer(banner, m.index!)).filter((el) => !el.includes(box)).at(-1) ?? '';
+    const label = `${P.text(before)} ${P.attrsOfElement(/<[a-z]+\b[^>]*\sdata-copy-label="[^"]*"[^>]*>/.exec(box)?.[0] ?? '<b>')['data-copy-label'] ?? ''}`;
+    if (!/\b(?:you|your|yourself|person|whoever)\b/i.test(label) && !/\bnot\b[^.]*\bagent\b/i.test(label)) problems.push(`the box of what Chopmark found does not say who it is for (the person, not the agent): ${JSON.stringify(label)}`);
+    if (/Message for the agent/i.test(label)) problems.push('the box of what Chopmark found is labelled for the agent');
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R6-03 (R6): a "Not applied" heading gives its cause: the two causes (a marker row Chopmark did not seal; a COMMIT that never reached the server) give two headings, each more than the result', async () => {
+  const problems: string[] = [];
+  const causes: string[] = [];
+  for (const [what, id] of [['a marker row Chopmark did not seal', ids.forged], ['the COMMIT never reached the server', ids.seen]] as const) {
+    const heading = P.text(P.byId(bannerOf(await page(`/changes/${id}`)), 'bnH') ?? '');
+    const cause = heading.replace(/^Not applied\.\s*/, '').replace(/\b(?:Chopmark read the database:?|most likely not written\.?|nothing was written\.?)/gi, '').trim();
+    if (cause.length < 10) problems.push(`${what}: the heading ${JSON.stringify(heading)} gives the result, not the cause`);
+    causes.push(cause);
+  }
+  if (causes[0] === causes[1]) problems.push(`two causes, one heading: ${JSON.stringify(causes[0])}`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R6-04 (R6): the note on computed columns opens with short sentences: its first two, after its heading, have at most 25 words each', async () => {
+  const pane = C.paneOf(await page(`/changes/${ids.computed}`));
+  const m = /<section\b[^>]*\bdata-computed="true"[^>]*>/.exec(pane);
+  assert.ok(m, 'the page holds the note on computed columns');
+  const note = P.outer(pane, m.index);
+  const heading = P.text(/<h[2-5]\b[^>]*>[\s\S]*?<\/h[2-5]>/.exec(note)?.[0] ?? '');
+  const body = P.text(note).replace(heading, '').trim();
+  const problems = sentences(body).slice(0, 2).map((x) => [x, x.split(/\s+/).length] as const).filter(([, n]) => n > 25).map(([x, n]) => `a sentence of ${n} words opens the note: ${JSON.stringify(x)}`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R6-05 (R6): the Database page\'s note on deletes says "this build", points at nothing ("this one"), and does not say "release"', async () => {
+  const text = P.text(await page('/database'));
+  const notes = sentences(text).filter((x) => x.includes(DELETES) || /\bdeletes?\b[^.]*\b(?:not possible|off|takes no|accepts no|cannot)\b/i.test(x));
+  const problems: string[] = [];
+  if (notes.length === 0) problems.push('the Database page has no note on deletes');
+  for (const x of notes) {
+    if (!/\bthis build\b/i.test(x)) problems.push(`the note on deletes does not say "this build": ${JSON.stringify(x)}`);
+    if (/\bthis one\b/i.test(x)) problems.push(`the note on deletes says "this one", which points at nothing: ${JSON.stringify(x)}`);
+    if (/\brelease\b/i.test(x)) problems.push(`the note on deletes says "release": ${JSON.stringify(x)}`);
   }
   assert.deepEqual(problems, []);
 });

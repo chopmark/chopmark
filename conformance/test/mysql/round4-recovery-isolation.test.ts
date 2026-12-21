@@ -9,7 +9,9 @@
 //
 //   MY-R4-ISO-01  recovery's round in the writer's general log: READ COMMITTED set before its
 //                 transaction and no other level; the marker row FOR SHARE before the rows; the
-//                 change settles "applied" (the commit is seen);
+//                 change is "cannot decide" (the commit is seen, its sealed marker row with it;
+//                 ruling R12 of the owner's decisions: no proof on MySQL after an unknown COMMIT;
+//                 before R12 it settled "applied");
 //   MY-R4-ISO-02  the same for a change whose COMMIT never arrived: no false "applied", and every
 //                 round sets READ COMMITTED itself.
 //
@@ -21,6 +23,7 @@ import { waitFor } from '../helpers/chopmark.ts';
 import { generalLogOf } from './helpers/inspect.ts';
 import { within } from './helpers/narrow.ts';
 import { isMarkerRead, isRowRead, threadsOf } from './helpers/round4-write.ts';
+import { CANNOT, noWitnessProblems } from './helpers/no-witness.ts';
 import { PASSPHRASE, startMysqlScenario, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -49,21 +52,25 @@ async function proposeRow(row: number): Promise<string> {
 }
 
 /** Approves with the COMMIT's fate decided at the proxy; returns the settled status and recovery's rounds for the change (each a thread's statements). */
-async function lostReply(row: number, fault: 'drop-after' | 'drop-before'): Promise<{ status: any; rounds: string[][] }> {
+async function lostReply(row: number, fault: 'drop-after' | 'drop-before'): Promise<{ id: string; status: any; seen: Set<string>; rounds: string[][] }> {
   const id = await proposeRow(row);
   const mark = (await generalLogOf(s.db, WRITER)).length;
   const fired = s.proxy!.arm('COMMIT', fault);
   assert.equal((await within(20_000, 'the approve response', s.browser.decide(id, 'approve', PASSPHRASE))).status, 303);
   await within(5000, 'the fault on COMMIT', fired);
-  const status = await waitFor('recovery to settle the change', async () => {
+  const seen = new Set<string>();
+  const status = await waitFor('recovery to settle the change, or to say it cannot decide it', async () => {
     const x = await s.agent.call('status', { change_id: id });
+    seen.add(x.status);
+    for (const h of x.history ?? []) seen.add(h.status);
+    if (x.status === 'unknown' && String(x.status_reason).includes(CANNOT)) return x;
     return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
   }, 30_000, 20);
   const window = (await generalLogOf(s.db, WRITER)).slice(mark);
   const rounds = [...threadsOf(window).values()]
     .filter((own) => own.some((e) => isMarkerRead(e.argument, id)) && !own.some((e) => /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(e.argument)))
     .map((own) => own.map((e) => e.argument));
-  return { status, rounds };
+  return { id, status, seen, rounds };
 }
 
 function assertReadCommitted(rounds: string[][]): void {
@@ -80,9 +87,10 @@ function assertReadCommitted(rounds: string[][]): void {
 }
 
 // Fails when: recovery takes the server's default isolation level: under SERIALIZABLE its plain reads lock the application's rows; under REPEATABLE READ its row read can be from before the commit its marker read waited for (B6).
-test('MY-R4-ISO-01 (C6): with the server\'s default at SERIALIZABLE, recovery\'s round sets READ COMMITTED itself; a committed change whose reply was lost settles "applied"', async () => {
-  const { status, rounds } = await lostReply(1, 'drop-after');
-  assert.equal(status.status, 'applied', status.status_reason);
+// Ruling R12: before it, the committed change settled "applied"; now its sealed marker row is no proof.
+test('MY-R4-ISO-01 (C6, R12): with the server\'s default at SERIALIZABLE, recovery\'s round sets READ COMMITTED itself; a committed change whose reply was lost is "cannot decide", never applied', async () => {
+  const { id, status, seen, rounds } = await lostReply(1, 'drop-after');
+  assert.deepEqual(await noWitnessProblems(s, id, { seen, last: status }, { table: 'app.iso', keys: ['["1"]'] }), []);
   assert.equal(await s.db.value('SELECT v FROM app.iso WHERE id = 1'), 'n1');
   assertReadCommitted(rounds);
   assert.ok(rounds.some((sql) => sql.some((q) => isRowRead(q, 'iso'))), 'a round read the change\'s rows');

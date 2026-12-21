@@ -25,9 +25,15 @@
 //                   application's (and a forger's) statements wait on the locks; the held session is
 //                   closed without COMMIT; once they have committed the path is back.
 //
-//   MY-R5-F2-01  committed, the application updates another column of the row: "applied"; one write of
-//                the change in the binary log; the sentence does not claim the whole row is the
-//                reviewed image, and says the cells this change wrote hold its values;
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): on MySQL a marker row is no proof
+// after an unknown COMMIT, so the committed world never ends "applied" now. F2-01, -05, -07 and -11
+// expected "applied" before R12; they now expect "cannot decide" with what R12 says was found, and
+// still that no sentence claims the whole row is the reviewed image (helpers/no-witness.ts). F2 itself
+// still decides "not applied" (F2-02, -12) and "cannot decide" for the wrong cell (F2-03, -10).
+//
+//   MY-R5-F2-01  committed, the application updates another column of the row: "cannot decide" (R12;
+//                before, "applied"); one write of the change in the binary log; no sentence claims
+//                the whole row is the reviewed image;
 //   MY-R5-F2-02  never delivered, the KILL of R4-4 lets the application's waiting UPDATE of another
 //                column through (the honest version of MY-R4-SESSION-02/-05, whose UPDATE wrote the
 //                value the row held): "not applied"; nothing of the change in the binary log;
@@ -36,19 +42,20 @@
 //   MY-R5-F2-04  never delivered (no marker row), the application writes the after value into the
 //                cell, alone and with another column: never "applied" (no sealed marker row);
 //   MY-R5-F2-05  an insert, committed, the application updates a column the insert did not give:
-//                "applied"; one insert of the change in the binary log;
+//                "cannot decide" (R12; before, "applied"); one insert of the change in the binary log;
 //   MY-R5-F2-06  an insert, committed, the application deletes the inserted row: unknown, then
 //                "cannot decide" naming the marker row; never applied, never not applied;
-//   MY-R5-F2-07  two rows, committed, the application updates another column of one of them: "applied";
-//                one write of the change in the binary log;
+//   MY-R5-F2-07  two rows, committed, the application updates another column of one of them: "cannot
+//                decide" naming both rows (R12; before, "applied"); one write of the change in the
+//                binary log;
 //   MY-R5-F2-08  never delivered, a forged marker row (the digest propose gave, a seal made without the
 //                secret) and the cells at their after values: never "applied";
 //   MY-R5-F2-09  the same with the marker row's seal zeroed (an unsealed row): never "applied";
 //   MY-R5-F2-10  never delivered (KILL), the application's waiting UPDATE overwrites the written cell:
 //                unknown, then "cannot decide" naming the cell; never applied, never not applied;
 //   MY-R5-F2-11  a table with an ON UPDATE CURRENT_TIMESTAMP column, committed, the application updates
-//                another column (MySQL moves the time again): "applied" (Addendum 7, W1: a column MySQL
-//                fills or changes by itself is never compared);
+//                another column (MySQL moves the time again): "cannot decide" (R12; before, "applied")
+//                (Addendum 7, W1: a column MySQL fills or changes by itself is never compared);
 //   MY-R5-F2-12  the same table, never delivered (KILL), the application's waiting UPDATE of another
 //                column moves the time: "not applied".
 //
@@ -64,6 +71,7 @@ import { hexText, markers } from './helpers/inspect.ts';
 import { MYSQLBINLOG, type TextConnection } from './helpers/mysql-server.ts';
 import { within } from './helpers/narrow.ts';
 import { APP_RW, APP_RW_PASSWORD, isMarkerRead, MAKE_APP_RW, pageText } from './helpers/round4-write.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
 import { PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -279,58 +287,60 @@ async function written(changeId: string, table: 'm' | 'mi' | 'mt', id: number, a
 
 /** A sentence that claims the whole row, or the rows, hold the reviewed (after) image. */
 const WHOLE_ROW = /\b(whole|entire|full) rows?\b|\brows? (now )?holds? (exactly )?(its|their|the) (reviewed |approved )?after (values|image)\b|\brows? (are|is) (exactly )?as (reviewed|approved)\b/i;
-/** The ruling's own fact for "applied" where another column differs: the cells (columns) this change wrote hold its values. */
-const CELLS_WRITTEN = /\b(cells?|columns?)\b[^.]*\b(wrote|writes|written|set|sets|changed|changes)\b|\b(wrote|writes|written|sets?|changed|changes)\b[^.]*\b(cells?|columns?)\b/i;
-
-async function assertAppliedSaysOnlyCells(id: string, reason: string): Promise<void> {
+/**
+ * Ruling R12 in the committed world: "cannot decide", never "applied" on the way, with what R12
+ * says was found; and, as F2 asks of every sentence here, no claim that the whole row is the
+ * reviewed image (another column of it moved on).
+ */
+async function assertNoWitnessNoWholeRow(id: string, table: string, keys: string[]): Promise<void> {
+  const watched = await untilCannotDecide(s, id, 30_000);
+  const problems = await noWitnessProblems(s, id, watched, { table, keys });
   const page = await pageText(s.browser, id);
-  for (const [where, text] of [['the reason', reason], ['the page', page]] as const) {
+  for (const [where, text] of [['the reason', String(watched.last.status_reason)], ['the page', page]] as const) {
     const m = WHOLE_ROW.exec(text);
-    assert.equal(m, null, `${where} claims more than was read (another column of the row differs from the reviewed image): "${m ? text.slice(Math.max(0, m.index - 80), m.index + 80) : ''}"`);
+    if (m) problems.push(`${where} claims more than was read (another column of the row differs from the reviewed image): "${text.slice(Math.max(0, m.index - 80), m.index + 80)}"`);
   }
-  assert.match(reason, CELLS_WRITTEN, `F2: where another column of the row differs from the reviewed after image, the "applied" sentence says the cells this change wrote hold its values: ${reason}`);
+  // F2 (and W1): the cells this change writes hold its values, so nothing says they do not.
+  if (/do not hold the after values/.test(String(watched.last.status_reason))) problems.push(`F2: the reason says the rows do not hold the after values, though the cells this change writes hold them (another column moved on): ${watched.last.status_reason}`);
+  assert.deepEqual(problems, []);
 }
 
 // ---- the committed world ---------------------------------------------------------------------------
 
 // Fails when: recovery compares whole rows (fix4, marker.rs:357 rows_hold), so the application's write to another column of the row leaves the change "unknown" for ever beside its own sealed marker row (M7-10, Z3); or the "applied" sentence claims the whole row holds the reviewed image.
-test('MY-R5-F2-01 (F2): COMMIT committed, its reply lost, the application updates another column of the row: "applied"; one write of the change in the binary log; the sentence claims only the cells it wrote', async () => {
+// Ruling R12: before it, this case expected "applied", the history ending unknown, applied, and the sentence naming the cells written.
+test('MY-R5-F2-01 (F2, R12): COMMIT committed, its reply lost, the application updates another column of the row: "cannot decide", never applied; one write of the change in the binary log; no sentence claims the whole row', async () => {
   const p = await propose('app.m', [update(1, 'f2-01')]);
   const c = await app();
   await committedThen(p.change_id, () => c.exec('UPDATE app.m SET hits = hits + 1 WHERE id = 1'));
   assert.deepEqual(await s.db.rows('SELECT label, hits FROM app.m WHERE id = 1'), [['f2-01', '1']], 'the change\'s cell and the application\'s cell are both written');
-  const end = await settled(p.change_id, 30_000).catch(async () => status(p.change_id));
-  assert.equal(end.status, 'applied', `the cell this change wrote holds its value, its sealed marker row is there and its attempt is on record: ${end.status} ${end.status_reason}`);
-  assert.deepEqual(statuses(end), ['pending', 'approved', 'unknown', 'applied']);
+  await assertNoWitnessNoWholeRow(p.change_id, 'app.m', ['["1"]']);
   const w = await written(p.change_id, 'm', 1, 'f2-01');
   assert.deepEqual(w, { markerInserts: 1, cellWrites: 1, together: 1 }, 'exactly one write of the change, with its marker row, in the binary log');
-  await assertAppliedSaysOnlyCells(p.change_id, end.status_reason);
 });
 
 // Fails when: recovery compares whole rows, so the application's write to another column turns a change whose cells it wrote hold its values into "unknown"; or the multi-row comparison stops at the first row.
-test('MY-R5-F2-07 (F2): two rows, committed, the application updates another column of the second: "applied"; one write of the change', async () => {
+// Ruling R12: before it, this case expected "applied".
+test('MY-R5-F2-07 (F2, R12): two rows, committed, the application updates another column of the second: "cannot decide", naming both rows, never applied; one write of the change', async () => {
   const p = await propose('app.m', [update(7, 'f2-07'), update(8, 'f2-07')]);
   const c = await app();
   await committedThen(p.change_id, () => c.exec('UPDATE app.m SET hits = hits + 5 WHERE id = 8'));
-  const end = await settled(p.change_id, 30_000).catch(async () => status(p.change_id));
-  assert.equal(end.status, 'applied', `${end.status}: ${end.status_reason}`);
+  await assertNoWitnessNoWholeRow(p.change_id, 'app.m', ['["7"]', '["8"]']);
   const w7 = await written(p.change_id, 'm', 7, 'f2-07');
   const w8 = await written(p.change_id, 'm', 8, 'f2-07');
   assert.deepEqual([w7.together, w8.together, w7.markerInserts], [1, 1, 1], 'one transaction wrote both rows and the marker row');
   assert.deepEqual([w7.cellWrites, w8.cellWrites], [1, 1], 'nobody else wrote the change\'s cells');
-  await assertAppliedSaysOnlyCells(p.change_id, end.status_reason);
 });
 
 // Fails when: an insert is compared on the whole row, so a column the insert did not give (filled by its default, then updated by the application) leaves the change unknown.
-test('MY-R5-F2-05 (F2): an insert, committed, its reply lost, the application updates a column the insert did not give: "applied"; one insert of the change in the binary log', async () => {
+// Ruling R12: before it, this case expected "applied".
+test('MY-R5-F2-05 (F2, R12): an insert, committed, its reply lost, the application updates a column the insert did not give: "cannot decide", never applied; one insert of the change in the binary log', async () => {
   const p = await propose('app.mi', [{ insert: { id: '101', label: 'f2-05' } }]);
   const c = await app();
   await committedThen(p.change_id, () => c.exec('UPDATE app.mi SET hits = 9 WHERE id = 101'));
-  const end = await settled(p.change_id, 30_000).catch(async () => status(p.change_id));
-  assert.equal(end.status, 'applied', `the columns the insert gave hold its values: ${end.status} ${end.status_reason}`);
+  await assertNoWitnessNoWholeRow(p.change_id, 'app.mi', ['["101"]']);
   const w = await written(p.change_id, 'mi', 101, 'f2-05');
   assert.deepEqual(w, { markerInserts: 1, cellWrites: 1, together: 1 }, 'exactly one insert of the change, with its marker row');
-  await assertAppliedSaysOnlyCells(p.change_id, end.status_reason);
 });
 
 // Fails when: the cells the change wrote are no longer its values and recovery still says "applied" (a cell comparison that also passes when the written cell differs), or "not applied" beside its sealed marker row; or after three rounds the change does not say it cannot decide, or does not name what it read (the marker row; the cell that differs).
@@ -434,7 +444,8 @@ for (const [n, kind, row] of [['08', 'forged', 9], ['09', 'zeros', 10]] as const
 // ---- a column MySQL changes by itself (Addendum 7, W1) --------------------------------------------------
 
 // Fails when: the column MySQL sets by itself (ON UPDATE CURRENT_TIMESTAMP) is compared: the application's write to another column moves it, and the change stays unknown for ever beside its own sealed marker row (M7-10 again, for every table with such a column).
-test('MY-R5-F2-11 (F2, W1): a table with an ON UPDATE CURRENT_TIMESTAMP column, committed, the application updates another column and MySQL moves the time: "applied"; one write of the change', async () => {
+// Ruling R12: before it, this case expected "applied", the history ending unknown, applied.
+test('MY-R5-F2-11 (F2, W1, R12): a table with an ON UPDATE CURRENT_TIMESTAMP column, committed, the application updates another column and MySQL moves the time: "cannot decide", never applied; one write of the change', async () => {
   const p = await propose('app.mt', [update(1, 'f2-11')]);
   const c = await app();
   const before = await s.db.value('SELECT CAST(changed AS CHAR) FROM app.mt WHERE id = 1');
@@ -445,12 +456,9 @@ test('MY-R5-F2-11 (F2, W1): a table with an ON UPDATE CURRENT_TIMESTAMP column, 
     const now = await s.db.value('SELECT CAST(changed AS CHAR) FROM app.mt WHERE id = 1');
     assert.notEqual(now, applied, `MySQL moved the time when the application wrote another column (${before} -> ${applied} -> ${now})`);
   });
-  const end = await settled(p.change_id, 30_000).catch(async () => status(p.change_id));
-  assert.equal(end.status, 'applied', `the cell this change wrote holds its value; the time MySQL moved is not one of its cells: ${end.status} ${end.status_reason}`);
-  assert.deepEqual(statuses(end), ['pending', 'approved', 'unknown', 'applied']);
+  await assertNoWitnessNoWholeRow(p.change_id, 'app.mt', ['["1"]']);
   const w = await written(p.change_id, 'mt', 1, 'f2-11');
   assert.deepEqual(w, { markerInserts: 1, cellWrites: 1, together: 1 }, 'exactly one write of the change, with its marker row');
-  await assertAppliedSaysOnlyCells(p.change_id, end.status_reason);
 });
 
 // Fails when: the time MySQL moved when the application wrote another column is compared, so a change whose COMMIT never reached MySQL stays unknown ("cannot decide") instead of "not applied".

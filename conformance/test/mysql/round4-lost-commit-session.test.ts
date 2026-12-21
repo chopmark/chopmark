@@ -33,8 +33,10 @@
 // World 1, "COMMIT then released and committed":
 //   MY-R4-SESSION-06  the held COMMIT reaches MySQL after Chopmark gave up. Until it has, new
 //                     connections of Chopmark's go nowhere, so no KILL and no recovery round can
-//                     reach MySQL first. The change settles "applied", never "not applied" on the
-//                     way, and the session the apply left is ended.
+//                     reach MySQL first. The change is "cannot decide" (ruling R12 of the owner's
+//                     decisions: a marker row is no proof on MySQL after an unknown COMMIT; before
+//                     R12 it settled "applied"), never "not applied" or "applied" on the way, and
+//                     the session the apply left is ended.
 //
 // Assumptions: A-R6-1, A-R7-W5 to A-R7-W8 (ASSUMPTIONS.md, "Seventh round").
 
@@ -46,6 +48,7 @@ import { generalLogOf, markers, openTransactions, userLocks, type LogEntry } fro
 import type { TextConnection } from './helpers/mysql-server.ts';
 import { within } from './helpers/narrow.ts';
 import { alive, APP_RW, APP_RW_PASSWORD, killsIn, MAKE_APP_RW, sessionVariable, writerThread } from './helpers/round4-write.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
 import { PASSPHRASE, READER, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -237,7 +240,8 @@ test('MY-R4-SESSION-05: COMMIT never delivered: the change settles "not applied"
 });
 
 // Fails when: a COMMIT that reaches MySQL after Chopmark stopped waiting is settled as "not applied" (a verdict given before the marker row's FOR SHARE read could return, or while the apply's session still lived), or never settled, or the session it left is never ended.
-test('MY-R4-SESSION-06: COMMIT held, then delivered after Chopmark gave up, and committed: the change settles "applied", never "not applied" on the way; the session is ended', async () => {
+// Ruling R12: before it, this case expected "applied".
+test('MY-R4-SESSION-06 (R12): COMMIT held, then delivered after Chopmark gave up, and committed: the change is "cannot decide", never "not applied" or "applied" on the way; the session is ended', async () => {
   const p = await s.agent.call('propose', { table: 'app.m', reason: 'Change v.', operations: [{ key: { id: '2' }, set: { v: 'y' } }] });
   // From the moment the COMMIT is held, new connections of Chopmark's go nowhere (the path to
   // MySQL is gone for them too): no KILL and no recovery round can reach MySQL before the COMMIT does.
@@ -260,12 +264,8 @@ test('MY-R4-SESSION-06: COMMIT held, then delivered after Chopmark gave up, and 
     await waitFor('the commit', async () => (await markers(s.db, p.change_id)).length === 1, 10_000, 20);
     assert.equal(await s.db.value('SELECT v FROM app.m WHERE id = 2'), 'y', 'the change committed');
     s.proxy!.retarget(s.mysql.socket);
-    const final = await waitFor('a verdict', async () => {
-      const x = await s.agent.call('status', { change_id: p.change_id });
-      return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
-    }, 90_000, 50);
-    assert.equal(final.status, 'applied', final.status_reason);
-    assert.ok(!statuses(final).includes('not applied'), statuses(final).join(', '));
+    const watched = await untilCannotDecide(s, p.change_id, 90_000);
+    assert.deepEqual(await noWitnessProblems(s, p.change_id, watched, { table: 'app.m', keys: ['["2"]'] }), []);
     assert.equal(await s.db.value('SELECT v FROM app.m WHERE id = 2'), 'y');
     assert.equal((await markers(s.db, p.change_id)).length, 1, 'one marker row');
     assert.deepEqual(await openTransactions(s.db, WRITER), [], 'no transaction of the writer\'s left');

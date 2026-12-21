@@ -1,8 +1,15 @@
 // Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section
 // 8), written by the test author before the build: `chopmark help` lists the new command, exactly as
 // the refactor proof's list of expected differences names it; the interface and the README gain a
-// section on connecting an agent over stdio, with the exact client settings, and say that the HTTP
-// form still works. They read files and the help text only.
+// section on connecting an agent over stdio, with the exact client settings, and the interface says
+// that the HTTP form still works. They read files and the help text only.
+//
+// Ruling R20 of the owner's decisions (21 December 2026, Addendum 5): the README's first settings are
+// the npm form, over several lines, and its pin compares the parsed JSON (serde_json, which this file
+// already uses), not one line of text; the sentence that the HTTP settings still work is pinned in
+// INTERFACE only; the README's port warning has its commands in code type, and its pin removes the
+// code marks before it compares. Rulings R16, R22 and R24: the pins the new README must keep are at
+// the end of this file.
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -115,13 +122,38 @@ fn s1_10_the_interface_documents_the_command_and_the_stdio_settings() {
     );
 }
 
+/// The settings the README gives first for the bridge (ruling R20): the npm form, which works for
+/// someone who ran `npx chopmark`.
+fn npm_settings() -> serde_json::Value {
+    serde_json::json!({ "mcpServers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } })
+}
+
+/// The text of the first ```json fenced block of `text`, its lines as they are; None when there is none.
+fn first_json_block(text: &str) -> Option<String> {
+    let mut inside = false;
+    let mut block: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if !inside {
+            inside = line.trim() == "```json";
+        } else if line.trim_start().starts_with("```") {
+            return Some(block.join("\n"));
+        } else {
+            block.push(line);
+        }
+    }
+    None
+}
+
 #[test]
 fn s1_10_the_readme_has_a_section_on_connecting_over_stdio() {
     let readme = read("README.md");
     let stdio = section(&readme, "## Connect an agent over stdio");
-    assert!(code_lines(&stdio).iter().any(|l| l == SETTINGS), "the README's stdio section does not give the settings exactly:\n{SETTINGS}");
     assert!(stdio.contains("```json"), "the settings are not in a json block");
-    assert!(stdio.contains(STILL_WORKS), "the README's stdio section does not say: {STILL_WORKS}");
+    // Ruling R20: the first json block is the npm form, compared as parsed JSON (its layout over
+    // several lines is the README's to choose).
+    let block = first_json_block(&stdio).expect("the README's stdio section has no ```json block");
+    let parsed: serde_json::Value = serde_json::from_str(&block).unwrap_or_else(|e| panic!("the README's first stdio settings are not JSON ({e}):\n{block}"));
+    assert_eq!(parsed, npm_settings(), "the README's first stdio settings are not the npm form:\n{block}");
     for said in ["`chopmark serve`", "`CHOPMARK_AGENT_TOKEN_FILE`"] {
         assert!(stdio.contains(said), "the README's stdio section does not say {said:?}");
     }
@@ -150,6 +182,67 @@ fn s1a_docs_the_interface_says_what_standard_error_holds_what_a_signal_drops_the
 
 #[test]
 fn s1a_docs_the_readme_says_who_can_take_the_token_while_serve_is_stopped() {
-    let stdio = joined(&section(&read("README.md"), "## Connect an agent over stdio"));
+    // Ruling R20: the README writes the commands of the warning in code type; the code marks are
+    // removed before the sentence is compared.
+    let stdio = joined(&section(&read("README.md"), "## Connect an agent over stdio")).replace('`', "");
     assert!(stdio.contains(D3_PORT), "the README's stdio section does not say (D3):\n{D3_PORT}");
+}
+
+// ---- The README after rulings R16 and R20 to R24 of the owner's decisions (21 December 2026) -------
+
+/// The anchor GitHub gives a Markdown heading: its text in lower case, without the characters that
+/// are neither letters, digits, spaces, hyphens nor underscores, each space a hyphen.
+fn anchor_of(heading: &str) -> String {
+    heading
+        .trim_start_matches('#')
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+#[test]
+fn r16_the_readme_links_to_every_known_limit_in_notes_under_its_heading() {
+    let readme = read("README.md");
+    assert!(readme.contains("](docs/NOTES.md#what-this-stops-and-what-it-does-not)"), "the README does not link to NOTES' list of limits");
+    let notes = read("docs/NOTES.md");
+    assert!(notes.lines().any(|l| l == "## What this stops and what it does not"), "NOTES has no heading \"## What this stops and what it does not\"");
+}
+
+#[test]
+fn r22_the_readme_keeps_the_heading_security_links_to_and_names_postgres_14() {
+    let readme = read("README.md");
+    assert!(readme.lines().any(|l| l == "## How it works"), "the README has no heading \"## How it works\" (SECURITY.md links to it)");
+    // Every link of SECURITY.md into the README lands on a heading of the README.
+    let anchors: Vec<String> = readme.lines().filter(|l| l.starts_with("## ") || l.starts_with("### ")).map(anchor_of).collect();
+    let security = read("SECURITY.md");
+    for (at, _) in security.match_indices("](README.md#") {
+        let rest = &security[at + "](README.md#".len()..];
+        let anchor = &rest[..rest.find(')').unwrap_or(rest.len())];
+        assert!(anchors.iter().any(|a| a == anchor), "SECURITY.md links README.md#{anchor}, and the README has no such heading");
+    }
+    assert!(readme.contains("Postgres 14 or later"), "the README does not say \"Postgres 14 or later\"");
+}
+
+#[test]
+fn r24_the_readme_s_figures_are_there_and_hold_no_outside_content() {
+    for file in ["docs/assets/architecture-light.svg", "docs/assets/architecture-dark.svg", "docs/assets/one-change-light.svg", "docs/assets/one-change-dark.svg"] {
+        let svg = read(file).to_lowercase();
+        for no in ["<image", "href=\"http", "href='http", "<script"] {
+            assert!(!svg.contains(no), "{file} holds {no:?}");
+        }
+    }
+    assert!(std::path::Path::new(&format!("{ROOT}/docs/assets/review-page.png")).is_file(), "docs/assets/review-page.png is not there");
+}
+
+#[test]
+fn r24_every_image_of_the_readme_has_a_text_alternative() {
+    let readme = read("README.md");
+    for (at, _) in readme.match_indices("<img") {
+        let end = readme[at..].find('>').map(|i| at + i).unwrap_or(readme.len());
+        let tag = &readme[at..end];
+        assert!(tag.contains(" alt=\""), "an image of the README has no alt: {tag}");
+    }
 }

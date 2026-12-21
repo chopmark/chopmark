@@ -7,6 +7,11 @@
 // and loses rows on a crash; a trigger can run code. Recovery must not read such a table's
 // silence as "not applied": it stays unknown, saying why.
 //
+// Once the marker table is as init made it again, recovery finds the change's sealed marker row.
+// Before ruling R12 of the owner's decisions (21 December 2026; audit M7) that was "applied";
+// under R12 a marker row is no proof on MySQL after an unknown COMMIT, so the change is "cannot
+// decide", saying what was found (helpers/no-witness.ts).
+//
 // The changes here commit and their reply is held back; from that moment the proxy sends
 // recovery's new connections to a socket where nothing listens, until the test has altered
 // the marker table (and, for the crash, killed mysqld with SIGKILL and started it again).
@@ -22,6 +27,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { sleep, waitFor } from '../helpers/chopmark.ts';
 import { markers } from './helpers/inspect.ts';
+import { assertNoWitness, untilSealedFound } from './helpers/no-witness.ts';
 import { PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -84,7 +90,8 @@ async function afterRounds(changeId: string): Promise<any> {
   return status(changeId);
 }
 
-test('recovery: a trigger put on chopmark.applied while a change is unknown keeps it unknown, saying why; without the trigger, recovery finds the marker', async () => {
+// Ruling R12: before it, the case ended "applied", learned from recovery, once the trigger was gone.
+test('recovery (R12): a trigger put on chopmark.applied while a change is unknown keeps it unknown, saying why; without the trigger, recovery finds the sealed marker row and says "cannot decide", never applied', async () => {
   const { changeId, reconnect } = await committedButUnread('1');
   await s.db.exec('CREATE TRIGGER chopmark.audit_marks AFTER INSERT ON chopmark.applied FOR EACH ROW SET @audited = 1');
   reconnect();
@@ -95,16 +102,11 @@ test('recovery: a trigger put on chopmark.applied while a change is unknown keep
   } finally {
     await s.db.exec('DROP TRIGGER IF EXISTS chopmark.audit_marks');
   }
-  const final = await waitFor('a final status', async () => {
-    const st = await status(changeId);
-    return st.status === 'unknown' ? undefined : st;
-  });
-  assert.equal(final.status, 'applied', final.status_reason);
-  assert.deepEqual(statuses(final), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(final.receipt.execution.learned_from, 'recovery');
+  await assertNoWitness(s, changeId, await untilSealedFound(s, changeId, 60_000), { table: 'app.notes', keys: ['["1"]'] });
 });
 
-test('MY-REC-07: recovery when chopmark.applied was made MyISAM keeps the change unknown, with the reason; made InnoDB again, recovery finds the marker', async () => {
+// Ruling R12: before it, the case ended "applied", learned from recovery, once the table was InnoDB again.
+test('MY-REC-07 (R12): recovery when chopmark.applied was made MyISAM keeps the change unknown, with the reason; made InnoDB again, recovery finds the sealed marker row and says "cannot decide", never applied', async () => {
   const { changeId, reconnect } = await committedButUnread('2');
   await s.db.exec('ALTER TABLE chopmark.applied ENGINE=MyISAM');
   assert.equal(await s.db.value("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'chopmark' AND TABLE_NAME = 'applied'"), 'MyISAM');
@@ -117,12 +119,7 @@ test('MY-REC-07: recovery when chopmark.applied was made MyISAM keeps the change
   } finally {
     await s.db.exec('ALTER TABLE chopmark.applied ENGINE=InnoDB');
   }
-  const final = await waitFor('a final status', async () => {
-    const st = await status(changeId);
-    return st.status === 'unknown' ? undefined : st;
-  });
-  assert.equal(final.status, 'applied', final.status_reason);
-  assert.equal(final.receipt.execution.learned_from, 'recovery');
+  await assertNoWitness(s, changeId, await untilSealedFound(s, changeId, 60_000), { table: 'app.notes', keys: ['["2"]'] });
 });
 
 test('recovery after a crash that emptied a MEMORY marker table: the change committed, the marker is gone, and the status stays unknown (never "not applied")', async () => {

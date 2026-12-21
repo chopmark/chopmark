@@ -26,6 +26,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, sleep, startServer, waitFor } from '../helpers/chopmark.ts';
 import { dataLocks, hexText, markers, openTransactions, rowArrays } from './helpers/inspect.ts';
+import { R13_GONE, R13_SENTENCES } from './helpers/no-witness.ts';
 import { PASSPHRASE, startMysqlScenario, statuses, unwrapped, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -86,24 +87,28 @@ async function forge(changeId: string, digest: string): Promise<void> {
   }
 }
 
-test('M2-3 (init): init lists the accounts that can write chopmark.applied, as far as its account can see, and says plainly what they can and cannot do', () => {
+test('M2-3 (init, R13): init lists the accounts that can write chopmark.applied, as far as its account can see, and says plainly what they can and cannot do, and what is true of the seal on MySQL now', () => {
   const said = unwrapped(s.initOutput);
   const heading = said.indexOf('Who else can write chopmark.applied');
   assert.ok(heading >= 0, `init said nothing of the accounts that can write the marker table:\n${said}`);
-  const section = said.slice(heading, heading + 2000);
+  const section = said.slice(heading, heading + 8000);
   for (const account of ['`app_owner`@`%`', '`app_rw`@`%`', '`root`@`localhost`']) assert.ok(section.includes(account), `${account} is not listed:\n${section}`);
   assert.ok(!section.includes(`\`${WRITER}\`@`), 'Chopmark\'s own writer is listed among the others');
   // Sixth round (ruling R3-5, M5-80, M5-81, M5-66; dispute D-4): the two sentences fix2 pinned
   // here are false now ("needs a secret only Chopmark holds": a copied seal and written after values
   // give "applied"; a deleted marker row alone no longer gives "not applied"). What the section
-  // must say instead, as facts: a marker row is evidence, not proof; an account that can copy a
-  // seal and write the after values makes Chopmark say applied; one that deletes a marker row and
+  // must say instead, as facts: a marker row is evidence, not proof; one that deletes a marker row and
   // puts the before values back makes it say not applied.
+  // Owner's decisions, rulings R12 and R13 (21 December 2026; audit M7): the M5-80 limit is gone,
+  // since Chopmark never says "applied" from a marker row on MySQL now. Before R13 this case pinned
+  // that a copied seal and written after values give "applied"; now the section says R13's
+  // sentences, and no longer that a lost reply is needed.
   assert.doesNotMatch(section, /needs a secret only Chopmark holds/, 'false since M5-80');
   assert.doesNotMatch(section, /delete a change's marker row, and Chopmark then says that change was not applied, even if it was/, 'false since fix2 (M5-66)');
   assert.match(section, /evidence, not proof/);
   assert.match(section, /seal/);
-  assert.match(section, /after values[^.]*\bapplied\b/, 'the first limit: written after values and a copied seal give applied (M5-80)');
+  for (const words of R13_SENTENCES) assert.ok(section.includes(words), `R13: init's closing text lacks "${words}":\n${section}`);
+  for (const gone of R13_GONE) assert.doesNotMatch(section, gone, 'false since R12: no false "applied" needs a lost reply, and Chopmark never says "applied" from a marker row on MySQL');
   assert.match(section, /before values[^.]*not applied/, 'the second limit: a deleted marker row and the before values put back give not applied (M5-81)');
   assert.match(section, /This is what init's account can read in mysql\.user, mysql\.db, mysql\.tables_priv, mysql\.columns_priv, mysql\.role_edges and mysql\.proxies_priv now/);
   assert.match(section, /an administrator of the server can always do this/);

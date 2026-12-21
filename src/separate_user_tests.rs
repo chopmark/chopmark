@@ -601,14 +601,26 @@ fn e1_every_command_under_sudo_has_its_full_path_and_curl_reads_no_startup_file(
 }
 
 #[test]
-fn e2_the_guide_opens_with_the_notice_that_its_steps_were_not_yet_run_end_to_end() {
-    // Ruling E2: true until the release gate is passed; removed then.
+fn e2_the_guide_opens_with_the_notice_of_what_has_been_run() {
+    // Ruling E2, reworded by ruling W9 of the separate-user guide and ruling R7 of the owner's
+    // decisions (21 December 2026): a notice that is true whatever a single run shows. The Linux
+    // steps are run from start to end by a job of this repository's CI on every push, with the
+    // script named; the macOS steps have not yet been run by a person.
     let g = guide();
     let top = &g[..g.find("\n## ").unwrap_or(g.len())];
-    let lower = top.to_lowercase();
-    for said in ["manual pages", "code", "not yet", "end to end", "real machine"] {
-        assert!(lower.contains(said), "{GUIDE}'s opening has no notice that its steps were checked against the manual pages and the code and not yet run end to end on a real machine (no {said:?})");
+    for said in [
+        "The Linux steps of this guide are run from start to end by a job of this repository's CI on every push, with the script `tools/separate-user-linux.sh`.",
+        "The macOS steps have not yet been run by a person.",
+    ] {
+        assert!(top.contains(said), "{GUIDE}'s opening lacks the notice sentence {said:?}");
     }
+    for old in ["They have not yet been run end to end on a real machine.", "This notice is removed when they have been."] {
+        assert!(!top.contains(old), "{GUIDE}'s opening still has the notice of before W9: {old:?}");
+    }
+    // The script it names is there, and the CI job runs it.
+    assert!(std::path::Path::new(&format!("{}/tools/separate-user-linux.sh", env!("CARGO_MANIFEST_DIR"))).exists(), "tools/separate-user-linux.sh is not there");
+    let ci = std::fs::read_to_string(format!("{}/.github/workflows/ci.yml", env!("CARGO_MANIFEST_DIR"))).expect("the CI workflow can be read");
+    assert!(ci.contains("run: tools/separate-user-linux.sh"), "no CI job runs tools/separate-user-linux.sh");
 }
 
 #[test]

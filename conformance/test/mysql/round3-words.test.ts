@@ -29,7 +29,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { decodeHtml, waitFor } from '../helpers/chopmark.ts';
 import { hexText } from './helpers/inspect.ts';
-import { PASSPHRASE, restartServe, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
+import { PASSPHRASE, restartServe, startMysqlScenario, statuses, unwrapped, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(60) NOT NULL) ENGINE=InnoDB;
@@ -140,11 +140,17 @@ test('MY-R3-WORDS-04: no marker row ever known to exist: the sentence says chopm
 });
 
 // Fails when: init's closing text still says a false "applied" needs a secret only Chopmark holds (M5-80) or that a deleted marker row alone gives "not applied" (M5-66), or omits the proxied-session (M5-23) and definer-view (M5-22) limits.
-test('MY-R3-WORDS-05: init\'s closing text states the two limits as NOTES does and names the proxied session and the view defined as the writer', () => {
-  const text = s.initOutput;
+// Owner's decisions, rulings R12 and R13 (21 December 2026; audit M7): the M5-80 limit (a copied seal
+// and written after values give "applied") is gone, since Chopmark never says "applied" from a marker
+// row on MySQL now. Before R13 this case asked for the words "after values" of that limit; now it asks
+// for R13's sentence that this build never takes a marker row as proof, and the RELOAD sentence.
+test('MY-R3-WORDS-05 (R13): init\'s closing text states what is true of the seal and the M5-81 limit as NOTES does, and names the proxied session and the view defined as the writer', () => {
+  const text = unwrapped(s.initOutput);
   assert.doesNotMatch(text, /needs a secret only Chopmark holds/, 'false since M5-80: a copied seal and written values give applied');
   assert.doesNotMatch(text, /delete a change's marker row, and Chopmark then says that change was not applied, even if it was/, 'false since fix2 (M5-66)');
-  assert.match(text, /after values/i, 'the limit of an account that writes the after values itself (M5-80)');
+  assert.ok(text.includes('This build never takes a marker row as proof on MySQL.'), 'R13: this build never takes a marker row as proof on MySQL');
+  assert.ok(text.includes('An account with RELOAD can make COMMIT fail at will, with FLUSH TABLES WITH READ LOCK.'), 'R13: RELOAD makes the window at will');
+  assert.doesNotMatch(text, /each needing a reply to COMMIT that was lost/, 'false since R12');
   assert.match(text, /before values/i, 'the limit of an account that puts the before values back (M5-81)');
   assert.match(text, /prox(y|ied)/i, 'the proxied-session limit (M5-23)');
   assert.match(text, /\bview\b/i, 'the view defined as the writer (M5-22)');

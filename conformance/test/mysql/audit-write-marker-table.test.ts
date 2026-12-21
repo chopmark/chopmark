@@ -15,8 +15,10 @@
 // Each case holds the change's COMMIT at the fault proxy (the outcome is unknown), sends
 // recovery's new connections nowhere, lets the COMMIT through (the change commits), changes
 // the marker table as the auditor did, then lets recovery reach the server again. Each case
-// then puts the marker table back as it was, and recovery says applied: the change had
-// committed, and its marker carries Chopmark's seal.
+// then puts the marker table back as it was, and recovery finds the change's marker row with
+// Chopmark's seal. Before ruling R12 of the owner's decisions (21 December 2026; audit M7) that
+// was "applied"; under R12 a marker row is no proof on MySQL after an unknown COMMIT, so the
+// change is "cannot decide", saying what was found (helpers/no-witness.ts).
 //
 // M2-7: MySQL has no "change lock"; recovery's sentence must say what it did on MySQL.
 //
@@ -29,6 +31,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { sleep, waitFor } from '../helpers/chopmark.ts';
 import { markers } from './helpers/inspect.ts';
+import { assertNoWitness, untilCannotDecide, untilSealedFound } from './helpers/no-witness.ts';
 import { finalStatus, PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 import { assertCannotDecide } from './helpers/words.ts';
 
@@ -108,15 +111,14 @@ function assertStaysUnknown(st: any, what: string): void {
   assert.match(st.status_reason, /does not show that the change was not applied/);
 }
 
-/** With the marker table as it was, recovery finds the sealed marker: applied. */
-async function appliedOnceRestored(changeId: string): Promise<void> {
-  const final = await waitFor('a final status', async () => {
-    const st = await status(changeId);
-    return st.status === 'unknown' ? undefined : st;
-  });
-  assert.equal(final.status, 'applied', final.status_reason);
-  assert.deepEqual(statuses(final), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(final.receipt.execution.learned_from, 'recovery');
+/**
+ * With the marker table as it was, recovery finds the change's marker row with Chopmark's seal.
+ * Before ruling R12 that was "applied"; now it is "cannot decide", saying what was found, never
+ * "applied" on the way. The change already said "cannot decide" (the table was not trusted), so
+ * the wait is for what Chopmark found to name the sealed marker row.
+ */
+async function sealedOnceRestored(changeId: string, row: string): Promise<void> {
+  await assertNoWitness(s, changeId, await untilSealedFound(s, changeId, 60_000), { table: 'app.notes', keys: [`["${row}"]`] });
 }
 
 /** When chopmark.applied was made (or last rebuilt), as MySQL says, in UTC. */
@@ -138,7 +140,7 @@ test('M2-2 (a): TRUNCATE of chopmark.applied while a committed change is unknown
     reconnect();
     await s.db.exec('DELETE FROM chopmark.applied; INSERT INTO chopmark.applied SELECT * FROM keep.applied_a');
   }
-  await appliedOnceRestored(changeId);
+  await sealedOnceRestored(changeId, '1');
 });
 
 test('M2-2 (b): DROP and CREATE of chopmark.applied under SET timestamp, so CREATE_TIME reads as before: recovery never says "not applied"', async () => {
@@ -160,7 +162,7 @@ test('M2-2 (b): DROP and CREATE of chopmark.applied under SET timestamp, so CREA
     reconnect();
     await s.db.exec('DELETE FROM chopmark.applied; INSERT INTO chopmark.applied SELECT * FROM keep.applied_b');
   }
-  await appliedOnceRestored(changeId);
+  await sealedOnceRestored(changeId, '2');
 });
 
 test('M2-2 (c): RENAME of a spare table into the place of chopmark.applied: recovery never says "not applied"', async () => {
@@ -182,18 +184,19 @@ test('M2-2 (c): RENAME of a spare table into the place of chopmark.applied: reco
     reconnect();
     await s.db.exec('RENAME TABLE chopmark.applied TO chopmark.spare, chopmark.applied_before TO chopmark.applied; DROP TABLE chopmark.spare');
   }
-  await appliedOnceRestored(changeId);
+  await sealedOnceRestored(changeId, '3');
 });
 
-test('M2-7: after a lost reply, recovery says how it decided in MySQL\'s words; MySQL has no change lock', async () => {
-  const applied = await propose('4');
+// Ruling R12: before it, the first half ended "Applied. The reply to COMMIT was lost; recovery
+// waited for any transaction holding the marker row and found it, sealed by Chopmark."
+test('M2-7 (R12): after a lost reply, recovery says how it decided in MySQL\'s words; MySQL has no change lock; with the marker row there it is "cannot decide", never applied', async () => {
+  const committed = await propose('4');
   const fired = s.proxy!.arm('COMMIT', 'drop-after');
-  assert.equal((await s.browser.decide(applied, 'approve', PASSPHRASE)).status, 303);
+  assert.equal((await s.browser.decide(committed, 'approve', PASSPHRASE)).status, 303);
   await fired;
-  const one = await finalStatus(s, applied);
-  assert.equal(one.status, 'applied', one.status_reason);
-  assert.doesNotMatch(one.status_reason, /change lock/);
-  assert.match(one.status_reason, /^Applied\. The reply to COMMIT was lost; recovery waited for any transaction holding the marker row and found it, sealed by Chopmark\.$/);
+  const watched = await untilCannotDecide(s, committed, 30_000);
+  assert.doesNotMatch(watched.last.status_reason, /change lock/);
+  await assertNoWitness(s, committed, watched, { table: 'app.notes', keys: ['["4"]'] });
 
   const lost = await propose('5');
   const dropped = s.proxy!.arm('COMMIT', 'drop-before');

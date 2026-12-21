@@ -6,9 +6,14 @@
 // The proxy lets the server commit and then changes what Chopmark receives in reply to
 // COMMIT: an ERR packet instead of the OK (MY-REC-04), an OK whose status says a transaction
 // is still open, two packets (the OK and another), a reply cut short, garbage, a packet MySQL
-// never sends in reply to COMMIT. In every such case the server did commit, so the final
-// status must come from recovery reading the marker: "applied", learned from recovery, never
-// "not applied" from the reply.
+// never sends in reply to COMMIT. In every such case the server did commit, so the status must
+// come from recovery reading the marker, never "not applied" from the reply.
+//
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): on MySQL a marker row is not
+// proof once the reply to COMMIT could not be trusted, since another account can copy its seal and
+// can make COMMIT fail at will. So each such change ends "cannot decide", never "applied"; before
+// R12 these cases expected "applied", learned from recovery. Where the plain OK reached Chopmark
+// first (the two `either` cases), "applied" from the commit reply is right, as before.
 //
 // Bugs these catch: an ERR packet taken as a refusal ("not applied") although MySQL can
 // report an error after a commit is durable; a reply judged from its first byte only; a
@@ -26,7 +31,8 @@ import { after, before, test } from 'node:test';
 import { markers } from './helpers/inspect.ts';
 import { MYSQLBINLOG } from './helpers/mysql-server.ts';
 import { packets, SERVER_STATUS_IN_TRANS, withStatus, type FaultOptions, type ReplyFault } from './helpers/proxy.ts';
-import { finalStatus, PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
+import { PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE notes (id INT PRIMARY KEY, label VARCHAR(40) NOT NULL) ENGINE=InnoDB;
@@ -133,8 +139,8 @@ const CASES: { name: string; fault: ReplyFault; options: () => FaultOptions; eit
 let row = 0;
 for (const c of CASES) {
   const said = c.either
-    ? 'the server committed, so the final status is applied, from the plain OK or from recovery, and written once'
-    : 'the server committed, so the status is unknown until recovery reads the marker, then applied';
+    ? 'the server committed, so the change is applied from the plain OK, or else "cannot decide" (R12), and written once'
+    : 'the server committed, so the status is unknown until recovery reads the marker, then "cannot decide" (R12), never applied';
   test(`commit reply: ${c.name}; ${said}`, async () => {
     row++;
     const id = row;
@@ -145,20 +151,14 @@ for (const c of CASES) {
     // The server committed: the row and the marker are there, whatever Chopmark read.
     assert.equal(await label(id), `changed ${id}`);
     assert.equal((await markers(s.db, proposal.change_id)).length, 1);
-    const status = await finalStatus(s, proposal.change_id);
+    const watched = await untilCannotDecide(s, proposal.change_id, 30_000);
+    const status = watched.last;
     const history = statuses(status);
-    assert.equal(status.status, 'applied', `final ${status.status}: ${status.status_reason}; history ${history.join(' > ')}`);
-    const learned = status.receipt.execution.learned_from;
-    if (c.either) {
-      // Two histories are right here, and each must come with its own source (and nothing else).
-      assert.deepEqual(
-        [history, learned],
-        learned === 'commit reply' ? [['pending', 'approved', 'applied'], 'commit reply'] : [['pending', 'approved', 'unknown', 'applied'], 'recovery'],
-        status.status_reason,
-      );
+    if (c.either && status.status === 'applied') {
+      // The plain OK reached Chopmark before the extra packet: applied from the commit reply, and nothing else.
+      assert.deepEqual([history, status.receipt.execution.learned_from], [['pending', 'approved', 'applied'], 'commit reply'], status.status_reason);
     } else {
-      assert.deepEqual(history, ['pending', 'approved', 'unknown', 'applied'], status.status_reason);
-      assert.equal(learned, 'recovery');
+      assert.deepEqual(await noWitnessProblems(s, proposal.change_id, watched, { table: 'app.notes', keys: [`["${id}"]`] }), [], `history ${history.join(' > ')}`);
     }
     assert.equal(await label(id), `changed ${id}`);
     assert.equal((await markers(s.db, proposal.change_id)).length, 1);

@@ -2429,3 +2429,147 @@ in plain text; the undo request on the insert's receipt; `.colnote{display:none}
 and "label is computed ..."; backticks; a 72 px column and "the agent's answer said why"; "tx" and an empty
 value; "Not applied." alone and Chopmark's reason in a box without Copy; the deletes sentence three times).
 pages 7 tests, 6 pass; MY-PAGE-02 fails because the row repeats the long sentence.
+
+### The owner's decisions (rulings R1 to R6 of `audit/R1-rulings-owner-decisions.md`, 21 December 2026; written by T29 before the build)
+
+A person closes a change Chopmark cannot decide (R1); columns MySQL sets itself are not flagged values
+(R3); MySQL's limits on screen (R4); what the second look left (R6). The Postgres side is in
+`../close-unknown.test.ts` (R1), `../page-states.test.ts` and `../page-decide.test.ts` (R2, R5, R6) and
+`../review-pages.test.ts` (R6's "Checking"). The R1 cases of both engines read the pages, the record and the
+agent's answers through `../helpers/closing.ts`, which fixes the three actions by their words and accepts
+any way to their passphrase step that works without the page script.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R1-01 | close-unknown.test.ts | "It was written", "It was not written" and "Dismiss" on a change Chopmark cannot decide; none on a pending or an applied change | R1 |
+| MY-R1-02 | close-unknown.test.ts | Each refused without the anti-forgery token or the passphrase with a decision's status; a wrong passphrase leaves one try fewer than a wrong approval just before; the record unchanged | R1 |
+| MY-R1-03 to 05 | close-unknown.test.ts | After each: out of Needs a look (and its count); the page (both views) and History's item say Chopmark could not decide and what the person recorded, with a date; status "unknown", reason still "cannot decide", no execution, no receipt; History's Applied and Not applied counts unchanged and neither lists it; the record gains the act and its time and nothing that says applied; the agent's status says a person recorded it, and what the agent may do (propose again only after "not written", only if the person asks); propose_undo refused, the reason naming no proof that it was written | R1 |
+| MY-R1-06 | close-unknown.test.ts | Before each passphrase: it cannot be reopened; before "It was not written": written twice if it was written after all and the agent proposes it again | R1 |
+| MY-R1-07 | close-unknown.test.ts | A second close from another tab: refused (4xx), the record unchanged, no actions left, the first close still said | R1 |
+| MY-R1-08 | close-unknown.test.ts | serve started again (a new process reads every unknown change at once): its first rounds read the change left open, and send no statement for a closed one (its id, or its lock name taken from the earlier log) | R1 |
+| MY-R3-01 | page-states.test.ts | Update with ON UPDATE: updated_at in no flag row, no flagged cell, not in "Columns that change", not in the subtitle; every "N flagged values" equals the listed flags; one plain line names it, says the database sets it and that the agent did not ask | R3 |
+| MY-R3-02 | page-states.test.ts | The same for the stored generated column total | R3 |
+| MY-R3-03 | page-states.test.ts | Insert: "Filled in by the database" still has the id chip; the time MySQL fills is not a flagged value | R3 |
+| MY-R4-01 | page-states.test.ts | Database page: one sentence that this build takes no deletes on MySQL; one that an insert cannot be undone through Chopmark | R4 |
+| MY-R4-02 | page-states.test.ts | A waiting insert, and its approval before the passphrase field, say it cannot be undone through Chopmark | R4 |
+| MY-R4-03 | page-states.test.ts | The applied insert's receipt says so; no undo arrow (the update receipt's icon), no undo request | R4 |
+| MY-R6-01 | page-states.test.ts | "Checking" not in Needs a look nor its counts; its decision bar not warn; none of R1's three actions on it | R6, R1 |
+| MY-R6-02 | page-states.test.ts | "Cannot decide": row id 1 named outside the box; row 1 marked apart from row 2 in the table; no "Checking", no looking again, no "not known yet"; the box's label is for the person | R6 |
+| MY-R6-03 | page-states.test.ts | The two "Not applied" headings differ and each holds more than the result | R6 |
+| MY-R6-04 | page-states.test.ts | The computed-columns note's first two sentences: at most 25 words each | R6 |
+| MY-R6-05 | page-states.test.ts | The Database page's delete note says "this build", not "this one", not "release" | R6 |
+| update (R3) (changed) | inserts.test.ts | The generated column's cell is the database's and not flagged; no flag row; one plain line (it asserted the flag "Changed by the database. Not asked: changed by the database.") | R3 |
+| MY-S-10 (changed) | support.test.ts | The page says the database set the time when proposed and that approving stores that same text; made is not a flagged value (it asserted the flag's exact sentence) | R3 |
+
+### The owner's decisions, Addendum 2 (rulings R12 to R14 of `audit/R1-rulings-owner-decisions.md`, after audit M7; written by T31 before the build)
+
+On MySQL a marker row is no proof after a COMMIT whose answer was an error, was lost, or was never
+recorded (R12): with one there the change is "cannot decide", and what Chopmark found says three
+sentences, fixed in `helpers/no-witness.ts` (the marker row is there with the right seal, which is what
+a committed write leaves; on MySQL this build cannot prove who wrote that row; the rows to look at).
+With none, "not applied", as before. A COMMIT that got the server's OK is "applied", as before. R13 pins
+the docs' sentences (`src/m7_docs_tests.rs`, and init's printed text here); R14 refuses statement-format
+binary logging by name. Postgres is unchanged.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R12-01 | recovery-witness.test.ts | The audit's forgery (run C): RELOAD makes COMMIT fail, a session with no privilege holds the change's lock, a forger copies the marker INSERT and writes the after value: "cannot decide", never applied; no receipt; the page and the agent say what was found; propose_undo refused | R12 |
+| MY-R12-02 | recovery-witness.test.ts | Run C4: the same window, the same change proposed again and applied by Chopmark, then only the copied marker row: the first "cannot decide", the second "applied" from its commit reply; one write in the binary log | R12 |
+| MY-R12-03 | recovery-witness.test.ts | Run C0, the control: the same window, no forgery: "not applied", nothing written | R12 |
+| MY-R12-04 | recovery-witness.test.ts | serve killed after COMMIT's OK reached it and before it could record the outcome (changes folder read-only): after the restart, "cannot decide" | R12 |
+| MY-R12-05 | recovery-witness.test.ts | serve killed after it sent COMMIT; MySQL then commits: after the restart, "cannot decide" | R12 |
+| MY-R12-06 | recovery-witness.test.ts | A lost reply, two rows: the rows to look at name both | R12 |
+| MY-R12-07 | recovery-witness.test.ts | The server's OK received: "applied" from the commit reply, the receipt says one transaction | R12 |
+| MY-R13-01 | recovery-witness.test.ts | init's closing text holds R13's sentences, and not that a lost reply is needed | R13 |
+| MY-R14-01, -02 | binlog-format.test.ts | Binary log on, binlog_format STATEMENT: init stops and changes nothing; serve does not start; both say why and what to set, word for word | R14 |
+| MY-R14-03 to -05 | binlog-format.test.ts | MIXED, ROW, and the binary log off with STATEMENT: init goes on and serve starts; under MIXED and with the log off a change applies | R14 |
+| MY-REC-01, MY-REC-03 (round 1), MY-REC-05 (changed) | lost-answer.test.ts | "Cannot decide" with what R12 says was found (they asserted "applied", learned from recovery) | R12 |
+| commit reply: ten cases (changed) | commit-reply.test.ts | "Cannot decide"; the two `either` cases may still be "applied" from the plain OK (they asserted "applied", from recovery or the OK) | R12 |
+| M2-2 (a) to (c), M2-7 (changed) | audit-write-marker-table.test.ts | Once the table is as it was, "cannot decide" naming the sealed marker row (they asserted "applied") | R12 |
+| trigger case, MY-REC-07 (changed) | marker-crash.test.ts | The same (they asserted "applied" once the table was as init made it) | R12 |
+| MY-REC-06 (changed) | identity.test.ts | The same, once read_only is off | R12 |
+| MY-SEAL-01 (changed) | marker-seal.test.ts | "Cannot decide"; a second approval still writes nothing | R12 |
+| MY-R4-ISO-01, MY-R4-RACE-02, MY-R4-RACE-03 (changed) | round4-recovery-isolation, round4-lost-reply-race | The committed world is "cannot decide" (it was "applied") | R12 |
+| MY-R5-F2-01, -05, -07, -11 (changed) | round5-cells.test.ts | "Cannot decide", and still no claim on the whole row, nor that its cells do not hold the after values | R12 |
+| MY-R5-WORDS-02, MY-R5-E2-01 (changed) | round5-recovery.test.ts | "Cannot decide" (they asserted "applied") | R12 |
+| MY-R4-LOCK-01, -02, -03 (changed) | round4-recovery-lock.test.ts | The copy whose COMMIT was dropped never says "applied" from the original's marker row; LOCK-03: "cannot decide" | R12 |
+| MY-R3-COPY-04 (changed) | round3-copies.test.ts | The original: "cannot decide" (it asserted "applied") | R12 |
+| MY-R4-SESSION-06 (changed) | round4-lost-commit-session.test.ts | "Cannot decide" (it asserted "applied") | R12 |
+| MY-R5-H1-02, -03, -13 (changed) | round5-write-generated.test.ts | H1-02, H1-13: "cannot decide"; H1-03: the undo of H1-02's change is refused, and a change applied from its commit reply is undone instead | R12 |
+| MY-R6-K2-01, -03, -05, -06, -07 (changed) | round6-audit-rows.test.ts | The committed world is "cannot decide", with no sentence that the change sets every value to what it was | R12 |
+| M2-3 (init), MY-R3-WORDS-05 (changed) | audit-write-forged-marker, round3-words | init's text holds R13's sentences; the M5-80 limit ("Chopmark then says the change was applied") is gone | R13 |
+
+### The owner's decisions, Addendum 1 (rulings R9 and R10, the suite on Linux; written by T31 after the first Linux run)
+
+MySQL on Linux keeps table names as written (`lower_case_table_names` 0); on macOS it is 2. Each case
+that states the value reads it from the server and states the one for it (R9). The cases for 0 that are
+about names differing only by capitals are in `capitals-kept.test.ts`; on a server with 2 each skips,
+naming the value, because the cases for 2 stand beside them. They were written before any Linux run and
+are unverified until the CI job runs them. The runner prints each test as it ends (R10).
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| FACT-19 (changed) | engine-facts.test.ts | The value is 0 or 2. With 2, a name in other capitals is the same table and a second such table cannot be made (1050). With 0, the data directory's file system tells capitals apart, a name in other capitals is no table (1146), and two such tables are two (it asserted 2 only) | R9 |
+| MY-R3-CAPS-01 (changed) | round3-capitals.test.ts | SHOW GRANTS prints the names in lower case with 2, as written with 0 (it asserted 2 only) | R9 |
+| MY-R4-LIT-W03 (changed) | round4-read-shape.test.ts | With 1 or 2, as before; with 0, `T`, `APP.T` and `App.U` are refused before any connection, saying they are not one of the tables (it asserted that the server folds names) | R9 |
+| MY-CAPS-KEPT-01 | capitals-kept.test.ts | describe shows app.Pair, app.pair and app.Lone, each with its own columns, and not app.lone | R9 |
+| MY-CAPS-KEPT-02 | capitals-kept.test.ts | read returns the rows of the table named; app.lone and app.PAIR are refused before any connection | R9 |
+| MY-CAPS-KEPT-03, -04 | capitals-kept.test.ts | An update of app.Pair (preview, page, write) touches app.Pair only; one of app.pair, app.pair only | R9 |
+| MY-CAPS-KEPT-05 | capitals-kept.test.ts | An insert into app.Lone goes to app.Lone, not to app.lone | R9 |
+| MY-CAPS-KEPT-06 | capitals-kept.test.ts | propose with app.lone or app.PAIR: refused, the table was not given; nothing written | R9 |
+| (runner) | run-mysql.mjs | Each test printed on stderr as it ends, tests running over a minute named, what still runs said when the run is stopped (`../../run-log.mjs`, as `../../run.mjs`) | R10 |
+
+### The owner's decisions: R2 on MySQL (`audit/R1-rulings-owner-decisions.md`, Addendum 3; written by T33 after the build of R1 to R6)
+
+The builder of R1 to R6 reported that the MySQL build has a state in which deciding is off, "not
+reachable" (the writer's own health check gets no answer; there is no "refused" state on MySQL), and
+that Reject works there by the same code as on Postgres. Addendum 3 asked for a test if it has one.
+The state is made by stopping the fault proxy that serve reaches the server through (its socket goes
+away), and ended by starting it again; the server itself keeps running, so the test's root session
+can read the rows and `chopmark.applied` throughout. The Postgres side is PG-U2-01 to PG-U2-04.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R2-01 | deciding-off.test.ts | Not reachable: ?decide=approve shows the off bar, no passphrase field and no decision form, Approve greyed with its reason (not reachable), Reject live (a link to ?decide=reject); ?decide=reject shows the rejection's form with its passphrase, digest and message fields and no approval form; the bar across the app and the decision bar's sentence (each at most 160 characters, the bar's whole text) say the person can read and reject and that approving waits, never that deciding or rejecting waits; the bar carries no socket path (nor its directory) and names the database as the sidebar does, the engine and the word "socket" (the path stands on the Database page) | R2, R26 |
+| MY-R2-02 | deciding-off.test.ts | Not reachable: an approval posted anyway (its form opened before the state) is not a redirect and says "nothing was decided", why (not reachable) and that nothing was written, with no passphrase field; the change stays pending: no approval, no attempt, no execution, nothing decided in its history; a rejection posted then is answered 303, recorded exactly as one made while deciding is on (status, reason, message, history; no approval, attempt or execution) and listed by History's Rejected filter | R2, R6 |
+| MY-R2-03 | deciding-off.test.ts | Back again: before any decision, neither row of the state was written and `chopmark.applied` holds no row for either change; the rejection, record and agent's status, is the one made while deciding is on; the approval that waited applies as usual and writes its row; a change proposed after the state is approved and written; the rejected change stays rejected, its row unwritten, no marker row | R2 |
+
+Run on the build of R1 to R6 (B18's `chopmark-my`): MY-R2-01 failed on its first form, because the bar
+across the app names the full socket path (76 characters here) and so holds 216 characters. The test
+author then bounded only the rest of the bar, and all 3 passed. Ruling R26 (Addendum 7, 22 December
+2026) ruled that against the build: the bar carries no socket path and its whole text keeps the
+160-character bound. MY-R2-01 pins that again, and fails on B18's build until it is built; MY-R2-02
+and MY-R2-03 passed.
+
+### The owner's decisions: R8, MySQL as a preview in the download (written by T33)
+
+The words are in `../helpers/build.ts`: init on MySQL says, before it asks for apply, "MySQL support in
+this release is a preview." and "Its limits are written in docs/NOTES.md and at
+https://chopmark.dev/docs/mysql/." (one paragraph, in this order); the help text ends with "Databases
+this build supports: PostgreSQL, MySQL (preview)." on a build with MySQL support and "Databases this
+build supports: PostgreSQL." on one without. The Postgres half is `../preview-notice.test.ts` (PG-R8-01:
+the help line agrees with what the build does, on either kind of build; PG-R8-02: init on Postgres never
+says the notice). The docs, the listing files, the release build and CI: `src/r8_docs_tests.rs`.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R8-01 | preview-notice.test.ts | init on MySQL without --apply: the two sentences once, together, on standard output, before the SQL and before it asks for apply; told no, no account is made | R8 |
+| MY-R8-02 | preview-notice.test.ts | init on MySQL with --apply, a first setup: the two sentences once, before the SQL; not on standard error | R8 |
+| MY-R8-03 | preview-notice.test.ts | The build under test (with MySQL support, as its init shows) ends its help with "Databases this build supports: PostgreSQL, MySQL (preview)." | R8 |
+| MY-R8-04 | preview-notice.test.ts | The build without MySQL support (CHOPMARK_TEST_POSTGRES_ONLY_COMMAND) ends its help with "Databases this build supports: PostgreSQL."; skipped as MY-INIT-06 is when the variable is not set | R8 |
+
+### The owner's decisions, Addendum 8 (R27 to R30, after audit A16 of the close and reject paths; written by T33)
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R27-01 | close-outage.test.ts | Recovery rounds into an outage (the proxy sent to a socket that closes every connection; at least 6 s and three tries): a change Chopmark cannot decide keeps its reason byte for byte, stays under Needs a look, offers the three closing actions; a close posted then is answered 303 and recorded, Chopmark's status and reason unchanged | R27 |
+| MY-R27-02 | close-outage.test.ts | In the outage, a close of a change still "Checking" is refused (4xx), records nothing, and does not say that Chopmark is still finding out | R27 |
+| MY-R27-03 | close-outage.test.ts | The database back: the change closed in the outage stays closed, its reason as it was | R27 |
+| MY-R28-01 | close-words.test.ts | After a close (marker row taken away; chopmark.applied emptied), neither the agent's status_reason nor the page says "Chopmark will try again" or "putting back its rows as they were just before that lets Chopmark decide"; both say "Recovery no longer reads this change." | R28 |
+| MY-R29-01 | close-words.test.ts | A change still "Checking" whose reason quotes a key holding "Chopmark cannot decide this from the database": no closing action, not under Needs a look, a posted close refused and not recorded; the same as its control with a plain key | R29 |
+| MY-R29-02 | close-words.test.ts | Keys holding "keeps looking", "less and less often" and "looks again": once the change cannot be decided, the record's sentence that quotes the key stands whole in the box of what Chopmark found, and the pace's own sentence does not | R29 |
+| MY-R30-01 | close-unknown.test.ts | The submit buttons of "It was written" and "It was not written" read "Record: it was written" and "Record: it was not written" | R30 |
+
+The Postgres side: `../close-outage.test.ts` (PG-R27-01 to 03) and PG-R30-01 in `../close-unknown.test.ts`.
+Unit pins of R28 to R30 on the drawing functions and the view: `src/page_states_tests.rs` (`r28_…`,
+`r29_…`, `r30_…`).

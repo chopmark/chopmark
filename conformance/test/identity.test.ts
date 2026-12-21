@@ -6,8 +6,8 @@
 // The copy is made with CREATE DATABASE ... TEMPLATE, inside the same cluster:
 // it shares the system identifier and carries the same installation id (the
 // chopmark schema is copied with it), so the database OID is what tells them
-// apart. A byte-for-byte copy of the whole cluster would carry all three; the
-// README says Chopmark cannot tell such a copy from the original.
+// apart. A byte-for-byte copy of the whole cluster would carry all three;
+// docs/NOTES.md says Chopmark cannot tell such a copy from the original.
 
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';

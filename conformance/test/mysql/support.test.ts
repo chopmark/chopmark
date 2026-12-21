@@ -248,7 +248,16 @@ test('MY-S-10: defaults: a constant and CURRENT_TIMESTAMP(3) are filled in the p
   assert.deepEqual([cells.r.kind, cells.r.after], ['asked-differs', '0.500000000000000000']);
   assert.deepEqual([cells.u.after, cells.who.after, cells.must.after], ['given-u', 'given-who', 'm']);
   const page = await s.browser.open(proposal.change_id);
-  assert.match(decodeHtml(page.html), /Not asked: the database set it when the change was proposed\. Approving stores this same text, not the time of approval\./);
+  // Ruling R3 of the owner's decisions (21 December 2026) changed what stood here (the sentence of
+  // the flag on made, "Not asked: the database set it when the change was proposed. Approving
+  // stores this same text, not the time of approval."): a default MySQL fills is not a flagged
+  // value. The page still says that the database set the time when the change was proposed, and
+  // that approving stores that same text.
+  const shown = decodeHtml(page.html.replace(/<(script|style)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+  assert.match(shown, /\bset\b[^.]*\bwhen the change was proposed\b/i, 'the page says the database set the time when the change was proposed');
+  assert.match(shown, /\bstores? (?:this|that|the) same (?:text|time)\b/i, 'the page says approving stores that same text');
+  const flagsPanel = /<section class="flags"[\s\S]*?<\/section>/.exec(page.html)?.[0] ?? '';
+  assert.doesNotMatch(flagsPanel, /<span class="name">made<\/span>/, 'made, which MySQL fills, is not a flagged value');
   // Approved a moment later, the stored row is byte for byte the reviewed one.
   await new Promise((r) => setTimeout(r, 1500));
   const status = await approve(proposal.change_id);

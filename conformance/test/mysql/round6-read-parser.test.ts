@@ -31,7 +31,8 @@
 // depths are tried and reported as diagnostics (where the stop begins).
 //
 // Assumptions: A30 and A-R3-1 to A-R3-6 (ASSUMPTIONS.md, "Fifth round"); M5-rulings.md R3-1 and its
-// addendum A1, A2. The server is MySQL 26.10 on macOS (lower_case_table_names = 2).
+// addendum A1, A2. The server is MySQL 26.10: on macOS lower_case_table_names is 2, on Linux 0
+// (ruling R9 of the owner's decisions); every case here holds for both values.
 
 import assert from 'node:assert/strict';
 import { after, before, test, type TestContext } from 'node:test';
@@ -720,7 +721,8 @@ test('MY-R6-C22: ORDER BY a name that is both an alias and a column (code AS id 
 });
 
 // Fails when: a table named in another case is accepted and reads another table, or other rows
-// (lower_case_table_names = 2: MySQL compares table and database names in lower case).
+// (with lower_case_table_names 2, on macOS, MySQL compares table and database names in lower case, and
+// the name is the right table; with 0, on Linux, it is another name, and the read is refused).
 test('MY-R6-C23: table names in another case (FROM CUSTOMERS, FROM App.Customers): refused, or the right table', async (t) => {
   await judgeAll(
     t,

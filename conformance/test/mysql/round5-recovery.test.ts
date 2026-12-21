@@ -1,17 +1,20 @@
 // M6-rulings.md, Addendum 4 (after fix round 4): the small items E2 and E3, two sentences the
 // eighth round found false in a live state (PD-7, PD-8), and E1's guard from outside.
 //
-//   MY-R5-WORDS-02  (PD-8) COMMIT answered with an ERR packet, the server committed, recovery says
-//                   applied: the reason does not say "The reply to COMMIT was lost" (a reply
-//                   arrived; Chopmark did not trust it);
+//   MY-R5-WORDS-02  (PD-8) COMMIT answered with an ERR packet, the server committed: the change is
+//                   "cannot decide" (ruling R12 of the owner's decisions, 21 December 2026: a marker
+//                   row is no proof on MySQL after an unknown COMMIT; before R12, "applied"), and the
+//                   reason does not say "The reply to COMMIT was lost" (a reply arrived; Chopmark did
+//                   not trust it);
 //   MY-R5-WORDS-01  (PD-7) a record restored from a copy (no attempt on record), the change applied
 //                   by the installation before, its marker row's seal broken, the row moved on: the
 //                   copy's apply does not say "Chopmark never tried to apply this change before, so
 //                   someone else wrote that row";
 //   MY-R5-E2-01     (E2) MySQL out of reach for 70 s under an unknown change (long enough that an
 //                   interval doubling from 1 s has passed 35 s), then back: recovery's rounds were
-//                   never more than 30 s apart, the change never said "cannot decide", and it is
-//                   judged within 35 s of MySQL's return;
+//                   never more than 30 s apart, the change never said "cannot decide" while MySQL
+//                   was away, and it is judged within 35 s of MySQL's return: "cannot decide" from
+//                   its sealed marker row (R12; before R12, "applied");
 //   MY-R5-E3-01     (E3) under a "cannot decide" change the page holds no promise that it settles
 //                   (fix4: "Approve and Reject are off until this settles.");
 //   MY-R5-E1-01     (E1, from outside) the server did not restart: while a read's thread lives,
@@ -34,6 +37,7 @@ import { generalLogOf, hexText, markers, sessionsOf } from './helpers/inspect.ts
 import { within } from './helpers/narrow.ts';
 import { packets } from './helpers/proxy.ts';
 import { pageText, serveCopy, type Copy } from './helpers/round4-write.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
 import { PASSPHRASE, READER, restartServe, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -71,14 +75,15 @@ const settled = (id: string, ms: number, who: { agent: MysqlScenario['agent'] } 
   }, ms, 100);
 
 // Fails when: recovery's "applied" says the reply to COMMIT was lost where MySQL's reply arrived and Chopmark did not trust it (service.rs:617 says "lost" for every unknown that had an attempt).
-test('MY-R5-WORDS-02 (PD-8): COMMIT answered with an ERR packet after the server committed: recovery says applied, and not that "The reply to COMMIT was lost"', async () => {
+// Ruling R12: before it, this case expected "applied", the history ending unknown, applied.
+test('MY-R5-WORDS-02 (PD-8, R12): COMMIT answered with an ERR packet after the server committed: "cannot decide", never applied, and not that "The reply to COMMIT was lost"', async () => {
   const p = await propose(1, 'x1');
   const fired = s.proxy!.arm('COMMIT', 'replace-reply', { payloads: [packets.err(1180, 'HY000', 'Got error 1 - Operation not permitted during COMMIT (injected)')] });
   assert.equal((await within(30_000, 'the approve response', s.browser.decide(p.change_id, 'approve', PASSPHRASE))).status, 303);
   await within(5000, 'the fault', fired);
-  const end = await settled(p.change_id, 30_000);
-  assert.equal(end.status, 'applied', end.status_reason);
-  assert.deepEqual(statuses(end), ['pending', 'approved', 'unknown', 'applied'], 'Chopmark did not trust the ERR reply, and recovery found the change applied');
+  const watched = await untilCannotDecide(s, p.change_id, 30_000);
+  const end = watched.last;
+  assert.deepEqual(await noWitnessProblems(s, p.change_id, watched, { table: 'app.t', keys: ['["1"]'] }), [], 'Chopmark did not trust the ERR reply, and the sealed marker row is no proof');
   const lost = /reply (to COMMIT )?was lost(?! or (it )?could not be trusted)/i;
   assert.doesNotMatch(end.status_reason, lost, `a reply to COMMIT did arrive (an error packet); it was not lost: ${end.status_reason}`);
   assert.doesNotMatch(await pageText(s.browser, p.change_id), lost, 'the page says the reply was lost');
@@ -156,7 +161,8 @@ test('MY-R5-WORDS-03 (H2): this process proposes, a copy applies, an account rem
 });
 
 // Fails when: rounds that could not reach the database grow their interval like rounds that could not decide (fix4: doubling to 5 minutes), so a change waits up to 5 minutes after MySQL is back.
-test('MY-R5-E2-01 (E2): MySQL out of reach for 70 s under an unknown change: rounds at most 30 s apart, never "cannot decide", and the change is judged within 35 s of MySQL\'s return', async (t) => {
+// Ruling R12: before it, the change was judged "applied" once MySQL was back.
+test('MY-R5-E2-01 (E2, R12): MySQL out of reach for 70 s under an unknown change: rounds at most 30 s apart, never "cannot decide" while MySQL is away, and the change is judged within 35 s of MySQL\'s return: "cannot decide", never applied', async (t) => {
   await restartServe(s, PACED);
   const p = await propose(4, 'x4');
   let outageAt = 0;
@@ -200,12 +206,14 @@ test('MY-R5-E2-01 (E2): MySQL out of reach for 70 s under an unknown change: rou
   const seen = rounds.length >= 3 ? rounds : dials;
   t.diagnostic(`rounds at (s into the outage): ${seen.map((x) => (x / 1000).toFixed(1)).join(', ')}`);
   assert.ok(seen.length >= 4, `recovery kept trying while MySQL was out of reach: ${seen.length} rounds in 70 s`);
-  const end = await settled(p.change_id, 35_000).catch(() => null);
+  // Judged: R12 makes the committed change "cannot decide" from its sealed marker row (before R12, "applied").
+  const judged = await untilCannotDecide(s, p.change_id, 35_000);
+  const end = judged.last.status !== 'unknown' || String(judged.last.status_reason).includes(CANNOT) ? judged.last : null;
   const judgedAfter = Date.now() - backAt;
   const gaps = seen.slice(1).map((x, i) => x - seen[i]!);
   const now = await status(p.change_id);
-  assert.ok(end, `MySQL was back ${Math.round(judgedAfter / 1000)} s ago and the change is still ${now.status} (E2: judged within 35 s); rounds during the outage at ${seen.map((x) => (x / 1000).toFixed(1)).join(', ')} s: ${now.status_reason}`);
-  assert.equal(end.status, 'applied', end.status_reason);
+  assert.ok(end, `MySQL was back ${Math.round(judgedAfter / 1000)} s ago and the change is still ${now.status}, not judged (E2: judged within 35 s); rounds during the outage at ${seen.map((x) => (x / 1000).toFixed(1)).join(', ')} s: ${now.status_reason}`);
+  assert.deepEqual(await noWitnessProblems(s, p.change_id, judged, { table: 'app.t', keys: ['["4"]'] }), []);
   assert.equal(sawCannot, '', `rounds that could not reach the database are not judgements (M6-16), however many: the change said "${CANNOT}" ${sawCannot}`);
   assert.match(lastReason, /could not (connect|reach)|cannot (connect|reach)/i, `after 70 s it still says it could not reach the database: ${lastReason}`);
   assert.ok(Math.max(...gaps) <= 31_500, `E2: rounds that could not reach the database are at most 30 s apart; the longest gap was ${(Math.max(...gaps) / 1000).toFixed(1)} s (rounds at ${seen.map((x) => (x / 1000).toFixed(1)).join(', ')} s)`);

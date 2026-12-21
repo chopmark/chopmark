@@ -28,8 +28,10 @@
 //   MY-R4-LOCK-03  the other order: A's apply holds the lock (paused at COMMIT) while B's recovery
 //                  rounds run: each round sends its session setup and the lock attempt and nothing
 //                  of the change (no FOR SHARE on the marker row, no read of the rows); B gives no
-//                  verdict; once A is done B settles "applied", and in the round that decides,
-//                  GET_LOCK comes before the marker read;
+//                  verdict; once A is done B says "cannot decide" (ruling R12 of the owner's
+//                  decisions: B never got the server's OK to its own COMMIT, so A's marker row is no
+//                  proof for it; before R12, "applied"), and in the round that reads, GET_LOCK comes
+//                  before the marker read;
 //   MY-R4-LOCK-04  Busy, the holder a session of Chopmark's writer account (a copy applying): the
 //                  sentence may say another Chopmark process is applying or checking; the change
 //                  stays pending, its history unchanged, no statement of the change sent, and no
@@ -66,6 +68,7 @@ import type { TextConnection } from './helpers/mysql-server.ts';
 import { within } from './helpers/narrow.ts';
 import { packets } from './helpers/proxy.ts';
 import { APP_RW, APP_RW_PASSWORD, isMarkerRead, isRowRead, lockCall, MAKE_APP_RW, rowReadOf, serveCopy, threadsOf, visible, type Copy } from './helpers/round4-write.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
 import { changeFiles, PASSPHRASE, restartServe, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -166,11 +169,14 @@ async function race(id: string, table: 'm' | 'orders', committedNow: () => Promi
       assert.equal((await within(30_000, 'the original\'s approve response', decidedA)).status, 303);
       const sa = await statusIn(s, id);
       assert.equal(sa.status, 'applied', sa.status_reason);
-      // B settles from the marker row the original wrote, or stays unknown; never "not applied".
+      // B stays unknown: it never got the server's OK to its own COMMIT, so the marker row the
+      // original wrote is no proof for it (ruling R12; before R12 B could settle "applied" from it).
+      // Never "not applied" either.
       await waitFor('the copy to settle', async () => (await statusIn(b, id)).status !== 'unknown', 15_000, 100).catch(() => undefined);
       const end = await statusIn(b, id);
       assert.notEqual(end.status, 'not applied', `the copy ended "not applied" for a change that is in the database: ${end.status_reason}`);
       assert.ok(!statuses(end).includes('not applied'));
+      assert.ok(!statuses(end).includes('applied'), `R12: the copy said "applied" from a marker row another process wrote, after its own COMMIT was dropped: ${end.status_reason}`);
       assert.equal(await committedNow(), true);
     } else {
       // B's recovery holds the change's lock: A is refused it, sends nothing of the change, stays pending.
@@ -219,7 +225,9 @@ test('MY-R4-LOCK-02 (M6-10, an insert): the same history with an insert: the cop
 });
 
 // Fails when: recovery reads the marker row (and waits on it) or the rows while another session holds the change's lock, or gives a verdict in such a round, or never takes the lock at all (fix3: no GET_LOCK in recovery).
-test('MY-R4-LOCK-03: while the original\'s apply holds the change\'s lock, the copy\'s recovery rounds send only their session setup and the lock attempt, and give no verdict; afterwards the copy settles, taking the lock before its marker read', async () => {
+// Ruling R12: before it, the copy settled "applied" from the marker row the original wrote. Its own
+// COMMIT was dropped, so it never got the server's OK: now it says "cannot decide".
+test('MY-R4-LOCK-03 (R12): while the original\'s apply holds the change\'s lock, the copy\'s recovery rounds send only their session setup and the lock attempt, and give no verdict; afterwards the copy says "cannot decide", never applied, taking the lock before its marker read', async () => {
   const id = ids.held!;
   await lostInCopy(id);
   const first = await statusIn(b, id);
@@ -258,12 +266,8 @@ test('MY-R4-LOCK-03: while the original\'s apply holds the change\'s lock, the c
     s.proxy!.release('forward');
     assert.equal((await within(30_000, 'the original\'s approve response', decidedA)).status, 303);
     assert.equal((await statusIn(s, id)).status, 'applied');
-    const end = await waitFor('the copy to settle', async () => {
-      const x = await statusIn(b, id);
-      return x.status !== 'unknown' ? x : undefined;
-    }, 30_000, 100);
-    assert.equal(end.status, 'applied', end.status_reason);
-    assert.deepEqual(statuses(end), ['pending', 'approved', 'unknown', 'applied']);
+    const watched = await untilCannotDecide(b, id, 30_000);
+    assert.deepEqual(await noWitnessProblems(b, id, watched, { table: 'app.m', keys: ['["2"]'] }), []);
     // The round that decided: the lock first, then the marker row.
     const deciding = [...threadsOf((await generalLogOf(s.db, WRITER)).slice(settleMark)).values()].filter((own) => own.some((e) => isMarkerRead(e.argument, id)));
     assert.ok(deciding.length >= 1, 'a recovery round read the marker row once the lock was free');

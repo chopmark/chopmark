@@ -18,6 +18,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { decodeHtml } from '../helpers/chopmark.ts';
 import { historyMark, markers, openTransactions, rowsAsText, statementsSince } from './helpers/inspect.ts';
 import { approve, changeFiles, PASSPHRASE, restartServe, startMysqlScenario, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
@@ -258,17 +259,25 @@ test('insert: one action per change; a mix is refused before anything runs', asy
   assert.match(both, /Operation 1 mixes the forms of an update, an insert and a delete/);
 });
 
-test('update: a column the database changes (a generated one) is flagged in its cell and listed with the flagged values, never shown as an ordinary change (fix round 1, audit E2)', async () => {
+test('update (R3): a column the database changes (a generated one) is not a flagged value: its cell shows the change as the database\'s, it is not listed with the flagged values, and one plain line names it, says the database sets it and that the agent did not ask for it (fix round 1, audit E2; ruling R3 of 21 December 2026)', async () => {
   await s.db.exec("INSERT INTO app.notes (id, body) VALUES (900, 'abc')");
   const proposal = await s.agent.call('propose', { table: 'app.notes', reason: 'A longer body.', operations: [{ key: { id: '900' }, set: { body: 'abcdefgh' } }] });
   const page = await s.browser.open(proposal.change_id);
+  // Ruling R3 of the owner's decisions (21 December 2026) changed what stood here (the cell
+  // flagged, and a flag "Changed by the database. Not asked: changed by the database." listed
+  // with the flagged values): a column MySQL sets itself is not a flagged value. Its cell still
+  // shows the change, marked as the database's, never as an ordinary one (audit E2).
   // body_length is the seventh column; it goes from 3 to 8, which nobody asked for.
-  const cell = /<td class="c-chg flag[^"]*" data-col="body_length" data-kind="database" id="c-0-6" tabindex="-1">([\s\S]*?)<\/td>/.exec(page.html)?.[1];
-  assert.ok(cell, 'the cell is marked as changed by the database and flagged');
-  assert.match(cell, /<code data-text="" class="b">3<\/code>[\s\S]*<code data-text="" class="a">8<\/code>/);
-  const row = /<div class="flag-row" data-flag="database">([\s\S]*?)<\/div>/.exec(page.html)?.[1];
-  assert.ok(row, 'listed with the flagged values');
-  assert.match(row, /<span class="f-where">Row 1 · [\s\S]*?<span class="name">body_length<\/span>[\s\S]*?<\/span><span class="f-what"><b>Changed by the database\.<\/b> <span class="note flag" data-database="true">Not asked: changed by the database\.<\/span><\/span><a class="f-go link hit" href="#c-0-6"/);
+  const td = /<td class="(c-chg[^"]*)" data-col="body_length" data-kind="database" id="c-0-6" tabindex="-1">([\s\S]*?)<\/td>/.exec(page.html);
+  assert.ok(td, 'the cell is marked as changed by the database');
+  assert.doesNotMatch(td[1]!, /\bflag\b/, 'the cell is not flagged');
+  assert.match(td[2]!, /<code data-text="" class="b">3<\/code>[\s\S]*<code data-text="" class="a">8<\/code>/);
+  assert.doesNotMatch(page.html, /<div class="flag-row" data-flag="database">/, 'not listed with the flagged values');
+  const flags = /<section class="flags"[\s\S]*?<\/section>/.exec(page.html)?.[0] ?? '';
+  assert.doesNotMatch(flags, /<span class="name">body_length<\/span>/, 'body_length is not among the flagged values');
+  const text = decodeHtml(page.html.replace(/<(script|style)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+  const line = text.split(/(?<=[.!?])\s+/).find((x) => /\bbody_length\b/.test(x) && /\b(?:MySQL|the database)\b[^.]*\b(?:sets?|computes?|changes?)\b/i.test(x) && /\bagent\b/i.test(x) && /\bnot\b[^.]{0,30}\bask|\bask\w*\b[^.]{0,30}\bnot\b/i.test(x));
+  assert.ok(line, 'one plain line names body_length, says the database sets it and that the agent did not ask for it');
   assert.match(page.html, /<dt>Changed by the database<\/dt><dd>1<\/dd>/);
   const header = /<th scope="col"[^>]*data-col="body_length"[^>]*>/.exec(page.html)?.[0];
   assert.ok(header && !/\bqc\b/.test(header), header);

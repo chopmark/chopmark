@@ -4,6 +4,12 @@
 // guess: after a lost reply the status is "unknown" until Chopmark is certain, then "applied"
 // or "not applied"; never "failed".
 //
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): on MySQL a marker row is not
+// proof after a lost reply, since another account can copy its seal. Where the server committed
+// (MY-REC-01, MY-REC-03 round 1, MY-REC-05) the change ends "cannot decide", never "applied", and
+// what Chopmark found says why (helpers/no-witness.ts). Where nothing committed, "not applied" as
+// before.
+//
 // Faults are injected from outside: every connection Chopmark makes goes through the MySQL
 // fault proxy (helpers/proxy.ts), which reads packet frames and cuts or holds a connection at
 // a chosen statement. Chopmark's code has no test hook.
@@ -34,6 +40,7 @@ import { MYSQLBINLOG } from './helpers/mysql-server.ts';
 import { within } from './helpers/narrow.ts';
 import { isMarkerRead, killsIn, lockCall, threadsOf } from './helpers/round4-write.ts';
 import { finalStatus, PASSPHRASE, startMysqlScenario, statuses, unwrapped, WRITER, type MysqlScenario } from './helpers/scenario.ts';
+import { assertNoWitness, untilCannotDecide } from './helpers/no-witness.ts';
 
 const SCHEMA = `
 CREATE TABLE counters (id INT PRIMARY KEY, label VARCHAR(40) NOT NULL) ENGINE=InnoDB;
@@ -132,24 +139,18 @@ test('lost answer (a): the connection drops just before COMMIT reaches the serve
   assert.deepEqual(await markers(s.db, id), []);
 });
 
-test('MY-REC-01: the server commits and the reply to COMMIT is lost; the status is unknown until recovery, then applied, learned from recovery, and the row changed once', async () => {
+// Ruling R12: before it, recovery said "applied", learned from recovery, from the sealed marker row.
+test('MY-REC-01 (R12): the server commits and the reply to COMMIT is lost; the status is unknown, then "cannot decide", never applied; the marker row is there and the row changed once', async () => {
   const id = await propose('2', 'changed');
   const fired = s.proxy!.arm('COMMIT', 'drop-after');
   assert.equal((await s.browser.decide(id, 'approve', PASSPHRASE)).status, 303);
   assert.match(await fired, /dropped the reply to COMMIT/);
-  const status = await finalStatus(s, id);
-  assert.equal(status.status, 'applied');
-  assert.deepEqual(statuses(status), ['pending', 'approved', 'unknown', 'applied']);
+  const watched = await untilCannotDecide(s, id, 30_000);
   assert.deepEqual(await row(2, id), { label: 'changed', writes: 1, withMarker: true });
   const marker = await markers(s.db, id);
   assert.equal(marker.length, 1);
-  assert.equal(status.receipt.execution.learned_from, 'recovery');
-  // A15: MySQL gives no transaction id; the time is the marker's applied_at, as MySQL writes it.
-  assert.equal(status.receipt.execution.transaction_id, '');
-  assert.equal(status.receipt.execution.transaction_time, marker[0]!.applied_at);
   assert.match(marker[0]!.applied_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/);
-  assert.equal(status.receipt.execution.row_digests.length, 1);
-  assert.equal(marker[0]!.digest, status.receipt.authorisation.digest);
+  await assertNoWitness(s, id, watched, { table: 'app.counters', keys: ['["2"]'] });
 });
 
 /** Every KILL Chopmark sends is dropped at the proxy with its connection, until stop(): none reaches MySQL. */
@@ -278,7 +279,8 @@ async function holdOpen(rowId: string, t: { diagnostic(message: string): void })
   return { id, connection: open[0]!.id, mark, kills: kills! };
 }
 
-test('MY-REC-03 (round 1), lost answer (c): recovery starts while the original transaction is still open; the status stays unknown until the test lets it commit, then applied', async (t) => {
+// Ruling R12: before it, the change settled "applied", learned from recovery, once the test let it commit.
+test('MY-REC-03 (round 1, R12), lost answer (c): recovery starts while the original transaction is still open; the status stays unknown until the test lets it commit, then "cannot decide", never applied', async (t) => {
   const { id, mark, kills } = await holdOpen('3', t);
   try {
     assert.deepEqual(await row(3, id), { label: 'label 3', writes: 0, withMarker: false });
@@ -287,12 +289,10 @@ test('MY-REC-03 (round 1), lost answer (c): recovery starts while the original t
     kills.stop();
     if (s.proxy!.holding()) s.proxy!.release('drop');
   }
-  const status = await finalStatus(s, id);
-  assert.equal(status.status, 'applied');
-  assert.deepEqual(statuses(status), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(status.receipt.execution.learned_from, 'recovery');
+  const watched = await untilCannotDecide(s, id, 30_000);
   assert.deepEqual(await row(3, id), { label: 'changed', writes: 1, withMarker: true });
   assert.equal((await markers(s.db, id)).length, 1);
+  await assertNoWitness(s, id, watched, { table: 'app.counters', keys: ['["3"]'] });
   await assertDecidedUnderTheLock(mark, id);
 });
 
@@ -406,7 +406,8 @@ test('crash while applying: Chopmark is killed inside the apply transaction; aft
   }
 });
 
-test('MY-REC-05: mysqld is killed (kill -9) after COMMIT reached it and before its reply; after the restart, recovery says applied, and the row and marker survived', async () => {
+// Ruling R12: before it, recovery said "applied", learned from recovery, after the restart.
+test('MY-REC-05 (R12): mysqld is killed (kill -9) after COMMIT reached it and before its reply; the row and marker survived; after the restart the change is "cannot decide", never applied', async () => {
   const id = await propose('9', 'changed');
   const nowhere = join(s.mysql.dir, 'nowhere.sock');
   // The reply is lost, and from that moment recovery's new connections lead nowhere, until the
@@ -426,9 +427,7 @@ test('MY-REC-05: mysqld is killed (kill -9) after COMMIT reached it and before i
   assert.equal((await markers(s.db, id)).length, 1);
   assert.equal((await s.agent.call('status', { change_id: id })).status, 'unknown', 'recovery cannot reach the server yet');
   s.proxy!.retarget(s.mysql.socket);
-  const status = await finalStatus(s, id);
-  assert.equal(status.status, 'applied', status.status_reason);
-  assert.deepEqual(statuses(status), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(status.receipt.execution.learned_from, 'recovery');
+  const watched = await untilCannotDecide(s, id, 60_000);
   assert.deepEqual(await row(9, id), { label: 'changed', writes: 1, withMarker: true });
+  await assertNoWitness(s, id, watched, { table: 'app.counters', keys: ['["9"]'] });
 });

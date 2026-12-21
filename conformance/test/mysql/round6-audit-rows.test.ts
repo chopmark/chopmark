@@ -17,18 +17,25 @@
 // never delivered (the proxy drops COMMIT before MySQL sees it; both sides closed, so MySQL rolls the
 // transaction back).
 //
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): on MySQL a marker row is no proof
+// after an unknown COMMIT, so the committed world now ends "cannot decide", with what R12 says was
+// found, never "applied" (before R12: "applied"). K2's point stays: no sentence says the change sets
+// every value to what it already was, nor that its cells do not hold the after values.
+//
 //   MY-R6-K2-01  a change whose set names only an ON UPDATE CURRENT_TIMESTAMP column, committed:
-//                "applied"; one write of the change in the binary log; no sentence says the change
-//                sets every value to what it already was;
+//                "cannot decide" (R12); one write of the change in the binary log; no sentence says the
+//                change sets every value to what it already was;
 //   MY-R6-K2-02  the same change, never delivered: "not applied"; nothing of it in the binary log;
-//   MY-R6-K2-03  that column beside an ordinary column set to the value it holds, committed: "applied";
+//   MY-R6-K2-03  that column beside an ordinary column set to the value it holds, committed: "cannot
+//                decide" (R12);
 //   MY-R6-K2-04  the same, never delivered: "not applied";
 //   MY-R6-K2-05  that column beside an ordinary column that changes, both worlds (a guard: K2 must not
 //                break what W1 settled);
 //   MY-R6-K2-06  an insert that gives values for a column with a DEFAULT and for one with DEFAULT and
 //                ON UPDATE CURRENT_TIMESTAMP, both worlds (a guard: a named cell is compared as MySQL
 //                stored it, as the preview showed it);
-//   MY-R6-K2-07  the undo of a change that names only the ON UPDATE column, committed: "applied";
+//   MY-R6-K2-07  the undo of a change that names only the ON UPDATE column, committed: "cannot decide"
+//                (R12);
 //   MY-R6-K3-01  a virtual column named `(v)`, indexed, computed from `first`: an update of `first` is
 //                refused naming the index exactly as on the twin whose column is `v`; `n` (feeds no
 //                index) stays writable; describe and the writer's UPDATE grant as on the twin;
@@ -54,6 +61,7 @@ import { dataLocks, hexText, markers } from './helpers/inspect.ts';
 import { MYSQLBINLOG, type TextConnection } from './helpers/mysql-server.ts';
 import { within } from './helpers/narrow.ts';
 import { pageText } from './helpers/round4-write.ts';
+import { CANNOT, NO_PROOF, SEALED } from './helpers/no-witness.ts';
 import { PASSPHRASE, restartServe, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const BEFORE = '2020-01-01 00:00:00.000000';
@@ -112,10 +120,11 @@ async function propose(table: string, operations: unknown[], reason = 'Change a 
   assert.ok(!p.isError, `the change on ${table} is proposed: ${p.text.slice(0, 300)}`);
   return JSON.parse(p.text);
 }
-/** Waits for a final status (not unknown, not approved); after `ms`, the status as it is. */
+/** Waits for a final status (not unknown, not approved), or for "cannot decide" (ruling R12); after `ms`, the status as it is. */
 function settled(id: string, ms: number): Promise<any> {
-  return waitFor('a final status', async () => {
+  return waitFor('a final status, or "cannot decide"', async () => {
     const x = await status(id);
+    if (x.status === 'unknown' && String(x.status_reason).includes(CANNOT)) return x;
     return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
   }, ms, 100).catch(() => status(id));
 }
@@ -208,9 +217,15 @@ async function k2World(world: 'committed' | 'never', table: string, row: number,
   const from = await approveIn(world, id);
   const end = await settled(id, 20_000);
   t.diagnostic(`${world}: ${end.status} (${statuses(end).join(', ')}): ${String(end.status_reason).slice(0, 400)}`);
-  const want = world === 'committed' ? 'applied' : 'not applied';
+  // R12: the committed world is "cannot decide" (unknown, saying so); before R12 it was "applied".
+  const want = world === 'committed' ? 'unknown' : 'not applied';
   if (end.status !== want) faults.push(`${world}: the change ends "${end.status}", not "${want}": ${String(end.status_reason).slice(0, 400)}`);
-  if (statuses(end).includes(world === 'committed' ? 'not applied' : 'applied')) faults.push(`${world}: a false verdict on the way: ${statuses(end).join(', ')}`);
+  if (statuses(end).includes('applied') || (world === 'committed' && statuses(end).includes('not applied'))) faults.push(`${world}: a false verdict on the way: ${statuses(end).join(', ')}`);
+  if (world === 'committed') {
+    const reason = String(end.status_reason);
+    for (const words of [CANNOT, SEALED, NO_PROOF]) if (!reason.includes(words)) faults.push(`committed: "${words}" is not in what Chopmark found: ${reason.slice(0, 400)}`);
+    if (/do not hold the after values/.test(reason)) faults.push(`committed: the reason says the cells do not hold the after values, though they do (K2): ${reason.slice(0, 400)}`);
+  }
   const w = await written(from, id, table, row);
   const expected = world === 'committed' ? { markerInserts: 1, rowWrites: 1, together: 1 } : { markerInserts: 0, rowWrites: 0, together: 0 };
   if (JSON.stringify(w) !== JSON.stringify(expected)) faults.push(`${world}: the binary log since the approval holds ${JSON.stringify(w)}, not ${JSON.stringify(expected)}`);
@@ -225,7 +240,8 @@ async function k2World(world: 'committed' | 'never', table: string, row: number,
 const update = (row: number, set: Record<string, string>) => [{ key: { id: String(row) }, set }];
 
 // Fails when: recovery leaves out a column the change names because MySQL also sets it by itself (fix5c, marker.rs `by_itself`: an ON UPDATE CURRENT_TIMESTAMP column in the set is skipped, no cell is compared, the row is "Same"), so the change stays unknown for ever beside its own sealed marker row, with "the change sets every value to what it already was" (M8-2, A8-T1).
-test('MY-R6-K2-01 (K2): a change whose set names only an ON UPDATE CURRENT_TIMESTAMP column, COMMIT committed and its reply lost: "applied", one write in the binary log; no sentence says it sets every value to what it already was', async (t) => {
+// Ruling R12: before it, the committed world expected "applied".
+test('MY-R6-K2-01 (K2, R12): a change whose set names only an ON UPDATE CURRENT_TIMESTAMP column, COMMIT committed and its reply lost: "cannot decide", never applied, one write in the binary log; no sentence says it sets every value to what it already was', async (t) => {
   const p = await propose('mt', update(1, { changed: '2021-02-03 04:05:06.000000' }), 'Set the time.');
   const faults = await k2World('committed', 'mt', 1, p, t);
   if ((await timeOf('mt', 'changed', 1)) === BEFORE) faults.push('the row\'s time is as before: the committed world was not built');
@@ -241,7 +257,8 @@ test('MY-R6-K2-02 (K2): the same change, COMMIT never delivered: "not applied", 
 });
 
 // Fails when: with an ordinary column set to the value it already holds beside the ON UPDATE column, only the ordinary column is compared (fix5c), so its cell is the same before and after, the row is "Same", and the change never settles.
-test('MY-R6-K2-03 (K2): the ON UPDATE column beside an ordinary column set to the value it holds, committed: "applied", one write', async (t) => {
+// Ruling R12: before it, this case expected "applied".
+test('MY-R6-K2-03 (K2, R12): the ON UPDATE column beside an ordinary column set to the value it holds, committed: "cannot decide", never applied, one write', async (t) => {
   const p = await propose('mt', update(3, { label: 'a', changed: '2021-03-04 05:06:07.000000' }), 'Set the time, keep the label.');
   const faults = await k2World('committed', 'mt', 3, p, t);
   assert.deepEqual(faults, []);
@@ -255,7 +272,8 @@ test('MY-R6-K2-04 (K2): the same, COMMIT never delivered: "not applied", nothing
 });
 
 // Fails when: K2's comparison of the ON UPDATE column breaks what W1 settled: the named time cell is compared as given rather than as MySQL stored it (the preview's after image), so a change that also changes an ordinary column no longer settles; or a verdict is false. (Green on fix5c: its ordinary cell decides.)
-test('MY-R6-K2-05 (K2, a guard): the ON UPDATE column beside an ordinary column that changes: committed "applied", never delivered "not applied"', async (t) => {
+// Ruling R12: before it, the committed half expected "applied".
+test('MY-R6-K2-05 (K2, a guard, R12): the ON UPDATE column beside an ordinary column that changes: committed "cannot decide", never delivered "not applied"', async (t) => {
   const a = await propose('mt', update(5, { label: 'k2-05', changed: '2021-04-05 06:07:08' }), 'Set the time and the label.');
   const faults = await k2World('committed', 'mt', 5, a, t);
   const b = await propose('mt', update(6, { label: 'k2-05', changed: '2021-04-05 06:07:08' }), 'Set the time and the label.');
@@ -264,7 +282,8 @@ test('MY-R6-K2-05 (K2, a guard): the ON UPDATE column beside an ordinary column 
 });
 
 // Fails when: K2 compares an insert's named DEFAULT cells as given (a TIMESTAMP(6) given without its fraction, stored with it) instead of as MySQL stored them, so the insert never settles; or a verdict is false. (Green on fix5c: the inserted row's existence decides.)
-test('MY-R6-K2-06 (K2, a guard): an insert that gives values for a column with a DEFAULT and for one with DEFAULT and ON UPDATE CURRENT_TIMESTAMP: committed "applied", never delivered "not applied"', async (t) => {
+// Ruling R12: before it, the committed half expected "applied".
+test('MY-R6-K2-06 (K2, a guard, R12): an insert that gives values for a column with a DEFAULT and for one with DEFAULT and ON UPDATE CURRENT_TIMESTAMP: committed "cannot decide", never delivered "not applied"', async (t) => {
   const a = await propose('md', [{ insert: { id: '101', hits: '7', stamp: '2021-05-06 07:08:09' } }], 'Add a row.');
   const faults = await k2World('committed', 'md', 101, a, t);
   const b = await propose('md', [{ insert: { id: '102', hits: '7', stamp: '2021-05-06 07:08:09' } }], 'Add a row.');
@@ -273,7 +292,8 @@ test('MY-R6-K2-06 (K2, a guard): an insert that gives values for a column with a
 });
 
 // Fails when: the undo of such a change, whose set names only the ON UPDATE column too, is compared on no cell (fix5c), so after a lost reply it stays unknown for ever.
-test('MY-R6-K2-07 (K2): the undo of a change that names only the ON UPDATE column, committed and its reply lost: "applied", one write; the time back as before', async (t) => {
+// Ruling R12: before it, this case expected "applied".
+test('MY-R6-K2-07 (K2, R12): the undo of a change that names only the ON UPDATE column, committed and its reply lost: "cannot decide", never applied, one write; the time back as before', async (t) => {
   const p = await propose('mt', update(7, { changed: '2021-06-07 08:09:10.000000' }), 'Set the time.');
   assert.equal((await s.browser.decide(p.change_id, 'approve', PASSPHRASE)).status, 303);
   const done = await settled(p.change_id, 20_000);

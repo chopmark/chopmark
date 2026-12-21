@@ -25,6 +25,9 @@
 //                  outlives its apply;
 //   MY-R3-COPY-04  (eighth round) the history MY-R3-COPY-01 built until ruling R4-4: the original's
 //                  COMMIT lost with `hold`; Chopmark ends that session, the copy applies; written once;
+//                  the original then says "cannot decide" (ruling R12 of the owner's decisions: it
+//                  never got the server's OK to its COMMIT, so the copy's marker row is no proof for
+//                  it; before R12, "applied");
 //   MY-R3-COPY-03  a lock wait at the marker INSERT (another session's uncommitted marker row for
 //                  the change): never "not applied" at once, never "Nothing was written"; unknown
 //                  while the row is held, then recovery decides.
@@ -39,6 +42,7 @@ import { Agent, Browser, connectAgent, decodeHtml, startServer, waitFor, type Ru
 import { generalLogOf, hexText, markers, openTransactions, rowsAsText, userLocks, type LogEntry } from './helpers/inspect.ts';
 import { within } from './helpers/narrow.ts';
 import { beyondTheLockLook } from './helpers/round4-write.ts';
+import { noWitnessProblems, untilCannotDecide } from './helpers/no-witness.ts';
 import { freePort, PASSPHRASE, restartServe, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -230,7 +234,8 @@ test('MY-R3-COPY-03: a lock wait at the marker INSERT (another session holds an 
 // then, gets the lock and applies. One process wrote the order, once; the original's recovery
 // finds the sealed marker row and the row, and its own attempt on record.
 // Fails when: the session left behind keeps the lock and its open insert (R4-4 not done: the copy stays Busy until MySQL's own time-out), the order is written twice, or either copy says "not applied" for an order that is in the table.
-test('MY-R3-COPY-04: the original\'s COMMIT is lost and never arrives; Chopmark ends that session, the copy then applies the change; the order is in the table once, and the original does not say "not applied" after the copy applied', async (t) => {
+// Ruling R12: before it, the original settled "applied" from the copy's marker row.
+test('MY-R3-COPY-04 (R12): the original\'s COMMIT is lost and never arrives; Chopmark ends that session, the copy then applies the change; the order is in the table once, and the original says "cannot decide", neither "not applied" nor "applied", after the copy applied', async (t) => {
   await copy?.agent.close().catch(() => {});
   await copy?.server.stop().catch(() => {});
   copy = null;
@@ -265,15 +270,14 @@ test('MY-R3-COPY-04: the original\'s COMMIT is lost and never arrives; Chopmark 
     return;
   }
   assert.equal(early?.status, 'unknown', early?.status_reason);
-  // The original's recovery (short interval now): the sealed marker row, the row, and its own attempt on record.
+  // The original's recovery (short interval now): the sealed marker row the copy wrote, the row, and
+  // its own attempt on record. It never got the server's OK to its COMMIT: "cannot decide" (R12).
   await restartServe(s, FAST);
   try {
-    const settled = await waitFor('the original to settle', async () => {
-      const x = await s.agent.call('status', { change_id: insert.change_id });
-      return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
-    }, 30_000);
-    assert.notEqual(settled.status, 'not applied', `the original says not applied for an order that is in the table: ${settled.status_reason}`);
-    assert.equal(settled.status, 'applied', settled.status_reason);
+    const watched = await untilCannotDecide(s, insert.change_id, 30_000);
+    assert.notEqual(watched.last.status, 'not applied', `the original says not applied for an order that is in the table: ${watched.last.status_reason}`);
+    // The order's key is the one MySQL gave it, so the rows' sentence is not checked here.
+    assert.deepEqual(await noWitnessProblems(s, insert.change_id, watched), []);
   } finally {
     await restartServe(s, SLOW);
   }

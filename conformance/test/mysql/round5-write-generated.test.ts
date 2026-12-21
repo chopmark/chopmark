@@ -25,10 +25,15 @@
 //   MY-R5-H1-01  wc (cheap virtual columns, one indexed): an update of a plain column in 500 rows,
 //                proposed and applied: no statement names a virtual column or uses `*`; memory as the
 //                twin's; no row image holds a virtual column;
-//   MY-R5-H1-02  wc: the same, a lost COMMIT reply and recovery;
-//   MY-R5-H1-03  wc: propose_undo of the latest change (H1-02's), and its apply;
+//   MY-R5-H1-02  wc: the same, a lost COMMIT reply and recovery, which ends "cannot decide" (ruling
+//                R12 of the owner's decisions, 21 December 2026: a marker row is no proof on MySQL
+//                after an unknown COMMIT; before R12, "applied");
+//   MY-R5-H1-03  wc: propose_undo of H1-02's change is refused (R12: it cannot be decided); then
+//                propose_undo of a change applied on the same rows from the commit reply, and its
+//                apply (before R12 the undo was of H1-02's change);
 //   MY-R5-H1-04  wx: an insert of one row; MY-R5-H1-12: an update of a plain column in two rows;
-//   MY-R5-H1-13  the same with its COMMIT reply lost, and recovery; MY-R5-H1-14: its undo;
+//   MY-R5-H1-13  the same with its COMMIT reply lost, and recovery ("cannot decide" under R12; before,
+//                "applied"); MY-R5-H1-14: the undo of H1-12's change;
 //   MY-R5-H1-05  wy (an expensive indexed virtual column): an update of a plain column in its 20 rows.
 //                These five (H3, "adds nothing"): the apply costs what the change's writes cost from
 //                a plain client on a copy of the table (peak, kept memory, time; A-R10-14); no
@@ -59,6 +64,7 @@ import { sleep, waitFor } from '../helpers/chopmark.ts';
 import { generalLogOf, markers, sessionsOf } from './helpers/inspect.ts';
 import { within } from './helpers/narrow.ts';
 import { pageText } from './helpers/round4-write.ts';
+import { CANNOT, NO_PROOF, SEALED } from './helpers/no-witness.ts';
 import { changeFiles, PASSPHRASE, readConfig, READER, restartServe, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const MIB = 1024 * 1024;
@@ -240,11 +246,20 @@ function assertLikeTwin(t: { diagnostic(m: string): void }, what: string, m: Pha
 // ---- the change's life ------------------------------------------------------------------------------
 
 const status = (id: string): Promise<any> => s.agent.call('status', { change_id: id });
+/** A final status, or the status once it says Chopmark cannot decide the change (ruling R12); after `ms`, the status as it is. */
 function settled(id: string, ms: number): Promise<any> {
-  return waitFor('a final status', async () => {
+  return waitFor('a final status, or "cannot decide"', async () => {
     const x = await status(id);
+    if (x.status === 'unknown' && String(x.status_reason).includes(CANNOT)) return x;
     return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
   }, ms, 100).catch(() => status(id));
+}
+/** R12, for a change whose reply to COMMIT was lost: "cannot decide" with what R12 says was found, never applied on the way. */
+function assertCannotDecideR12(end: any, table: string): void {
+  const reason = String(end.status_reason);
+  assert.equal(end.status, 'unknown', `R12: never "applied" after an unknown COMMIT: ${end.status}: ${reason.slice(0, 300)}`);
+  assert.deepEqual(statuses(end), ['pending', 'approved', 'unknown']);
+  for (const words of [CANNOT, SEALED, NO_PROOF]) assert.ok(reason.includes(words), `${table}: "${words}" is not in: ${reason.slice(0, 600)}`);
 }
 const setN = (rows: number[], n: number) => rows.map((id) => ({ key: { id: String(id) }, set: { n: String(n) } }));
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
@@ -300,7 +315,8 @@ test('MY-R5-H1-01 (H1): wc (virtual columns, one indexed), an update of a plain 
 });
 
 // Fails when: recovery's read of the rows names the virtual columns (or `*`), so a lost COMMIT reply makes MySQL compute them for every row of the change, in every round.
-test('MY-R5-H1-02 (H1): wc, the same change with its COMMIT reply lost and recovery: no statement names a virtual column; mysqld ends as the twin', async (t) => {
+// Ruling R12: before it, this case expected "applied", the history ending unknown, applied.
+test('MY-R5-H1-02 (H1, R12): wc, the same change with its COMMIT reply lost and recovery, which says "cannot decide": no statement names a virtual column; mysqld ends as the twin', async (t) => {
   const lost = async (table: string) => {
     const p = await within(240_000, 'the proposal', s.agent.call('propose', { table: `app.${table}`, reason: 'Change the counter again.', operations: setN(range(1, 500), 2) })).catch((e: Error) => ({ change_id: '', failed: e.message }));
     if ('failed' in p) return { status: 'no answer', status_reason: `no answer to the proposal: ${p.failed}`, history: [] };
@@ -314,15 +330,26 @@ test('MY-R5-H1-02 (H1): wc, the same change with its COMMIT reply lost and recov
   const m = await measured(() => lost('wc'));
   const w = await measured(() => lost('wct'));
   assert.deepEqual(await namingVirtual(marks, 'wc'), [], 'statements of Chopmark\'s that name a virtual column of wc, or use * on it');
-  assert.equal(m.result.status, 'applied', m.result.status_reason);
-  assert.deepEqual(statuses(m.result), ['pending', 'approved', 'unknown', 'applied']);
+  assertCannotDecideR12(m.result, 'wc');
   assertLikeTwin(t, 'a lost reply and recovery, 500 rows of wc', m, w);
 });
 
 // Fails when: the undo's preview or apply names the virtual columns.
-test('MY-R5-H1-03 (H1): wc, propose_undo of the latest change and its apply: no statement names a virtual column; mysqld ends as the twin', async (t) => {
-  // The latest change on those rows is MY-R5-H1-02's (an undo of an older one would rightly be stale).
-  assert.ok(seconds[0], 'MY-R5-H1-02 made the change to undo');
+// Ruling R12: before it, this case undid MY-R5-H1-02's change, which recovery had called applied.
+// That change cannot be decided now, so its undo is refused; the undo measured here is of a change
+// applied from the commit reply on the same rows, made first, outside the measurement.
+test('MY-R5-H1-03 (H1, R12): wc, propose_undo of H1-02\'s change is refused; propose_undo of the latest change, applied from the commit reply, and its apply: no statement names a virtual column; mysqld ends as the twin', async (t) => {
+  assert.ok(seconds[0], 'MY-R5-H1-02 made a change on those rows');
+  assert.ok(twinSeconds[0], 'MY-R5-H1-02 made the twin\'s change');
+  for (const id of [seconds[0]!, twinSeconds[0]!]) {
+    const refused = await within(240_000, 'propose_undo', s.agent.raw('propose_undo', { change_id: id, reason: 'Put the counter back.' }));
+    assert.ok(refused.isError, `R12: propose_undo of a change Chopmark cannot decide was taken: ${refused.text.slice(0, 300)}`);
+  }
+  // The latest change on those rows, applied from the commit reply (an undo of an older one would rightly be stale).
+  const latest = await proposeAndApply('wc', setN(range(1, 500), 3));
+  const twinLatest = await proposeAndApply('wct', setN(range(1, 500), 3));
+  assert.equal(latest.end?.status, 'applied', `the change to undo: ${latest.refused ?? latest.unanswered ?? latest.end?.status_reason}`);
+  assert.equal(twinLatest.end?.status, 'applied', 'the twin\'s change to undo');
   const undo = async (id: string) => {
     const u = await within(240_000, 'propose_undo', s.agent.raw('propose_undo', { change_id: id, reason: 'Put the counter back.' }));
     assert.ok(!u.isError, u.text.slice(0, 300));
@@ -331,9 +358,8 @@ test('MY-R5-H1-03 (H1): wc, propose_undo of the latest change and its apply: no 
     return settled(uid, 120_000);
   };
   const marks = await logMarks();
-  const m = await measured(() => undo(seconds[0]!));
-  assert.ok(twinSeconds[0], 'MY-R5-H1-02 made the twin\'s change to undo');
-  const w = await measured(() => undo(twinSeconds[0]!));
+  const m = await measured(() => undo(latest.id!));
+  const w = await measured(() => undo(twinLatest.id!));
   assert.equal(m.result.status, 'applied', m.result.status_reason);
   assert.deepEqual(await namingVirtual(marks, 'wc'), [], 'statements of Chopmark\'s that name a virtual column of wc, or use * on it');
   assertLikeTwin(t, 'propose_undo and its apply, wc', m, w);
@@ -427,7 +453,8 @@ test('MY-R5-H1-12 (H3, adds nothing): wx (two expensive virtual columns), an upd
 });
 
 // Fails when: with the COMMIT reply lost, the apply, its end (R4-4) or recovery makes MySQL do more than the two updates (recovery's read names the virtual columns, or recovery runs on a connection that computes them).
-test('MY-R5-H1-13 (H3, adds nothing): wx, an update of a plain column in two rows with its COMMIT reply lost, and recovery: the apply and recovery cost what the same two updates cost from a plain client on a copy of wx; no statement names a virtual column', async (t) => {
+// Ruling R12: before it, this case expected "applied" from recovery; now "cannot decide".
+test('MY-R5-H1-13 (H3, adds nothing, R12): wx, an update of a plain column in two rows with its COMMIT reply lost, and recovery, which says "cannot decide": the apply and recovery cost what the same two updates cost from a plain client on a copy of wx; no statement names a virtual column', async (t) => {
   const marks = await logMarks();
   const p = await measured(() => proposed('wx', setN([3, 4], 2), 'Change the counter again.'));
   assert.equal(p.result.unanswered, undefined, p.result.unanswered);
@@ -441,8 +468,7 @@ test('MY-R5-H1-13 (H3, adds nothing): wx, an update of a plain column in two row
   const b = await plainClient(plainUpdates('wxc', [3, 4], 2));
   report(t, 'an update of n in two rows of wx, its reply lost', p, a, b);
   assert.deepEqual(await namingVirtual(marks, 'wx'), [], 'statements of Chopmark\'s that name a virtual column of wx, or use * on it');
-  assert.equal(a.result.status, 'applied', a.result.status_reason);
-  assert.ok(statuses(a.result).includes('unknown'), `the reply was lost, so the change was unknown before recovery: ${statuses(a.result).join(', ')}`);
+  assertCannotDecideR12(a.result, 'wx');
   // Recovery's rounds (every 500 ms here) and the end of the session (R4-4) are allowed 3 s more.
   assertAddsNothing('the apply of two rows of wx with its reply lost, and recovery', a, b, 3000);
 });

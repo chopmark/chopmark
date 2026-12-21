@@ -4,7 +4,10 @@
 // makes a sealed mark row in the same table. These cases were added after the disputes DW-6 to
 // DW-8, with the builder's audit-write-forged-marker.test.ts beside them:
 //
-//   MY-SEAL-01  a genuine earlier attempt on record, and its sealed marker, give "applied" exactly once;
+//   MY-SEAL-01  a genuine earlier attempt on record, and its sealed marker, after a lost reply to
+//               COMMIT: "cannot decide" (ruling R12 of the owner's decisions, 21 December 2026,
+//               audit M7: a marker row is no proof on MySQL after an unknown COMMIT; before R12,
+//               "applied"), and a second approval writes nothing;
 //   MY-SEAL-02  the record store restored from a backup taken before the attempt, the marker
 //               present: unknown, and never a second write;
 //   MY-SEAL-03  a marker row carrying a genuine seal copied from another change's marker is no proof.
@@ -24,7 +27,8 @@ import { after, before, test } from 'node:test';
 import { Browser, connectAgent, sleep, startServer, waitFor } from '../helpers/chopmark.ts';
 import { hexText, markers, oneSealedMark, rowsAsText } from './helpers/inspect.ts';
 import { MYSQLBINLOG } from './helpers/mysql-server.ts';
-import { changeFiles, finalStatus, PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
+import { assertNoWitness, untilCannotDecide } from './helpers/no-witness.ts';
+import { changeFiles, PASSPHRASE, startMysqlScenario, statuses, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20) NOT NULL) ENGINE=InnoDB;
@@ -71,7 +75,7 @@ async function writes(id: number, changeId: string): Promise<{ writes: number; w
   return { writes: writing.length, withMarker };
 }
 
-test('MY-SEAL-01: a genuine earlier attempt on record and its sealed marker give "applied" exactly once: the reply to COMMIT lost, recovery decides applied, a second approval writes nothing', async () => {
+test('MY-SEAL-01 (R12): a genuine earlier attempt on record and its sealed marker, the reply to COMMIT lost: "cannot decide", never applied; a second approval writes nothing', async () => {
   const mark = await oneSealedMark(s.db);
   const proposal = await s.agent.call('propose', { table: 'app.t', reason: 'Change v.', operations: [{ key: { id: '1' }, set: { v: 'uno' } }] });
   const fired = s.proxy!.arm('COMMIT', 'drop-after');
@@ -82,15 +86,12 @@ test('MY-SEAL-01: a genuine earlier attempt on record and its sealed marker give
   // The record shows the attempt, saved before COMMIT was sent.
   const record = changeFiles(s.dataDir).find((c) => c.id === proposal.change_id);
   assert.ok(record.attempt, 'the attempt is on record');
-  const status = await finalStatus(s, proposal.change_id);
-  assert.equal(status.status, 'applied', status.status_reason);
-  assert.deepEqual(statuses(status), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(status.receipt.execution.learned_from, 'recovery');
+  const watched = await untilCannotDecide(s, proposal.change_id, 30_000);
   const marker = await markerRow(proposal.change_id);
   assert.equal(marker.length, 1);
   assert.equal(marker[0]![1], proposal.digest);
   assert.match(marker[0]![4] ?? '', /^[0-9a-f]{64}$/, 'the marker is sealed');
-  assert.equal(status.receipt.execution.transaction_time, marker[0]![3]);
+  await assertNoWitness(s, proposal.change_id, watched, { table: 'app.t', keys: ['["1"]'] });
   // Approving again changes nothing: one write, one marker, the mark as it was.
   // The same form sent again, as a second click would.
   assert.equal((await approve()).status, 409);

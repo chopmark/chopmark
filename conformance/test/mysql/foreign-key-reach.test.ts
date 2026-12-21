@@ -21,6 +21,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { generalLogOf, historyMark, rowsAsText, statementsSince } from './helpers/inspect.ts';
+import { withoutR13 } from './helpers/no-witness.ts';
 import { approve, changeFiles, readConfig, startMysqlScenario, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const DELETES = 'Deletes are not possible on MySQL in this release: Chopmark cannot see which other tables refer to this one.';
@@ -147,7 +148,9 @@ test('MY-VIS-02: the decider: a foreign key declared on a table Chopmark was not
     // Nothing Chopmark says names the table it was not given.
     assert.doesNotMatch(said, /audit/);
     assert.doesNotMatch(JSON.stringify(described), /audit/);
-    assert.doesNotMatch(s.initOutput, /audit/);
+    // Init's output names the table in no form (app.audit, `audit`, or the bare word), outside R13's
+    // fixed sentences, one of which says "any audit or proxy log" in every init on MySQL.
+    assert.doesNotMatch(withoutR13(s.initOutput), /audit/);
   } else {
     // Postgres's rules (rows 9 and 10) apply: the key is named, and the column is locked by it.
     assert.match(said, /^Operation 1: column "handle" cannot be changed: it is part of the foreign key "audit_handle_fk", which points at it from app\.audit, a table the agent was not given/);

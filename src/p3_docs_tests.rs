@@ -22,6 +22,18 @@ fn notes_bullet(start: &str) -> String {
     notes.lines().find(|l| l.starts_with(&format!("- {start}"))).unwrap_or_else(|| panic!("NOTES has no bullet starting {start:?}")).to_string()
 }
 
+/// NOTES' section "What this stops and what it does not", from its heading to the next heading of
+/// its level. Ruling R16 of the owner's decisions (21 December 2026): the README's long list of that
+/// name moved there word for word, and the pins that read it in the README read it here.
+fn notes_limits() -> String {
+    let notes = read("docs/NOTES.md");
+    let heading = "\n## What this stops and what it does not\n";
+    let start = notes.find(heading).unwrap_or_else(|| panic!("NOTES has no heading {:?}", heading.trim())) + 1;
+    let rest = &notes[start..];
+    let end = rest[3..].find("\n## ").map(|i| i + 3).unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
 #[test]
 fn c9_notes_says_where_no_schema_is_reported_the_roles_can_create_nothing_lasting_in_a_schema_they_did_not_make() {
     let notes = read("docs/NOTES.md");
@@ -81,6 +93,8 @@ fn c4_notes_gives_the_query_that_includes_members_and_says_what_holds_from_16_on
     assert!(!notes.contains("WHERE rolcreaterole OR rolsuper ORDER BY 1"), "the query that misses members");
     assert!(!notes.contains("a new password is not seen"));
     assert!(!notes.contains("Postgres 16 and later do not have this"));
+    // Ruling R16: the README's limits moved to NOTES; neither says it.
+    assert!(!notes.contains("16 and later do not have this"));
     assert!(!read("README.md").contains("16 and later do not have this"));
 }
 
@@ -100,7 +114,8 @@ fn c2_the_docs_say_the_version_is_never_guessed() {
     // The words the product says, as the docs quote them.
     assert!(interface.contains(crate::pg::VERSION_UNREAD));
     assert!(interface.contains(crate::pg::VERSION_HINT));
-    assert!(read("README.md").contains("Chopmark never guesses the server's version"));
+    // Ruling R16 of the owner's decisions: the list of limits moved from the README to NOTES.
+    assert!(notes_limits().contains("Chopmark never guesses the server's version"), "NOTES' \"What this stops and what it does not\" does not say it");
 }
 
 #[test]
@@ -164,9 +179,14 @@ fn f2_the_docs_list_every_member_of_the_role_that_ran_init_on_16_and_later() {
         assert!(bullet.contains(words), "{words:?} is not in: {bullet}");
     }
     assert!(!bullet.contains("'<the role that ran init>', 'SET')"), "the query that misses members without SET");
-    let readme = read("README.md");
-    assert!(readme.contains("On 16 and later, every role that is a member of the role that ran init, in any way, can do some or all of this"));
-    assert!(!readme.contains("On 16 and later, every role that can become the role that ran init can do the same."));
+    // Ruling R16 of the owner's decisions: the list of limits moved from the README to NOTES.
+    assert!(
+        notes_limits().contains("On 16 and later, every role that is a member of the role that ran init, in any way, can do some or all of this"),
+        "NOTES' \"What this stops and what it does not\" does not say it"
+    );
+    for doc in ["README.md", "docs/NOTES.md"] {
+        assert!(!read(doc).contains("On 16 and later, every role that can become the role that ran init can do the same."), "{doc}");
+    }
 }
 
 #[test]
@@ -222,9 +242,12 @@ fn f1_the_docs_quote_what_serve_s_log_and_the_review_page_say_when_the_version_c
     let interface = read("docs/INTERFACE.md");
     assert!(interface.contains("the sidebar's label is `Restart serve`"));
     // Ruling K1 of round P3: each such session, not every session; the bars say until serve is
-    // started again; the Database page's round trip in that state, and its reload.
-    let readme = read("README.md");
-    assert!(readme.contains("serve refuses each session whose login does not name the version it found at start, and its log and the review page say to stop serve and start it again. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version."));
+    // started again; the Database page's round trip in that state, and its reload. Ruling R16 of the
+    // owner's decisions: the list of limits moved from the README to NOTES.
+    assert!(
+        notes_limits().contains("serve refuses each session whose login does not name the version it found at start, and its log and the review page say to stop serve and start it again. If serve then does not start, something between Chopmark and the server, such as a pooler or proxy, may hide or change the server's version."),
+        "NOTES' \"What this stops and what it does not\" does not say it"
+    );
     for doc in ["docs/INTERFACE.md", "docs/NOTES.md", "README.md", "CHANGELOG.md"] {
         assert!(!read(doc).contains("refuses every session"), "{doc}");
     }
@@ -243,8 +266,11 @@ fn f1_the_docs_quote_what_serve_s_log_and_the_review_page_say_when_the_version_c
         assert!(interface.contains(words), "{words:?} is not in INTERFACE");
     }
     assert!(!interface.contains("<those words> You can read"), "the bars no longer repeat serve's words");
-    // Rulings U1 and V1: the script's notice is its own short sentence, said once.
-    assert!(interface.contains("the script says once, in its own words, `<database>: the server's version changed. Deciding waits until serve is started again.`; the bar is not a live region of its own"));
+    // Rulings U1 and V1: the script's notice is its own short sentence, said once. Ruling R2 of the
+    // owner's decisions (21 December 2026): Reject works meanwhile and approving waits, and the
+    // script says so (it said that deciding waits).
+    assert!(interface.contains("the script says once, in its own words, `<database>: the server's version changed. You can read and reject; approving waits until serve is started again.`; the bar is not a live region of its own"));
+    assert!(!interface.contains("Deciding waits until serve is started again."), "R2: a rejection does not wait");
     assert!(interface.contains("the script says `Serve accepts sessions again.`; after a database that did not answer, it says `The database is reachable again.`"));
     assert!(!interface.contains("the script's words for this state are not changed yet"));
 }

@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { dataLocks, historyMark, metadataLocks, statementsSince } from './helpers/inspect.ts';
@@ -433,7 +433,38 @@ test('FACT-19 (MY-S-11, plan 6.2 row 15): AUTO_INCREMENT numbers taken by a roll
   await root.exec("START TRANSACTION; INSERT INTO app.ai (v) VALUES ('e'), ('f')");
   assert.equal(await root.value('SELECT LAST_INSERT_ID()'), '5');
   await root.exec('ROLLBACK');
-  assert.equal(await root.value('SELECT @@lower_case_table_names'), '2', 'this machine\'s file system is case-insensitive');
+  // Ruling R9 of the owner's decisions (21 December 2026): the server's lower_case_table_names, read
+  // from the server, and what each value means for two names that differ only by capitals. macOS's
+  // file system does not tell capitals apart, and MySQL there compares names in lower case (2);
+  // Linux's does, and MySQL keeps names as written (0). Before R9 this case asserted 2 only.
+  const lower = await root.value('SELECT @@lower_case_table_names');
+  assert.ok(lower === '0' || lower === '2', `lower_case_table_names is ${lower}: neither 0 (names kept as written) nor 2 (names compared in lower case), the two values the suite is written for`);
+  await root.exec('CREATE TABLE app.CaseFact (id INT PRIMARY KEY) ENGINE=InnoDB');
+  try {
+    if (lower === '2') {
+      assert.equal(await root.value('SELECT COUNT(*) FROM app.casefact'), '0', 'with 2, a name in other capitals is the same table');
+      assert.equal(await errno(root.exec('CREATE TABLE app.casefact (id INT PRIMARY KEY) ENGINE=InnoDB')), 1050, 'with 2, a second table whose name differs only by capitals cannot be made');
+    } else {
+      // MySQL refuses 0 on a file system that does not tell capitals apart: this one does.
+      const probe = join(mysql.dir, 'CaseProbe');
+      writeFileSync(probe, '');
+      try {
+        assert.equal(existsSync(join(mysql.dir, 'caseprobe')), false, 'with 0, the data directory\'s file system tells capitals apart');
+      } finally {
+        rmSync(probe, { force: true });
+      }
+      assert.equal(await errno(root.rows('SELECT COUNT(*) FROM app.casefact')), 1146, 'with 0, a name in other capitals is no table');
+      await root.exec('CREATE TABLE app.casefact (id INT PRIMARY KEY, other INT) ENGINE=InnoDB');
+      assert.deepEqual(
+        await root.rows("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME IN ('CaseFact', 'casefact') ORDER BY BINARY TABLE_NAME"),
+        [['CaseFact'], ['casefact']],
+        'with 0, two tables whose names differ only by capitals are two tables',
+      );
+    }
+  } finally {
+    await root.exec('DROP TABLE IF EXISTS app.CaseFact');
+    if (lower === '0') await root.exec('DROP TABLE IF EXISTS app.casefact');
+  }
 });
 
 test('FACT-20 (MY-V-12, MY-S-14, MY-S-01, MY-S-02, plan 6.2 rows 5 and 25): invisible columns, generated invisible keys, CHECK constraints, storage engines, partitioning', async () => {

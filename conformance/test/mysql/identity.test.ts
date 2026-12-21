@@ -23,6 +23,7 @@ import { after, before, test } from 'node:test';
 import { sleep, waitFor } from '../helpers/chopmark.ts';
 import { hexText, markers, rowsAsText } from './helpers/inspect.ts';
 import { literal, startMysql, type MysqlServer } from './helpers/mysql-server.ts';
+import { assertNoWitness, untilSealedFound } from './helpers/no-witness.ts';
 import {
   changeFiles,
   createAppDatabase,
@@ -263,7 +264,10 @@ for (const [flag, row] of [
   });
 }
 
-test('MY-REC-06: recovery against a super_read_only server stays unknown, although the marker is there; with the flag off, recovery says applied', async () => {
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): before it, the case ended
+// "applied", learned from recovery, once the flag was off. A marker row is no proof on MySQL after
+// an unknown COMMIT, so the change is "cannot decide", saying what was found.
+test('MY-REC-06 (R12): recovery against a super_read_only server stays unknown, although the marker is there; with the flag off, recovery finds the sealed marker row and says "cannot decide", never applied', async () => {
   const changeId = await propose('14', 'pro');
   const reconnect = await heldCommit(changeId);
   s.proxy!.release('forward');
@@ -279,8 +283,5 @@ test('MY-REC-06: recovery against a super_read_only server stays unknown, althou
     await s.db.exec('SET GLOBAL super_read_only = 0');
     await s.db.exec('SET GLOBAL read_only = 0');
   }
-  const final = await finalStatus(s, changeId);
-  assert.equal(final.status, 'applied', final.status_reason);
-  assert.deepEqual(statuses(final), ['pending', 'approved', 'unknown', 'applied']);
-  assert.equal(final.receipt.execution.learned_from, 'recovery');
+  await assertNoWitness(s, changeId, await untilSealedFound(s, changeId, 60_000), { table: 'app.customers', keys: ['["14"]'] });
 });

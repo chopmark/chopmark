@@ -35,6 +35,11 @@
 //                  that did not). At the end every row and marker is read once more against the
 //                  verdicts (a commit that landed after a verdict would show there).
 //
+// Ruling R12 of the owner's decisions (21 December 2026; audit M7): on MySQL a marker row is no
+// proof after an unknown COMMIT, so the true outcome of the committed world is now "cannot decide"
+// (unknown, saying so), never "applied"; before R12 it was "applied". The world where COMMIT never
+// arrived is "not applied", as before. RACE-02 settles "cannot decide" for the same reason.
+//
 // Measured by the helper of T7 before writing (scratchpad engines/T7/h/probe-b6.mjs, .out and
 // -20000.out, MySQL 26.10, binary log on, sync at commit): READ COMMITTED 0 stale reads in
 // 2,500 + 20,000 (recovery's order), 0 in 2,500 + 20,000 (one packet), 0 in 2,500 with a plain read
@@ -49,6 +54,7 @@ import { sleep, waitFor } from '../helpers/chopmark.ts';
 import { generalLogOf, markers } from './helpers/inspect.ts';
 import { within } from './helpers/narrow.ts';
 import { carriesId, isMarkerRead, isRowRead, threadsOf } from './helpers/round4-write.ts';
+import { CANNOT, NO_PROOF, SEALED } from './helpers/no-witness.ts';
 import { PASSPHRASE, startMysqlScenario, statuses, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const ROWS = 900;
@@ -169,17 +175,21 @@ async function proposeRow(row: number): Promise<string> {
 }
 
 // Fails when: recovery reads the rows under REPEATABLE READ (a snapshot from an earlier plain read: MY-R4-RACE-01's counter-fact), reads them before the marker row, or in another transaction than the marker's FOR SHARE read.
-test('MY-R4-RACE-02: recovery\'s round in the general log: READ COMMITTED set before its transaction and no other level; the marker row read FOR SHARE before the rows, in one transaction', async () => {
+// Ruling R12: before it, this case expected the change to settle "applied".
+test('MY-R4-RACE-02 (R12): recovery\'s round in the general log: READ COMMITTED set before its transaction and no other level; the marker row read FOR SHARE before the rows, in one transaction; the change "cannot decide", never applied', async () => {
   const id = await proposeRow(ROWS);
   const mark = (await generalLogOf(s.db, WRITER)).length;
   const fired = s.proxy!.arm('COMMIT', 'drop-after');
   assert.equal((await within(20_000, 'the approve response', s.browser.decide(id, 'approve', PASSPHRASE))).status, 303);
   assert.match(await within(5000, 'the fault', fired), /dropped the reply to COMMIT/);
-  const settled = await waitFor('recovery to settle the change', async () => {
+  const settled = await waitFor('recovery to say it cannot decide the change, or to settle it', async () => {
     const x = await s.agent.call('status', { change_id: id });
+    if (x.status === 'unknown' && String(x.status_reason).includes(CANNOT)) return x;
     return x.status === 'unknown' || x.status === 'approved' ? undefined : x;
   }, 30_000, 20);
-  assert.equal(settled.status, 'applied', settled.status_reason);
+  assert.equal(settled.status, 'unknown', `R12: never "applied" after an unknown COMMIT: ${settled.status}: ${settled.status_reason}`);
+  assert.deepEqual(statuses(settled), ['pending', 'approved', 'unknown']);
+  assert.ok(String(settled.status_reason).includes(SEALED) && String(settled.status_reason).includes(NO_PROOF), `what Chopmark found, as R12 says it: ${settled.status_reason}`);
   const window = (await generalLogOf(s.db, WRITER)).slice(mark);
   const rounds = [...threadsOf(window).values()].filter((own) => own.some((e) => isMarkerRead(e.argument, id)) && !own.some((e) => /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(e.argument)));
   assert.ok(rounds.length >= 1, 'a recovery round for the change is in the writer\'s general log');
@@ -223,7 +233,8 @@ interface Iteration {
 }
 
 // Fails when: recovery, racing a COMMIT whose reply was lost, gives a verdict the database does not bear out: "not applied" (final, the agent proposes again and the row is written twice) for a change that committed, or "applied" for one that never did; or a change never settles.
-test('MY-R4-RACE-03: the lost-reply history 400 times, recovery racing the release of COMMIT, in both worlds (committed; never delivered): the true verdict every time, never a false one in the history', { timeout: 590_000 }, async () => {
+// Ruling R12: before it, the true outcome of the committed world was "applied".
+test('MY-R4-RACE-03 (R12): the lost-reply history 400 times, recovery racing the release of COMMIT, in both worlds (committed: "cannot decide"; never delivered: "not applied"): the true outcome every time, never a false verdict in the history', { timeout: 590_000 }, async () => {
   const started = Date.now();
   const done: Iteration[] = [];
   const failures: string[] = [];
@@ -290,12 +301,12 @@ test('MY-R4-RACE-03: the lost-reply history 400 times, recovery racing the relea
       await fail({ n, kind, id, row, releasedAfter }, `the history could not be built: ${(error as Error).message}`, proxyMark, logMark);
       break;
     }
-    // The verdict.
+    // The verdict, or "cannot decide" (R12: a sealed marker row is no proof after an unknown COMMIT).
     let final: any = null;
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       const x = await s.agent.call('status', { change_id: id });
-      if (x.status !== 'unknown' && x.status !== 'approved') {
+      if ((x.status !== 'unknown' && x.status !== 'approved') || (x.status === 'unknown' && String(x.status_reason).includes(CANNOT))) {
         final = x;
         break;
       }
@@ -316,9 +327,11 @@ test('MY-R4-RACE-03: the lost-reply history 400 times, recovery racing the relea
       await fail(it, `not settled 30 s after the approval (the database: ${committed ? 'committed' : 'never committed'}): ${now.status}: ${now.status_reason}`, proxyMark, logMark);
       break;
     }
-    const truth = committed ? 'applied' : 'not applied';
-    if (final.status !== truth) await fail(it, `the verdict is "${final.status}" (${final.status_reason}); the database says ${committed ? 'committed (one marker row, the row at its after value)' : 'never committed (no marker row, the row at its before value)'}`, proxyMark, logMark);
-    const falseInHistory = it.history.filter((h) => (committed ? h === 'not applied' : h === 'applied') || h === 'stale');
+    // R12: the committed world is "cannot decide" (unknown, saying so, with what Chopmark found).
+    const truth = committed ? 'unknown' : 'not applied';
+    if (final.status !== truth) await fail(it, `the outcome is "${final.status}" (${final.status_reason}); the database says ${committed ? 'committed (one marker row, the row at its after value): "cannot decide" under R12' : 'never committed (no marker row, the row at its before value)'}`, proxyMark, logMark);
+    else if (committed && !(String(final.status_reason).includes(SEALED) && String(final.status_reason).includes(NO_PROOF))) await fail(it, `"cannot decide" without what R12 says was found: ${final.status_reason}`, proxyMark, logMark);
+    const falseInHistory = it.history.filter((h) => h === 'applied' || (committed && h === 'not applied') || h === 'stale');
     if (falseInHistory.length > 0 && final.status === truth) await fail(it, `the status history holds a false verdict: ${it.history.join(', ')}`, proxyMark, logMark);
     done.push(it);
     if (failures.length >= 5) break;

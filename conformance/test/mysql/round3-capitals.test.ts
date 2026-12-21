@@ -2,16 +2,23 @@
 // and :492 compare names the way the server stores them (lower case when lower_case_table_names is
 // 1 or 2), as the grants check already does. An update of app.Upper applies. MY-V-04 passes unchanged.
 //
-// This machine's file system is case-insensitive: lower_case_table_names is 2 (FACT-19), so SHOW
-// GRANTS prints `app`.`upper` for a column grant on `app`.`Upper`, and `shop`.`items` for one on
-// `Shop`.`Items`. On fix2 every update of such a table ended "not applied": "Chopmark's writer may
+// On macOS the file system does not tell capitals apart and lower_case_table_names is 2 (FACT-19),
+// so SHOW GRANTS prints `app`.`upper` for a column grant on `app`.`Upper`, and `shop`.`items` for one
+// on `Shop`.`Items`. On fix2 every update of such a table ended "not applied": "Chopmark's writer may
 // not update column "v" of app.`Upper`: init granted UPDATE only on the columns the table had ...".
 //
-//   MY-R3-CAPS-01  the server's setting, read live (the cases below are written for 2);
+// Ruling R9 of the owner's decisions (21 December 2026): the suite tests the server a Linux user
+// has too. There lower_case_table_names is 0: names are kept and compared as written, SHOW GRANTS
+// prints `app`.`Upper` and `Shop`.`Items`, and CAPS-02 to CAPS-04 hold with no folding at all. The
+// value is read from the server, and CAPS-01 states the one for it. Two tables whose names differ
+// only by capitals, on a server that keeps capitals, are in capitals-kept.test.ts.
+//
+//   MY-R3-CAPS-01  the server's setting, read live, and how SHOW GRANTS prints the names under it
+//                  (2: in lower case; 0: as written);
 //   MY-R3-CAPS-02  an update of app.Upper (a table name with a capital) applies, from the commit reply;
 //   MY-R3-CAPS-03  an update of Shop.Items (a database name and a table name with capitals) applies;
 //   MY-R3-CAPS-04  serve's start check still refuses an updatable column of app.Upper put in an
-//                  index after init (the comparison is folded, not skipped).
+//                  index after init (with 2, the comparison is folded, not skipped).
 //
 // Assumptions: A12, A-C5 (ASSUMPTIONS.md).
 
@@ -49,12 +56,22 @@ async function shownName(exact: RegExp): Promise<string> {
   return name;
 }
 
-// Fails when: the cases are run on a server where names are compared as given (0): then they prove nothing about folding.
-test('MY-R3-CAPS-01: the server compares table names in lower case here (lower_case_table_names is 2), and SHOW GRANTS prints them so', async () => {
-  assert.equal(await s.db.value('SELECT @@lower_case_table_names'), '2');
+// Fails when: the server's setting is neither value the suite is written for, or SHOW GRANTS prints
+// the names otherwise than that value says (then CAPS-02 to -04 prove nothing about the comparison).
+// Ruling R9: before it, this case asserted 2 only, and failed on Linux (0).
+test('MY-R3-CAPS-01 (R9): the server\'s lower_case_table_names, read live, and SHOW GRANTS prints the names as it says: in lower case with 2, as written with 0', async () => {
+  const lower = await s.db.value('SELECT @@lower_case_table_names');
   const grants = (await s.db.rows(`SHOW GRANTS FOR '${WRITER}'@'localhost'`)).map((r) => r[0]!).join('\n');
-  assert.match(grants, /ON `app`\.`upper` TO/, grants);
-  assert.match(grants, /ON `shop`\.`items` TO/, grants);
+  if (lower === '2') {
+    assert.match(grants, /ON `app`\.`upper` TO/, grants);
+    assert.match(grants, /ON `shop`\.`items` TO/, grants);
+  } else if (lower === '0') {
+    assert.match(grants, /ON `app`\.`Upper` TO/, grants);
+    assert.match(grants, /ON `Shop`\.`Items` TO/, grants);
+    assert.doesNotMatch(grants, /ON `app`\.`upper` TO|ON `shop`\.`items` TO/, `with 0, no grant names the tables in lower case: ${grants}`);
+  } else {
+    assert.fail(`lower_case_table_names is ${lower}: neither 2 (macOS) nor 0 (Linux), the two values these cases are written for`);
+  }
 });
 
 // Fails when: apply compares SHOW GRANTS' lower-case name with the configured name byte for byte (grants.rs:492), so the update ends "not applied".

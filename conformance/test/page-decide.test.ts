@@ -21,6 +21,24 @@
 //             own page with a GET, and the banner and the bars name one state
 //   PG-X4-02  refused: on the "nothing was decided" page the banner and the bars name one state
 //
+// Rulings of the owner's decisions (21 December 2026, R1-rulings-owner-decisions.md), added here
+// because page-states.test.ts is near the 120 seconds a file may take:
+//
+//   PG-R5-01  the reading role cannot log in: the Database page's banner says to find out what
+//             changed for that role, then to stop serve and run `npx chopmark init --replace`,
+//             which gives both roles new passwords; the table list says the tables cannot be read
+//             until the reading role can log in, and not to reload; the sidebar label names the
+//             reading role
+//   PG-R6-01  refused: the Database page's banner says what happened, then to find out why if the
+//             person did not change the database, then to stop serve and start it again; the
+//             Server fact names the server as the normal page does; the problem is said at most
+//             twice at the top of the page; the decision bar's sentence is at most 100 characters
+//             (one line at 1440)
+//
+// R2 (Reject works while deciding is off) changed PG-X1-03: its off bar has Approve greyed and
+// Reject live. R6 ("Nothing was decided" also says that nothing was written) is added to PG-X4-01
+// and PG-X4-02.
+//
 // The health answer (Y1): "reachable" is about the writer, and false means deciding is off
 // because the writer cannot log in; a "refused" text means deciding is off because serve refuses
 // the writer's sessions. The reader's state is a field of its own, whose name these cases do not
@@ -303,7 +321,12 @@ function offBarProblems(html: string): string[] {
   const bar = P.byClass(html, 'decide')[0];
   if (!bar) return [...problems, '?decide=approve: the page has no decision bar'];
   const named = [...bar.matchAll(/<button\b[^>]*\baria-disabled="true"[^>]*>/g)].map((m) => P.text(P.outer(bar, m.index!)));
-  if (!named.some((t) => /^Reject/.test(t)) || !named.some((t) => /^Approve/.test(t))) problems.push(`?decide=approve: the bar has no greyed Reject and Approve: ${JSON.stringify(named)}`);
+  // Ruling R2 (21 December 2026) changed what stood here (Reject greyed beside Approve): Reject
+  // works while deciding is off; only Approve waits.
+  if (!named.some((t) => /^Approve/.test(t))) problems.push(`?decide=approve: the bar has no greyed Approve: ${JSON.stringify(named)}`);
+  if (named.some((t) => /^Reject/.test(t))) problems.push(`?decide=approve: Reject is greyed; it works while deciding is off (R2): ${JSON.stringify(named)}`);
+  const live = [...bar.matchAll(/<(a|button)\b[^>]*>/g)].map((m) => P.outer(bar, m.index!)).filter((el) => /^Reject\b/.test(P.text(el)) && P.attrsOfElement(el)['aria-disabled'] !== 'true' && !('disabled' in P.attrsOfElement(el)));
+  if (live.length === 0) problems.push('?decide=approve: the bar has no live Reject (R2)');
   return problems;
 }
 
@@ -458,6 +481,13 @@ async function tryNowProblems(html: string, path: string, id: string): Promise<s
   return problems;
 }
 
+/** Problems with a "nothing was decided" page whose banner does not also say that nothing was written (ruling R6). */
+function nothingWrittenProblems(html: string): string[] {
+  const banner = P.byClass(html, 'banner').find((b) => notDecidedAt(P.text(b)) >= 0);
+  if (!banner) return ['no banner says that nothing was decided'];
+  return /\b(?:nothing|not)\b[^.]{0,40}\bwritten\b/i.test(P.text(banner)) ? [] : [`the "nothing was decided" banner does not say that nothing was written (R6): ${JSON.stringify(P.text(banner))}`];
+}
+
 /** What an answer says happened to a decided change: its "decided elsewhere" banner (or else its banners) and the decision bar's bold lead, with numbers left out. */
 function outcomeWords(html: string): string {
   const banners = P.byClass(html, 'banner');
@@ -544,7 +574,7 @@ test('PG-X1-02 (X1, X2, Y1): the reader cannot log in while the writer can: deci
   assert.deepEqual(problems, []);
 });
 
-test('PG-X1-03 (X1, Y1): the writer cannot log in while the reader can: deciding is off ("reachable" is false), the form does not show, an approval posted anyway is answered "nothing was decided" and the change stays pending; once the writer can log in again, the approval applies', async () => {
+test('PG-X1-03 (X1, Y1, R2): the writer cannot log in while the reader can: deciding is off ("reachable" is false), the approval form does not show (Approve greyed, Reject live), an approval posted anyway is answered "nothing was decided" and the change stays pending; once the writer can log in again, the approval applies', async () => {
   const id = await propose(3, 'pro');
   const form = await approvalForm(id);
   const { writer } = logins();
@@ -665,7 +695,7 @@ test('PG-X3-01 (X3): while deciding is off, a decision posted for a change alrea
 
 // ---- X4: the "nothing was decided" page ------------------------------------------------------------
 
-test('PG-X4-01 (X4): not reachable: on the "nothing was decided" page, "Try now" is a link to the change\'s own page that answers a GET, and the banner and the bars name one state', async () => {
+test('PG-X4-01 (X4, R6): not reachable: on the "nothing was decided" page, "Try now" is a link to the change\'s own page that answers a GET, the banner and the bars name one state, and the banner says that nothing was written', async () => {
   const id = await propose(7, 'pro');
   const form = await approvalForm(id);
   const problems: string[] = [];
@@ -674,6 +704,7 @@ test('PG-X4-01 (X4): not reachable: on the "nothing was decided" page, "Try now"
     const r = await approve(id, form);
     assert.ok(notDecidedAt(P.text(r.text)) >= 0, `the answer (${r.status}) is the "nothing was decided" page: ${JSON.stringify(P.text(r.text).slice(0, 400))}`);
     if (!/\bdata-act="try-now"/.test(r.text)) problems.push('the page has no "Try now"');
+    problems.push(...nothingWrittenProblems(r.text));
     problems.push(...(await tryNowProblems(r.text, path, id)));
     problems.push(...sameStateProblems(r.text, 'not reachable'));
   });
@@ -681,7 +712,7 @@ test('PG-X4-01 (X4): not reachable: on the "nothing was decided" page, "Try now"
   assert.deepEqual(problems, []);
 });
 
-test('PG-X4-02 (X4): refused: on the "nothing was decided" page the banner and the bars name one state, and a "Try now", if there is one, leads to the change\'s own page', async () => {
+test('PG-X4-02 (X4, R6): refused: on the "nothing was decided" page the banner and the bars name one state, a "Try now", if there is one, leads to the change\'s own page, and the banner says that nothing was written', async () => {
   const id = await propose(8, 'pro');
   const form = await approvalForm(id);
   const problems: string[] = [];
@@ -691,7 +722,110 @@ test('PG-X4-02 (X4): refused: on the "nothing was decided" page the banner and t
     assert.ok(notDecidedAt(P.text(r.text)) >= 0, `the answer (${r.status}) is the "nothing was decided" page: ${JSON.stringify(P.text(r.text).slice(0, 400))}`);
     problems.push(...(await tryNowProblems(r.text, path, id)));
     problems.push(...sameStateProblems(r.text, 'serve must be started again'));
+    problems.push(...nothingWrittenProblems(r.text));
   });
   problems.push(...stillWaiting(id, 'approve'));
+  assert.deepEqual(problems, []);
+});
+
+// ---- R5: the reading role cannot log in ----------------------------------------------------------
+
+/** The section of the Database page that lists the tables the agent may change (its heading's id is tblH), whole. */
+function tablesSection(html: string): string {
+  const m = /<section\b[^>]*\baria-labelledby="tblH"[^>]*>/.exec(html);
+  return m ? P.outer(html, m.index) : '';
+}
+
+test('PG-R5-01 (R5): the reading role cannot log in: the Database page\'s banner says to find out what changed for that role, then to stop serve and run `npx chopmark init --replace`, which gives both roles new passwords; the table list says the tables cannot be read until the reading role can log in, and not to reload; the sidebar label names the reading role', async () => {
+  const { reader } = logins();
+  const problems: string[] = [];
+  await canLogIn(reader, false);
+  try {
+    await waitFor('the health answer to say that the reader cannot log in', async () => readerFields(await health()).some(([, v]) => saysReaderDown(v)), HEALTH_EVERY_MS * 3, 250);
+    const db = await page('/database');
+    const banner = P.byClass(db, 'banner').find((b) => saysReaderCannotLogIn(P.text(b)));
+    if (!banner) problems.push('the Database page has no banner that says the reading role cannot log in');
+    else {
+      const words = P.text(banner);
+      const find = words.search(/\bfind out\b[^.]*\bchanged\b/i);
+      const command = words.indexOf('npx chopmark init --replace');
+      if (find < 0) problems.push(`the banner does not say to find out what changed for that role: ${JSON.stringify(words)}`);
+      for (const [what, re] of [['its password', /\bpassword\b/i], ['whether it may log in', /\bmay log in\b|\bcan log in\b|\blog in\b/i], ['the database\'s rules for logins', /\brules?\b[^.]*\blog\s*ins?\b/i]] as const) {
+        if (!re.test(words)) problems.push(`the banner does not name ${what} among what may have changed: ${JSON.stringify(words)}`);
+      }
+      if (command < 0) problems.push(`the banner does not give the command \`npx chopmark init --replace\`: ${JSON.stringify(words)}`);
+      else {
+        if (find >= 0 && command < find) problems.push(`the banner gives the command before it says to find out what changed: ${JSON.stringify(words)}`);
+        const around = words.slice(Math.max(0, command - 200), command + 200);
+        if (!/\bstop\b[^.]*\bserve\b/i.test(around)) problems.push(`the banner does not say to stop serve before the command: ${JSON.stringify(around)}`);
+        if (!/\bboth roles\b/i.test(around) || !/\bnew passwords?\b/i.test(around)) problems.push(`the banner does not say that the command gives both roles new passwords: ${JSON.stringify(around)}`);
+      }
+    }
+    const tables = P.text(tablesSection(db));
+    if (!tables) problems.push('the Database page has no list of the tables the agent may change');
+    else {
+      if (/\breload\b/i.test(tables)) problems.push(`the table list says to reload, which does not help: ${JSON.stringify(tables)}`);
+      if (!/\b(?:cannot|can't|can not|not)\b[^.]*\bread\b/i.test(tables) || !/\b(?:until|once|when)\b[^.]*\breading role\b[^.]*\blog\s*in\b/i.test(tables)) problems.push(`the table list does not say that the tables cannot be read until the reading role can log in: ${JSON.stringify(tables)}`);
+    }
+    for (const [where, html] of [['the Database page', db], ['the Inbox', await page('/')]] as const) {
+      const label = P.text(P.byClass(P.byClass(html, 'ws', 'a')[0] ?? '', 'ws-s')[0] ?? '');
+      if (!/\breading role\b/i.test(label)) problems.push(`${where}: the sidebar label does not name the reading role: ${JSON.stringify(label)}`);
+    }
+  } finally {
+    await canLogIn(reader, true);
+  }
+  await reach('normal');
+  assert.deepEqual(problems, []);
+});
+
+// ---- R6: the refused Database page, and the decision bar ---------------------------------------------
+
+/** The value of the Server fact of a Database page, as text. */
+function serverFact(html: string): string {
+  const fact = P.byClass(html, 'fact', 'div').find((f) => /^Server\b/.test(P.text(P.byClass(f, 'fact-l')[0] ?? '')));
+  return P.text(P.byClass(fact ?? '', 'fact-v')[0] ?? '');
+}
+
+/** Whether a text says the server's version changed. */
+const VERSION_CHANGED = /\bversion\b[^.]{0,20}\bchanged\b/i;
+const sentencesOf = (text: string) => text.split(/(?<=[.!?:])\s+/).filter(Boolean);
+
+test('PG-R6-01 (R6): refused: the Database page\'s banner says what happened, then to find out why if the person did not change the database, then to stop serve and start it again; the Server fact names the server as the normal page does; the problem is said at most twice at the top of the page; the decision bar\'s sentence is at most 100 characters', async () => {
+  const id = await propose(9, 'pro');
+  const normal = serverFact(await page('/database'));
+  const name = /^(\S+)\s+(\d+(?:\.\d+)*)/.exec(normal);
+  assert.ok(name, `the normal Database page names the server: ${JSON.stringify(normal)}`);
+  const problems: string[] = [];
+  await inState('refused', async () => {
+    const db = await page('/database');
+    const banner = P.byClass(db, 'banner').find((b) => /pooler/i.test(P.text(b)));
+    if (!banner) problems.push('the Database page has no banner that explains the refusal');
+    else {
+      const all = sentencesOf(P.text(banner));
+      if (!VERSION_CHANGED.test(all[0] ?? '') || saysStartAgain(all[0] ?? '')) problems.push(`the banner does not begin with what happened (the server's version changed), or begins with what to do: ${JSON.stringify(all[0])}`);
+      const why = all.findIndex((x) => /\bfind out\b[^.]*\bwhy\b/i.test(x));
+      const restart = all.findIndex((x, i) => i !== why && (/\bstop\b[^.]*\bserve\b|\bserve\b[^.]*\bstop\b/i.test(x) || /\brestart/i.test(x)) && saysStartAgain(x));
+      if (why < 0) problems.push(`the banner does not say to find out why: ${JSON.stringify(all)}`);
+      else if (!/\b(?:did not|didn't|have not|haven't)\b[^.]*\bchange/i.test(`${all[why - 1] ?? ''} ${all[why]}`)) problems.push(`the banner does not say to find out why if the person did not change the database: ${JSON.stringify(all[why])}`);
+      if (restart < 0) problems.push(`the banner does not say to stop serve and start it again: ${JSON.stringify(all)}`);
+      if (why >= 0 && restart >= 0 && !(0 < why && why < restart)) problems.push(`the banner is not in the order: what happened, then find out why, then stop serve and start it again (find out why is sentence ${why + 1}, stop and start ${restart + 1}): ${JSON.stringify(all)}`);
+    }
+    const value = serverFact(db);
+    if (!value.includes(`${name[1]} ${name[2]}`)) problems.push(`the Server fact does not name the server as the normal page does (${JSON.stringify(`${name[1]} ${name[2]}`)}): ${JSON.stringify(value)}`);
+    if (!value.includes(STALE)) problems.push(`the Server fact does not show the version named at login (${STALE}): ${JSON.stringify(value)}`);
+    // The top third: the bar across the app, the line beside the status chip, the banner's heading.
+    const sysbar = P.byId(db, 'sysbar');
+    const heading = banner ? P.text(/<h[2-4]\b[^>]*>[\s\S]*?<\/h[2-4]>/.exec(banner)?.[0] ?? '') : '';
+    const top = [sysbar && !('hidden' in P.attrsOfElement(sysbar)) ? P.text(sysbar) : '', P.text(P.byClass(db, 'd-meta')[0] ?? ''), heading];
+    const times = top.filter((x) => VERSION_CHANGED.test(x)).length;
+    if (times > 2) problems.push(`the top of the page says that the version changed ${times} times (the bar, the line beside the chip, the banner's heading): ${JSON.stringify(top)}`);
+    // The decision bar's sentence fits one line at 1440: at most 100 characters.
+    const bar = P.byClass(await page(`/changes/${id}`), 'decide', 'div')[0] ?? '';
+    const approve = [...bar.matchAll(/<button\b[^>]*\baria-disabled="true"[^>]*>/g)].map((m) => P.outer(bar, m.index!)).find((b) => /^Approve/.test(P.text(b)));
+    const describedBy = approve ? P.attrsOfElement(approve)['aria-describedby'] : undefined;
+    const sentence = P.text((describedBy ? P.byId(bar, describedBy) : undefined) ?? P.byClass(bar, 'decide-info')[0] ?? '');
+    if (!sentence) problems.push('the decision bar has no sentence');
+    else if (sentence.length > 100) problems.push(`the decision bar's sentence is ${sentence.length} characters, more than 100 (one line at 1440): ${JSON.stringify(sentence)}`);
+  });
   assert.deepEqual(problems, []);
 });
