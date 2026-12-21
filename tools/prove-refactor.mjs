@@ -34,7 +34,11 @@
 // by the exact old and new text and hash, in every page and header; U8, two reasons on the Agent
 // page); those of the decide path (X1, the health check's loop as the writer, a "loop-role" entry, and
 // the reader's check beside it, a "beside-loop" entry; X1, a third "pageScript" entry; X6, six more
-// reasons on the Agent page; Y1, the health answer's field for the reader); AFTER_BASELINE below lists the
+// reasons on the Agent page; Y1, the health answer's field for the reader); those of the owner's decisions
+// (R1 and R2, a fourth "pageScript" entry; R1, a second "pageStyle" entry after the first; R8, the help's
+// last line on the build that ships); and those of the version commit (RELEASE-0.4.0: the version in five
+// forms, as "sentences", and in what the release is built from, a "deps" entry, REF-6's one kind, below);
+// AFTER_BASELINE below lists the
 // test files the suite run leaves out because the baseline has nothing to compare them with. The tool's own
 // tests: node --test tools/prove-refactor.test.ts. See tools/README-refactor-proof.md.
 
@@ -93,6 +97,16 @@ const AFTER_BASELINE = [
   // The decide path (Addendum 2 of the page states' rulings, X1 to X4; Addendum 4, Y2): whether deciding
   // is off is asked of the writer, when a decision arrives too; the reader alone down; what is answered.
   { file: 'page-decide.test.ts', ruling: 'X1' },
+  // The owner's decisions of 21 December (R1-rulings-owner-decisions.md): a person closes a change
+  // Chopmark cannot decide (R1); an outage does not take "cannot decide" away (R27); the help's line of
+  // the databases a build supports, and init on Postgres without MySQL's preview notice (R8).
+  { file: 'close-unknown.test.ts', ruling: 'R1' },
+  { file: 'close-outage.test.ts', ruling: 'R27' },
+  { file: 'preview-notice.test.ts', ruling: 'R8' },
+  // Addenda 9 and 10 of those rulings: a held lock does not take "cannot decide" away (R33); the order
+  // of "Needs a look" is stable (R39).
+  { file: 'close-lock-held.test.ts', ruling: 'R33' },
+  { file: 'inbox-order.test.ts', ruling: 'R39' },
 ];
 
 function arg(name) {
@@ -499,6 +513,30 @@ const RECORDS = EXPECTED_0_4_0.records ?? [];
 const CONFIGS = EXPECTED_0_4_0.configs ?? [];
 const CHANGED_FILES = EXPECTED_0_4_0.changedFiles ?? [];
 const DOWNGRADE = EXPECTED_0_4_0.downgrade ?? [];
+const ADDED_CASES = EXPECTED_0_4_0.addedCases ?? [];
+
+/**
+ * REF-1's check of the suite's results (the counts and the failed tests must be the baseline's), with the
+ * list's "addedCases" (ruling R44 of the owner's decisions): cases a ruling added to a test file of the
+ * baseline, by file and exact name. The run then has exactly that many tests and passes more, each such
+ * case passed, by name (the capture keeps the names of the tests that passed), and everything else is as
+ * the baseline's. A named case that did not run, did not pass or ran twice, another test more, or a run
+ * whose capture keeps no names, is a difference. What each added case sends is compared as any session.
+ */
+function suiteResults(bm, cm) {
+  const added = ADDED_CASES.flatMap((a) => a.cases.map((name) => ({ ruling: a.ruling, file: a.file, name })));
+  const said = `baseline ${bm.tests} tests, ${bm.pass} pass, ${bm.skipped} skipped, failed [${bm.failed.join('; ')}]; this run ${cm.tests}, ${cm.pass}, ${cm.skipped}, failed [${cm.failed.join('; ')}]`;
+  const rest = JSON.stringify(bm.failed) === JSON.stringify(cm.failed) && bm.skipped === cm.skipped;
+  const n = added.length;
+  const rulings = [...new Set(added.map((a) => a.ruling))].join(', ');
+  const cases = added.map((a) => `${a.file}: ${a.name}`).join('; ');
+  if (rest && cm.tests === bm.tests && cm.pass === bm.pass) return n ? [{ what: `the suite's results: the ${n === 1 ? 'case' : `${n} cases`} that ruling ${rulings} added to files of the baseline did not run (${cases}); ${said}` }] : [];
+  if (!(rest && n && cm.tests === bm.tests + n && cm.pass === bm.pass + n)) return [{ what: `the suite's results differ${n ? ` (the list names ${n} added ${n === 1 ? 'case' : 'cases'}, of ruling ${rulings})` : ''}: ${said}` }];
+  if (!Array.isArray(cm.passed)) return [{ what: `the suite's results: this run's capture keeps no names of the tests that passed, so the ${n === 1 ? 'case' : `${n} cases`} that ruling ${rulings} added cannot be checked (${cases}); ${said}` }];
+  const absent = added.filter((a) => cm.passed.filter((name) => name === a.name).length !== 1);
+  if (absent.length) return [{ what: `the suite's results: ${n} ${n === 1 ? 'test' : 'tests'} more than the baseline, but not the ${absent.length === 1 ? 'case' : 'cases'} the list names, each passed once: ${absent.map((a) => `${a.file}: ${a.name} (ruling ${a.ruling})`).join('; ')}; ${said}` }];
+  return [{ what: `the suite's results: the baseline's ${bm.tests} tests and the ${n === 1 ? 'case' : `${n} cases`} that ruling ${rulings} added to files of the baseline, each passed (${cases}), as ruling ${rulings} ${rulings.includes(', ') ? 'intend' : 'intends'}; ${said}`, expected: rulings, ruling: rulings }];
+}
 
 /** Where one event of a round starts: a new line that begins with a level (DETAIL lines belong to the event before). */
 const ROUND_EVENT = /\n(?=(?:LOG|ERROR|WARNING|NOTICE|INFO|FATAL|PANIC|DEBUG\d?): )/;
@@ -845,6 +883,35 @@ function withConfigField(text, entry) {
   if (text.endsWith(compactOld)) return text.slice(0, -compactOld.length) + compactNew;
   return undefined;
 }
+
+// ---- what the release is built from (REF-6; the version commit, RELEASE-0.4.0) -----------------------
+//
+// The list's "deps": the package's own version changed, and with it one line of each cargo tree and of the
+// set of crates and features, and one entry of Cargo.lock. "line": in each tree and in the set, the whole
+// line `old`, exactly once, becomes `new` (the set is sorted again, as capture-deps.mjs sorts it).
+// "cargoLock": the baseline's Cargo.lock must have the sha256 `sha256.old` and the candidate's `sha256.new`;
+// the new file is the old with `old` made `new`, once, which the tool's own tests check against the
+// repository's Cargo.lock (the capture keeps only the digest). Any other change stays a difference.
+
+const DEPS = EXPECTED_0_4_0.deps ?? [];
+
+/** A tree's text (or the set's, `sorted`) with every "deps" entry's line made new, or undefined. */
+function withDepsLines(text, sorted) {
+  let lines = text.split('\n');
+  for (const d of DEPS) {
+    if (!d.line) continue;
+    const at = lines.indexOf(d.line.old);
+    if (at < 0 || lines.indexOf(d.line.old, at + 1) >= 0) return undefined;
+    lines = [...lines.slice(0, at), d.line.new, ...lines.slice(at + 1)];
+  }
+  if (sorted) lines.sort();
+  return lines.join('\n');
+}
+const depsSaid = (part) => [...new Set(DEPS.filter((d) => d[part]).map((d) => `the version line of ruling ${d.ruling} (${d.line.old} to ${d.line.new})`))].join(' and ');
+const depsRulings = (part, bare = false) => {
+  const r = [...new Set(DEPS.filter((d) => d[part]).map((d) => d.ruling))].join(', ');
+  return bare ? r : `ruling ${r}`;
+};
 
 /** The text a captured session is named by in a changedFiles entry's "gone" list: the sha256 of its events, one per line. */
 const sessionSha = (s) => createHash('sha256').update(s.events.join('\n')).digest('hex');
@@ -1312,9 +1379,7 @@ function compareAll(baselineDir, work, cases, expected = []) {
       const results = [];
       const bm = bSuite.meta;
       const cm = cSuite.meta;
-      if (!partial && (JSON.stringify(bm.failed) !== JSON.stringify(cm.failed) || bm.pass !== cm.pass || bm.skipped !== cm.skipped || bm.tests !== cm.tests)) {
-        results.push({ what: `the suite's results differ: baseline ${bm.tests} tests, ${bm.pass} pass, ${bm.skipped} skipped, failed [${bm.failed.join('; ')}]; this run ${cm.tests}, ${cm.pass}, ${cm.skipped}, failed [${cm.failed.join('; ')}]` });
-      }
+      if (!partial) results.push(...suiteResults(bm, cm));
       if (partial && cm.failed.length) results.push({ what: `tests failed in this partial run: ${cm.failed.join('; ')}` });
       const leftOut = (cm.leftOut ?? []).map((f) => `${f} (ruling ${AFTER_BASELINE.find((a) => a.file === f)?.ruling ?? '?'})`);
       const summary = `${partial ? `PARTIAL suite run, only files matching ${only.join(', ')}: ` : 'suite run: '}${cm.tests} tests, ${cm.pass} pass, ${cm.fail} fail, ${cm.skipped} skipped${leftOut.length ? `; left out, written after the baseline: ${leftOut.join(', ')}` : ''}${cRec ? '' : "; the records run's statements not compared, since REF-2 and REF-8 were not asked"}`;
@@ -1351,9 +1416,29 @@ function compareAll(baselineDir, work, cases, expected = []) {
     if (!bDeps || !cDeps) missing('REF-6', 'the dependencies were not captured, in the baseline or in this run');
     else {
       const f = [];
-      for (const k of ['tree', 'treeAllTargets']) if (bDeps[k] !== cDeps[k]) f.push({ what: `cargo tree (${k === 'tree' ? 'this platform' : 'every platform'}) differs`, diff: lineDiff(bDeps[k], cDeps[k]) });
-      if (bDeps.cargoLockSha256 !== cDeps.cargoLockSha256) f.push({ what: `Cargo.lock differs (sha256 ${bDeps.cargoLockSha256} in B0, ${cDeps.cargoLockSha256} now)` });
-      if (featuresWithoutRawValue(bDeps.features) !== featuresWithoutRawValue(cDeps.features)) f.push({ what: 'the features in the tree differ (other than serde_json "raw_value")', diff: lineDiff(featuresWithoutRawValue(bDeps.features), featuresWithoutRawValue(cDeps.features)) });
+      // The "deps" entries (the version commit, RELEASE-0.4.0): each tree, and the set of features, is the
+      // baseline's with each entry's line made new, and Cargo.lock is the one file the entry names by sha256.
+      const trees = [
+        ['tree', 'cargo tree (this platform)', 'differs', (t) => t, false],
+        ['treeAllTargets', 'cargo tree (every platform)', 'differs', (t) => t, false],
+        ['features', 'the features in the tree (other than serde_json "raw_value")', 'differ', featuresWithoutRawValue, true],
+      ];
+      for (const [k, said, differ, view, sorted] of trees) {
+        const [base, now] = [view(bDeps[k]), view(cDeps[k])];
+        const want = withDepsLines(base, sorted);
+        if (want !== undefined && now === want && want !== base) f.push({ what: `${said}: ${depsSaid('line')}, as ${depsRulings('line')} intends`, expected: depsRulings('line', true), ruling: depsRulings('line', true), diff: lineDiff(base, now) });
+        else if (want !== undefined && now === want) continue;
+        else if (DEPS.some((d) => d.line) && now === base) f.push({ what: `${said}: ${depsSaid('line')} is missing` });
+        else if (want === undefined) f.push({ what: `${said}: the baseline does not hold, exactly once, the line of ${depsSaid('line')}`, diff: lineDiff(base, now) });
+        else f.push({ what: `${said} ${differ}${DEPS.some((d) => d.line) ? ` from the baseline with ${depsSaid('line')}` : ''}`, diff: lineDiff(want, now) });
+      }
+      const lock = DEPS.find((d) => d.cargoLock);
+      const lockSaid = `Cargo.lock (sha256 ${bDeps.cargoLockSha256} in B0, ${cDeps.cargoLockSha256} now)`;
+      if (lock && bDeps.cargoLockSha256 === lock.cargoLock.sha256.old && cDeps.cargoLockSha256 === lock.cargoLock.sha256.new) {
+        f.push({ what: `${lockSaid}: B0's file with ${JSON.stringify(lock.cargoLock.old)} made ${JSON.stringify(lock.cargoLock.new)}, as ruling ${lock.ruling} intends: ${lock.name}`, expected: lock.ruling, ruling: lock.ruling });
+      } else if (lock && bDeps.cargoLockSha256 === cDeps.cargoLockSha256) f.push({ what: `${lockSaid}: the Cargo.lock of ruling ${lock.ruling} (${lock.name}) is missing` });
+      else if (lock) f.push({ what: `${lockSaid} is not the file ruling ${lock.ruling} names (sha256 ${lock.cargoLock.sha256.new}, from B0's ${lock.cargoLock.sha256.old})` });
+      else if (bDeps.cargoLockSha256 !== cDeps.cargoLockSha256) f.push({ what: `Cargo.lock differs (sha256 ${bDeps.cargoLockSha256} in B0, ${cDeps.cargoLockSha256} now)` });
       const nc = cDeps.audit ? [] : [{ what: 'tools/audit.sh was not run (pass --audit; it installs cargo-audit into .tools/ the first time and fetches the advisory database)' }];
       if (cDeps.audit && cDeps.audit.exit !== 0) f.push({ what: `tools/audit.sh failed (exit ${cDeps.audit.exit})`, diff: cDeps.audit.output.split('\n').slice(-20).join('\n') });
       set('REF-6', f, nc);

@@ -49,11 +49,16 @@ export function sha256File(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-/** The run's summary lines from a node:test TAP report. */
+/**
+ * The run's summary lines from a node:test TAP report, and the names of the tests that failed and of
+ * those that passed (not skipped): the proof checks by name that each case a ruling added to a file
+ * of the baseline passed ("addedCases" in tests/fixtures/proof-expected-0.4.0.json).
+ */
 export function suiteCounts(report) {
   const count = (name) => Number(new RegExp(`^# ${name} (\\d+)`, 'm').exec(report)?.[1] ?? 'NaN');
   const failed = [...report.matchAll(/^\s*not ok \d+ - (.*)$/gm)].map((m) => m[1].trim());
-  return { tests: count('tests'), pass: count('pass'), fail: count('fail'), skipped: count('skipped'), cancelled: count('cancelled'), failed };
+  const passed = [...report.matchAll(/^\s*ok \d+ - (.*)$/gm)].map((m) => m[1].trim()).filter((name) => !/ # (?:SKIP|TODO)\b/i.test(name));
+  return { tests: count('tests'), pass: count('pass'), fail: count('fail'), skipped: count('skipped'), cancelled: count('cancelled'), failed, passed };
 }
 
 /**

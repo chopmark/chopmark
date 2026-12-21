@@ -104,6 +104,30 @@
 //   read; the health answer without the field, with it false or in another place, fails. From here on
 //   runWith makes these changes by default (`decide`, withDecideStates), runWithSuite makes X1's sessions
 //   (decideAsNow), and the earlier tests' messages name X1's script and X6's words where theirs are left out.
+// PROOF-R-01 to -05 (R1-rulings-owner-decisions.md, R1 to R31, and the version commit of 0.4.0): no statement
+//   changes on Postgres. The review app's script changed a fourth time (R1 and R2, a fourth "pageScript" entry
+//   after X1's); its stylesheet a second time (R1, a second "pageStyle" entry after the page states', three
+//   edits); the help's last line names MySQL as a preview on the build that ships (R8, a "sentences" entry on
+//   plan R9's line); the build says 0.4.0 where B0 says 0.3.0, in five forms (RELEASE-0.4.0, five "sentences"
+//   entries, each listing exactly the items of B0 that hold its form), and in what the release is built from
+//   (REF-6, a "deps" entry, the kind made for it); close-unknown, close-outage and preview-notice are left out
+//   of the suite run; X1's reader check beside a decision is now an approval's (Z2 after R2). The exact change
+//   passes and names the rulings; X1's script kept, another script, two scripts' path and integrity, the new
+//   script in REF-4 only; the page states' stylesheet kept, an edit left out or changed, one page without it;
+//   0.3.0 kept anywhere, another version, the version said another way; the help without its MySQL line or
+//   without "(preview)"; B0's deps, another Cargo.lock, another version, a crate or a feature more, fails. From
+//   here on runWith makes these changes by default (`owner`, withOwnerDecisions; `version`, withVersion, last),
+//   and the earlier tests' messages name R1 and R2's script and R1's stylesheet where theirs are left out.
+// PROOF-A10-01 to -04 (R1-rulings-owner-decisions.md, Addenda 9 and 10, R32 to R45): no statement changes on
+//   Postgres. The review app's script changed a fifth time (R36, a fifth "pageScript" entry after R1 and R2's);
+//   its stylesheet a third time (R36, R38, R43, a third "pageStyle" entry after R1's, four edits that add rules
+//   at its end); ruling R44 added a case to setup-pages.test.ts, a file of the baseline (an "addedCases" entry,
+//   the kind made for it: the run has that case more, passed, by name); close-lock-held and inbox-order are
+//   left out of the suite run. The exact change passes and names the rulings; R1 and R2's script kept, R36's in
+//   REF-4 only or with the old integrity; R1's stylesheet kept, an edit left out or changed, one page without
+//   it; the added case not run, failed, replaced by another, beside another test more, or a capture without
+//   names, fails. From here on runWith makes these changes by default (`later`, withLaterDecisions) and
+//   runWithSuite gives the suite R44's case (suiteMetaAsNow).
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -208,7 +232,13 @@ function withMcpHelp(text: string, edits: [string, string][] = HELP_EDITS): stri
  * of this round serves them: the second new script, the new stylesheet and the pages' changed markup
  * and words, withPageStates). `decide` (the decide path, rulings X1, X6 and Y1) edits them after `page`
  * (by default as the build of those rulings serves them: the third new script, the Agent page's six
- * reasons and the health answer's field for the reader, withDecideStates).
+ * reasons and the health answer's field for the reader, withDecideStates). `owner` (the owner's decisions,
+ * rulings R1, R2 and R8) edits them after `decide` (by default as the build that ships serves them: the
+ * fourth new script, the stylesheet's second change and the help's line on MySQL, withOwnerDecisions), `later`
+ * (Addenda 9 and 10 of those rulings, R36, R38 and R43) after `owner` (by default the fifth new script and the
+ * stylesheet's third change, withLaterDecisions), and
+ * `version` (the version commit, RELEASE-0.4.0) edits every item last, REF-9's too (by default 0.4.0 in each
+ * of its five forms, withVersion).
  */
 function runWith(
   editInit: (text: string, item: Item) => string,
@@ -224,9 +254,12 @@ function runWith(
     script?: (scenario: Record<string, string>, ref5: Record<string, string>) => void;
     page?: (scenario: Record<string, string>, ref5: Record<string, string>) => void;
     decide?: (scenario: Record<string, string>, ref5: Record<string, string>) => void;
+    owner?: (scenario: Record<string, string>, ref5: Record<string, string>) => void;
+    later?: (scenario: Record<string, string>, ref5: Record<string, string>) => void;
+    version?: (scenario: Record<string, string>, ref5: Record<string, string>, ref9: Record<string, string>) => void;
   } = {},
 ): string {
-  const { summary = withSettingsBullet, script = withNewScript, page = withPageStates, decide = withDecideStates } = last;
+  const { summary = withSettingsBullet, script = withNewScript, page = withPageStates, decide = withDecideStates, owner = withOwnerDecisions, later = withLaterDecisions, version = withVersion } = last;
   const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
   const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
   const r9 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'refactor-expected.json'), 'utf8')).expected.find((e: { step: string }) => e.step === 'R9');
@@ -245,6 +278,10 @@ function runWith(
   page(scenarios.items, upgrade['REF-5'].items);
   // The decide path (X1, X6, Y1): the script a third time, the Agent page's reasons, the health answer's field.
   decide(scenarios.items, upgrade['REF-5'].items);
+  // The owner's decisions (R1, R2, R8): the script a fourth time, the stylesheet a second time, the help's line on MySQL.
+  owner(scenarios.items, upgrade['REF-5'].items);
+  // Addenda 9 and 10 of the owner's decisions (R36, R38, R43): the script a fifth time, the stylesheet a third time.
+  later(scenarios.items, upgrade['REF-5'].items);
   // Addendum 1 of the P2 rulings, A1: 0.3.0 refuses the installation the build sealed.
   downgrade(upgrade['REF-9']);
   for (const item of SERVE_ITEMS) {
@@ -259,6 +296,8 @@ function runWith(
     assert.equal(typeof scenarios.items[item.item], 'string', `the baseline has no item ${item.item}`);
     scenarios.items[item.item] = editTools(scenarios.items[item.item], item);
   }
+  // The version commit (RELEASE-0.4.0), last: every item that names the version says 0.4.0.
+  version(scenarios.items, upgrade['REF-5'].items, upgrade['REF-9'].items);
   const work = mkdtempSync(join(tmpdir(), 'chopmark-test-proof-'));
   writeFileSync(join(work, 'scenarios.json.gz'), packScenarios(scenarios));
   writeFileSync(join(work, 'upgrade.json.gz'), packUpgrade(upgrade));
@@ -266,25 +305,22 @@ function runWith(
 }
 
 /**
- * Runs the proof on a kept run, for `cases`; its exit status and what it printed. With `diffs` (differences
- * printed per case), what it prints goes to a file in the run, read afterwards: a pipe on macOS loses what is
- * still unwritten when the proof exits, and that much output is megabytes.
+ * Runs the proof on a kept run, for `cases`; its exit status and what it printed (with `diffs`, that many
+ * differences printed per case). What it prints goes to a file in the run, read afterwards: a pipe on macOS
+ * loses what is still unwritten when the proof exits, and since the version commit (RELEASE-0.4.0) every
+ * page of REF-4 is an expected item printed whole, so even a passing run prints hundreds of kilobytes.
  */
 function prove(work: string, cases = 'REF-7,REF-9', diffs?: number): { code: number | null; out: string } {
   try {
     const args = [join(ROOT, 'tools', 'prove-refactor.mjs'), '--from', work, '--cases', cases, ...(diffs ? ['--diffs', String(diffs)] : [])];
-    if (diffs) {
-      const file = join(work, 'printed.txt');
-      const fd = openSync(file, 'w');
-      try {
-        const run = spawnSync(process.execPath, args, { cwd: ROOT, stdio: ['ignore', fd, fd], timeout: 120_000 });
-        return { code: run.status, out: readFileSync(file, 'utf8') };
-      } finally {
-        closeSync(fd);
-      }
+    const file = join(work, 'printed.txt');
+    const fd = openSync(file, 'w');
+    try {
+      const run = spawnSync(process.execPath, args, { cwd: ROOT, stdio: ['ignore', fd, fd], timeout: 120_000 });
+      return { code: run.status, out: readFileSync(file, 'utf8') };
+    } finally {
+      closeSync(fd);
     }
-    const run = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8', timeout: 120_000 });
-    return { code: run.status, out: `${run.stdout}\n${run.stderr}` };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -697,7 +733,7 @@ function oldRecordAsNow(files: Record<string, Record<string, Cluster>>): void {
  * check beside it, X1, decideAsNow), then `tamper` changes the suite
  * (or the scenario's cluster, as file "capture-scenarios.mjs") the way a case says.
  */
-function runWithSuite(tamper: (files: Record<string, Record<string, Cluster>>) => void = () => {}): string {
+function runWithSuite(tamper: (files: Record<string, Record<string, Cluster>>) => void = () => {}, meta: (meta: SuiteMeta) => void = suiteMetaAsNow): string {
   const work = runWith((text, item) => withParagraph(text, item), withNewWords, withNewPropose, withSealColumn, withUnsealedSentence);
   const suite = unpack(readFileSync(join(BASELINE, 'suite.json.gz')));
   oldRecordAsNow(suite.files);
@@ -715,6 +751,8 @@ function runWithSuite(tamper: (files: Record<string, Record<string, Cluster>>) =
   tamper(files);
   scenarios.cluster = files['capture-scenarios.mjs']!['cluster-1'];
   delete files['capture-scenarios.mjs'];
+  // Ruling R44: the suite has the case it added to setup-pages.test.ts, and it passed (suiteMetaAsNow).
+  meta(suite.meta);
   writeFileSync(join(work, 'suite.json.gz'), pack({ ...suite, files }));
   writeFileSync(join(work, 'scenarios.json.gz'), packScenarios(scenarios));
   return work;
@@ -1658,7 +1696,7 @@ test('PROOF-P3-09: the statements of rulings C3, C6 and C7 wherever they run pas
   assert.match(out, /^REF-7\s+expected\b.*P3-C3/m, out);
   for (const ruling of ['P3-C3', 'P3-C6', 'P3-C7']) assert.match(out, new RegExp(`expected \\(ruling ${ruling}\\): the statements of ruling ${ruling}, as it intends`), out);
   // Ruling P3-F6 (the last pass of round P3) edits the same item: PROOF-P3-15.
-  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6 intends/, out);
+  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6, RELEASE-0\.4\.0\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6, RELEASE-0\.4\.0 intends/, out);
 });
 
 test('PROOF-P3-10: one session that still sends a statement of rulings C3, C6 or C7 as the build before them did fails REF-1, which names the ruling', () => {
@@ -1784,8 +1822,9 @@ test('PROOF-P3-14: the list holds the two entries of the last pass exactly: P3-F
   // P3-F6: one "sentences" entry, after P3-C3's three, the last of the list.
   const f6 = list.sentences.filter((e: { ruling: string }) => e.ruling === 'P3-F6');
   assert.equal(f6.length, 1, 'one entry of ruling P3-F6');
-  // The last of those that edit init --replace (the page states' entries, PROOF-U-01, follow it on other items).
-  assert.equal(list.sentences.filter((e: { items: Item[] }) => e.items.some((i) => i.item === C3_REPLACE_ITEM)).at(-1), f6[0], "P3-F6's entry is the last of the sentences of init --replace");
+  // The last of those that edit init --replace (the page states' entries, PROOF-U-01, follow it on other items),
+  // but for the version commit's, which edits init's first line (PROOF-R-01).
+  assert.equal(list.sentences.filter((e: { ruling: string; items: Item[] }) => e.ruling !== 'RELEASE-0.4.0' && e.items.some((i) => i.item === C3_REPLACE_ITEM)).at(-1), f6[0], "P3-F6's entry is the last of the sentences of init --replace");
   const lastC3 = list.sentences.findLastIndex((e: { ruling: string }) => e.ruling === 'P3-C3');
   assert.ok(lastC3 >= 0 && lastC3 < list.sentences.indexOf(f6[0]), "P3-F6's entry follows P3-C3's, which edit the same item");
   assert.deepEqual([f6[0].old, f6[0].new, f6[0].items], [F6_PLACE, `${F6_PLACE}${F6_LINES.join('\n')}\n`, C3_REPLACE_ITEMS]);
@@ -1831,10 +1870,10 @@ test('PROOF-P3-15: with the line of P3-F6 and the new script in every response t
   assert.equal(code, 0, out);
   // With the page states and the decide path made too (runWith's default), whose rulings follow P3-H1's
   // (PROOF-U-02, PROOF-X-04).
-  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
-  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, U1, U4, U7, U8, X1\)/m, out);
-  assert.match(out, /^REF-7\s+expected \(plan R9, ruling P1-3, P2-2, P3-C3, P3-F6, S1-10\)/m, out);
-  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6 intends/, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1\)/m, out);
+  assert.match(out, /^REF-7\s+expected \(plan R9, ruling P1-3, P2-2, P3-C3, P3-F6, R8, RELEASE-0\.4\.0, S1-10\)/m, out);
+  assert.match(out, /expected \(ruling P1-3, P2-2, P3-C3, P3-F6, RELEASE-0\.4\.0\): REF-7 init --replace, as ruling P1-3, P2-2, P3-C3, P3-F6, RELEASE-0\.4\.0 intends/, out);
   const said = (c: string, n: number) => `expected (ruling P3-H1): the page script of ruling P3-H1, as it intends: ${JSON.parse(readFileSync(LIST, 'utf8')).pageScript[0].name}: ${SCRIPT_OLD.path} (integrity ${SCRIPT_OLD.integrity}) is ${SCRIPT_NEW.path} (integrity ${SCRIPT_NEW.integrity}) in each of the ${n} items of ${c} that name it`;
   assert.ok(out.includes(`[REF-4] ${said('REF-4', named.ref4.length)}, the script's own response among them (REF-4 asset ${SCRIPT_OLD.path} is REF-4 asset ${SCRIPT_NEW.path})`), out);
   assert.ok(out.includes(`[REF-5] ${said('REF-5', named.ref5.length)}\n`), out);
@@ -1865,20 +1904,21 @@ test('PROOF-P3-17: the old script anywhere, another script, the new path with th
   const ownOld = `REF-4 asset ${SCRIPT_OLD.path}`;
   const ref4 = (name: string) => name.startsWith('REF-4 ');
   // runLast makes the page states after `script` (ruling U1's script from P3-H1's new one) and the decide
-  // path after them (ruling X1's from U1's), so where the old script is kept, all three entries are missing.
-  const bothMissing = 'the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 are missing';
+  // path after them (ruling X1's from U1's), then the owner's decisions (ruling R1, R2's from X1's), so where
+  // the old script is kept, all four entries are missing, and Addenda 9 and 10's fifth after them (R36).
+  const bothMissing = 'the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 are missing';
   for (const [what, script, fails, said] of [
     ['the old script everywhere (the build before H1)', () => {}, ['REF-4', 'REF-5'], bothMissing],
     ['another script, its path and integrity made from its own hash', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, other, ref4), withScript(r5, other)), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
     ['the new path with the old integrity', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, ref4, { path: true }), withScript(r5, SCRIPT_NEW, () => true, { path: true })), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
-    ['the new integrity with the old path', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, ref4, { integrity: true }), withScript(r5, SCRIPT_NEW, () => true, { integrity: true })), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1'],
+    ['the new integrity with the old path', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, ref4, { integrity: true }), withScript(r5, SCRIPT_NEW, () => true, { integrity: true })), ['REF-4', 'REF-5'], 'is not the baseline with the new words of ruling RELEASE-0.4.0 and the page script of ruling P3-H1'],
     ['the new script in REF-4 only, the old one in REF-5', (s: Record<string, string>) => withScript(s, SCRIPT_NEW, ref4), ['REF-5'], bothMissing],
     ['the old script kept in one page (the Inbox)', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, (k) => ref4(k) && k !== 'REF-4 page Inbox'), withScript(r5)), ['REF-4'], `REF-4 page Inbox: ${bothMissing}`],
     ['the new path only in the header that names the script, not in the page', (s: Record<string, string>, r5: Record<string, string>) => {
       withNewScript(s, r5);
       s['REF-4 page Inbox'] = s['REF-4 page Inbox']!.replace(`<script src="${SCRIPT_NEW.path}"`, `<script src="${SCRIPT_OLD.path}"`);
-    }, ['REF-4'], 'REF-4 page Inbox is not the baseline with the page script of ruling P3-H1'],
-    ["the script's own response still under its old path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, (k) => ref4(k) && k !== ownOld), withScript(r5)), ['REF-4'], `REF-4 asset ${SCRIPT_X1.path}: ${bothMissing} (the candidate holds it as ${ownOld})`],
+    }, ['REF-4'], 'REF-4 page Inbox is not the baseline with the new words of ruling RELEASE-0.4.0 and the page script of ruling P3-H1'],
+    ["the script's own response still under its old path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_NEW, (k) => ref4(k) && k !== ownOld), withScript(r5)), ['REF-4'], `REF-4 asset ${SCRIPT_R36.path}: ${bothMissing} (the candidate holds it as ${ownOld})`],
     ["the old script's response beside the new one", (s: Record<string, string>, r5: Record<string, string>) => {
       const kept = s[ownOld]!;
       withNewScript(s, r5);
@@ -1994,8 +2034,9 @@ test('PROOF-U-01: the list holds the page states exactly: U1\'s script after P3-
   // it starts from it (and PROOF-X-01 checks the source is that entry's new side).
   assert.deepEqual(list.pageScript[2]?.old, SCRIPT_U1, 'the entry after U1 does not start from the script U1 names as new');
   assert.deepEqual(itemsNaming(SCRIPT_U1), { ref4: [], ref5: [] }, "the baseline names U1's script already");
-  // The stylesheet: one entry, each side by the SHA-256 of its text and the hash made from it.
-  assert.equal(list.pageStyle?.length, 1, 'one "pageStyle" entry');
+  // The stylesheet: one entry of the page states, the first, each side by the SHA-256 of its text and the hash
+  // made from it (the owner's decisions add a second after it, from this new text: PROOF-R-01).
+  assert.equal(list.pageStyle?.filter((e: { ruling: string }) => e.ruling === 'U1, U4, U7, U8').length, 1, 'one "pageStyle" entry of the page states');
   const style = list.pageStyle[0];
   assert.deepEqual([style.ruling, style.cases, style.old, style.new], ['U1, U4, U7, U8', ['REF-4', 'REF-5'], STYLE_OLD, STYLE_NEW]);
   assert.ok(typeof style.name === 'string' && style.name.length > 20, 'the stylesheet: the entry has a name');
@@ -2013,10 +2054,12 @@ test('PROOF-U-01: the list holds the page states exactly: U1\'s script after P3-
   assert.ok(ref5.every(([, t]) => !t.includes('style-src')), "REF-5 captures no header");
   const others = [...Object.entries(scenarios.items).filter(([k]) => !k.startsWith('REF-4 ')), ...Object.entries(upgrade['REF-9'].items)] as [string, string][];
   assert.deepEqual(others.filter(([, t]) => t.includes('<style>') || t.includes('style-src')).map(([k]) => k), [], 'another case holds the stylesheet, so the entry must list it');
-  // The edits, each once where the edits before it leave, make exactly the source's stylesheet.
+  // The edits, each once where the edits before it leave, make exactly the text with the new SHA-256, which was
+  // the source's stylesheet until the owner's decisions changed it: the entry after it starts from it (and
+  // PROOF-R-01 checks that its edits make assets/app.css).
   const made = styleWith(baselineStyle());
-  assert.equal(made, readFileSync(join(ROOT, 'assets', 'app.css'), 'utf8'), 'the edits do not make assets/app.css');
   assert.equal(sha256Of(made), STYLE_NEW.sha256);
+  assert.deepEqual(list.pageStyle[1]?.old, STYLE_NEW, 'the entry after the page states\' does not start from the stylesheet they name as new');
   const source = readFileSync(join(ROOT, 'src', 'style.rs'), 'utf8');
   for (const said of ['pub const CSS: &str = include_str!("../assets/app.css");', 'crate::util::base64_std(&crate::util::sha256(CSS.as_bytes()))']) assert.ok(source.includes(said), `src/style.rs no longer holds ${said}`);
   assert.ok(readFileSync(join(ROOT, 'src', 'web.rs'), 'utf8').includes("style-src 'sha256-{}'"), "src/web.rs no longer names the stylesheet's hash so");
@@ -2042,8 +2085,8 @@ test('PROOF-U-02: with the page states as the build serves them, REF-4 and REF-5
   const { code, out } = runPage(withPageStates);
   assert.equal(code, 0, out);
   // With the decide path made after the page states (runWith's default; PROOF-X-04).
-  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
-  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, U1, U4, U7, U8, X1\)/m, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1\)/m, out);
   const list = JSON.parse(readFileSync(LIST, 'utf8'));
   const script = (c: string, n: number) => `expected (ruling U1): the page script of ruling U1, as it intends: ${list.pageScript[1].name}: ${SCRIPT_NEW.path} (integrity ${SCRIPT_NEW.integrity}) is ${SCRIPT_U1.path} (integrity ${SCRIPT_U1.integrity}) in each of the ${n} items of ${c} that name it`;
   const style = (c: string, n: number) => `expected (ruling U1, U4, U7, U8): the stylesheet of ruling U1, U4, U7, U8, as it intends: ${list.pageStyle[0].name}: the stylesheet ${STYLE_OLD.hash} is ${STYLE_NEW.hash}, its text changed by 4 edits (ruling U1, ruling U4, ruling U8, ruling U7), in each of the ${n} items of ${c} that hold it`;
@@ -2053,7 +2096,7 @@ test('PROOF-U-02: with the page states as the build serves them, REF-4 and REF-5
   assert.ok(out.includes(`[REF-4] ${style('REF-4', named.ref4.length)}\n`), out);
   assert.ok(out.includes(`[REF-5] ${style('REF-5', named.ref5.length)}\n`), out);
   // The Agent page carries ruling X6's reasons too, which follow U8's (PROOF-X-04).
-  assert.ok(out.includes(`[REF-4] expected (ruling U8, X6): ${AGENT_ITEM}, as ruling U8, X6 intends`), out);
+  assert.ok(out.includes(`[REF-4] expected (ruling U8, X6, RELEASE-0.4.0): ${AGENT_ITEM}, as ruling U8, X6, RELEASE-0.4.0 intends`), out);
 });
 
 test('PROOF-U-03: P3-H1\'s script alone, another script, U1\'s path with P3-H1\'s integrity or the other way round, U1\'s script only in some responses, or its own response under P3-H1\'s path, fails REF-4 or REF-5', () => {
@@ -2063,16 +2106,16 @@ test('PROOF-U-03: P3-H1\'s script alone, another script, U1\'s path with P3-H1\'
   const rest = (s: Record<string, string>, r5: Record<string, string>) => withPageStates(s, r5, { style: true, reasons: true });
   const ownP3 = `REF-4 asset ${SCRIPT_NEW.path}`;
   // The decide path is made after the page states (runWith's default): ruling X1's script from U1's, so where
-  // U1's script is missing, X1's is too.
-  const U1_X1_MISSING = 'the page script of ruling U1 and the page script of ruling X1 are missing';
+  // U1's script is missing, X1's is too, and so are the owner's decisions' after it (R1, R2, then R36).
+  const U1_X1_MISSING = 'the page script of ruling U1 and the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 are missing';
   for (const [what, page, fails, said] of [
     ["P3-H1's script everywhere (the build before the page states)", rest, ['REF-4', 'REF-5'], U1_X1_MISSING],
     ['another script, its path and integrity made from its own hash', (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, other, ref4, { path: true, integrity: true }, SCRIPT_NEW), withScript(r5, other, all, { path: true, integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1'],
     ["U1's path with P3-H1's integrity", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, ref4, { path: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { path: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1'],
-    ["U1's integrity with P3-H1's path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, ref4, { integrity: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1'],
+    ["U1's integrity with P3-H1's path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, ref4, { integrity: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4', 'REF-5'], 'is not the baseline with the new words of ruling RELEASE-0.4.0 and the page script of ruling P3-H1 and the page script of ruling U1'],
     ["U1's script in REF-4 only, P3-H1's in REF-5", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, ref4, { path: true, integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-5'], `page: pending, then approved: ${U1_X1_MISSING}`],
     ["P3-H1's script kept in one page (History)", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, (k) => ref4(k) && k !== 'REF-4 page History', { path: true, integrity: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { path: true, integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4'], `REF-4 page History: ${U1_X1_MISSING}`],
-    ["the script's own response still under P3-H1's path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, (k) => ref4(k) && k !== ownP3, { path: true, integrity: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { path: true, integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4'], `REF-4 asset ${SCRIPT_X1.path}: ${U1_X1_MISSING} (the candidate holds it as ${ownP3})`],
+    ["the script's own response still under P3-H1's path", (s: Record<string, string>, r5: Record<string, string>) => (withScript(s, SCRIPT_U1, (k) => ref4(k) && k !== ownP3, { path: true, integrity: true }, SCRIPT_NEW), withScript(r5, SCRIPT_U1, all, { path: true, integrity: true }, SCRIPT_NEW), rest(s, r5)), ['REF-4'], `REF-4 asset ${SCRIPT_R36.path}: ${U1_X1_MISSING} (the candidate holds it as ${ownP3})`],
     ["P3-H1's script's own response beside U1's", (s: Record<string, string>, r5: Record<string, string>) => {
       const kept = s[ownP3]!;
       withPageStates(s, r5);
@@ -2096,15 +2139,15 @@ test('PROOF-U-04: the old stylesheet, its new hash with the old text or the othe
   const all = () => true;
   const wider = STYLE_EDITS.map((e) => (e.ruling === 'U4' ? { ...e, new: e.new.replace('overflow-wrap:anywhere}', 'overflow-wrap:anywhere;}') } : e));
   for (const [what, page, fails, said] of [
-    ['the old stylesheet everywhere (the build before the page states)', both(all, {}), ['REF-4', 'REF-5'], 'the stylesheet of ruling U1, U4, U7, U8 is missing'],
+    ['the old stylesheet everywhere (the build before the page states)', both(all, {}), ['REF-4', 'REF-5'], 'the stylesheet of ruling U1, U4, U7, U8 and the stylesheet of ruling R1 and the stylesheet of ruling R36, R38, R43 are missing'],
     // REF-5 captures pages without their headers: there only the text counts.
-    ['the new hash with the old text', both(all, { hash: true }, STYLE_EDITS, STYLE_NEW.hash), ['REF-4', 'REF-5'], 'REF-4 page locked / is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the stylesheet of ruling U1, U4, U7, U8'],
+    ['the new hash with the old text', both(all, { hash: true }, STYLE_EDITS, STYLE_NEW.hash), ['REF-4', 'REF-5'], 'REF-4 page locked / is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 and the stylesheet of ruling U1, U4, U7, U8'],
     // Printed first: the responses without a page, which hold only the header.
-    ['the new text with the old hash', both(all, { text: true }), ['REF-4'], 'REF-4 mcp without a token: the stylesheet of ruling U1, U4, U7, U8 is missing'],
-    ['the new text with another hash', both(all, { text: true, hash: true }, STYLE_EDITS, styleOf(sha256Of('another stylesheet')).hash), ['REF-4'], 'REF-4 mcp without a token is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the stylesheet of ruling U1, U4, U7, U8'],
+    ['the new text with the old hash', both(all, { text: true }), ['REF-4'], 'REF-4 mcp without a token: the stylesheet of ruling U1, U4, U7, U8 and the stylesheet of ruling R1 and the stylesheet of ruling R36, R38, R43 are missing'],
+    ['the new text with another hash', both(all, { text: true, hash: true }, STYLE_EDITS, styleOf(sha256Of('another stylesheet')).hash), ['REF-4'], 'REF-4 mcp without a token is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 and the stylesheet of ruling U1, U4, U7, U8'],
     ["U8's edit left out, with the hash of what the others make", both(all, { text: true, hash: true }, STYLE_EDITS.filter((e) => e.ruling !== 'U8')), ['REF-4', 'REF-5'], 'is not the baseline with'],
     ["U4's edit with one character more, with the hash of what it makes", both(all, { text: true, hash: true }, wider), ['REF-4', 'REF-5'], 'is not the baseline with'],
-    ['the old stylesheet kept in one page (History)', both((k) => k !== 'REF-4 page History', { text: true, hash: true }), ['REF-4'], 'REF-4 page History: the stylesheet of ruling U1, U4, U7, U8 is missing'],
+    ['the old stylesheet kept in one page (History)', both((k) => k !== 'REF-4 page History', { text: true, hash: true }), ['REF-4'], 'REF-4 page History: the stylesheet of ruling U1, U4, U7, U8 and the stylesheet of ruling R1 and the stylesheet of ruling R36, R38, R43 are missing'],
   ] as const) {
     const { code, out } = runPage(page);
     assert.equal(code, 1, `${what}: ${out}`);
@@ -2117,7 +2160,7 @@ test('PROOF-U-05: the Agent page without U8\'s reasons, with one of them, with a
   const rest = (s: Record<string, string>, r5: Record<string, string>) => withPageStates(s, r5, { script: true, style: true });
   for (const [what, page, said, decide] of [
     // The build before U8 gave no reason at all: without X6's reasons too (the decide path made without them).
-    ['without the reasons (the build before U8)', rest, `${AGENT_ITEM}: the new words of ruling U8 and the new words of ruling X6 are missing`, (s: Record<string, string>, r5: Record<string, string>) => withDecideStates(s, r5, { script: true, health: true })],
+    ['without the reasons (the build before U8)', rest, `${AGENT_ITEM} is not the baseline with the new words of ruling U8 and the new words of ruling X6 and the new words of ruling RELEASE-0.4.0`, (s: Record<string, string>, r5: Record<string, string>) => withDecideStates(s, r5, { script: true, health: true })],
     ['with the reason of propose_undo only', (s: Record<string, string>, r5: Record<string, string>) => (rest(s, r5), withReasons(s, [U8_ROWS[0]!])), `${AGENT_ITEM} is not the baseline with the new words of ruling U8`],
     ['with a word of a reason changed', (s: Record<string, string>, r5: Record<string, string>) => (rest(s, r5), withReasons(s, [U8_ROWS[0]!, ['status', 'no change has this id']])), `${AGENT_ITEM} is not the baseline with the new words of ruling U8`],
     ['with the two reasons swapped', (s: Record<string, string>, r5: Record<string, string>) => (rest(s, r5), withReasons(s, [[U8_ROWS[0]![0], U8_ROWS[1]![1]], [U8_ROWS[1]![0], U8_ROWS[0]![1]]])), `${AGENT_ITEM} is not the baseline with the new words of ruling U8`],
@@ -2239,10 +2282,12 @@ function withDecideStates(scenario: Record<string, string>, ref5: Record<string,
 
 test('PROOF-X-01: the list holds the decide path exactly: X1\'s script after U1\'s, the health check as the writer and the reader\'s check beside it, X6\'s six reasons after U8\'s, Y1\'s field in the health answer, and page-decide.test.ts left out', () => {
   const list = JSON.parse(readFileSync(LIST, 'utf8'));
-  // The script: a third entry after U1's, from the script U1 names as new to the one the source holds.
-  assert.deepEqual(list.pageScript.map((e: { ruling: string; cases: string[]; old: Script; new: Script }) => [e.ruling, e.cases, e.old, e.new]).slice(2), [['X1', ['REF-4', 'REF-5'], SCRIPT_U1, SCRIPT_X1]]);
+  // The script: a third entry after U1's, from the script U1 names as new. It was the source's script until the
+  // owner's decisions changed it once more: the entry after it starts from it (and PROOF-R-01 checks the source
+  // is that entry's new side).
+  assert.deepEqual(list.pageScript.map((e: { ruling: string; cases: string[]; old: Script; new: Script }) => [e.ruling, e.cases, e.old, e.new]).slice(2, 3), [['X1', ['REF-4', 'REF-5'], SCRIPT_U1, SCRIPT_X1]]);
   assert.ok(typeof list.pageScript[2].name === 'string' && list.pageScript[2].name.length > 20, 'X1: the script entry has a name');
-  assert.equal(createHash('sha256').update(readFileSync(join(ROOT, 'assets', 'app.js'))).digest('hex'), SCRIPT_X1.sha256, 'assets/app.js is not the script X1 names as new');
+  assert.deepEqual(list.pageScript[3]?.old, SCRIPT_X1, 'the entry after X1 does not start from the script X1 names as new');
   assert.deepEqual(itemsNaming(SCRIPT_X1), { ref4: [], ref5: [] }, "the baseline names X1's script already");
   // REF-1: two entries of kinds of their own, the last of the statements.
   const { round, settings } = healthRound();
@@ -2302,9 +2347,12 @@ test('PROOF-X-01: the list holds the decide path exactly: X1\'s script after U1\
   assert.ok(agent.includes('"The database refused"'), "src/agent.rs no longer keeps the database's own text for the agent's answer");
   assert.equal(scenarios.items[AGENT_ITEM].split(refusedRow('propose', WHY_NOT_SAID)).length - 1, 6, "the baseline's Agent page holds six refused proposes");
   assert.equal(scenarios.items[AGENT_ITEM].split(refusedRow('read', WHY_NOT_SAID)).length - 1, 2, "the baseline's Agent page holds two refused reads");
-  // Y1: one "sentences" entry, the last, on REF-4's health answer; the source writes the field.
+  // Y1: one "sentences" entry, the last of the decide path's, on REF-4's health answer; the source writes the
+  // field. Only the entries of the owner's decisions and of the version commit follow it (PROOF-R-01).
   const y1 = list.sentences.filter((e: { ruling: string }) => e.ruling === 'Y1');
-  assert.deepEqual(list.sentences.slice(-1), y1, "Y1's entry is the last of the sentences");
+  const y1At = list.sentences.indexOf(y1[0]);
+  assert.deepEqual(list.sentences.slice(y1At, y1At + 1), y1, "Y1 has one entry");
+  assert.deepEqual([...new Set(list.sentences.slice(y1At + 1).map((e: { ruling: string }) => e.ruling))], ['R8', 'RELEASE-0.4.0'], "Y1's entry is the last of the decide path's sentences");
   assert.deepEqual([y1[0].old, y1[0].new, y1[0].items], [HEALTH_OLD, HEALTH_NEW, [{ case: 'REF-4', item: HEALTH_ITEM }]]);
   assert.ok(typeof y1[0].name === 'string' && y1[0].name.length > 20, 'Y1: the entry has a name');
   assert.equal(scenarios.items[HEALTH_ITEM].split(HEALTH_OLD).length - 1, 1, "the baseline's health answer holds the old body once");
@@ -2399,12 +2447,12 @@ test('PROOF-X-04: with the decide path as the build serves it, REF-4 and REF-5 p
   const named = itemsNaming(SCRIPT_OLD);
   const { code, out } = prove(runLast({}), 'REF-4,REF-5');
   assert.equal(code, 0, out);
-  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
-  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, U1, U4, U7, U8, X1\)/m, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1\)/m, out);
   const script = (c: string, n: number) => `expected (ruling X1): the page script of ruling X1, as it intends: ${list.pageScript[2].name}: ${SCRIPT_U1.path} (integrity ${SCRIPT_U1.integrity}) is ${SCRIPT_X1.path} (integrity ${SCRIPT_X1.integrity}) in each of the ${n} items of ${c} that name it`;
   assert.ok(out.includes(`[REF-4] ${script('REF-4', named.ref4.length)}, the script's own response among them (REF-4 asset ${SCRIPT_U1.path} is REF-4 asset ${SCRIPT_X1.path})`), out);
   assert.ok(out.includes(`[REF-5] ${script('REF-5', named.ref5.length)}\n`), out);
-  assert.ok(out.includes(`[REF-4] expected (ruling U8, X6): ${AGENT_ITEM}, as ruling U8, X6 intends`), out);
+  assert.ok(out.includes(`[REF-4] expected (ruling U8, X6, RELEASE-0.4.0): ${AGENT_ITEM}, as ruling U8, X6, RELEASE-0.4.0 intends`), out);
   assert.ok(out.includes(`[REF-4] expected (ruling Y1): ${HEALTH_ITEM}, as ruling Y1 intends`), out);
 });
 
@@ -2423,10 +2471,10 @@ test('PROOF-X-05: U1\'s script kept, another script, a path and an integrity of 
   const healthThen = (body?: string) => (s: Items, r5: Items) => (withDecideStates(s, r5, { script: true, reasons: true }), body === undefined ? undefined : withReaderField(s, body));
   const agentSaid = `${AGENT_ITEM} is not the baseline with the new words of ruling U8 and the new words of ruling X6`;
   for (const [what, decide, fails, said] of [
-    ["U1's script kept (the build before X1)", (s: Items, r5: Items) => withDecideStates(s, r5, { reasons: true, health: true }), ['REF-4', 'REF-5'], 'the page script of ruling X1 is missing'],
+    ["U1's script kept (the build before X1)", (s: Items, r5: Items) => withDecideStates(s, r5, { reasons: true, health: true }), ['REF-4', 'REF-5'], 'the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 are missing'],
     ['another script after U1\'s, its path and integrity made from its own hash', scriptThen(other, { path: true, integrity: true }), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1'],
     ["X1's path with U1's integrity", scriptThen(SCRIPT_X1, { path: true }), ['REF-4', 'REF-5'], 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1'],
-    ["X1's script in REF-4 only, U1's in REF-5", scriptThen(SCRIPT_X1, { path: true, integrity: true }, false), ['REF-5'], 'page: pending, then approved: the page script of ruling X1 is missing'],
+    ["X1's script in REF-4 only, U1's in REF-5", scriptThen(SCRIPT_X1, { path: true, integrity: true }, false), ['REF-5'], 'page: pending, then approved: the page script of ruling X1 and the page script of ruling R1, R2 and the page script of ruling R36 are missing'],
     ["the Agent page with U8's reasons only (the build before X6)", agentThen(() => {}), ['REF-4'], agentSaid],
     ["one of X6's reasons with a word changed", agentThen((s) => withX6Reasons(s, reasons.map((r) => r.replace('no row has that key', 'no row has this key')))), ['REF-4'], agentSaid],
     ["two of X6's reasons swapped", agentThen((s) => withX6Reasons(s, [reasons[1]!, reasons[0]!, ...reasons.slice(2)])), ['REF-4'], agentSaid],
@@ -2446,6 +2494,471 @@ test('PROOF-X-05: U1\'s script kept, another script, a path and an integrity of 
     assert.equal(code, 1, `${what}: ${out}`);
     for (const c of ['REF-4', 'REF-5']) assert.match(out, new RegExp(`^${c}\\s+${(fails as readonly string[]).includes(c) ? 'different' : 'expected'}\\b`, 'm'), `${what}: ${out}`);
     assert.ok(out.includes(said), `${what}: the output does not say ${JSON.stringify(said)}: ${out}`);
+  }
+});
+
+// ---- the owner's decisions (R1 to R31) and the version commit (R1-rulings-owner-decisions.md) ------------
+
+/** The review app's script as the build that ships serves it: its fourth change in this release (rulings R1 and R2). */
+const SCRIPT_R1 = scriptOf('96beeca6d36355d09db2eb321e8dc06934b151c50a41c2ea42d0f84e791fe2f2');
+/** The stylesheet's second change in this release (ruling R1), from the text the page states' entry names as new. */
+const STYLE_R1 = styleOf('6ff25459c22b252095e73296f5ac91ecbb149a9119936e91df6f09dcb171a8c2');
+/** Its three edits, in the order the list makes them. */
+const STYLE_R1_EDITS = [
+  {
+    ruling: 'R1',
+    old: '.decide[data-mode=approve].enter .pass{animation:passin var(--t-enter) var(--ease)}\n',
+    new: '.decide[data-mode=approve].enter .pass,.decide[data-mode=close].enter .pass{animation:passin var(--t-enter) var(--ease)}\n',
+  },
+  {
+    ruling: 'R1',
+    old: ' .decide[data-mode=approve] .pass{flex:1 1 0;min-width:0}\n .decide[data-mode=approve] .decide-actions{width:auto;flex:none}\n .decide[data-mode=approve] .dk-cancel{display:none}\n',
+    new: ' .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{flex:1 1 0;min-width:0}\n .decide[data-mode=approve] .decide-actions,.decide[data-mode=close] .decide-actions{width:auto;flex:none}\n .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n',
+  },
+  {
+    ruling: 'R1',
+    old: ' .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n',
+    new: ' .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n .decide[data-mode=cannot] .decide-actions{flex-wrap:wrap}\n',
+  },
+];
+/** Ruling R8: the help's last line on the build that ships, which has MySQL support, after plan R9's line. */
+const R8_OLD = '  Databases this build supports: PostgreSQL.\n';
+const R8_NEW = '  Databases this build supports: PostgreSQL, MySQL (preview).\n';
+/** The version commit: the five forms in which B0's items name the build's version, and the new words. */
+const RELEASE = 'RELEASE-0.4.0';
+const VERSION_FORMS: [string, string][] = [
+  ['<span class="ver">0.3.0</span>', '<span class="ver">0.4.0</span>'],
+  ['{"name":"chopmark","version":"0.3.0"}', '{"name":"chopmark","version":"0.4.0"}'],
+  ['Chopmark 0.3.0\n', 'Chopmark 0.4.0\n'],
+  ['Chopmark 0.3.0 setup\n', 'Chopmark 0.4.0 setup\n'],
+  ['--- stdout\n0.3.0\n', '--- stdout\n0.4.0\n'],
+];
+/** REF-6: cargo tree's line for the package, and Cargo.lock's entry for it, before and after. */
+const DEPS_LINE = { old: 'chopmark v0.3.0 (<source>)', new: 'chopmark v0.4.0 (<source>)' };
+const LOCK_OLD = '[[package]]\nname = "chopmark"\nversion = "0.3.0"\n';
+const LOCK_NEW = '[[package]]\nname = "chopmark"\nversion = "0.4.0"\n';
+/** The three Postgres test files written for the owner's decisions, left out of the proof's suite run. */
+const AFTER_R = [
+  { file: 'close-unknown.test.ts', ruling: 'R1' },
+  { file: 'close-outage.test.ts', ruling: 'R27' },
+  { file: 'preview-notice.test.ts', ruling: 'R8' },
+];
+
+/** The stylesheet before and after ruling R1's edits (or `edits`): its text, and the hash made from it. */
+function ownerStyle(edits = STYLE_R1_EDITS): { from: { text: string; hash: string }; to: { text: string; hash: string } } {
+  const from = styleWith(baselineStyle());
+  const to = styleWith(from, edits);
+  return { from: { text: from, hash: STYLE_NEW.hash }, to: { text: to, hash: styleOf(sha256Of(to)).hash } };
+}
+
+/** `items` (those `which` keeps) with the stylesheet `from` made `to`, in each page's text and in the header's hash; `parts` says which. */
+function withStyleMoved(items: Record<string, string>, from: { text: string; hash: string }, to: { text: string; hash: string }, which: (name: string) => boolean = () => true, parts: { text?: boolean; hash?: boolean } = { text: true, hash: true }): void {
+  for (const [name, text] of Object.entries(items)) {
+    if (!which(name)) continue;
+    let now = text;
+    if (parts.text) now = now.split(`<style>${from.text}</style>`).join(`<style>${to.text}</style>`);
+    if (parts.hash) now = now.split(`style-src '${from.hash}'`).join(`style-src '${to.hash}'`);
+    items[name] = now;
+  }
+}
+
+/**
+ * REF-4's items and REF-5's as the build that ships serves them, after the decide path: the script a fourth
+ * time (R1 and R2, from X1's), the stylesheet a second time (R1, from the page states'), and the help's last
+ * line naming MySQL as a preview (R8), where plan R9's line is. `parts` leaves one out.
+ */
+function withOwnerDecisions(scenario: Record<string, string>, ref5: Record<string, string>, parts: { script?: boolean; style?: boolean; help?: boolean } = { script: true, style: true, help: true }): void {
+  const ref4 = (name: string) => name.startsWith('REF-4 ');
+  if (parts.script) {
+    withScript(scenario, SCRIPT_R1, ref4, { path: true, integrity: true }, SCRIPT_X1);
+    withScript(ref5, SCRIPT_R1, () => true, { path: true, integrity: true }, SCRIPT_X1);
+  }
+  if (parts.style) {
+    const { from, to } = ownerStyle();
+    withStyleMoved(scenario, from, to, ref4);
+    withStyleMoved(ref5, from, to);
+  }
+  if (parts.help && scenario[HELP_ITEM.item]?.includes(R8_OLD)) scenario[HELP_ITEM.item] = once(scenario[HELP_ITEM.item]!, R8_OLD, R8_NEW, HELP_ITEM.item);
+}
+
+/** Every item (those `which` keeps) of the scenario, REF-5 and REF-9 with each form of the version that it holds once made new (or `forms`). */
+function withVersion(scenario: Record<string, string>, ref5: Record<string, string>, ref9: Record<string, string>, forms: [string, string][] = VERSION_FORMS, which: (name: string) => boolean = () => true): void {
+  for (const items of [scenario, ref5, ref9]) {
+    for (const [name, text] of Object.entries(items)) {
+      if (!which(name)) continue;
+      items[name] = forms.reduce((t, [old, now]) => (t.split(old).length === 2 ? t.replace(old, () => now) : t), text);
+    }
+  }
+}
+
+/** The baseline's items, by case, that the version commit can reach: REF-4's and REF-7's (the scenario's), REF-5's, REF-9's and REF-2's. */
+function versionedItems(): { case: string; item: string; text: string }[] {
+  const scenarios = unpackScenarios(readFileSync(join(BASELINE, 'scenarios.json.gz')));
+  const upgrade = unpackUpgrade(readFileSync(join(BASELINE, 'upgrade.json.gz')));
+  const records = unpackRecords(readFileSync(join(BASELINE, 'records.json.gz')));
+  return [
+    ...Object.entries(scenarios.items as Record<string, string>).map(([item, text]) => ({ case: item.slice(0, 5), item, text })),
+    ...Object.entries(upgrade['REF-5'].items as Record<string, string>).map(([item, text]) => ({ case: 'REF-5', item, text })),
+    ...Object.entries(upgrade['REF-9'].items as Record<string, string>).map(([item, text]) => ({ case: 'REF-9', item, text })),
+    ...Object.entries(records.items as Record<string, string>).filter(([item]) => !item.startsWith('ref8')).map(([item, text]) => ({ case: 'REF-2', item, text })),
+  ];
+}
+
+type Deps = { tree: string; treeAllTargets: string; features: string; cargoLockSha256: string };
+/** A run of REF-6 alone: B0's deps.json, with `edit` made to a copy as this run's. */
+function runDeps(edit: (deps: Deps) => void): string {
+  const deps = JSON.parse(readFileSync(join(BASELINE, 'deps.json'), 'utf8'));
+  edit(deps);
+  const work = mkdtempSync(join(tmpdir(), 'chopmark-test-proof-'));
+  writeFileSync(join(work, 'deps.json'), JSON.stringify(deps, null, 2));
+  return work;
+}
+/** The deps of the source as the version commit leaves it: the package's line new in both trees and in the set, and the repository's Cargo.lock. */
+function depsAsNow(deps: Deps): void {
+  for (const k of ['tree', 'treeAllTargets', 'features'] as const) deps[k] = once(deps[k], DEPS_LINE.old, DEPS_LINE.new, `deps ${k}`);
+  deps.cargoLockSha256 = sha256Of(readFileSync(join(ROOT, 'Cargo.lock'), 'utf8'));
+}
+
+test("PROOF-R-01: the list holds the owner's decisions and the version commit exactly: R1 and R2's script after X1's, R1's stylesheet after the page states', R8's help line, the version in five forms and in what the release is built from, the three files left out, and Z2's approval", () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  // The script: a fourth entry, from the script X1 names as new.
+  assert.deepEqual([list.pageScript[3].ruling, list.pageScript[3].cases, list.pageScript[3].old, list.pageScript[3].new], ['R1, R2', ['REF-4', 'REF-5'], SCRIPT_X1, SCRIPT_R1]);
+  assert.ok(typeof list.pageScript[3].name === 'string' && list.pageScript[3].name.length > 20, 'R1, R2: the script entry has a name');
+  // It was the source's script until Addenda 9 and 10 changed it once more: the entry after it starts from it
+  // (and PROOF-A10-01 checks the source is that entry's new side).
+  assert.deepEqual(list.pageScript[4]?.old, SCRIPT_R1, 'the entry after R1 and R2\'s does not start from the script they name as new');
+  assert.deepEqual(itemsNaming(SCRIPT_R1), { ref4: [], ref5: [] }, "the baseline names R1 and R2's script already");
+  // The stylesheet: a second entry, from the page states' text.
+  const style = list.pageStyle[1];
+  assert.deepEqual([style.ruling, style.cases, style.old, style.new], ['R1', ['REF-4', 'REF-5'], STYLE_NEW, STYLE_R1]);
+  assert.ok(typeof style.name === 'string' && style.name.length > 20, 'R1: the stylesheet entry has a name');
+  assert.deepEqual(style.edits.map((e: { ruling: string; old: string; new: string }) => ({ ruling: e.ruling, old: e.old, new: e.new })), STYLE_R1_EDITS);
+  for (const e of style.edits) assert.ok(typeof e.name === 'string' && e.name.length > 20, `R1: the stylesheet's edit ${JSON.stringify(e.old.slice(0, 40))} has a name`);
+  const made = ownerStyle().to.text;
+  // The text R1's edits make was the source's stylesheet until Addenda 9 and 10 changed it: the entry after it
+  // starts from it (and PROOF-A10-01 checks that its edits make assets/app.css).
+  assert.equal(sha256Of(made), STYLE_R1.sha256);
+  assert.deepEqual(list.pageStyle[2]?.old, STYLE_R1, 'the entry after R1\'s does not start from the stylesheet R1 names as new');
+  // R8: one "sentences" entry on REF-7's help, on the line plan R9 adds.
+  const r8 = list.sentences.filter((e: { ruling: string }) => e.ruling === 'R8');
+  assert.deepEqual(r8.map((e: { old: string; new: string; items: Item[] }) => [e.old, e.new, e.items]), [[R8_OLD, R8_NEW, [HELP_ITEM]]]);
+  assert.ok(typeof r8[0].name === 'string' && r8[0].name.length > 20, 'R8: the entry has a name');
+  const r9 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'refactor-expected.json'), 'utf8')).expected.find((e: { step: string }) => e.step === 'R9');
+  assert.ok(r9.new.includes(R8_OLD) && !baselineHelp().includes(R8_OLD), "R8's place is plan R9's line, which B0's help does not hold");
+  assert.ok(readFileSync(join(ROOT, 'src', 'cli.rs'), 'utf8').includes('"Databases this build supports: {}.", crate::engine::built_in().join(", ")'), 'src/cli.rs no longer makes the line from the engines built in');
+  // The version: five "sentences" entries, the last of the list, each in exactly the items of B0 that hold its
+  // form once; no item holds one twice, and B0 names its own version nowhere else (what is left is the test's
+  // own words: "under 0.3.0", "applied by 0.3.0", "by release 0.3.0", the fixtures "0.3.0-...").
+  const release = list.sentences.filter((e: { ruling: string }) => e.ruling === RELEASE);
+  assert.deepEqual(list.sentences.slice(-release.length), release, "the version commit's entries are the last of the sentences");
+  assert.deepEqual(release.map((e: { old: string; new: string }) => [e.old, e.new]), VERSION_FORMS);
+  for (const e of release) assert.ok(typeof e.name === 'string' && e.name.length > 20, `the version commit (${JSON.stringify(e.old)}): the entry has a name`);
+  const items = versionedItems();
+  const key = (i: Item) => `${i.case} ${i.item}`;
+  for (const [i, [old]] of VERSION_FORMS.entries()) {
+    assert.deepEqual(items.filter((x) => x.text.split(old).length > 2).map(key), [], `an item of B0 holds ${JSON.stringify(old)} twice`);
+    const holding = items.filter((x) => x.text.split(old).length === 2).map(key).sort();
+    assert.ok(holding.length > 0, `no item of B0 holds ${JSON.stringify(old)}`);
+    assert.deepEqual(release[i].items.map(key).sort(), holding, `the entry of ${JSON.stringify(old)} does not list exactly the items of B0 that hold it`);
+  }
+  for (const x of items) {
+    const left = VERSION_FORMS.reduce((t, [old]) => t.split(old).join(''), x.text).replace(/(?:under|by|release|fixture) 0\.3\.0/g, '');
+    assert.ok(!left.includes('0.3.0'), `${key(x)} names the version in a form the list does not hold: ${left.slice(Math.max(0, left.indexOf('0.3.0') - 60), left.indexOf('0.3.0') + 20)}`);
+  }
+  assert.match(readFileSync(join(ROOT, 'Cargo.toml'), 'utf8'), /^\[package\]\nname = "chopmark"\nversion = "0\.4\.0"\n/, 'Cargo.toml does not name 0.4.0');
+  // REF-6: one "deps" entry; B0's Cargo.lock is the repository's with the package's entry made old again, once.
+  assert.equal(list.deps?.length, 1, 'one "deps" entry');
+  const deps = list.deps[0];
+  assert.ok(deps.ruling === RELEASE && typeof deps.name === 'string' && deps.name.length > 20, "the deps entry is the version commit's, with a name");
+  assert.deepEqual(deps.line, DEPS_LINE);
+  assert.deepEqual([deps.cargoLock.old, deps.cargoLock.new], [LOCK_OLD, LOCK_NEW]);
+  const lock = readFileSync(join(ROOT, 'Cargo.lock'), 'utf8');
+  const b0 = JSON.parse(readFileSync(join(BASELINE, 'deps.json'), 'utf8'));
+  assert.equal(deps.cargoLock.sha256.old, b0.cargoLockSha256, "the entry's old Cargo.lock is not B0's");
+  assert.equal(deps.cargoLock.sha256.new, sha256Of(lock), "the entry's new Cargo.lock is not the repository's");
+  assert.equal(sha256Of(once(lock, LOCK_NEW, LOCK_OLD, 'Cargo.lock')), b0.cargoLockSha256, "the repository's Cargo.lock is not B0's with only the package's version changed");
+  for (const k of ['tree', 'treeAllTargets', 'features']) assert.equal(b0[k].split('\n').filter((l: string) => l === DEPS_LINE.old).length, 1, `B0's ${k} does not hold the package's line once`);
+  // The three files written for these rulings are left out of the proof's suite run, each under its ruling.
+  const block = /const AFTER_BASELINE = \[([\s\S]*?)\];/.exec(readFileSync(join(ROOT, 'tools', 'prove-refactor.mjs'), 'utf8'))![1]!;
+  for (const a of AFTER_R) {
+    assert.ok(block.includes(`{ file: '${a.file}', ruling: '${a.ruling}' }`), `AFTER_BASELINE does not leave out ${a.file} under ruling ${a.ruling}`);
+    assert.ok(existsSync(join(ROOT, 'conformance', 'test', a.file)), `${a.file} is not a file of conformance/test/`);
+  }
+  // Z2, after R2: a rejection runs no health check and no reader check of its own; an approval does.
+  const beside = list.statements.find((e: { kind: string }) => e.kind === 'beside-loop');
+  assert.ok(beside.name.includes('an approval for a pending change runs a health check and a reader check of its own') && !beside.name.includes('a decision for a pending change'), beside.name);
+});
+
+test("PROOF-R-02: with the owner's decisions and the version as the build that ships serves them, REF-4, REF-5, REF-7 and REF-9 pass; the lines name R1, R2, R8 and RELEASE-0.4.0, and the findings count and name them", () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  const named = itemsNaming(SCRIPT_OLD);
+  const { code, out } = prove(runLast({}), 'REF-4,REF-5,REF-7,REF-9');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1\)/m, out);
+  assert.match(out, /^REF-7\s+expected \(plan R9, ruling P1-3, P2-2, P3-C3, P3-F6, R8, RELEASE-0\.4\.0, S1-10\)/m, out);
+  assert.match(out, /^REF-9\s+expected \(ruling P1-3, P2-2, P2-A1, RELEASE-0\.4\.0\)/m, out);
+  const script = (c: string, n: number) => `expected (ruling R1, R2): the page script of ruling R1, R2, as it intends: ${list.pageScript[3].name}: ${SCRIPT_X1.path} (integrity ${SCRIPT_X1.integrity}) is ${SCRIPT_R1.path} (integrity ${SCRIPT_R1.integrity}) in each of the ${n} items of ${c} that name it`;
+  assert.ok(out.includes(`[REF-4] ${script('REF-4', named.ref4.length)}, the script's own response among them (REF-4 asset ${SCRIPT_X1.path} is REF-4 asset ${SCRIPT_R1.path})`), out);
+  assert.ok(out.includes(`[REF-5] ${script('REF-5', named.ref5.length)}\n`), out);
+  const style = (c: string, n: number) => `expected (ruling R1): the stylesheet of ruling R1, as it intends: ${list.pageStyle[1].name}: the stylesheet ${STYLE_NEW.hash} is ${STYLE_R1.hash}, its text changed by 3 edits (ruling R1, ruling R1, ruling R1), in each of the ${n} items of ${c} that hold it`;
+  assert.ok(out.includes(`[REF-4] ${style('REF-4', named.ref4.length)}\n`), out);
+  assert.ok(out.includes(`[REF-5] ${style('REF-5', named.ref5.length)}\n`), out);
+  assert.ok(out.includes('[REF-7] expected (ruling S1-10, R8, RELEASE-0.4.0): REF-7 chopmark help, as plan R9 and ruling S1-10, R8, RELEASE-0.4.0 intend'), out);
+  assert.ok(out.includes('[REF-7] expected (ruling RELEASE-0.4.0): REF-7 chopmark version, as ruling RELEASE-0.4.0 intends'), out);
+  assert.ok(out.includes('[REF-4] expected (ruling RELEASE-0.4.0): REF-4 page Inbox, as ruling RELEASE-0.4.0 intends'), out);
+  assert.ok(out.includes('[REF-9] expected (ruling P1-3, P2-2, RELEASE-0.4.0): init by the build under test, as ruling P1-3, P2-2, RELEASE-0.4.0 intends'), out);
+});
+
+test("PROOF-R-03: X1's script kept, another script, R1 and R2's path with X1's integrity, their script in REF-4 only; the page states' stylesheet kept, R1's edits with one left out or one character more, or R1's stylesheet missing from one page, fails REF-4 or REF-5", () => {
+  const other = scriptOf(createHash('sha256').update('another script').digest('hex'));
+  const ref4 = (name: string) => name.startsWith('REF-4 ');
+  const all = () => true;
+  type Items = Record<string, string>;
+  const scriptThen = (to: Script, parts: { path?: boolean; integrity?: boolean }, which5 = true) => (s: Items, r5: Items) => {
+    withScript(s, to, ref4, parts, SCRIPT_X1);
+    if (which5) withScript(r5, to, all, parts, SCRIPT_X1);
+    withOwnerDecisions(s, r5, { style: true, help: true });
+  };
+  const styleThen = (edits: typeof STYLE_R1_EDITS, which: (name: string) => boolean = all) => (s: Items, r5: Items) => {
+    withOwnerDecisions(s, r5, { script: true, help: true });
+    const { from, to } = ownerStyle(edits);
+    withStyleMoved(s, from, to, (k) => ref4(k) && which(k));
+    withStyleMoved(r5, from, to, which);
+  };
+  const wider = STYLE_R1_EDITS.map((e, i) => (i === 2 ? { ...e, new: e.new.replace('{flex-wrap:wrap}', '{flex-wrap:wrap;}') } : e));
+  const scriptSaid = 'is not the baseline with the page script of ruling P3-H1 and the page script of ruling U1 and the page script of ruling X1 and the page script of ruling R1, R2';
+  for (const [what, owner, fails, said] of [
+    ["X1's script kept (the build before the owner's decisions)", (s: Items, r5: Items) => withOwnerDecisions(s, r5, { style: true, help: true }), ['REF-4', 'REF-5'], 'the page script of ruling R1, R2 and the page script of ruling R36 are missing'],
+    ["another script after X1's, its path and integrity made from its own hash", scriptThen(other, { path: true, integrity: true }), ['REF-4', 'REF-5'], scriptSaid],
+    ["R1 and R2's path with X1's integrity", scriptThen(SCRIPT_R1, { path: true }), ['REF-4', 'REF-5'], scriptSaid],
+    ["R1 and R2's script in REF-4 only, X1's in REF-5", scriptThen(SCRIPT_R1, { path: true, integrity: true }, false), ['REF-5'], 'page: pending, then approved: the page script of ruling R1, R2 and the page script of ruling R36 are missing'],
+    ["the page states' stylesheet kept (the build before the owner's decisions)", (s: Items, r5: Items) => withOwnerDecisions(s, r5, { script: true, help: true }), ['REF-4', 'REF-5'], 'the stylesheet of ruling R1 and the stylesheet of ruling R36, R38, R43 are missing'],
+    ["R1's last edit left out, with the hash of what the others make", styleThen(STYLE_R1_EDITS.slice(0, 2)), ['REF-4', 'REF-5'], 'is not the baseline with'],
+    ["R1's last edit with one character more, with the hash of what it makes", styleThen(wider), ['REF-4', 'REF-5'], 'is not the baseline with'],
+    ["the page states' stylesheet kept in one page (History)", styleThen(STYLE_R1_EDITS, (k) => k !== 'REF-4 page History'), ['REF-4'], 'REF-4 page History: the stylesheet of ruling R1 and the stylesheet of ruling R36, R38, R43 are missing'],
+  ] as const) {
+    const { code, out } = prove(runLast({ owner }), 'REF-4,REF-5');
+    assert.equal(code, 1, `${what}: ${out}`);
+    for (const c of ['REF-4', 'REF-5']) assert.match(out, new RegExp(`^${c}\\s+${(fails as readonly string[]).includes(c) ? 'different' : 'expected'}\\b`, 'm'), `${what}: ${out}`);
+    assert.ok(out.includes(said), `${what}: the output does not say ${JSON.stringify(said)}: ${out}`);
+  }
+});
+
+test('PROOF-R-04: the version 0.3.0 kept everywhere or in one item, another version, the version said another way, or the help without its line on MySQL or without "(preview)", fails the case and names the ruling', () => {
+  type Items = Record<string, string>;
+  const version = (forms: [string, string][], which: (name: string) => boolean = () => true) => (s: Items, r5: Items, r9: Items) => withVersion(s, r5, r9, forms, which);
+  const helpWith = (line: string | null) => (s: Items, r5: Items) => {
+    withOwnerDecisions(s, r5, { script: true, style: true });
+    if (line !== null) s[HELP_ITEM.item] = once(s[HELP_ITEM.item]!, R8_OLD, line, HELP_ITEM.item);
+  };
+  const cases: [string, Parameters<typeof runWith>[8], string[], string[]][] = [
+    [
+      '0.3.0 everywhere (the build before the version commit)',
+      { version: () => {} },
+      ['REF-4', 'REF-5', 'REF-7', 'REF-9'],
+      ['REF-7 chopmark version: the new words of ruling RELEASE-0.4.0 are missing', 'REF-4 page Inbox: the new words of ruling RELEASE-0.4.0 are missing', 'init by the build under test is not the baseline with the paragraph of ruling P1-3 and the new words of ruling P2-2 and the new words of ruling RELEASE-0.4.0'],
+    ],
+    ['0.3.0 kept in one page (History)', { version: version(VERSION_FORMS, (k) => k !== 'REF-4 page History') }, ['REF-4'], ['REF-4 page History: the new words of ruling RELEASE-0.4.0 are missing']],
+    ["0.4.1 in the server's answers at connect", { version: version(VERSION_FORMS.map(([o, n]) => [o, n.replace('"0.4.0"', '"0.4.1"')])) }, ['REF-4'], ['REF-4 mcp legacy initialize 2025-06-18 is not the baseline with the new words of ruling B6 and the new words of ruling RELEASE-0.4.0']],
+    ['the version beside the name said as v0.4.0', { version: version(VERSION_FORMS.map(([o, n]) => [o, n.replace('>0.4.0<', '>v0.4.0<')])) }, ['REF-4', 'REF-5'], ['REF-4 page Inbox is not the baseline with the new words of ruling RELEASE-0.4.0']],
+    ['the help without its line on MySQL (a build from source without the feature)', { owner: helpWith(null) }, ['REF-7'], ['REF-7 chopmark help is not the baseline with the new words of ruling S1-10 and the new words of ruling R8 and the new words of ruling RELEASE-0.4.0']],
+    ['the help naming MySQL without "(preview)"', { owner: helpWith('  Databases this build supports: PostgreSQL, MySQL.\n') }, ['REF-7'], ['REF-7 chopmark help is not the baseline with']],
+  ];
+  for (const [what, last, fails, said] of cases) {
+    const { code, out } = prove(runLast(last), 'REF-4,REF-5,REF-7,REF-9', 1000);
+    assert.equal(code, 1, `${what}: ${out}`);
+    for (const c of ['REF-4', 'REF-5', 'REF-7', 'REF-9']) assert.match(out, new RegExp(`^${c}\\s+${fails.includes(c) ? 'different' : 'expected'}\\b`, 'm'), `${what}: ${out}`);
+    for (const s of said) assert.ok(out.includes(s), `${what}: the output does not say ${JSON.stringify(s)}: ${out}`);
+  }
+});
+
+test("PROOF-R-05: REF-6 with the package's new version line and the repository's Cargo.lock passes, naming RELEASE-0.4.0; B0's own, another Cargo.lock, another version, a crate or a feature more fails", () => {
+  const exact = prove(runDeps(depsAsNow), 'REF-6');
+  assert.equal(exact.code, 0, exact.out);
+  assert.match(exact.out, /^REF-6\s+expected \(ruling RELEASE-0\.4\.0\)/m, exact.out);
+  for (const said of ['cargo tree (this platform): the version line of ruling RELEASE-0.4.0', 'cargo tree (every platform): the version line', 'the features in the tree (other than serde_json "raw_value"): the version line', 'Cargo.lock (sha256 ']) {
+    assert.ok(exact.out.includes(`expected (ruling RELEASE-0.4.0): ${said}`), `${said}: ${exact.out}`);
+  }
+  const cases: [string, (d: Deps) => void, string[]][] = [
+    ["B0's own (the source before the version commit)", () => {}, ['cargo tree (this platform): the version line of ruling RELEASE-0.4.0 (chopmark v0.3.0 (<source>) to chopmark v0.4.0 (<source>)) is missing', 'the Cargo.lock of ruling RELEASE-0.4.0']],
+    ['the new line with another Cargo.lock', (d) => (depsAsNow(d), (d.cargoLockSha256 = sha256Of('another lock'))), ['is not the file ruling RELEASE-0.4.0 names']],
+    ['0.4.1 in the tree', (d) => (depsAsNow(d), (d.tree = d.tree.replace('chopmark v0.4.0', 'chopmark v0.4.1'))), ['cargo tree (this platform) differs from the baseline with the version line of ruling RELEASE-0.4.0']],
+    ['a crate more in the tree of every platform', (d) => (depsAsNow(d), (d.treeAllTargets = `${d.treeAllTargets}├── another v1.0.0\n`)), ['cargo tree (every platform) differs from the baseline with the version line']],
+    ['a feature more', (d) => (depsAsNow(d), (d.features = [...d.features.split('\n'), 'serde feature "rc"'].sort().join('\n'))), ['the features in the tree (other than serde_json "raw_value") differ from the baseline with the version line']],
+  ];
+  for (const [what, edit, said] of cases) {
+    const { code, out } = prove(runDeps(edit), 'REF-6', 10);
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-6\s+different\b/m, `${what}: ${out}`);
+    for (const s of said) assert.ok(out.includes(s), `${what}: the output does not say ${JSON.stringify(s)}: ${out}`);
+  }
+});
+
+// ---- Addenda 9 and 10 of the owner's decisions (R32 to R45; R1-rulings-owner-decisions.md) ----------------
+
+/** The review app's script as the build of 22 December serves it: its fifth change in this release (ruling R36). */
+const SCRIPT_R36 = scriptOf('c6795fe68fd29f748f28eea27bf9743c1b4232b9ee18e9de5642419c63bcb2e6');
+/** The stylesheet's third change in this release (rulings R36, R38 and R43), from the text R1's entry names as new. */
+const STYLE_R36 = styleOf('e71adfae8ecbfdf68c28cfa3c4c698c92293c8cf4d0b304a8bab55f317bc861c');
+/** Its four edits, in the order the list makes them: each adds rules at the stylesheet's end. */
+const STYLE_R36_EDITS = [
+  {
+    ruling: 'R36',
+    old: '.list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}\n',
+    new: '.list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}\n@media (min-width:761px){\n .decide:not(.reject) .decide-in{flex-wrap:wrap;row-gap:var(--s-12);padding:var(--s-10) 0}\n .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n}\n',
+  },
+  {
+    ruling: 'R38',
+    old: ' .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n}\n',
+    new: ' .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n .decide[data-mode=approve] .decide-info{min-width:min(180px,100%)}\n .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{margin-left:auto;flex:1 1 120px;min-width:0;max-width:240px}\n .decide[data-mode=close] .decide-in{padding:var(--s-16) 0}\n .decide[data-mode=close] .decide-info{flex-basis:100%}\n}\n@media (min-width:761px) and (max-width:1039px),(min-width:1220px) and (max-width:1407px){\n .decide[data-mode=approve] .decide-in{padding:var(--s-16) 0}\n .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n',
+  },
+  {
+    ruling: 'R36',
+    old: ' .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n',
+    new: ' .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n@media (min-width:761px) and (max-width:1219px){\n .split{grid-template-columns:minmax(0,1fr)}\n .split .detail-pane{display:none}\n .split.show-detail .list-pane{display:none}\n .split.show-detail .detail-pane{display:flex}\n .list-pane{border-right:0}\n .dh .back{display:inline-grid}\n .item[aria-selected=true],.item[aria-current=true]{background:none;box-shadow:none}\n .item[aria-selected=true]::before,.item[aria-current=true]::before{display:none}\n .list div.empty-m{display:grid}\n .split.first-run{display:flex;flex-direction:column;overflow-y:auto}\n .split.first-run .list-pane{flex:none}\n .split.first-run .list{flex:none;overflow:visible}\n .split.first-run .detail-pane{display:flex;flex:none}\n .split.first-run .detail-pane .dh{display:none}\n .split.first-run .dscroll{overflow:visible;flex:none}\n .d-meta{flex-wrap:wrap;height:auto;row-gap:var(--s-6)}\n .sec-h{flex-wrap:wrap}\n}\n',
+  },
+  {
+    ruling: 'R43',
+    old: ' .sec-h{flex-wrap:wrap}\n}\n',
+    new: ' .sec-h{flex-wrap:wrap}\n}\n.diff th:not(.g) .th-n{width:max-content}\n.fact-v.chips .chip.col{flex-wrap:wrap}\n.cfg{overflow-wrap:anywhere}\n@media (max-width:760px){\n .banner .code{flex-direction:column;align-items:stretch;padding:0 0 var(--s-8)}\n .banner .code pre{padding:var(--s-12)}\n .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n',
+  },
+];
+/** Ruling R44: the case it added to setup-pages.test.ts, a file of the baseline, by its exact name. */
+const ADDED_FILE = 'setup-pages.test.ts';
+const ADDED_CASE = 'PG-R44-01 (R44): the Postgres Database page never says "preview"';
+/** The two Postgres test files written for Addenda 9 and 10, left out of the proof's suite run. */
+const AFTER_A10 = [
+  { file: 'close-lock-held.test.ts', ruling: 'R33' },
+  { file: 'inbox-order.test.ts', ruling: 'R39' },
+];
+
+type SuiteMeta = { tests: number; pass: number; skipped: number; failed: string[]; passed?: string[] };
+/** The suite's results as a build of Addenda 9 and 10 gives them: the baseline's, and R44's added case, passed. */
+function suiteMetaAsNow(meta: SuiteMeta): void {
+  meta.tests += 1;
+  meta.pass += 1;
+  meta.passed = [ADDED_CASE];
+}
+
+/** The stylesheet before and after Addenda 9 and 10's edits (or `edits`): its text, and the hash made from it. */
+function laterStyle(edits = STYLE_R36_EDITS): { from: { text: string; hash: string }; to: { text: string; hash: string } } {
+  const from = ownerStyle().to.text;
+  const to = styleWith(from, edits);
+  return { from: { text: from, hash: STYLE_R1.hash }, to: { text: to, hash: styleOf(sha256Of(to)).hash } };
+}
+
+/**
+ * REF-4's items and REF-5's as the build of 22 December serves them, after the owner's decisions: the script a
+ * fifth time (R36, from R1 and R2's) and the stylesheet a third time (R36, R38, R43, from R1's). `parts` leaves
+ * one out.
+ */
+function withLaterDecisions(scenario: Record<string, string>, ref5: Record<string, string>, parts: { script?: boolean; style?: boolean } = { script: true, style: true }): void {
+  const ref4 = (name: string) => name.startsWith('REF-4 ');
+  if (parts.script) {
+    withScript(scenario, SCRIPT_R36, ref4, { path: true, integrity: true }, SCRIPT_R1);
+    withScript(ref5, SCRIPT_R36, () => true, { path: true, integrity: true }, SCRIPT_R1);
+  }
+  if (parts.style) {
+    const { from, to } = laterStyle();
+    withStyleMoved(scenario, from, to, ref4);
+    withStyleMoved(ref5, from, to);
+  }
+}
+
+test('PROOF-A10-01: the list holds Addenda 9 and 10 exactly: R36\'s script after R1 and R2\'s, the stylesheet\'s third change after R1\'s, R44\'s case added to setup-pages.test.ts, and the two files left out', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  // The script: a fifth entry, the last, from the script R1 and R2 name as new to the one the source holds.
+  assert.equal(list.pageScript.length, 5, 'five "pageScript" entries');
+  assert.deepEqual([list.pageScript[4].ruling, list.pageScript[4].cases, list.pageScript[4].old, list.pageScript[4].new], ['R36', ['REF-4', 'REF-5'], SCRIPT_R1, SCRIPT_R36]);
+  assert.ok(typeof list.pageScript[4].name === 'string' && list.pageScript[4].name.length > 20, 'R36: the script entry has a name');
+  assert.equal(createHash('sha256').update(readFileSync(join(ROOT, 'assets', 'app.js'))).digest('hex'), SCRIPT_R36.sha256, 'assets/app.js is not the script R36 names as new');
+  assert.deepEqual(itemsNaming(SCRIPT_R36), { ref4: [], ref5: [] }, "the baseline names R36's script already");
+  // The stylesheet: a third entry, the last, from R1's text; its edits make the source's stylesheet.
+  assert.equal(list.pageStyle.length, 3, 'three "pageStyle" entries');
+  const style = list.pageStyle[2];
+  assert.deepEqual([style.ruling, style.cases, style.old, style.new], ['R36, R38, R43', ['REF-4', 'REF-5'], STYLE_R1, STYLE_R36]);
+  assert.ok(typeof style.name === 'string' && style.name.length > 20, 'the stylesheet entry has a name');
+  assert.deepEqual(style.edits.map((e: { ruling: string; old: string; new: string }) => ({ ruling: e.ruling, old: e.old, new: e.new })), STYLE_R36_EDITS);
+  for (const e of style.edits) assert.ok(typeof e.name === 'string' && e.name.length > 20, `the stylesheet's edit of ruling ${e.ruling} has a name`);
+  assert.deepEqual([...new Set(STYLE_R36_EDITS.map((e) => e.ruling))].sort().join(', '), style.ruling, "the entry's rulings are its edits' rulings");
+  for (const e of STYLE_R36_EDITS) assert.ok(e.new.startsWith(e.old) || e.new.startsWith(e.old.replace(/\}\n$/, '')), `an edit adds rules after its place: ${JSON.stringify(e.old)}`);
+  const made = laterStyle().to.text;
+  assert.equal(made, readFileSync(join(ROOT, 'assets', 'app.css'), 'utf8'), "the three entries' edits do not make assets/app.css");
+  assert.equal(sha256Of(made), STYLE_R36.sha256);
+  // R44: one case added to a file of the baseline, by its exact name; the file holds it once.
+  assert.deepEqual(list.addedCases?.map((a: { ruling: string; file: string; cases: string[] }) => [a.ruling, a.file, a.cases]), [['R44', ADDED_FILE, [ADDED_CASE]]]);
+  assert.ok(typeof list.addedCases[0].why === 'string' && list.addedCases[0].why.length > 40, 'the added case says why');
+  const source = readFileSync(join(ROOT, 'conformance', 'test', ADDED_FILE), 'utf8');
+  assert.equal(source.split(`test('${ADDED_CASE}'`).length - 1, 1, `${ADDED_FILE} does not hold the case once`);
+  assert.ok(Object.keys(unpack(readFileSync(join(BASELINE, 'suite.json.gz'))).files).includes(ADDED_FILE), `${ADDED_FILE} is not a file of the baseline`);
+  // The two files written for these rulings are left out of the proof's suite run, each under its ruling.
+  const block = /const AFTER_BASELINE = \[([\s\S]*?)\];/.exec(readFileSync(join(ROOT, 'tools', 'prove-refactor.mjs'), 'utf8'))![1]!;
+  for (const a of AFTER_A10) {
+    assert.ok(block.includes(`{ file: '${a.file}', ruling: '${a.ruling}' }`), `AFTER_BASELINE does not leave out ${a.file} under ruling ${a.ruling}`);
+    assert.ok(existsSync(join(ROOT, 'conformance', 'test', a.file)), `${a.file} is not a file of conformance/test/`);
+  }
+});
+
+test('PROOF-A10-02: with Addenda 9 and 10 as the build serves them, REF-4 and REF-5 pass, naming R36, R38 and R43, and REF-1 passes with R44\'s case, naming R44; the findings count and name them', () => {
+  const list = JSON.parse(readFileSync(LIST, 'utf8'));
+  const named = itemsNaming(SCRIPT_OLD);
+  const { code, out } = prove(runLast({}), 'REF-4,REF-5');
+  assert.equal(code, 0, out);
+  assert.match(out, /^REF-4\s+expected \(ruling B6, C1, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1, X6, Y1\)/m, out);
+  assert.match(out, /^REF-5\s+expected \(ruling P2-2, P3-H1, R1, R2, R36, R38, R43, RELEASE-0\.4\.0, U1, U4, U7, U8, X1\)/m, out);
+  const script = (c: string, n: number) => `expected (ruling R36): the page script of ruling R36, as it intends: ${list.pageScript[4].name}: ${SCRIPT_R1.path} (integrity ${SCRIPT_R1.integrity}) is ${SCRIPT_R36.path} (integrity ${SCRIPT_R36.integrity}) in each of the ${n} items of ${c} that name it`;
+  assert.ok(out.includes(`[REF-4] ${script('REF-4', named.ref4.length)}, the script's own response among them (REF-4 asset ${SCRIPT_R1.path} is REF-4 asset ${SCRIPT_R36.path})`), out);
+  assert.ok(out.includes(`[REF-5] ${script('REF-5', named.ref5.length)}\n`), out);
+  const style = (c: string, n: number) => `expected (ruling R36, R38, R43): the stylesheet of ruling R36, R38, R43, as it intends: ${list.pageStyle[2].name}: the stylesheet ${STYLE_R1.hash} is ${STYLE_R36.hash}, its text changed by 4 edits (ruling R36, ruling R38, ruling R36, ruling R43), in each of the ${n} items of ${c} that hold it`;
+  assert.ok(out.includes(`[REF-4] ${style('REF-4', named.ref4.length)}\n`), out);
+  assert.ok(out.includes(`[REF-5] ${style('REF-5', named.ref5.length)}\n`), out);
+  const suite = prove(runWithSuite(), 'REF-1');
+  assert.equal(suite.code, 0, suite.out);
+  assert.match(suite.out, /^REF-1\s+expected \(.*\bR44\b.*\)/m, suite.out);
+  assert.ok(suite.out.includes(`expected (ruling R44): the suite's results: the baseline's 517 tests and the case that ruling R44 added to files of the baseline, each passed (${ADDED_FILE}: ${ADDED_CASE}), as ruling R44 intends`), suite.out);
+});
+
+test("PROOF-A10-03: R1 and R2's script kept, R36's script in REF-4 only; R1's stylesheet kept, an edit of R36, R38, R43 left out or with one character more, or one page without it, fails REF-4 or REF-5", () => {
+  const ref4 = (name: string) => name.startsWith('REF-4 ');
+  const all = () => true;
+  type Items = Record<string, string>;
+  const styleThen = (edits: typeof STYLE_R36_EDITS, which: (name: string) => boolean = all) => (s: Items, r5: Items) => {
+    withLaterDecisions(s, r5, { script: true });
+    const { from, to } = laterStyle(edits);
+    withStyleMoved(s, from, to, (k) => ref4(k) && which(k));
+    withStyleMoved(r5, from, to, which);
+  };
+  const wider = STYLE_R36_EDITS.map((e, i) => (i === 3 ? { ...e, new: e.new.replace('.cfg{overflow-wrap:anywhere}', '.cfg{overflow-wrap:anywhere;}') } : e));
+  for (const [what, later, fails, said] of [
+    ["R1 and R2's script kept (the build before Addenda 9 and 10)", (s: Items, r5: Items) => withLaterDecisions(s, r5, { style: true }), ['REF-4', 'REF-5'], 'the page script of ruling R36 is missing'],
+    ["R36's script in REF-4 only, R1 and R2's in REF-5", (s: Items, r5: Items) => (withScript(s, SCRIPT_R36, ref4, { path: true, integrity: true }, SCRIPT_R1), withLaterDecisions(s, r5, { style: true })), ['REF-5'], 'page: pending, then approved: the page script of ruling R36 is missing'],
+    ["R36's path with R1 and R2's integrity", (s: Items, r5: Items) => (withScript(s, SCRIPT_R36, ref4, { path: true }, SCRIPT_R1), withScript(r5, SCRIPT_R36, all, { path: true }, SCRIPT_R1), withLaterDecisions(s, r5, { style: true })), ['REF-4', 'REF-5'], 'and the page script of ruling R36'],
+    ["R1's stylesheet kept (the build before Addenda 9 and 10)", (s: Items, r5: Items) => withLaterDecisions(s, r5, { script: true }), ['REF-4', 'REF-5'], 'the stylesheet of ruling R36, R38, R43 is missing'],
+    ["R43's edit left out, with the hash of what the others make", styleThen(STYLE_R36_EDITS.slice(0, 3)), ['REF-4', 'REF-5'], 'is not the baseline with'],
+    ["R43's edit with one character more, with the hash of what it makes", styleThen(wider), ['REF-4', 'REF-5'], 'is not the baseline with'],
+    ["R1's stylesheet kept in one page (History)", styleThen(STYLE_R36_EDITS, (k) => k !== 'REF-4 page History'), ['REF-4'], 'REF-4 page History: the stylesheet of ruling R36, R38, R43 is missing'],
+  ] as const) {
+    const { code, out } = prove(runLast({ later }), 'REF-4,REF-5', 1000);
+    assert.equal(code, 1, `${what}: ${out}`);
+    for (const c of ['REF-4', 'REF-5']) assert.match(out, new RegExp(`^${c}\\s+${(fails as readonly string[]).includes(c) ? 'different' : 'expected'}\\b`, 'm'), `${what}: ${out}`);
+    assert.ok(out.includes(said), `${what}: the output does not say ${JSON.stringify(said)}: ${out}`);
+  }
+});
+
+test("PROOF-A10-04: REF-1 without R44's case, with it failed, with another test in its place, with a test more besides it, or from a capture that keeps no names, fails, naming R44", () => {
+  const cases: [string, (m: SuiteMeta) => void, string][] = [
+    ["the case not run (the build's suite before R44)", () => {}, "the case that ruling R44 added to files of the baseline did not run (setup-pages.test.ts: PG-R44-01"],
+    ['the case failed', (m) => ((m.tests += 1), (m.failed = [...m.failed, ADDED_CASE].sort()), (m.passed = [])), "the suite's results differ (the list names 1 added case, of ruling R44)"],
+    ['another test passed in its place', (m) => ((m.tests += 1), (m.pass += 1), (m.passed = ['PG-R44-02 (R44): another case'])), 'but not the case the list names, each passed once: setup-pages.test.ts: PG-R44-01'],
+    ['a test more besides it', (m) => ((m.tests += 2), (m.pass += 2), (m.passed = [ADDED_CASE, 'another case'])), "the suite's results differ (the list names 1 added case, of ruling R44)"],
+    ['a capture that keeps no names of passing tests', (m) => ((m.tests += 1), (m.pass += 1), delete m.passed), "this run's capture keeps no names of the tests that passed, so the case that ruling R44 added cannot be checked"],
+  ];
+  for (const [what, meta, said] of cases) {
+    const { code, out } = prove(runWithSuite(() => {}, meta), 'REF-1');
+    assert.equal(code, 1, `${what}: ${out}`);
+    assert.match(out, /^REF-1\s+different\b/m, `${what}: ${out}`);
+    assert.ok(out.includes(said), `${what}: the output does not say ${JSON.stringify(said)}: ${out.slice(0, 3000)}`);
   }
 });
 
@@ -2531,7 +3044,7 @@ test('PROOF-S1-02: with R9\'s line and the three changes in the help, the proof 
   const { code, out } = prove(runWithHelp((text, withR9) => withMcpHelp(withR9(text))), 'REF-7');
   assert.equal(code, 0, out);
   assert.match(out, /^REF-7\s+expected\b.*S1-10/m, out);
-  assert.match(out, /REF-7 chopmark help, as plan R9 and ruling S1-10 intend/, out);
+  assert.match(out, /REF-7 chopmark help, as plan R9 and ruling S1-10, R8, RELEASE-0\.4\.0 intend/, out);
 });
 
 test('PROOF-S1-03: one word of a new help line changed fails the proof, which names the help', () => {
