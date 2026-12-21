@@ -249,7 +249,7 @@ mod tests {
             }
         }
         // The help text no longer offers them.
-        let text = crate::term::render(&help("0.3.0", "chopmark"), crate::term::Style::PLAIN);
+        let text = crate::term::render(&help(env!("CARGO_PKG_VERSION"), "chopmark"), crate::term::Style::PLAIN);
         for option in ["--acknowledge-trigger", "--automatic", "--accept-unseen-effects", "--allow-unencrypted-remote-database"] {
             assert!(!text.contains(option), "{option}");
         }
@@ -258,8 +258,8 @@ mod tests {
     #[test]
     fn help_fits_80_columns_and_names_the_program_as_it_was_started() {
         for name in ["chopmark", "npx chopmark"] {
-            let text = crate::term::render(&help("0.3.0", name), crate::term::Style::PLAIN);
-            assert!(text.starts_with("Chopmark 0.3.0\n"), "{text}");
+            let text = crate::term::render(&help(env!("CARGO_PKG_VERSION"), name), crate::term::Style::PLAIN);
+            assert!(text.starts_with(&format!("Chopmark {}\n", env!("CARGO_PKG_VERSION"))), "{text}");
             assert!(text.contains(&format!("\n  {name} init [options]")), "{text}");
             // Every option and variable fits on one line at 78 columns: no word is left alone.
             for line in text.lines() {

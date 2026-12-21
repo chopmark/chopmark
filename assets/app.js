@@ -38,9 +38,10 @@
   var autoMove = pref('chopmark.autoMove', true);
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
-  // A phone's width: the list and a change are pages of their own there.
+  // A width where the list and a change are pages of their own: a phone's, and up to where the
+  // three panes fit (ruling R36 of the owner's decisions; the stylesheet's 1219px rule).
   function narrow() {
-    return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);
+    return !!(window.matchMedia && window.matchMedia('(max-width: 1219px)').matches);
   }
 
   // ---- the live region ---------------------------------------------------------------
@@ -827,7 +828,7 @@
         cancel.click();
         return;
       }
-      if (doc.body.classList.contains('detail-open') && window.matchMedia('(max-width: 760px)').matches) {
+      if (doc.body.classList.contains('detail-open') && window.matchMedia('(max-width: 1219px)').matches) {
         var back = doc.querySelector('.dh .back');
         if (back) {
           e.preventDefault();

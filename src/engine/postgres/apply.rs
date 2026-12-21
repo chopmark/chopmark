@@ -1135,14 +1135,22 @@ pub async fn recover_change(writer: &ConnInfo, limits: &Limits, change: &Change,
         let _ = conn.execute("ROLLBACK").await;
     }
     conn.close().await;
+    // Ruling R33 of the owner's decisions (audit A17-2): for a change whose record already says
+    // Chopmark cannot decide it, a round that could not read it (another session holds the change's
+    // advisory lock, or chopmark.applied, which any role that can read pg_locks can learn and take;
+    // the marker table not as init made it; another database) gives no verdict and saves no reason,
+    // as one that could not reach the database does (R27). So "cannot decide", and the close, stay.
+    let cannot = crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref());
     match outcome {
-        Ok(o) => o,
+        Ok((RecoveryOutcome::Unknown(why), false)) if cannot => RecoveryOutcome::NoVerdict(why),
+        Ok((o, _)) => o,
         Err(e @ PgError::Lost(_)) => RecoveryOutcome::NoVerdict(format!("Recovery failed: {e}. Chopmark will try again.")),
+        Err(e) if cannot => RecoveryOutcome::NoVerdict(format!("Recovery failed: {e}. Chopmark will try again.")),
         Err(e) => RecoveryOutcome::Unknown(format!("Recovery failed: {e}. Chopmark will try again.")),
     }
 }
 
-async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change: &Change, seal: &Seal<'_>, key: &str) -> Result<RecoveryOutcome, PgError> {
+async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change: &Change, seal: &Seal<'_>, key: &str) -> Result<(RecoveryOutcome, bool), PgError> {
     conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     set_local_timeouts(conn, limits.recovery_lock_timeout_ms, limits.statement_timeout_ms).await?;
     // The marker table, locked against ALTER TABLE until this transaction ends, must be
@@ -1153,23 +1161,23 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
     let checked = match crate::marker::lock_and_check(conn, "ACCESS SHARE").await {
         Ok(checked) => checked,
         Err(e) if e.code() == Some("55P03") => {
-            return Ok(RecoveryOutcome::Unknown("Recovery cannot decide yet: chopmark.applied is locked by another session. Chopmark will try again.".into()));
+            return Ok((RecoveryOutcome::Unknown("Recovery cannot decide yet: chopmark.applied is locked by another session. Chopmark will try again.".into()), false));
         }
         Err(e) => return Err(e),
     };
     if !checked.differences.is_empty() {
-        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&checked.differences))));
+        return Ok((RecoveryOutcome::Unknown(format!("Recovery cannot decide: {}. Chopmark will try again.", crate::marker::sentence(&checked.differences))), false));
     }
     // The installation's seal, as seen under this lock (rulings P2-2, A3).
     let state = crate::marker::seal_state(checked.seal_column, seal.config_sealed);
     (seal.on_state)(state);
     // Another database's marker table says nothing about this change.
     if let Some(why) = other_database(conn, writer, change).await? {
-        return Ok(RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why}. Chopmark will try again.")));
+        return Ok((RecoveryOutcome::Unknown(format!("Recovery cannot decide: {why}. Chopmark will try again.")), false));
     }
     if let Err(e) = conn.query("SELECT pg_catalog.pg_advisory_xact_lock($1::pg_catalog.int8)", &[Some(key)]).await {
         if e.code() == Some("55P03") {
-            return Ok(RecoveryOutcome::Unknown("The original transaction may still be open: its lock is held. Chopmark will try again.".into()));
+            return Ok((RecoveryOutcome::Unknown("The original transaction may still be open: its lock is held. Chopmark will try again.".into()), false));
         }
         return Err(e);
     }
@@ -1195,7 +1203,7 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
     }
     let attempts: Vec<(String, TxStatus)> = xid.map(|id| (id, status)).into_iter().collect();
     let judged = verdict(marker.as_ref(), change, seal.secret, state, seal.lost_at, &attempts);
-    Ok(match (judged, marker) {
+    let outcome = match (judged, marker) {
         (Some(Judged::Applied), Some(m)) => RecoveryOutcome::Applied { transaction_id: m.transaction_id, transaction_time: m.transaction_time, note: String::new() },
         (Some(Judged::Applied), None) => RecoveryOutcome::Unknown(cannot_decide(&lost_no_row())),
         (Some(Judged::NotApplied(why)), _) => RecoveryOutcome::NotApplied(why),
@@ -1204,7 +1212,8 @@ async fn recover_in(conn: &mut Conn, writer: &ConnInfo, limits: &Limits, change:
         (Some(Judged::Unknown(why)), _) => RecoveryOutcome::Unknown(cannot_decide(&why)),
         // No row, and no reason to doubt its absence: release 0.3.0's rule and words.
         (None, _) => RecoveryOutcome::NotApplied("The transaction ended without committing (no marker row). Nothing was written.".into()),
-    })
+    };
+    Ok((outcome, true))
 }
 
 #[cfg(test)]

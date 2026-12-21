@@ -8,10 +8,11 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(format!("{ROOT}/{path}")).unwrap_or_else(|e| panic!("{path} cannot be read: {e}"))
 }
 
-/// The CHANGELOG's section for the coming release (from "## Unreleased" to the next "## ").
-fn unreleased() -> String {
+/// The CHANGELOG's section for this build's release (from its heading, `## Unreleased` or
+/// `## <version> (<date>)`, to the next "## "), found as p2_docs_tests finds it.
+fn this_release() -> String {
     let log = read("CHANGELOG.md");
-    let start = log.find("## Unreleased").expect("CHANGELOG.md has an Unreleased section");
+    let start = crate::p2_docs_tests::this_release_start(&log);
     let rest = &log[start + 3..];
     rest[..rest.find("\n## ").unwrap_or(rest.len())].to_string()
 }
@@ -120,7 +121,7 @@ fn c2_the_docs_say_the_version_is_never_guessed() {
 
 #[test]
 fn c9_the_changelog_says_when_an_old_server_is_refused_and_no_longer_that_nothing_changes_on_16() {
-    let log = unreleased();
+    let log = this_release();
     assert!(log.contains("The refusal of an old server comes before any catalog read when the server gives its version at login, and before any write in every case."));
     assert!(!log.contains("refuses a server older than 14 before it reads any catalog"));
     assert!(!log.contains("Nothing changes on Postgres 16 and later"));
@@ -147,7 +148,7 @@ fn c3_interface_shows_the_statements_init_runs_on_a_role_that_exists_and_the_set
     assert!(init.contains("format!(\"ALTER ROLE {name} IN DATABASE {} RESET ALL\"") && interface.contains("ALTER ROLE \"<role>\" IN DATABASE \"<db>\" RESET ALL;"));
     assert!(interface.contains("`pg_db_role_setting` for every setting of either role, for every database (`setdatabase` 0) or this one"));
     assert!(interface.contains("a setting changes how the role's sessions run, and Chopmark's roles must have none"));
-    let log = unreleased();
+    let log = this_release();
     assert!(log.contains("restates `CONNECTION LIMIT -1 VALID UNTIL 'infinity'`"));
 }
 
@@ -324,7 +325,7 @@ fn f3_f6_g1_interface_says_the_new_refusals_as_the_product_says_them() {
     for old in ["remove the rest", "the end of validity)", "only a superuser may reset", "only a superuser may, and", "serve's check of Chopmark's roles"] {
         assert!(!interface.contains(old), "{old:?} is still in INTERFACE");
     }
-    let log = unreleased();
+    let log = this_release();
     for words in [
         "\"To fix\" names the schema's owner and the two ways that work",
         "or have that owner drop the schema with the statement given, `DROP SCHEMA chopmark CASCADE;`",

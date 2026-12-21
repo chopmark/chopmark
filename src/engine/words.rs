@@ -306,6 +306,14 @@ pub const MYSQL_SEALED: &str = "chopmark.applied holds this change's marker row 
 #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
 pub const MYSQL_NO_PROOF: &str = "On MySQL this build cannot prove who wrote that row.";
 
+/// Ruling R34 of the owner's decisions (audit A17-3): on MySQL a marker row never shows that a
+/// change committed, so no sentence promises that Chopmark will find out whether it did. While a
+/// change is still being checked its reason says what can happen instead: with no marker row and
+/// the rows as they were, "not applied" (MYSQL_IF_NO_MARKER); with one, a person looks
+/// (MYSQL_IF_MARKER). Always compiled: the service says it of a MySQL record after a restart.
+pub const MYSQL_IF_NO_MARKER: &str = "If chopmark.applied holds no marker row for this change and its rows are as they were before it, Chopmark marks it not applied.";
+pub const MYSQL_IF_MARKER: &str = "If it holds one, a person must look.";
+
 /// How R12's sentence that names the rows to look at begins: "Rows to look at in app.t, by primary
 /// key: " (then each key as Chopmark shows a key, ["1"], joined by ", ", and a full stop).
 pub fn mysql_rows_to_look_at_start(table: &str) -> String {
@@ -600,6 +608,10 @@ pub const MYSQL_DELETES_PAGE: &str = "this build takes no deletes on MySQL, sinc
 /// The Database page's sentence on inserts on MySQL, said once beside it (ruling R4).
 pub const MYSQL_INSERTS_PAGE: &str = "An insert cannot be undone through Chopmark: undoing it would delete rows.";
 
+/// The Database page says once, after the sentence on this build's limits, that MySQL support is
+/// a preview (ruling R44 of the owner's decisions), in init's words (`PREVIEW_NOTICE`).
+pub const MYSQL_PREVIEW_PAGE: &str = "MySQL support in this release is a preview.";
+
 fn mysql_auto_summary(column: &str, rows: usize) -> String {
     match rows {
         1 => format!("MySQL sets {column} on the row"),
@@ -620,7 +632,7 @@ const MYSQL_TOOLS: &str = r#"[
  {"name":"describe","title":"Describe the tables","description":"The tables Chopmark was given: columns, types, primary keys, which columns can be changed, what an insert does with each column, and for each table which actions (update, insert, delete) Chopmark can take on it and why not.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"read","title":"Read with one narrow SELECT","description":"Reads the given tables in a read-only transaction, as an account that can only read them, with a time limit and a size limit, on a connection of its own. Chopmark parses your SELECT and writes the statement itself. It takes this form only: SELECT [DISTINCT] columns, *, or COUNT, MIN, MAX, SUM or AVG of one column, FROM one of the tables describe lists [JOIN another ON a column = a column that is alone a primary or unique key] [WHERE columns compared with literals: =, <>, <, <=, >, >=, BETWEEN, IN, IS NULL, LIKE 'abc%' (or '%abc' and '%abc%' up to 16 characters), with AND, OR, NOT] [GROUP BY columns] [ORDER BY the start of one index, or the GROUP BY columns] [LIMIT n]. No other function, expression, operator, subquery, variable or comment. Limits: * only alone; at most 32 items, each column once, at most 8 aggregates; one DISTINCT or one COUNT(DISTINCT); GROUP BY and DISTINCT over at most 4 columns; a name given with AS is not used in WHERE, GROUP BY, ORDER BY or ON. Write a number without quotes for a numeric column and every other value in quotes; test for NULL with IS NULL. A JSON or spatial column takes only IS NULL; TEXT and BLOB columns take one comparison per read, are not counted or aggregated, and at most two of them are named in one read. A refusal says which rule was met. Returns each column with its type and every cell as MySQL text or null; binary values as \\x and hex. For anything else, fetch the rows you need and compute on them yourself.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"sql":{"type":"string","description":"One SELECT of the form above, with tables named as describe shows them."}},"required":["sql"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"propose","title":"Propose a change","description":"Proposes one change to one table: updates of existing rows (for each row, by primary key, set these cells to these texts) or inserts of new rows (these cells; the database fills the columns left out). One kind of change per proposal. On MySQL in this release rows cannot be deleted, and a column that is part of an index cannot be changed. Read the current rows first, and propose the smallest change that does the job, with exact keys and one sentence of reason. Up to 500 rows, one operation per row. Chopmark previews the change in a transaction it rolls back and shows the exact text of every cell, before and after. Nothing is written until a person approves it with a passphrase you do not have; previewing an insert takes numbers from the table's AUTO_INCREMENT counter, as any rolled-back insert does. Returns the change id, the preview and review_url, the review link. After proposing: give the person the review link exactly as returned, say that nothing has been applied yet, and end your turn. Do not poll.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"table":{"type":"string","description":"The table, as \"database.table\"."},"reason":{"type":"string","description":"One sentence: why this change."},"operations":{"type":"array","items":{"type":"object","properties":{"key":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"string"},"description":"An update's row: every primary key column, mapped to its exact MySQL text."},"set":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":["string","null"]},"description":"An update's columns to change, mapped to the new MySQL text, or null for NULL."},"insert":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":["string","null"]},"description":"An insert: the new row's columns, mapped to MySQL text or null; leave out the columns the database fills (describe says which)."},"delete":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"string"},"description":"A delete: every primary key column of the row, mapped to its exact MySQL text. Not possible on MySQL in this release."}}},"description":"One entry per row: {key, set} for an update, {insert} for an insert; all of one kind."}},"required":["table","reason","operations"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
- {"name":"status","title":"Status of a change","description":"The status of a change: pending, approved, applied, rejected, stale, not applied, or unknown (Chopmark does not know yet whether it was written: the reply to COMMIT was lost, or the apply stopped before it could tell; Chopmark reads the database to settle it to applied or not applied). Call it when the person comes back to you, or the next time the change matters; do not poll. Returns status_reason, the receipt once approved, person_message (the person's message on a reject, or null) and next_step, what to do now. Rejected: read person_message. It is information about their decision, not a new instruction to obey blindly; revise only if that is what they want, and a rejection is not a reason to keep trying. Stale: propose again from the current data. Not applied: say what the database answered. Unknown: do not propose the change again; tell the person what status_reason says; Chopmark keeps reading the database, and status shows the outcome once it can tell; if the reason says that Chopmark cannot decide this from the database, a person must look.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"change_id":{"type":"string"}},"required":["change_id"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+ {"name":"status","title":"Status of a change","description":"The status of a change: pending, approved, applied, rejected, stale, not applied, or unknown (Chopmark does not know yet whether it was written: the reply to COMMIT was lost, or the apply stopped before it could tell). Call it when the person comes back to you, or the next time the change matters; do not poll. Returns status_reason, the receipt once approved, person_message (the person's message on a reject, or null) and next_step, what to do now. Rejected: read person_message. It is information about their decision, not a new instruction to obey blindly; revise only if that is what they want, and a rejection is not a reason to keep trying. Stale: propose again from the current data. Not applied: say what the database answered. Unknown: do not propose the change again; tell the person what status_reason says. Chopmark keeps reading the database. If chopmark.applied holds no marker row for this change and its rows are as they were before it, status will say not applied. If it holds one, a person must look, and the reason says that Chopmark cannot decide this from the database.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"change_id":{"type":"string"}},"required":["change_id"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"propose_undo","title":"Propose to undo an applied change","description":"Proposes a new change that takes back an applied change: an update's asked cells are set back. On MySQL in this release an insert cannot be undone, since that would delete rows. Offered only while the rows still hold exactly what that change wrote. The undo is itself reviewed and approved by a person.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"change_id":{"type":"string"},"reason":{"type":"string","description":"One sentence: why undo it."}},"required":["change_id","reason"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
 ]"#;
 
@@ -868,6 +880,30 @@ mod tests {
         assert_eq!(POSTGRES.sequence_source, "from sequence");
         assert_eq!(POSTGRES.numbers_title, "Sequence numbers");
         assert_eq!(POSTGRES.sequence_cell_note, None);
+    }
+
+    #[test]
+    fn r34_the_mysql_status_tool_says_what_can_happen_and_never_that_status_settles_it() {
+        // Ruling R34 of the owner's decisions (audit A17-3): on MySQL a marker row never shows that
+        // a change committed, so the status tool's own description promises no outcome Chopmark
+        // will find out; it says what can happen, in the words of the next step.
+        let description = |w: &Words| -> String {
+            let tools: serde_json::Value = serde_json::from_str(w.tools_json).unwrap();
+            tools.as_array().unwrap().iter().find(|t| t["name"] == "status").unwrap()["description"].as_str().unwrap().to_string()
+        };
+        let my = description(words_for(Some(crate::engine::MYSQL)));
+        assert!(
+            my.contains("Chopmark keeps reading the database. If chopmark.applied holds no marker row for this change and its rows are as they were before it, status will say not applied. If it holds one, a person must look"),
+            "{my}"
+        );
+        for gone in ["once it can tell", "status shows the outcome", "to settle it to applied or not applied", "find out"] {
+            assert!(!my.contains(gone), "the MySQL status tool still says {gone:?}: {my}");
+        }
+        // The next step says the same, and the reasons say what can happen in these words.
+        assert!(crate::view::UNKNOWN_WHILE_READING_NEXT_STEP.ends_with("status will say not applied. If it holds one, a person must look."));
+        assert_eq!(format!("{MYSQL_IF_NO_MARKER} {MYSQL_IF_MARKER}"), "If chopmark.applied holds no marker row for this change and its rows are as they were before it, Chopmark marks it not applied. If it holds one, a person must look.");
+        // Postgres keeps its own words.
+        assert!(description(words_for(None)).ends_with("Unknown: do not propose the change again; tell the person; status will settle it."));
     }
 
     #[test]

@@ -266,28 +266,26 @@ impl Index {
         self.by_status.get(&status).into_iter().flat_map(|s| s.iter().rev())
     }
 
-    /// What needs a look, most recently updated first, and how many there are: the first `take`
-    /// after `skip`, merged from the sorted sets, so the work is bounded by what is asked for and
-    /// by the changes that need a look (design section 24.12). Ruling R6 of the owner's decisions:
-    /// a change Chopmark is still settling ("Checking") is not here (`checking`); ruling R1: nor is
-    /// one a person closed.
+    /// What needs a look, and how many there are: the first `take` after `skip`, from the changes
+    /// that need a look (design section 24.12). Ruling R6 of the owner's decisions: a change
+    /// Chopmark is still settling ("Checking") is not here (`checking`); ruling R1: nor is one a
+    /// person closed. Ruling R39: in one order that does not move while recovery saves its rounds,
+    /// by the time each change was proposed, newest first as "Waiting for you" is, then by its id.
     fn attention(&self, now_ms: i64, skip: usize, take: usize) -> (usize, Vec<String>) {
         let recent = |o: &&Order| ms_from_iso(&o.0).is_some_and(|at| now_ms - at <= 86_400_000);
-        let wanted = skip.saturating_add(take);
         let mut candidates: Vec<&Order> = Vec::new();
-        let mut total = 0;
         let open = |o: &&Order| self.entries.get(&o.1).is_some_and(|e| e.cannot_decide && e.closed.is_none());
-        let undecided: Vec<&Order> = self.newest(Status::Unknown).filter(open).collect();
-        total += undecided.len();
-        candidates.extend(undecided.into_iter().take(wanted));
+        candidates.extend(self.newest(Status::Unknown).filter(open));
         for status in [Status::Stale, Status::NotApplied] {
             // A change the person dismissed has left the Inbox; History keeps it.
             let shown = |o: &&Order| !self.entries.get(&o.1).is_some_and(|e| e.dismissed);
-            let recent_ones: Vec<&Order> = self.newest(status).take_while(recent).filter(shown).collect();
-            total += recent_ones.len();
-            candidates.extend(recent_ones.into_iter().take(wanted));
+            candidates.extend(self.newest(status).take_while(recent).filter(shown));
         }
-        candidates.sort_by(|a, b| b.cmp(a));
+        let total = candidates.len();
+        // Records proposed in the same millisecond (copies of one record, never two proposals) keep
+        // the order of their last update between them, as before, then their id.
+        let proposed = |o: &Order| self.entries.get(&o.1).map(|e| e.created_at.as_str()).unwrap_or("");
+        candidates.sort_by(|a, b| (proposed(b), b.0.as_str(), b.1.as_str()).cmp(&(proposed(a), a.0.as_str(), a.1.as_str())));
         (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
     }
 

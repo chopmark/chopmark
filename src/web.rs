@@ -701,8 +701,11 @@ impl Web {
         match csrf {
             Some(csrf) => {
                 let q = query(&req);
+                // Ruling R40 of the owner's decisions: a change a person closed is not shown in the
+                // Inbox; its Inbox address shows it in History, with History's list.
+                let closed = is_change_id(rest) && self.service.store.summary(rest).is_some_and(|c| c.closed.is_some());
                 let draw = || {
-                    if q.get("in").is_some_and(|v| v == "history") {
+                    if closed || q.get("in").is_some_and(|v| v == "history") {
                         self.history(&req, &csrf, &root, &q, Some(rest))
                     } else {
                         self.inbox(&req, &csrf, &root, Some(rest), Asked::from_query(&q), None, String::new())
@@ -1442,9 +1445,10 @@ impl Web {
                 if let Some(s) = self.sessions.lock().expect("sessions").get_mut(&sid) {
                     s.say = Some(crate::detail::closed_say(recorded).to_string());
                 }
-                // To the change's own page, from .../changes/<id>/close.
+                // To the change's own page in History, from .../changes/<id>/close (ruling R40 of the
+                // owner's decisions: a closed change is not shown in the Inbox).
                 let mut r = text(303, "Recorded.");
-                r.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("../{id}")).expect("ASCII path"));
+                r.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("../{id}?in=history")).expect("ASCII path"));
                 r
             }
             Err(Decision::NotFound) => text(404, "No such change."),

@@ -653,12 +653,13 @@ pub fn chip_parts(status: Status) -> (&'static str, &'static str, &'static str) 
 
 /// The short note a list item gives a change that needs a look.
 fn look_note(c: &ChangeSummary) -> &'static str {
-    // Ruling R1 of the owner's decisions: what the person recorded, beside "Cannot decide".
+    // Ruling R1 of the owner's decisions: what the person recorded, beside "Cannot decide". Ruling
+    // R42: short enough for its line; the change's own page keeps the full sentences.
     if let Some(closed) = &c.closed {
         return match closed.recorded {
-            crate::model::Recorded::Written => "a person recorded it was written",
-            crate::model::Recorded::NotWritten => "a person recorded it was not written",
-            crate::model::Recorded::Dismissed => "closed without an outcome",
+            crate::model::Recorded::Written => "Recorded: written",
+            crate::model::Recorded::NotWritten => "Recorded: not written",
+            crate::model::Recorded::Dismissed => "Dismissed",
         };
     }
     match c.status {
@@ -717,9 +718,10 @@ pub fn is_checking(c: &ChangeSummary) -> bool {
 }
 
 impl InboxList<'_> {
-    /// Every item in the order the list shows them: needs a look, then waiting.
+    /// Every item in the order the list shows them: needs a look, being checked, then waiting.
     pub fn ids(&self) -> Vec<String> {
         let mut out: Vec<String> = self.look().iter().map(|c| c.id.clone()).collect();
+        out.extend(self.checking().iter().map(|c| c.id.clone()));
         out.extend(self.waiting_group().iter().map(|c| c.id.clone()));
         out
     }
@@ -729,24 +731,28 @@ impl InboxList<'_> {
         self.attention.iter().filter(|c| !is_checking(c)).take(ATTENTION_SHOWN).collect()
     }
 
-    /// The waiting group: the changes that wait and those Chopmark is still settling, newest
-    /// first, with the just-decided change in its place by when it was proposed.
+    /// The changes Chopmark is still settling (ruling R41 of the owner's decisions: a group of
+    /// their own, "Being checked"), newest first by when each was proposed, then by id, as
+    /// "Needs a look" is (ruling R39).
+    fn checking(&self) -> Vec<&ChangeSummary> {
+        let mut out: Vec<&ChangeSummary> = self.attention.iter().filter(|c| is_checking(c)).collect();
+        out.sort_by(|a, b| (b.created_at.as_str(), b.id.as_str()).cmp(&(a.created_at.as_str(), a.id.as_str())));
+        out
+    }
+
+    /// The waiting group: the changes a person can decide, newest first, with the just-decided
+    /// change in its place by when it was proposed. Never a change a person closed (ruling R40):
+    /// History shows it.
     fn waiting_group(&self) -> Vec<&ChangeSummary> {
         let mut out: Vec<&ChangeSummary> = self.waiting.iter().collect();
-        fn place<'b>(out: &mut Vec<&'b ChangeSummary>, x: &'b ChangeSummary) {
-            let at = out.iter().position(|c| c.created_at < x.created_at).unwrap_or(out.len());
-            out.insert(at, x);
-        }
-        for x in self.attention.iter().filter(|c| is_checking(c)) {
-            if !out.iter().any(|c| c.id == x.id) {
-                place(&mut out, x);
-            }
-        }
         if let Some(x) = self.extra
+            && x.closed.is_none()
             && !self.look().iter().any(|c| c.id == x.id)
+            && !self.checking().iter().any(|c| c.id == x.id)
             && !out.iter().any(|c| c.id == x.id)
         {
-            place(&mut out, x);
+            let at = out.iter().position(|c| c.created_at < x.created_at).unwrap_or(out.len());
+            out.insert(at, x);
         }
         out
     }
@@ -794,16 +800,30 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
             c = if needing == 1 { "change" } else { "changes" }
         ));
     }
+    // Ruling R41 of the owner's decisions: the changes Chopmark is still settling, a group of their
+    // own with the existing group heading, between "Needs a look" and "Waiting for you"; each with
+    // its neutral chip and its note (ruling R6).
+    let checking = list.checking();
+    if !checking.is_empty() {
+        let items: String = checking
+            .iter()
+            .map(|c| {
+                let third = format!("{}<span class=\"i-note\">{}</span>", status_chip(c.status, c.cannot_decide), look_note(c));
+                list_item(c, &format!("{root}changes/{}", esc(&c.id)), selected == Some(c.id.as_str()), &short_ago(&c.created_at, now_ms), &format!("Proposed {}", full_time(&c.created_at)), &third)
+            })
+            .collect();
+        let n = checking.len();
+        body.push_str(&format!(
+            "<div role=\"group\" aria-label=\"Being checked, {n} {}\"><div class=\"grp\" aria-hidden=\"true\"><span>Being checked</span><span class=\"n\">{n}</span></div>{items}</div>",
+            if n == 1 { "change" } else { "changes" }
+        ));
+    }
     let waiting = list.waiting_group();
     if !waiting.is_empty() {
         let items_list: Vec<String> = waiting
             .iter()
             .map(|c| {
-                let third = if is_checking(c) && list.attention.iter().any(|a| a.id == c.id) {
-                    // Ruling R6 of the owner's decisions: a change Chopmark is still settling,
-                    // with its neutral chip and its note, among the changes that wait.
-                    format!("{}<span class=\"i-note\">{}</span>", status_chip(c.status, c.cannot_decide), look_note(c))
-                } else if c.status != Status::Pending {
+                let third = if c.status != Status::Pending {
                     // The change just decided keeps its place until the person moves on.
                     status_chip(c.status, c.cannot_decide)
                 } else {
@@ -822,8 +842,8 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
             })
             .collect();
         let items = items_list.concat();
-        // The changes that wait and those Chopmark is still settling (ruling R6).
-        let n = list.waiting.len() + list.attention.iter().filter(|c| is_checking(c)).count();
+        // Ruling R41: only the changes a person can decide, as the header and the badge count them.
+        let n = list.waiting.len();
         if waiting.len() > TIME_GROUPS_OVER {
             // A long list is grouped by when each change was proposed (design section 26.12).
             let today = local_time(now_ms);
@@ -859,7 +879,7 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
             }
         } else {
             // With only one group there is no group heading: the pane's header says it.
-            let grp = if attention.is_empty() {
+            let grp = if attention.is_empty() && checking.is_empty() {
                 String::new()
             } else {
                 format!("<div class=\"grp\" aria-hidden=\"true\"><span>Waiting for you</span><span class=\"n\">{n}</span></div>")

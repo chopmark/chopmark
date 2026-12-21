@@ -2,7 +2,7 @@
 
 Each release is one version, the one in `Cargo.toml`. Security fixes are named as such, under their own heading.
 
-## Unreleased
+## 0.4.0 (22 December 2026)
 
 ### Security fixes
 

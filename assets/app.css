@@ -932,3 +932,42 @@ table.diff:not(.wide) th.k,.tw.only th.k{width:1%}
 }
 .cfg>span{min-width:0}
 .list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}
+@media (min-width:761px){
+ .decide:not(.reject) .decide-in{flex-wrap:wrap;row-gap:var(--s-12);padding:var(--s-10) 0}
+ .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}
+ .decide[data-mode=approve] .decide-info{min-width:min(180px,100%)}
+ .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{margin-left:auto;flex:1 1 120px;min-width:0;max-width:240px}
+ .decide[data-mode=close] .decide-in{padding:var(--s-16) 0}
+ .decide[data-mode=close] .decide-info{flex-basis:100%}
+}
+@media (min-width:761px) and (max-width:1039px),(min-width:1220px) and (max-width:1407px){
+ .decide[data-mode=approve] .decide-in{padding:var(--s-16) 0}
+ .decide[data-mode=approve] .decide-info{flex-basis:100%}
+}
+@media (min-width:761px) and (max-width:1219px){
+ .split{grid-template-columns:minmax(0,1fr)}
+ .split .detail-pane{display:none}
+ .split.show-detail .list-pane{display:none}
+ .split.show-detail .detail-pane{display:flex}
+ .list-pane{border-right:0}
+ .dh .back{display:inline-grid}
+ .item[aria-selected=true],.item[aria-current=true]{background:none;box-shadow:none}
+ .item[aria-selected=true]::before,.item[aria-current=true]::before{display:none}
+ .list div.empty-m{display:grid}
+ .split.first-run{display:flex;flex-direction:column;overflow-y:auto}
+ .split.first-run .list-pane{flex:none}
+ .split.first-run .list{flex:none;overflow:visible}
+ .split.first-run .detail-pane{display:flex;flex:none}
+ .split.first-run .detail-pane .dh{display:none}
+ .split.first-run .dscroll{overflow:visible;flex:none}
+ .d-meta{flex-wrap:wrap;height:auto;row-gap:var(--s-6)}
+ .sec-h{flex-wrap:wrap}
+}
+.diff th:not(.g) .th-n{width:max-content}
+.fact-v.chips .chip.col{flex-wrap:wrap}
+.cfg{overflow-wrap:anywhere}
+@media (max-width:760px){
+ .banner .code{flex-direction:column;align-items:stretch;padding:0 0 var(--s-8)}
+ .banner .code pre{padding:var(--s-12)}
+ .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}
+}

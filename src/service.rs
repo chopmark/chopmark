@@ -708,11 +708,14 @@ impl ChangeService {
     pub fn mark_interrupted(&self) -> Result<usize, String> {
         let mut count = 0;
         for mut change in self.store.with_status(Status::Approved)? {
-            self.set_status(
-                &mut change,
-                Status::Unknown,
-                Some("Chopmark stopped while applying this change. Recovery will find out whether it committed.".into()),
-            )?;
+            // Ruling R34 of the owner's decisions: on MySQL a marker row never shows that a change
+            // committed, so its words say what can happen; Postgres keeps its own.
+            let reason = if change.engine.as_deref() == Some(crate::engine::MYSQL) {
+                format!("Chopmark stopped while applying this change. {} {}", crate::engine::words::MYSQL_IF_NO_MARKER, crate::engine::words::MYSQL_IF_MARKER)
+            } else {
+                "Chopmark stopped while applying this change. Recovery will find out whether it committed.".to_string()
+            };
+            self.set_status(&mut change, Status::Unknown, Some(reason))?;
             count += 1;
         }
         Ok(count)

@@ -1362,7 +1362,7 @@ fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
                 icon::CLOCK,
                 "Checking whether this was written.".into(),
                 format!(
-                    "<p>Chopmark does not know yet whether {} written. It reads {db} again, every {} at first and less often while it keeps finding the same kind of answer, and marks this change Applied or Not applied once what it reads shows which. What stops it now is below.</p><p class=\"b-sm\">Do not ask the agent to propose it again yet, or the change may be made twice. Reload this page to see the latest. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"b-sm\">{}</p>",
+                    "<p>Chopmark does not know yet whether {} written. It reads {db} again, every {} at first and less often while it keeps finding the same kind of answer. What stops it now is below.</p><p class=\"b-sm\">Do not ask the agent to propose it again yet, or the change may be made twice. Reload this page to see the latest. <a class=\"link\" href=\"{}\">Reload</a></p><p class=\"b-sm\">{}</p>",
                     if view.counts.rows == 1 { "the row was".to_string() } else { format!("the {} were", plural(view.counts.rows, "row", "rows")) },
                     plural(seconds, "second", "seconds"),
                     cx.href(&view.change_id, &[]),
@@ -1806,7 +1806,9 @@ fn facts(view: &ChangeView, flag_count: usize, undo_flag: Option<&Flag>, rows_es
     };
     out.push_str(&second);
     let values = match view.action {
-        Action::Update => plural(view.rows.iter().map(|r| r.changed.len()).sum(), "changed cell", "changed cells"),
+        // Ruling R45 of the owner's decisions: the cells the agent changes; a column MySQL sets or
+        // computes itself is not among them (R3).
+        Action::Update => plural(view.rows.iter().map(|r| r.changed.iter().filter(|c| !set_by_mysql(view, c)).count()).sum(), "changed cell", "changed cells"),
         Action::Insert => format!("the {} the agent gave", plural(view.counts.asked_cells, "value", "values")),
         Action::Delete => {
             let cells: usize = view.rows.iter().map(|r| r.changed.len()).sum();
@@ -2035,7 +2037,9 @@ fn timeline(view: &ChangeView, cx: &DetailContext) -> String {
                 };
                 items.push((at, "warn", icon::WARN_SM, words));
             }
-            Status::Unknown if view.engine.as_deref() == Some(crate::engine::MYSQL) => items.push((at, "warn", icon::WARN_SM, format!("Chopmark did not learn whether it was written; it reads {db} to find out"))),
+            // Ruling R34 of the owner's decisions: on MySQL Chopmark does not read the database "to
+            // find out"; the reason says what can happen.
+            Status::Unknown if view.engine.as_deref() == Some(crate::engine::MYSQL) => items.push((at, "warn", icon::WARN_SM, "Chopmark did not learn whether it was written".to_string())),
             Status::Unknown => {
                 let words = match pg_unknown_entry(e.note.as_deref()) {
                     PgUnknown::CannotDecide => format!("Chopmark cannot decide from what {db} holds whether it was written"),
@@ -2676,7 +2680,8 @@ pub fn decided_words(view: &ChangeView) -> String {
             format!("{}. A person must look.", crate::engine::words::CANNOT_DECIDE)
         }
         Status::Unknown if crate::engine::words::unknown_while_reading(view.engine.as_deref(), view.status, view.status_reason.as_deref()) => {
-            "Chopmark does not know yet whether the rows were written, and reads the database to find out.".into()
+            // Ruling R34 of the owner's decisions: what can happen on MySQL, never that Chopmark finds out.
+            format!("Chopmark does not know yet whether the rows were written. {} {}", crate::engine::words::MYSQL_IF_NO_MARKER, crate::engine::words::MYSQL_IF_MARKER)
         }
         Status::Unknown => "The database did not answer after the commit was sent. Chopmark is checking whether the rows were written. There is nothing to do.".into(),
         Status::Approved => "Approved. Chopmark is writing it now.".into(),
@@ -3488,6 +3493,32 @@ mod tests {
         rejected.status = Status::Rejected;
         let (_, said) = detail_pane(&crate::view::change_view(&rejected, "u".into()), &cx);
         assert_eq!(said, "Update 4 rows in public.t, rejected, 2 of 9.");
+    }
+
+    #[test]
+    fn r34_on_mysql_the_live_words_and_the_timeline_never_say_that_chopmark_reads_to_find_out() {
+        // Ruling R34 of the owner's decisions (audit A17-3): on MySQL a marker row never shows that
+        // a change committed, so what the live region says right after an unsure apply says what
+        // can happen, and the Timeline's entry says only that Chopmark did not learn it.
+        let mut change = update_change(2);
+        change.engine = Some(crate::engine::MYSQL.into());
+        change.status = Status::Unknown;
+        change.status_reason = Some(format!("The reply to COMMIT was lost (x). {} {}", crate::engine::words::MYSQL_IF_NO_MARKER, crate::engine::words::MYSQL_IF_MARKER));
+        change.history.push(HistoryEntry { at: change.created_at.clone(), status: Status::Unknown, note: None });
+        let view = crate::view::change_view(&change, "u".into());
+        assert_eq!(
+            decided_words(&view),
+            "Chopmark does not know yet whether the rows were written. If chopmark.applied holds no marker row for this change and its rows are as they were before it, Chopmark marks it not applied. If it holds one, a person must look."
+        );
+        let html = render(&change, &context(Asked::default(), None));
+        assert!(html.contains("Chopmark did not learn whether it was written</span>"), "{html}");
+        for gone in ["to find out", "marks this change Applied", "once it can tell"] {
+            assert!(!html.contains(gone), "the MySQL page says {gone:?}");
+        }
+        // Postgres keeps its words.
+        let mut pg = change.clone();
+        pg.engine = None;
+        assert!(!decided_words(&crate::view::change_view(&pg, "u".into())).contains("marker row"));
     }
 
     #[test]

@@ -50,22 +50,75 @@ fn code_lines(text: &str) -> Vec<String> {
     out
 }
 
-/// The CHANGELOG's section for the coming release (from "## Unreleased" to the next "## ").
-fn unreleased() -> String {
+/// The CHANGELOG's headings of level 2 ("## "), each with the byte at which its line starts.
+fn changelog_headings(log: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in log.split_inclusive('\n') {
+        if line.starts_with("## ") {
+            out.push((at, line.trim_end()));
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// The CHANGELOG's headings of this build's release: `## Unreleased` where the file has one (the
+/// release is still being written), else those that name the version in Cargo.toml, as
+/// `## 0.4.0 (22 December 2026)` names 0.4.0. A CHANGELOG in order has exactly one.
+fn this_release_headings(log: &str) -> Vec<(usize, &str)> {
+    let all = changelog_headings(log);
+    let unreleased: Vec<(usize, &str)> = all.iter().copied().filter(|(_, h)| *h == "## Unreleased").collect();
+    if !unreleased.is_empty() {
+        return unreleased;
+    }
+    let named = format!("## {}", env!("CARGO_PKG_VERSION"));
+    let dated = format!("{named} ");
+    all.into_iter().filter(|(_, h)| *h == named || h.starts_with(&dated)).collect()
+}
+
+/// The byte at which the heading of this build's release starts in the CHANGELOG (p3_docs_tests
+/// and r8_docs_tests read the section from here too).
+pub(crate) fn this_release_start(log: &str) -> usize {
+    match this_release_headings(log).first() {
+        Some((at, _)) => *at,
+        None => panic!(
+            "CHANGELOG.md has no section for this build's release: no heading \"## Unreleased\", and none that starts \"## {}\"",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+/// The CHANGELOG's section for this build's release (from its heading, `## Unreleased` or
+/// `## <version> (<date>)`, to the next "## ").
+fn this_release() -> String {
     let log = read("CHANGELOG.md");
-    let start = log.find("## Unreleased").expect("CHANGELOG.md has an Unreleased section");
+    let start = this_release_start(&log);
     let rest = &log[start + 3..];
     rest[..rest.find("\n## ").unwrap_or(rest.len())].to_string()
+}
+
+#[test]
+fn the_changelog_has_exactly_one_section_for_this_build_s_release_and_it_is_the_first() {
+    let log = read("CHANGELOG.md");
+    let mine = this_release_headings(&log);
+    assert_eq!(
+        mine.len(),
+        1,
+        "CHANGELOG.md must have exactly one section for this build's release (\"## Unreleased\", else one that starts \"## {}\"): {mine:?}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(changelog_headings(&log).first(), mine.first(), "the section for this build's release must be the first \"## \" section of CHANGELOG.md");
 }
 
 fn any_sentence(text: &str, all: &[&str]) -> bool {
     sentences(text).iter().any(|s| all.iter().all(|w| s.contains(w)))
 }
 
-/// The Unreleased section without its MySQL part ("### MySQL, ..." to the next "### "): what it
-/// says of MySQL is not said of Postgres.
-fn unreleased_outside_mysql() -> String {
-    let u = unreleased();
+/// This build's release's section without its MySQL part ("### MySQL, ..." to the next "### "):
+/// what it says of MySQL is not said of Postgres.
+fn this_release_outside_mysql() -> String {
+    let u = this_release();
     match u.find("\n### MySQL") {
         Some(at) => {
             let rest = &u[at + 1..];
@@ -78,7 +131,7 @@ fn unreleased_outside_mysql() -> String {
 
 #[test]
 fn p2_1_the_changelog_says_postgres_now_refuses_a_change_of_more_than_20000_values() {
-    let u = unreleased_outside_mysql();
+    let u = this_release_outside_mysql();
     assert!(
         sentences(&u).iter().any(|s| s.contains("20,000") && (s.contains("Postgres") || s.contains("PostgreSQL")) && s.contains("0.3.0")),
         "CHANGELOG.md, Unreleased (outside the MySQL part): no sentence says that on Postgres a change of more than 20,000 values, which 0.3.0 accepted, is now refused"
@@ -96,7 +149,7 @@ fn p2_2_notes_states_the_released_rule_for_attempts_made_without_the_seal() {
 
 #[test]
 fn p2_2_the_changelog_names_the_seal_and_the_step_for_an_existing_installation() {
-    let u = unreleased_outside_mysql();
+    let u = this_release_outside_mysql();
     assert!(
         any_sentence(&u, &["seal", "chopmark.applied"]) && sentences(&u).iter().any(|s| s.contains("seal") && s.contains("init --replace") && (s.contains("Postgres") || s.contains("PostgreSQL"))),
         "CHANGELOG.md, Unreleased: no sentence says that the marker row on Postgres is sealed and that an existing installation gets the column with init --replace"
@@ -132,9 +185,9 @@ fn p2_3_notes_says_init_replace_ends_the_roles_sessions_on_postgres() {
 
 // ---- Addendum 1 (A1, A4, A5) ----------------------------------------------------------------------
 
-/// The CHANGELOG's section "### Upgrading from 0.3.0" under Unreleased.
+/// The CHANGELOG's section "### Upgrading from 0.3.0" under this build's release.
 fn upgrading_from_030() -> String {
-    let u = unreleased();
+    let u = this_release();
     let start = u.find("### Upgrading from 0.3.0").expect("CHANGELOG.md, Unreleased, has no section \"### Upgrading from 0.3.0\"");
     let rest = &u[start + 4..];
     rest[..rest.find("\n### ").unwrap_or(rest.len())].to_string()
@@ -217,7 +270,7 @@ fn a5_notes_lists_the_states_that_stay_unknown_on_postgres_where_mysql_says_not_
 
 #[test]
 fn d2_the_changelog_says_a_second_copy_with_no_attempt_on_record_now_ends_unknown_where_030_said_applied() {
-    let u = unreleased_outside_mysql();
+    let u = this_release_outside_mysql();
     assert!(
         sentences(&u).iter().any(|s| (s.contains("copy") || s.contains("copies")) && s.contains("unknown") && s.contains("0.3.0") && s.contains("applied") && (s.contains("attempt") || s.contains("record"))),
         "CHANGELOG.md, Unreleased (outside the MySQL part): no sentence says that a second copy of one installation, whose own record holds no attempt, now ends unknown where 0.3.0 said applied"

@@ -28,9 +28,13 @@ fn section(path: &str, heading: &str) -> String {
     text.lines().skip(start).enumerate().take_while(|(i, l)| *i == 0 || !l.starts_with(&marker)).map(|(_, l)| l).collect::<Vec<_>>().join("\n")
 }
 
-/// The CHANGELOG's section for the coming release (from "## Unreleased" to the next "## ").
-fn unreleased() -> String {
-    section("CHANGELOG.md", "## Unreleased")
+/// The CHANGELOG's section for this build's release (from its heading, `## Unreleased` or
+/// `## <version> (<date>)`, to the next "## "), found as p2_docs_tests finds it.
+fn this_release() -> String {
+    let log = read("CHANGELOG.md");
+    let start = crate::p2_docs_tests::this_release_start(&log);
+    let heading = log[start..].lines().next().unwrap_or_default();
+    section("CHANGELOG.md", heading)
 }
 
 /// The sentences of a Markdown text: each line on its own (a heading, a bullet, a paragraph),
@@ -112,14 +116,14 @@ fn r8_02_the_docs_say_mysql_is_in_the_download_as_a_preview() {
         ("docs/NOTES.md, Status of this build", section("docs/NOTES.md", "## Status of this build")),
         ("docs/NOTES.md, MySQL", section("docs/NOTES.md", "## MySQL")),
         ("docs/INTERFACE.md", read("docs/INTERFACE.md")),
-        ("CHANGELOG.md, Unreleased", unreleased()),
+        ("CHANGELOG.md, Unreleased", this_release()),
     ] {
         assert!(sentences(&text).iter().any(|s| says_mysql_preview(s)), "{place}: no sentence says that MySQL is a preview");
     }
     // NOTES' and the CHANGELOG's headings on MySQL say preview, and not that it is out of the default build.
     let heading = read("docs/NOTES.md").lines().find(|l| l.starts_with("## MySQL")).expect("NOTES has a MySQL section").to_string();
     assert!(names_a_preview(&heading) && !heading.contains("not in the default build"), "NOTES' MySQL heading: {heading}");
-    let log = unreleased();
+    let log = this_release();
     let headings: Vec<&str> = log.lines().filter(|l| l.starts_with('#') && l.contains("MySQL")).collect();
     assert!(headings.iter().any(|h| names_a_preview(h)), "the CHANGELOG's coming release has no MySQL heading that says preview: {headings:?}");
     assert!(!headings.iter().any(|h| h.contains("not in the default build")), "the CHANGELOG's MySQL heading still says not in the default build: {headings:?}");
@@ -134,7 +138,7 @@ fn r8_03_no_doc_says_the_download_is_without_mysql() {
         ("docs/NOTES.md", read("docs/NOTES.md")),
         ("docs/INTERFACE.md", read("docs/INTERFACE.md")),
         ("docs/DESIGN.md", read("docs/DESIGN.md")),
-        ("CHANGELOG.md, Unreleased", unreleased()),
+        ("CHANGELOG.md, Unreleased", this_release()),
     ] {
         for words in GONE {
             assert!(!text.contains(words), "{place} still says {words:?}");

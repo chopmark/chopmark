@@ -338,7 +338,13 @@ mod tests {
         ];
         let lines = ready_lines(vec![], "app on 127.0.0.1:5432", "Postgres 16.4", &tables, vec![], (1, 2, 30), "http://localhost:7420", (7420, 7420));
         let text = render(&lines, plain);
-        assert!(text.starts_with("Chopmark 0.3.0\n\nDatabase\n  app on 127.0.0.1:5432, Postgres 16.4\n\nTables for the agent\n  public.customers   update, insert, delete\n"), "{text}");
+        assert!(
+            text.starts_with(&format!(
+                "Chopmark {}\n\nDatabase\n  app on 127.0.0.1:5432, Postgres 16.4\n\nTables for the agent\n  public.customers   update, insert, delete\n",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
         assert!(text.contains("\n                     No update: trigger \"t\" runs on update\n"), "{text}");
         assert!(text.contains("\n  public.gone        nothing\n                     Not supported: the table was not found\n"), "{text}");
         assert!(text.contains("\nChanges\n  1 change was being applied when Chopmark last stopped; its outcome is\n  unknown until recovery finishes.\n  Removed 2 decided changes older than 30 days.\n"), "{text}");

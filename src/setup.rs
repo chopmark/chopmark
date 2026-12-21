@@ -581,13 +581,17 @@ pub const READER_HEADING: &str = "Chopmark's reading role cannot log in.";
 pub const READER_FIND: &str = "Find out what changed for that role: its password, whether it may log in, or the database's rules for logins. Something changed it.";
 /// Ruling R5 of the owner's decisions: then how to set both roles up again.
 pub const READER_REPLACE: &str = "Then, to set both roles up again, stop serve and run npx chopmark init --replace: it gives both roles new passwords.";
+/// The command in `READER_REPLACE`, which the page shows in code type and breaks only at its
+/// spaces, never inside its flag (ruling R43 of the owner's decisions).
+const READER_COMMAND: &str = "npx chopmark init --replace";
 
 /// The banner's middle: the reader's name, what does not work, and what still does; then what to
 /// find out, and how to set both roles up again (ruling R5 of the owner's decisions), with the
 /// exact command of this setup to copy.
 fn reader_banner(reader: &str, writer: &str, replace: &str) -> String {
+    let sentence = READER_REPLACE.replacen(READER_COMMAND, "<span class=\"mono\">npx chopmark init <span class=\"nw\">--replace</span></span>", 1);
     format!(
-        "<section class=\"banner warn\" aria-labelledby=\"rdH\">{}<div><h3 id=\"rdH\">{READER_HEADING}</h3><p>The database refused the login of <span class=\"mono\"><span class=\"name\">{}</span></span>, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as <span class=\"mono\"><span class=\"name\">{}</span></span>.</p><p>{READER_FIND}</p><p>{READER_REPLACE}</p>{}</div></section>",
+        "<section class=\"banner warn\" aria-labelledby=\"rdH\">{}<div><h3 id=\"rdH\">{READER_HEADING}</h3><p>The database refused the login of <span class=\"mono\"><span class=\"name\">{}</span></span>, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as <span class=\"mono\"><span class=\"name\">{}</span></span>.</p><p>{READER_FIND}</p><p>{sentence}</p>{}</div></section>",
         icon::WARN,
         text_markup(reader),
         text_markup(writer),
@@ -686,9 +690,27 @@ pub fn database_page(d: &DatabaseView) -> String {
             let reads = if found == all.len() && found > 1 { format!("it can read all {found}") } else { format!("it can read {found}") };
             let shared = shared_reasons(&changeable);
             let rows: String = changeable.iter().chain(read_only.iter()).map(|t| table_row(t, d.max_rows, &shared)).collect();
-            let mut once: String = shared.iter().map(|line| format!("<p class=\"cfg\">{}<span>{line}</span></p>", icon::WARN_SM)).collect();
+            // Ruling R44 of the owner's decisions: on MySQL, once, that MySQL support in this
+            // release is a preview, as a sentence of its own after the one that states this
+            // build's limits (no deletes), or alone when no table shares that sentence.
+            let mysql = d.words.product == crate::engine::words::MYSQL.product;
+            let deletes = esc(crate::engine::words::MYSQL_DELETES_PAGE);
+            let mut preview = mysql;
+            let mut once = String::new();
+            for line in &shared {
+                let said = if preview && line.contains(&deletes) {
+                    preview = false;
+                    format!(" {}", crate::engine::words::MYSQL_PREVIEW_PAGE)
+                } else {
+                    String::new()
+                };
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{line}{said}</span></p>", icon::WARN_SM));
+            }
+            if preview {
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_PREVIEW_PAGE));
+            }
             // Ruling R4 of the owner's decisions: on MySQL, once, that an insert cannot be undone.
-            if d.words.product == crate::engine::words::MYSQL.product && changeable.iter().any(|t| t.action(Action::Insert).possible) {
+            if mysql && changeable.iter().any(|t| t.action(Action::Insert).possible) {
                 once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_INSERTS_PAGE));
             }
             format!(

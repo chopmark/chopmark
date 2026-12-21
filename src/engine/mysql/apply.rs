@@ -117,7 +117,9 @@ fn show(cell: Option<&Cell>) -> String {
 /// Why the outcome is unknown when chopmark.applied could not be read.
 fn unreadable(e: &WireError) -> String {
     format!(
-        "Chopmark could not read chopmark.applied to see whether an earlier attempt applied this change ({e}). Nothing was written by this attempt; Chopmark will find out from the marker table"
+        "Chopmark could not read chopmark.applied to see whether an earlier attempt applied this change ({e}). Nothing was written by this attempt. {} {}",
+        crate::engine::words::MYSQL_IF_NO_MARKER,
+        crate::engine::words::MYSQL_IF_MARKER
     )
 }
 
@@ -1014,7 +1016,9 @@ fn commit_unknown(outcome: &TxOutcome, left: &str) -> String {
         Some(CommitReply::Untrusted) => format!("{COMMIT_UNTRUSTED} ({why})"),
         _ => format!("{COMMIT_NOT_SENT} ({why})"),
     };
-    format!("{what}. {left}. Chopmark will find out whether it committed from its marker row in chopmark.applied.")
+    // Ruling R34 of the owner's decisions: what can happen on MySQL, never that Chopmark will find
+    // out from the marker row whether it committed.
+    format!("{what}. {left}. {} {}", crate::engine::words::MYSQL_IF_NO_MARKER, crate::engine::words::MYSQL_IF_MARKER)
 }
 
 /// How an apply that stopped before COMMIT saw its transaction end, for its sentences (review
@@ -1330,8 +1334,12 @@ pub async fn recover(engine: &MySqlEngine, change: &Change) -> RecoveryOutcome {
             // Ruling R27 of the owner's decisions (audit A16-1): a round that could not reach MySQL
             // gives no verdict and saves no reason, so a change Chopmark could not decide stays so,
             // and can be closed, while the database is away. The service shows the sentence while
-            // it lasts.
-            if round == Round::Unreachable { RecoveryOutcome::NoVerdict(reason) } else { RecoveryOutcome::Unknown(reason) }
+            // it lasts. Ruling R33 (audit A17-2): for a change whose record already says Chopmark
+            // cannot decide it, any round that could not read it (another session holds the
+            // change's lock, or the marker row) gives no verdict either, so holding a lock that any
+            // account can take does not take "cannot decide", and the close, away.
+            let cannot = crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref());
+            if round == Round::Unreachable || (cannot && round != Round::Read) { RecoveryOutcome::NoVerdict(reason) } else { RecoveryOutcome::Unknown(reason) }
         }
         other => {
             engine.pace.forget(&change.id);

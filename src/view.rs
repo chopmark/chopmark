@@ -501,9 +501,10 @@ pub const NOT_APPLIED_AS_SEEN_NEXT_STEP: &str = "Tell the person what Chopmark f
 pub const NOT_APPLIED_THIS_ATTEMPT_NEXT_STEP: &str = "Tell the person what Chopmark found (status_reason): this attempt wrote nothing, and whether the change was written before is not known. Propose it again only if the person still wants it after looking at the rows.";
 
 /// The next step for any other unknown MySQL change (audit M6-14, M6-16): true whether the apply
-/// sent COMMIT or not, and whether what stops recovery passes by itself or needs a person.
-pub const UNKNOWN_WHILE_READING_NEXT_STEP: &str =
-    "Do not propose this change again. Tell the person what status_reason says: Chopmark keeps reading the database to find out whether the change was written, and status shows the outcome once it can tell.";
+/// sent COMMIT or not, and whether what stops recovery passes by itself or needs a person. Ruling
+/// R34 of the owner's decisions (audit A17-3): on MySQL a marker row never shows that a change
+/// committed, so it says what can happen, never that status shows the outcome once Chopmark can tell.
+pub const UNKNOWN_WHILE_READING_NEXT_STEP: &str = "Do not propose this change again. Tell the person what status_reason says. Chopmark keeps reading the database. If chopmark.applied holds no marker row for this change and its rows are as they were before it, status will say not applied. If it holds one, a person must look.";
 
 /// The next step for a change that went stale because it was reviewed on another kind of
 /// database (audit R1-13): no other data would make it apply here.
