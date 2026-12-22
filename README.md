@@ -3,10 +3,7 @@
 <p><a href="https://github.com/chopmark/chopmark/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/chopmark/chopmark/ci.yml?branch=main&label=tests&style=flat-square&labelColor=18181b" alt="Tests on main"></a> <a href="https://www.npmjs.com/package/chopmark"><img src="https://img.shields.io/npm/v/chopmark?style=flat-square&labelColor=18181b&label=npm" alt="npm version"></a>
 <img src="https://img.shields.io/badge/status-not_yet_reviewed_for_production-3f3f46?style=flat-square&labelColor=18181b" alt="Status: not yet reviewed for production use"> <img src="https://img.shields.io/badge/licence-Apache--2.0-3f3f46?style=flat-square&labelColor=18181b" alt="Licence: Apache-2.0">
 <img src="https://img.shields.io/badge/Postgres-14+-3f3f46?style=flat-square&labelColor=18181b&logo=postgresql&logoColor=fafafa" alt="Postgres 14 or later"> <img src="https://img.shields.io/badge/MySQL-preview-3f3f46?style=flat-square&labelColor=18181b&logo=mysql&logoColor=fafafa" alt="MySQL: preview">
-<img src="https://img.shields.io/badge/speaks-MCP-3f3f46?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Speaks MCP"></p>
-<!-- Glama: uncomment once the listing exists.
-<p><a href="https://glama.ai/mcp/servers/@chopmark/chopmark"><img width="380" height="200" src="https://glama.ai/mcp/servers/@chopmark/chopmark/badge" alt="Chopmark MCP server on Glama"></a></p>
--->
+<img src="https://img.shields.io/badge/speaks-MCP-3f3f46?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Speaks MCP"> <a href="https://glama.ai/mcp/servers/chopmark/chopmark"><img src="https://glama.ai/mcp/servers/chopmark/chopmark/badges/score.svg" height="20" alt="Chopmark MCP server: quality and maintenance score on Glama"></a></p>
 <p><a href="https://chopmark.dev/docs/"><b>Documentation</b></a> · <a href="https://chopmark.dev/docs/quick-start/">Quick start</a> · <a href="#install">Install</a> · <a href="#connect-an-agent-over-stdio">Connect an agent</a> · <a href="#how-it-works">How it works</a> · <a href="#what-this-stops-and-what-it-does-not">What it stops</a> · <a href="https://chopmark.dev/blog/">Blog</a></p>
 </div>
 
