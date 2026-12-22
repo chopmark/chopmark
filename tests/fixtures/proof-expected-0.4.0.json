@@ -21,7 +21,8 @@
     "The decide path (U1-rulings-page-states.md, Addendum 2, X1 and X2; Addendum 3, X6; Addendum 4, Y1 and Y2). No statement's text changes; who sends two of them does. \"loop-role\" (X1): every loop whose name starts with \"loops\" and that runs as the role a configuration of its cluster names \"from\" (in its \"roles\", for the loop's database) runs as the role that configuration names \"to\", with the same rounds; a loop that no configuration names so, or that configurations name with two roles, is left as it is. \"beside-loop\" (X1): beside every loop whose name starts with \"loops\", sessions named \"sessions\" run as the role the configuration names \"role\", on the same database (over TLS when the loop is), each exactly \"events\". How many run follows how many rounds the loop ran, which is timing, so on both sides such sessions are compared as a loop's rounds are: the set of distinct sessions, each whole; at least one beside each such loop, none anywhere else; their number, and that an approval's runs before its passphrase is tried, are not compared (a rejection runs neither, ruling R2 of the owner's decisions). \"pageScript\" X1: the script changed a third time, from the script U1 names as new. \"sentences\" X6: the scenario's six refused proposes say their short reasons on the Agent page, each entry naming its row by the reason of the row before it, which U8's entry or the X6 entry before it made, so they are made in the list's order; the two refused reads, whose refusal is the database's own text, still say that the agent's answer said why. \"sentences\" Y1: the health answer has the field readerCanLogIn. page-decide.test.ts, written for X1 to X4 (Y2), is left out of the proof's suite run; setup-pages.test.ts, changed for X6, sends what B0's sent and needs no changedFiles entry.",
     "The owner's decisions of 21 December (R1-rulings-owner-decisions.md, R1 to R31). No statement Chopmark sends on Postgres changes: a rejection no longer runs the decision's health check and reader check (R2), which changes no loop's set of distinct rounds, and a close (R1) runs in none of the proof's cases. \"pageScript\" R1, R2: the review app's script changed a fourth time in this release, from the script X1 names as new. \"pageStyle\" R1: the stylesheet changed a second time, from the text the page states' entry names as new; its edits give a close's bar the passphrase field's room and entrance that Approve's has, and let the three buttons of a change Chopmark cannot decide wrap on a phone; it is made after the first. \"sentences\" R8: the help's last line on the build that ships, which has MySQL support, made after plan step R9's line. Every other change of these rulings (the bars and the decision bar while deciding is off, the reading role that cannot log in, the refused Database page, a change Chopmark cannot decide and its close, the \"Checking\" changes in the Inbox, MySQL's pages) is in states the scenario does not reach, so no entry names it; close-unknown.test.ts (R1), close-outage.test.ts (R27) and preview-notice.test.ts (R8), written for them, are left out of the proof's suite run; the cases changed in review-pages.test.ts send what B0's sent.",
     "The version commit of release 0.4.0 (ruling RELEASE-0.4.0: docs/RELEASING.md, release step 1, the last step of the order of work in R1-rulings-owner-decisions.md, on the owner's word). \"sentences\" RELEASE-0.4.0: the build says 0.4.0 where B0 says 0.3.0, in exactly five forms, each in the items it lists: the version beside the name on every page (REF-4, REF-5), the server's name and version in MCP answers (REF-4), the first line of help and of serve's ready lines (REF-7, REF-5, REF-2), init's first line (REF-7, REF-9), and chopmark version (REF-7). The version anywhere else, or kept in a listed item, is different. \"deps\" (REF-6), a kind of its own: in cargo tree's two trees and in its set of crates and features, the whole line \"line\".old, exactly once, becomes \"line\".new (the set is sorted again); Cargo.lock's sha256 must be \"cargoLock\".sha256.old in B0 and \"cargoLock\".sha256.new now, the new being the old file with \"cargoLock\".old made \"cargoLock\".new, once (tools/prove-refactor.test.ts checks that against the repository's Cargo.lock). Any other change of a tree, a feature or Cargo.lock is different.",
-    "Addenda 9 and 10 of the owner's decisions (R32 to R45; the build of 22 December). No statement Chopmark sends on Postgres changes: R33 keeps a change marked \"cannot decide\" when a recovery round cannot read it, which runs in none of the proof's cases but close-lock-held.test.ts, left out. \"pageScript\" R36: the script changed a fifth time (every width up to 1219 pixels shows one pane), from the script R1 and R2 name as new. \"pageStyle\" R36, R38, R43: the stylesheet changed a third time, from the text R1's entry names as new, by four edits that each add rules at its end. \"addedCases\" (REF-1), a kind of its own: cases a ruling added to a test file of the baseline, by file and exact name; the run has exactly that many tests and passes more than the baseline, each such case passed once by name (the capture keeps the names of the tests that passed), and the failed and skipped tests are the baseline's; a named case that did not run or did not pass, another test more, or a capture without names, is a difference. R44 adds one case to setup-pages.test.ts. Every other change of these rulings (R39's order of Needs a look, R40's History for a closed change, R41's group \"Being checked\" and the count of \"Waiting for you\", R42's notes, R43's command spans in the reader banner, R34, R44 and R45 on MySQL) is in states the scenario does not reach, so no entry names it; inbox-order.test.ts, written for R39, is left out; the cases changed in review-pages, setup-pages, close-unknown and close-outage send what B0's sent or are left out."
+    "Addenda 9 and 10 of the owner's decisions (R32 to R45; the build of 22 December). No statement Chopmark sends on Postgres changes: R33 keeps a change marked \"cannot decide\" when a recovery round cannot read it, which runs in none of the proof's cases but close-lock-held.test.ts, left out. \"pageScript\" R36: the script changed a fifth time (every width up to 1219 pixels shows one pane), from the script R1 and R2 name as new. \"pageStyle\" R36, R38, R43: the stylesheet changed a third time, from the text R1's entry names as new, by four edits that each add rules at its end. \"addedCases\" (REF-1), a kind of its own: cases a ruling added to a test file of the baseline, by file and exact name; the run has exactly that many tests and passes more than the baseline, each such case passed once by name (the capture keeps the names of the tests that passed), and the failed and skipped tests are the baseline's; a named case that did not run or did not pass, another test more, or a capture without names, is a difference. R44 adds one case to setup-pages.test.ts. Every other change of these rulings (R39's order of Needs a look, R40's History for a closed change, R41's group \"Being checked\" and the count of \"Waiting for you\", R42's notes, R43's command spans in the reader banner, R34, R44 and R45 on MySQL) is in states the scenario does not reach, so no entry names it; inbox-order.test.ts, written for R39, is left out; the cases changed in review-pages, setup-pages, close-unknown and close-outage send what B0's sent or are left out.",
+    "Addenda 11 and 12 of the owner's decisions (R46 to R57; the last build of 22 December). No statement Chopmark sends on Postgres changes. \"pageScript\" R50, R52: the script changed a sixth time (the Inbox header's parts taken whole; \"Try now\" keeps focus and says \"Still not reachable.\"), from the script R36 names as new. \"pageStyle\" R53, R56, R57: the stylesheet changed a fourth time, from the text the third entry names as new, by six edits. \"sentences\" R52: the Database page's box of the table of tables is a named region a keyboard can reach and scroll. \"addedCases\" R52: one case added to app-script.test.ts and one to setup-pages.test.ts (the cases R52 added to page-decide.test.ts are in a file left out). Every other change of these rulings is in states the scenario does not reach (R46's order of History, which the scenario's History holds already; R47 to R49, R54 and R55 on changes Chopmark cannot decide and closed ones; R50's third part of the Inbox header while a change is being checked; R52's banners while deciding is off and the reader banner; R51 and the code-type names on MySQL), so no entry names it."
   ],
   "paragraphs": [
     {
@@ -365,6 +366,18 @@
         {
           "case": "REF-7",
           "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "R52",
+      "name": "the Database page: the box that holds the table of tables is a named region a keyboard can reach and scroll (\"Tables the agent may change, scrolls sideways\"), as the rows table's wrapper is",
+      "old": "<div class=\"tbl rows\">⏎\n<table class=\"grid\" aria-label=\"Tables the agent may change\">⏎\n",
+      "new": "<div class=\"tbl rows\" role=\"region\" tabindex=\"0\" aria-label=\"Tables the agent may change, scrolls sideways\">⏎\n<table class=\"grid\" aria-label=\"Tables the agent may change\">⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Database"
         }
       ]
     },
@@ -779,6 +792,24 @@
         "path": "/app-c6795fe68fd2.js",
         "integrity": "sha256-xnlf5o/Sn3SPKO6ie/l0PBtCMrnuGOneVkJBnGO8suY="
       }
+    },
+    {
+      "ruling": "R50, R52",
+      "name": "the review app's script takes the Inbox header's parts whole when the list is fetched again, so the header counts every group it shows (R50); \"Try now\" leaves focus on a control and says \"Still not reachable.\" when the database is still away (R52); so its bytes, its path and its integrity value change a sixth time in this release, from the script R36 names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "c6795fe68fd29f748f28eea27bf9743c1b4232b9ee18e9de5642419c63bcb2e6",
+        "path": "/app-c6795fe68fd2.js",
+        "integrity": "sha256-xnlf5o/Sn3SPKO6ie/l0PBtCMrnuGOneVkJBnGO8suY="
+      },
+      "new": {
+        "sha256": "6d3ac27ae2555a52666542c723d65e755b11b9130e1b7e18255dbcc63f976394",
+        "path": "/app-6d3ac27ae255.js",
+        "integrity": "sha256-bTrCeuJVWlJmZULHI9ZedVsRuRMOG34YJV28xj+XY5Q="
+      }
     }
   ],
   "pageStyle": [
@@ -899,6 +930,60 @@
           "name": "three small wraps: a column's name in a table header and a column's chip break between words, not inside a name, and a socket path wraps inside its box; and on a phone a banner's command block stands above its copy button",
           "old": " .sec-h{flex-wrap:wrap}\n}\n",
           "new": " .sec-h{flex-wrap:wrap}\n}\n.diff th:not(.g) .th-n{width:max-content}\n.fact-v.chips .chip.col{flex-wrap:wrap}\n.cfg{overflow-wrap:anywhere}\n@media (max-width:760px){\n .banner .code{flex-direction:column;align-items:stretch;padding:0 0 var(--s-8)}\n .banner .code pre{padding:var(--s-12)}\n .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n"
+        }
+      ]
+    },
+    {
+      "ruling": "R53, R56, R57",
+      "name": "the review app's one stylesheet puts the passphrase field under its label's first letter (R53), keeps History's tabs, the rows and the back control readable between 761 and 1219 pixels (R56), and balances a two-line decision sentence of at least forty letters and fits the note under an insert's receipt (R57), so its text in every page and its hash in the Content-Security-Policy header change a fourth time in this release, from the stylesheet R36, R38 and R43's entry names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "e71adfae8ecbfdf68c28cfa3c4c698c92293c8cf4d0b304a8bab55f317bc861c",
+        "hash": "sha256-5xrfro7L/faMKM+jxMaYySKTyM9NCzBKi6tV8xe8hhw="
+      },
+      "new": {
+        "sha256": "e3bcb29e79c8c69164a868c339ebfa7677b27f4d4c5c61cb20f520316386d601",
+        "hash": "sha256-47yynnnIxpFkqGjDOev6dneyf01MXGHLIPUgMWOG1gE="
+      },
+      "edits": [
+        {
+          "ruling": "R57",
+          "name": "the note under an insert's receipt, which holds no request to paste, takes the width of the paragraph above it",
+          "old": ".rc-undo code.ask{font-family:var(--mono);font-size:var(--fs-12);color:var(--text);overflow-wrap:anywhere}\n",
+          "new": ".rc-undo code.ask{font-family:var(--mono);font-size:var(--fs-12);color:var(--text);overflow-wrap:anywhere}\n.rc-undo:not(:has(.ask)){max-width:calc(80ch * 12 / 13)}\n"
+        },
+        {
+          "ruling": "R57",
+          "name": "from 761 pixels up a decision bar's sentence keeps at least forty letters' width, and a two-line sentence is balanced, but for the approve step's (Addendum 12)",
+          "old": " .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n",
+          "new": " .decide:not(.reject) .decide-info{min-width:min(40ch,100%)}\n .decide:not([data-mode=approve]) .decide-info .one{text-wrap:balance}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "a close's passphrase field starts under its label's first letter, with the buttons kept to the right",
+          "old": " .decide[data-mode=close] .decide-info{flex-basis:100%}\n}\n",
+          "new": " .decide[data-mode=close] .decide-info{flex-basis:100%}\n .decide[data-mode=close] .pass{margin-left:calc(var(--icon) + var(--s-8));flex-basis:0}\n}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "where the approve step's label stands above the field, the field starts under its first letter too",
+          "old": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n",
+          "new": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n .decide[data-mode=approve] .pass{margin-left:calc(var(--icon) + var(--s-8))}\n}\n"
+        },
+        {
+          "ruling": "R56",
+          "name": "from 761 to 1219 pixels History's filter tabs keep their desktop width, the single list's rows are capped so a title and its time stay together, and the back control shows its name beside the arrow",
+          "old": " .sec-h{flex-wrap:wrap}\n}\n",
+          "new": " .sec-h{flex-wrap:wrap}\n .seg a{flex:0 1 calc((var(--list) - 2 * var(--s-8) - 3 * var(--s-2)) / 4)}\n .list .item{max-width:70ch}\n .dh .back{width:auto;grid-auto-flow:column;gap:var(--s-6);padding:0 var(--s-8) 0 var(--s-6)}\n .dh .back::after{content:attr(aria-label);font-size:var(--fs-12);line-height:var(--lh-16)}\n}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "at 360 pixels and less a close's passphrase field takes the row and its buttons go under it",
+          "old": " .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n",
+          "new": " .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n@media (max-width:360px){\n .decide[data-mode=close] .pass{flex-basis:100%}\n .decide[data-mode=close] .decide-actions{width:100%}\n}\n"
         }
       ]
     }
@@ -1216,6 +1301,22 @@
         "PG-R44-01 (R44): the Postgres Database page never says \"preview\""
       ],
       "why": "ruling R44 has the MySQL Database page say once that MySQL support in this release is a preview; this case, added to a file of the baseline, checks that the Postgres Database page never says so. It reads the Database page as the file's other cases do, so its sessions are compared as any."
+    },
+    {
+      "ruling": "R52",
+      "file": "app-script.test.ts",
+      "cases": [
+        "PG-R52-06 (R52): the script holds the sentence \"Try now\" says when the database is still not reachable: \"Still not reachable.\""
+      ],
+      "why": "ruling R52 has \"Try now\" say when the database is still not reachable; this case, added to a file of the baseline, reads the page script as the file's other cases do and checks that it holds the sentence."
+    },
+    {
+      "ruling": "R52",
+      "file": "setup-pages.test.ts",
+      "cases": [
+        "PG-R52-03 (R52): the Database page's tables box is a named region a keyboard can reach and scroll (role=\"region\", tabindex=\"0\", aria-label \"Tables the agent may change, scrolls sideways\")"
+      ],
+      "why": "ruling R52 makes the Database page's tables box a named region a keyboard can reach and scroll; this case, added to a file of the baseline, reads the Database page as the file's other cases do."
     }
   ]
 }
