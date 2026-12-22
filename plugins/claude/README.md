@@ -11,6 +11,14 @@ Chopmark has two parts. You run the first one yourself; this plugin only adds th
 1. In your project, once: run `npx chopmark init`. It asks for your Postgres or MySQL connection string, the tables the agent may see and an approval passphrase, shows the SQL it will run, and runs it only after you type `apply`. It prints an agent token.
 2. Keep `npx chopmark serve` running. It holds the database passwords and serves the review page on this machine.
 
+Then install the plugin from Chopmark's own marketplace, in Claude Code 2.1.275 or later:
+
+```
+/plugin install chopmark --marketplace chopmark/chopmark
+```
+
+On an earlier Claude Code, run `/plugin marketplace add chopmark/chopmark` and then `/plugin install chopmark@chopmark`.
+
 When you enable the plugin, it asks for the agent token (stored in Claude Code's credential store) and, if serve uses another port than 7420, the address serve prints under Agent.
 
 ## What this plugin runs, sends and fetches
