@@ -3,7 +3,7 @@
 # compiler and Rust, then runs tools/release-target.sh for this machine's target.
 # Building on glibc 2.28 makes a binary that runs on glibc 2.28 and later.
 #
-#   docker run --rm -e RUSTUP_TOOLCHAIN -v "$PWD:/chopmark" -w /chopmark <almalinux:8 image> tools/release-linux.sh <target>
+#   docker run --rm -e RUSTUP_TOOLCHAIN -v "$PWD:/src/chopmark-release-build" -w /src/chopmark-release-build <almalinux:8 image> tools/release-linux.sh <target>
 #
 # rustup-init is checked against the SHA-256 below; rustup checks the toolchain it fetches.
 set -eu
