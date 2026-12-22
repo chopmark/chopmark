@@ -63,6 +63,19 @@
 //              checked or one Chopmark cannot decide, says "Chopmark did not learn whether it was
 //              written" and never that Chopmark reads the database "to find out"
 //
+// Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026), written by
+// the test author before the build:
+//
+//   MY-R51-01  the Database page's Server fact holds the version, then a chip of the neutral class
+//              ("chip", as "Checking" has) that reads "Preview"; the sentence of R44 stays
+//   MY-R52-03  the Database page's tables box is a named region a keyboard can reach and scroll
+//              (role="region", tabindex="0", aria-label "Tables the agent may change, scrolls sideways")
+//   MY-R52-04  each row the "cannot decide" banner names to look at holds a visually hidden "to look
+//              at" in its header cell and has tabindex="-1"
+//
+// R50 (Addendum 11) changed MY-R6-01 through the shared beingCheckedProblems: the Inbox header must
+// also end with "· 1 being checked" (it read only "N waiting" and the badge).
+//
 // The states are reached as the capture of 20 December did (ui-states/scripts/groupA.ts): init
 // through the fault proxy; a lost reply to COMMIT, then the row changed by another session, read
 // by recovery until it says "cannot decide"; a COMMIT that never reached the server; a marker row
@@ -650,7 +663,9 @@ test('MY-R6-02 (R6): the "cannot decide" page names the row to look at outside t
   if (!/\b(?:id|row)\b\W{0,4}1\b/i.test(outside)) problems.push(`outside the box of what Chopmark found, the banner does not name the row to look at (id 1): ${JSON.stringify(outside)}`);
   const table = P.byClass(pane, 'diff', 'table')[0] ?? '';
   const rows = [...table.matchAll(/<tr\b[^>]*\bid="row-\d+"[^>]*>/g)].map((m) => P.outer(table, m.index!));
-  const keyOf = (row: string) => P.text(/<th\b[^>]*\bclass="k"[^>]*>[\s\S]*?<\/th>/.exec(row)?.[0] ?? '');
+  // The key cell's text without its visually hidden part (ruling R52 adds <span class="vh">, to look
+  // at</span> there; the director, 22 December 2026).
+  const keyOf = (row: string) => P.text(P.without(/<th\b[^>]*\bclass="k"[^>]*>[\s\S]*?<\/th>/.exec(row)?.[0] ?? '', 'vh'));
   const marks = (row: string) => new Set([...row.matchAll(/<[a-zA-Z][^>]*>/g)].flatMap((m) => {
     const a = P.attrsOfElement(m[0]);
     return [...(a.class ?? '').split(/\s+/).filter(Boolean), ...Object.keys(a).filter((k) => !['id', 'class', 'href', 'title', 'tabindex', 'data-col', 'data-text', 'aria-hidden', 'scope'].includes(k)).map((k) => `@${k}`)];
@@ -754,4 +769,33 @@ test('MY-R34-05 (R34, Timeline): after an unsure COMMIT, the Timeline of a chang
     if (!entries.includes(TIMELINE_UNSURE)) problems.push(`${what}: no Timeline entry reads ${JSON.stringify(TIMELINE_UNSURE)}: ${JSON.stringify(entries)}`);
   }
   assert.deepEqual(problems, []);
+});
+
+// ---- Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026) ---------
+
+test('MY-R51-01 (R51): the Database page\'s Server fact holds the version, then a neutral chip (class "chip") that reads "Preview"; the sentence of R44 stays', async () => {
+  const html = await page('/database');
+  const problems: string[] = [];
+  const fact = P.byClass(html, 'fact', 'div').find((f) => P.text(P.byClass(f, 'fact-l')[0] ?? '') === 'Server');
+  const value = P.byClass(fact ?? '', 'fact-v')[0] ?? '';
+  if (!value) problems.push('the Database page has no Server fact');
+  else {
+    const chips = P.byClass(value, 'chip', 'span');
+    const chip = chips.find((c) => P.text(c) === 'Preview');
+    if (!chip) problems.push(`the Server fact holds no chip that reads "Preview": ${JSON.stringify(value)}`);
+    else {
+      if (classOf(chip) !== 'chip') problems.push(`the "Preview" chip has class "${classOf(chip)}", not the neutral "chip"`);
+      if (!/^MySQL \S+ Preview$/.test(P.text(value))) problems.push(`the Server fact does not read the version, then "Preview": ${JSON.stringify(P.text(value))}`);
+    }
+  }
+  if (!P.text(html).includes(PREVIEW)) problems.push(`the page no longer says ${JSON.stringify(PREVIEW)}`);
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R52-03 (R52): the Database page\'s tables box is a named region a keyboard can reach and scroll', async () => {
+  assert.deepEqual(P.tablesRegionProblems(await page('/database')), []);
+});
+
+test('MY-R52-04 (R52): each row the "cannot decide" banner names to look at says so in its header cell (visually hidden "to look at") and can take focus from the banner\'s links (tabindex="-1")', async () => {
+  assert.deepEqual(P.lookRowProblems(C.paneOf(await page(`/changes/${ids.cannot}`))), []);
 });

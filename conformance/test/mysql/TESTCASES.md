@@ -2649,3 +2649,39 @@ PG-R44-01 in `../setup-pages.test.ts` (the Postgres Database page never says "pr
   still be open: its lock is held. Chopmark will try again."; out of Needs a look; the close answered
   409); PG-R33-02, the control, passes. PG-R39-01, PG-R40-01, PG-R42-01 and review-pages' "every change
   page …" (R41) fail as on MySQL. PG-R34-01 and PG-R44-01 pass (they keep Postgres as it is).
+
+### The owner's decisions, Addendum 11 (R46 to R55, after four reviews of the new screens; written by T36 before the build)
+
+Look rulings R53, R56 and R57 are checked on images, not here. New shared helpers in
+`../helpers/closing.ts`: `closedPageProblems` (R47), `dismissProblems` (R48), `cannotBarProblems`
+(R49), `headerProblems` and `headerParts` (R50), `closingFormWorkingProblems` (R52),
+`submitClassProblems` (R54), `closedChipProblems` (R55), `historyItems` and `historyOrderProblems`
+(R46); in `../helpers/page-states.ts`: `tablesRegionProblems` and `lookRowProblems` (R52).
+`beingCheckedProblems` (R41) now also asks that the Inbox header end with "· N being checked" (R50),
+and `PAGE_SENTENCE` (R42) is now the banner's lead of R47. `close-unknown.test.ts` gains a sixth change
+Chopmark cannot decide (`ids.recent`, payout 6), dismissed in MY-R48-01; MY-R50-01 starts serve again
+with recovery every 10 minutes and loses the reply to the COMMIT of payout 7, which stays "Checking".
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| MY-R47-01 | close-unknown.test.ts | For each act, History's view of the closed change: the banner's sentences, before what Chopmark found, start with "A person recorded that it was written on <date>." ("... that it was not written on <date>.", "A person dismissed it without recording whether it was written on <date>."), then "Chopmark could not decide this from the database, so it has no receipt and counts as neither applied nor not applied.", then "The agent is told that it was written and not to propose it again." ("The agent is told that it was not written, and to propose it again only if you ask.", "The agent is told not to propose it again and to ask you what you want."), with no other sentence of what the agent is told; the agent's `next_step` holds what that sentence says; the Timeline's last entry reads the lead (no "You recorded", "You closed"); the title's first part ends ", closed: recorded as written" (", closed: recorded as not written", ", closed: dismissed"), and the main element's data-say holds the same, neither with "cannot decide" | R47 |
+| MY-R49-01 | close-unknown.test.ts | The "cannot decide" bar: #decInfo reads "Cannot decide. Look at the rows, then record what you found." with `<b>Cannot decide.</b>`, and the bar does not say "Chopmark cannot decide this from the database."; the banner keeps that title, holds "Do not ask the agent to propose it again, or the change may be made twice." in a `<p>` with no class (not `p.b-sm`), and holds no "Reload" link | R49 |
+| MY-R52-05 | close-unknown.test.ts | The three closing forms carry `data-writing="Recording…"` and `data-say-writing="Recording."`, as the approve form carries its own | R52 |
+| MY-R54-01 | close-unknown.test.ts | The submit of "Record: it was not written" has the class of Reject's submit (read live: "btn lg danger"), "Record: it was written" "btn lg primary", "Dismiss" "btn lg" | R54 |
+| MY-R55-01 | close-unknown.test.ts | A closed change's chip, in History's item and in its page's status line, is `class="chip"` (as "Checking") and reads "Cannot decide" | R55 |
+| MY-R48-01 | close-unknown.test.ts | On `ids.recent`: the bar's third action reads "Dismiss"; its step's submit reads "Dismiss" (not "Close it"); before the field the step says "Dismissing closes it without recording whether it was written.", "The agent is told not to propose it again and to ask you what you want." and "Passphrase to dismiss it"; no "Close it" on the change's page, the step or History; after the dismissal (303) the page's data-say starts "Dismissed." (not "Closed without an outcome"), and says no "Close it" | R48 |
+| MY-R50-01 | close-unknown.test.ts | The Inbox header's span.sub parts read exactly ["1 waiting", "· 1 needs a look"] with none being checked, and ["1 waiting", "· 1 needs a look", "· 1 being checked"] with one; the badge says 1 | R50 |
+| MY-R46-01 | close-unknown.test.ts | While payout 7 is being checked: five loads of History 0.4 s apart show one order, which never puts an item with a later time in its i-time title below one with an earlier time (newest first; within one shown second any order, the same on every load: the order is by the exact time behind it, then id, and the page shows seconds); the change dismissed a moment ago is where its time puts it on every load | R46 |
+| MY-R51-01 | page-states.test.ts | The Database page's Server fact reads "MySQL <version> Preview", the "Preview" a `span class="chip"`; "MySQL support in this release is a preview." stays | R51 |
+| MY-R52-03 | page-states.test.ts | The element that holds the table "Tables the agent may change" has `role="region"`, `tabindex="0"` and `aria-label="Tables the agent may change, scrolls sideways"` | R52 |
+| MY-R52-04 | page-states.test.ts | Each row the "cannot decide" banner links to (`#row-N`) has `tabindex="-1"` and a `span.vh` holding "to look at" in its `th scope="row"`; a row not named says no "to look at" | R52 |
+| MY-R6-01 (changed) | page-states.test.ts | Through `beingCheckedProblems`: the Inbox header also ends with "· 1 being checked" (it read only "N waiting" and the badge) | R50 |
+| MY-R42-01 (changed) | close-unknown.test.ts | The change's own page keeps the banner's lead of R47 ("A person recorded that it was written", ...) (it was "a person recorded that it was written." and the two others) | R47 |
+
+The Postgres side: PG-R47-01, PG-R49-01, PG-R52-05, PG-R54-01, PG-R55-01, PG-R48-01, PG-R50-01 and
+PG-R46-01 in `../close-unknown.test.ts` (the change being checked: a lost reply to COMMIT whose
+recovery look is held at the fault proxy); PG-R52-01 and PG-R52-02 in `../page-decide.test.ts` (the
+"Nothing was decided" banner's data-say; the reader banner's command block as a region); PG-R52-03 in
+`../setup-pages.test.ts`; PG-R52-06 in `../app-script.test.ts` (the script holds "Still not
+reachable."); review-pages' "every change page …" and PG-R42-01 changed as MY-R6-01 and MY-R42-01.
+R51 on Postgres: PG-R44-01 (the Postgres Database page never says "preview") already holds it.

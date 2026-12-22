@@ -244,7 +244,13 @@ fn u2_the_answer_to_a_decision_posted_while_deciding_is_off_says_nothing_was_dec
     let note = crate::pg::version_changed_note(Some("14.12"), 16);
     let cx = context(Some(note), false, Some(crate::detail::Mode::Approve), Some(crate::detail::BarError::Off(true)));
     let (pane, _) = crate::detail::detail_pane(&view, &cx);
-    let banner = &pane[pane.find("<section class=\"banner warn\" aria-labelledby=\"errH\" role=\"alert\">").expect("the banner")..];
+    // Ruling R52 of the owner's decisions (Addendum 11) changed the start tag found here (it was
+    // `<section class="banner warn" aria-labelledby="errH" role="alert">`): the banner also carries
+    // the words the page script speaks on load, in data-say.
+    let banner = &pane[pane.find("<section class=\"banner warn\" aria-labelledby=\"errH\" role=\"alert\"").expect("the banner")..];
+    let head = &banner[..banner.find('>').unwrap()];
+    let say = head.split(" data-say=\"").nth(1).map(|s| &s[..s.find('"').unwrap()]).unwrap_or_else(|| panic!("R52: the banner carries no data-say: {head}"));
+    assert!(say.starts_with("Nothing was decided.") && say.contains("Nothing was written"), "R52: {say}");
     let banner = banner_words(&banner[..banner.find("</section>").unwrap()]);
     // Ruling R6 of the owner's decisions (21 December 2026): it also says that nothing was written.
     assert_eq!(banner, "Nothing was decided. app: serve must be started again because the server's version changed. Nothing was written, and the change still waits for you.");
@@ -252,7 +258,8 @@ fn u2_the_answer_to_a_decision_posted_while_deciding_is_off_says_nothing_was_dec
     // asked with Approve too (it was asked with Reject), and says to approve it later.
     let cx = context(None, false, Some(crate::detail::Mode::Approve), Some(crate::detail::BarError::Off(false)));
     let (pane, _) = crate::detail::detail_pane(&view, &cx);
-    let banner = &pane[pane.find("<section class=\"banner warn\" aria-labelledby=\"errH\" role=\"alert\">").expect("the banner")..];
+    let banner = &pane[pane.find("<section class=\"banner warn\" aria-labelledby=\"errH\" role=\"alert\"").expect("the banner")..];
+    assert!(banner[..banner.find('>').unwrap()].contains(" data-say=\"Nothing was decided. "), "R52: {}", &banner[..banner.find('>').unwrap()]);
     let banner = banner_words(&banner[..banner.find("</section>").unwrap()]);
     assert_eq!(banner, "Nothing was decided. app is not reachable. Nothing was written, and the change still waits for you; approve it when the database is back.");
     // The page answered so holds no approval form: the passphrase is never asked of it.
@@ -286,12 +293,23 @@ fn u5_cannot_decide_has_its_chip_its_bar_its_timeline_and_a_short_banner_with_wh
     let view = service.view(&change);
     let (pane, _) = crate::detail::detail_pane(&view, &context(None, true, None, None));
     assert!(pane.contains(&format!("<span class=\"chip warn\">{}Cannot decide</span>", crate::app::icon::WARN_SM)), "{pane}");
-    assert!(pane.contains("<b>Chopmark cannot decide this from the database.</b> A person must look.") && !pane.contains("Checking"), "{pane}");
+    // Ruling R49 of the owner's decisions (Addendum 11) changed the bar asserted here (it was "<b>Chopmark
+    // cannot decide this from the database.</b> A person must look."): a short bold lead and the
+    // instruction; the banner's title is not repeated in the bar.
+    assert!(pane.contains("<b>Cannot decide.</b> Look at the rows, then record what you found.") && !pane.contains("Checking"), "{pane}");
+    let bar = &pane[pane.find("<div id=\"decide\"").expect("the decision bar")..];
+    assert!(!bar.contains("<b>Chopmark cannot decide this from the database.</b>"), "R49: the bar repeats the banner's title: {bar}");
     assert!(pane.contains("Chopmark cannot decide this from the database. A person must look</span></li>"), "the Timeline");
     let banner = &pane[pane.find("<section class=\"banner warn\" aria-labelledby=\"bnH\">").unwrap()..];
     let banner = &banner[..banner.find("</section>").unwrap()];
     let own = words(&banner[..banner.find("<div class=\"msgbox\">").unwrap()]);
     assert!(own.chars().count() <= 400 && own.contains("Do not ask the agent to propose it again"), "{} characters: {own}", own.chars().count());
+    // Ruling R49: the sentence is body text, a <p> with no class as the banner's first paragraph is
+    // (it was <p class="b-sm">, with a Reload link after it); no Reload link.
+    let at = banner.find("Do not ask the agent to propose it again, or the change may be made twice.").expect("R49: the sentence");
+    let p = banner[..at].rfind("<p").expect("R49: its paragraph");
+    assert!(banner[p..].starts_with("<p>") && !banner[p..at].contains("b-sm"), "R49: the sentence is not in a <p> with no class: {}", &banner[p..at]);
+    assert!(!banner.contains(">Reload</a>"), "R49: the banner holds a Reload link: {banner}");
     let found = "Recovery read chopmark.applied several rounds in a row; the row holds neither its value from before the change nor the value after it.";
     assert!(banner.contains(&format!("<div class=\"msgbox\"><span>{found}</span><button class=\"btn sm\" type=\"button\" data-copy=\"{found}\" data-copy-label=\"What Chopmark found\"")), "{banner}");
 }
@@ -418,7 +436,12 @@ fn x2_the_database_page_and_the_first_run_say_the_reader_cannot_log_in_and_that_
         "Chopmark's reading role cannot log in. The database refused the login of chopmark_reader, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as chopmark_writer. Find out what changed for that role: its password, whether it may log in, or the database's rules for logins. Something changed it. Then, to set both roles up again, stop serve and run npx chopmark init --replace: it gives both roles new passwords."
     );
     let block = &banner[code..];
-    assert!(block.starts_with("<div class=\"code\"><pre tabindex=\"0\" aria-label=\"The command for this setup\">chopmark init --replace</pre>"), "{block}");
+    // Ruling R52 of the owner's decisions (Addendum 11) changed the start tag asserted here (it was
+    // `<pre tabindex="0" aria-label="The command for this setup">`): a named region.
+    let pre = &block[block.find("<pre").expect("the command block")..];
+    let pre_head = &pre[..pre.find('>').unwrap()];
+    assert!(pre_head.contains(" role=\"region\"") && pre_head.contains(" aria-label=\"The command for this setup\"") && pre_head.contains(" tabindex=\"0\""), "R52: {pre_head}");
+    assert!(block.starts_with("<div class=\"code\"><pre ") && pre[pre.find('>').unwrap() + 1..].starts_with("chopmark init --replace</pre>"), "{block}");
     assert!(block.contains("data-copy=\"chopmark init --replace\" data-copy-label=\"The command for this setup\""), "{block}");
     assert!(page.contains("<div class=\"fact-v warn\"><span class=\"mono\"><span class=\"name\">chopmark_reader</span></span></div>"), "the reader's fact in amber");
     // Ruling R5: the table list says the tables cannot be read until the reading role can log in,
@@ -639,4 +662,87 @@ fn r30_a16_9_the_two_recording_buttons_say_what_they_record() {
         assert_eq!(words(without_key), button, "{recorded:?}: {submit}");
         assert!(!pane.contains("Record it"), "{recorded:?}");
     }
+}
+
+// ---- Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026): R47,
+// R48, R52 (the closing forms), R54, R55. The conformance cases are the Addendum 11 cases of both
+// close-unknown files; these read the drawing functions.
+
+const ACTS: [(crate::model::Recorded, &str, &str, &str); 3] = [
+    (crate::model::Recorded::Written, "A person recorded that it was written", "The agent is told that it was written and not to propose it again.", "btn lg primary"),
+    (crate::model::Recorded::NotWritten, "A person recorded that it was not written", "The agent is told that it was not written, and to propose it again only if you ask.", "btn lg danger"),
+    (crate::model::Recorded::Dismissed, "A person dismissed it without recording whether it was written", "The agent is told not to propose it again and to ask you what you want.", "btn lg"),
+];
+
+#[test]
+fn r47_a_closed_changes_banner_says_the_act_and_its_date_what_chopmark_knows_and_what_the_agent_is_told() {
+    let service = service_with(FakeEngine::default());
+    let at = "2026-12-22T01:00:00.000Z";
+    let when = crate::app::full_time(at);
+    for (m, (recorded, lead, told, _)) in ACTS.into_iter().enumerate() {
+        let mut change = mysql_cannot(&format!("00000000-0000-4000-8000-0000000005e{m}"), &format!("{} {LOOK_MYSQL}", quoting("plain one")));
+        change.closed = Some(crate::model::Closed { recorded, at: at.into() });
+        let (pane, _) = crate::detail::detail_pane(&service.view(&change), &context(None, true, None, None));
+        let banner = &pane[pane.find("<section class=\"banner").expect("the banner")..];
+        let banner = &banner[..banner.find("</section>").unwrap()];
+        let own = banner_words(&banner[..banner.find("<p class=\"msg-l\">").unwrap_or(banner.len())]);
+        let want = format!("{lead} on {when}. Chopmark could not decide this from the database, so it has no receipt and counts as neither applied nor not applied. {told}");
+        assert!(own.starts_with(&want), "{recorded:?}: the banner says {own:?}, not {want:?} first");
+        // The sentence of what the agent is told is true to its next step.
+        let next = crate::view::closed_next_step(recorded);
+        match recorded {
+            crate::model::Recorded::Written => assert!(next.starts_with("Do not propose this change again") && next.contains("recorded that it was written"), "{next}"),
+            crate::model::Recorded::NotWritten => assert!(next.contains("recorded that it was not written") && next.contains("Propose it again only if the person asks for it"), "{next}"),
+            crate::model::Recorded::Dismissed => assert!(next.starts_with("Do not propose this change again") && next.contains("Ask the person what they want"), "{next}"),
+        }
+        // The Timeline's last entry has the banner's subject.
+        let tl = &pane[pane.rfind("<span class=\"tl-x\">").expect("the Timeline")..];
+        let tl = words(&tl[..tl.find("</span></li>").unwrap()]);
+        assert_eq!(tl.trim_end_matches('.'), lead, "{recorded:?}: the Timeline");
+        assert!(!pane.contains("<b>You</b> recorded") && !pane.contains("<b>You</b> closed"), "{recorded:?}");
+    }
+}
+
+#[test]
+fn r48_r52_r54_the_closing_steps_dismiss_is_one_verb_each_form_says_it_is_recording_and_the_submits_take_their_weight() {
+    let service = service_with(FakeEngine::default());
+    let change = mysql_cannot("00000000-0000-4000-8000-0000000005f0", &format!("{} {LOOK_MYSQL}", quoting("plain one")));
+    let view = service.view(&change);
+    for (recorded, _, _, class) in ACTS {
+        let (pane, _) = crate::detail::detail_pane(&view, &context(None, true, Some(crate::detail::Mode::Close(recorded)), None));
+        let form = &pane[pane.find("<form class=\"decide").expect("the close form")..];
+        let form = &form[..form.find("</form>").unwrap()];
+        let head = &form[..form.find('>').unwrap()];
+        // Ruling R52: the same "working" feedback as an approval.
+        assert!(head.contains(" data-writing=\"Recording…\"") && head.contains(" data-say-writing=\"Recording.\""), "{recorded:?}: {head}");
+        // Ruling R54: the submit's weight.
+        let at = form.find("<button").expect("the submit");
+        let button = &form[at..at + form[at..].find('>').unwrap()];
+        assert!(button.contains("type=\"submit\"") && button.contains(&format!("class=\"{class}\"")), "{recorded:?}: {button}");
+        assert!(!pane.contains("Close it"), "{recorded:?}: R48");
+        if recorded == crate::model::Recorded::Dismissed {
+            // Ruling R48: its button reads "Dismiss"; its step says what dismissing does and what the agent is told.
+            let submit = &form[at..at + form[at..].find("</button>").unwrap()];
+            assert_eq!(words(submit.split("<kbd").next().unwrap_or(submit)), "Dismiss", "{submit}");
+            let before = words(&form[..form.find("type=\"password\"").unwrap()]);
+            for said in ["Dismissing closes it without recording whether it was written.", "The agent is told not to propose it again and to ask you what you want.", "Passphrase to dismiss it"] {
+                assert!(before.contains(said), "R48: the Dismiss step does not say {said:?}: {before}");
+            }
+        }
+    }
+    // Ruling R48: what is said after a dismissal.
+    assert!(crate::detail::closed_say(crate::model::Recorded::Dismissed).starts_with("Dismissed."), "{}", crate::detail::closed_say(crate::model::Recorded::Dismissed));
+}
+
+#[test]
+fn r55_a_closed_changes_chip_is_the_neutral_chip_and_reads_cannot_decide() {
+    let service = service_with(FakeEngine::default());
+    let mut change = mysql_cannot("00000000-0000-4000-8000-0000000005f1", &format!("{} {LOOK_MYSQL}", quoting("plain one")));
+    change.closed = Some(crate::model::Closed { recorded: crate::model::Recorded::Written, at: "2026-12-22T01:00:00.000Z".into() });
+    let (pane, _) = crate::detail::detail_pane(&service.view(&change), &context(None, true, None, None));
+    let meta = &pane[pane.find("<div class=\"d-meta\"").expect("the status line")..];
+    let meta = &meta[..meta.find("</div>").unwrap()];
+    let chip = &meta[meta.find("<span class=\"chip").expect("the chip")..];
+    assert!(chip.starts_with("<span class=\"chip\">"), "R55: {chip}");
+    assert!(words(&chip[..chip.find("</span>").unwrap()]).ends_with("Cannot decide"), "{chip}");
 }

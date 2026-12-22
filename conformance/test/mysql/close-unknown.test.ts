@@ -31,6 +31,24 @@
 //             Inbox address shows it in History
 //   MY-R42-01 (ruling R42) History's note for a closed change reads exactly "Recorded: written",
 //             "Recorded: not written" or "Dismissed"; the change's own page keeps the full sentence
+//             (ruling R47 changed that sentence, as in ../close-unknown.test.ts)
+//
+// Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026), written
+// by the test author before the build; the cases of ../close-unknown.test.ts, on MySQL:
+//
+//   MY-R47-01 a closed change's banner, Timeline, title and words said on load (R47)
+//   MY-R49-01 the "cannot decide" bar's bold lead and instruction; the banner's sentence not to ask the
+//             agent again as body text; no "Reload" link (R49)
+//   MY-R52-05 the three closing forms carry data-writing="Recording…" and data-say-writing="Recording."
+//   MY-R54-01 the three submit classes (R54)
+//   MY-R55-01 a closed change's chip is the neutral "chip" and reads "Cannot decide" (R55)
+//   MY-R48-01 "Dismiss" as one verb, and "Dismissed." announced after it (R48)
+//   MY-R50-01 the Inbox header's three parts, the third only while a change is being checked (R50)
+//   MY-R46-01 History's one order, never against the time shown (within one shown second any order,
+//             the same on every load), while a change is being checked (R46)
+//
+// The change being checked: serve started again with recovery every 10 minutes (its first round has
+// read the open changes), then a lost reply to COMMIT, as in page-states.test.ts: it stays "Checking".
 //
 // How "cannot decide" is reached (as page-states.test.ts and the capture of 20 December): the
 // change commits and the reply to COMMIT is lost (the fault proxy), the application changes the
@@ -42,7 +60,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { waitFor } from '../helpers/chopmark.ts';
+import { sleep, waitFor } from '../helpers/chopmark.ts';
 import * as C from '../helpers/closing.ts';
 import { generalLogOf, type LogEntry } from './helpers/inspect.ts';
 import { carriesId, isMarkerRead, lockCall } from './helpers/round4-write.ts';
@@ -60,7 +78,7 @@ const FAST = { ...BASE, CHOPMARK_LIMIT_RECOVERY_INTERVAL_MS: '300' };
 const CANNOT = 'cannot decide this from the database';
 
 let s: MysqlScenario;
-const ids = {} as Record<'written' | 'notWritten' | 'dismissed' | 'twice' | 'open' | 'pending' | 'applied', string>;
+const ids = {} as Record<'written' | 'notWritten' | 'dismissed' | 'twice' | 'open' | 'recent' | 'pending' | 'applied', string>;
 const closed = new Set<string>();
 
 const recordOf = (id: string) => JSON.parse(readFileSync(join(s.dataDir, 'changes', `${id}.json`), 'utf8'));
@@ -85,9 +103,10 @@ before(async () => {
   ids.dismissed = await lostThenHeld(3);
   ids.twice = await lostThenHeld(4);
   ids.open = await lostThenHeld(5);
-  const unknown = [ids.written, ids.notWritten, ids.dismissed, ids.twice, ids.open];
+  ids.recent = await lostThenHeld(6);
+  const unknown = [ids.written, ids.notWritten, ids.dismissed, ids.twice, ids.open, ids.recent];
   await restartServe(s, FAST);
-  await waitFor(`the five changes to say "${CANNOT}"`, async () => (await Promise.all(unknown.map(statusOf))).every((x) => x.status === 'unknown' && String(x.status_reason).includes(CANNOT)), 120_000, 300);
+  await waitFor(`the six changes to say "${CANNOT}"`, async () => (await Promise.all(unknown.map(statusOf))).every((x) => x.status === 'unknown' && String(x.status_reason).includes(CANNOT)), 120_000, 300);
   ids.applied = (await s.agent.call('propose', { table: 'app.payouts', reason: 'Mark payout 8 as sent.', operations: [{ key: { id: '8' }, set: { status: 'sent' } }] })).change_id;
   assert.equal((await s.browser.decide(ids.applied, 'approve', PASSPHRASE)).status, 303);
   assert.equal((await statusOf(ids.applied)).status, 'applied');
@@ -205,4 +224,80 @@ test('MY-R1-08 (R1): serve started again: recovery\'s first round reads the chan
 test('MY-R30-01 (R30): the submit buttons of "It was written" and "It was not written" read exactly "Record: it was written" and "Record: it was not written"', async () => {
   assert.deepEqual(await C.submitProblems(world, ids.open), []);
   assert.equal(recordOf(ids.open).status, 'unknown', 'opening the forms posts nothing');
+});
+
+// ---- Addendum 11 (R46 to R55, four reviews of the new screens) --------------------------------------
+// After MY-R1-08 and MY-R30-01: MY-R50-01 starts serve again with slow recovery.
+
+const acts = () => [[ids.written, 'written'], [ids.notWritten, 'not written'], [ids.dismissed, 'dismiss']] as const;
+
+test('MY-R47-01 (R47): a closed change\'s banner leads with the act and its date, then that Chopmark could not decide it (no receipt, neither applied nor not applied), then one sentence of what the agent is told, true to its next step; the Timeline says "A person ..."; the title and the words said on load say closed and how', async () => {
+  const problems: string[] = [];
+  for (const [id, act] of acts()) problems.push(...(await C.closedPageProblems(world, id, act)));
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R49-01 (R49): the "cannot decide" bar reads "Cannot decide." in bold, then "Look at the rows, then record what you found."; the banner holds "Do not ask the agent to propose it again, or the change may be made twice." as body text, and no "Reload" link', async () => {
+  assert.deepEqual(await C.cannotBarProblems(world, ids.open), []);
+});
+
+test('MY-R52-05 (R52): the three closing forms carry data-writing="Recording…" and data-say-writing="Recording.", as the approve form carries its own', async () => {
+  assert.deepEqual(await C.closingFormWorkingProblems(world, ids.open), []);
+  assert.equal(recordOf(ids.open).status, 'unknown', 'opening the forms posts nothing');
+});
+
+test('MY-R54-01 (R54): "Record: it was not written" has the class of Reject\'s submit, "Record: it was written" the primary class, "Dismiss" the neutral "btn lg"', async () => {
+  assert.deepEqual(await C.submitClassProblems(world, ids.open, ids.pending), []);
+});
+
+test('MY-R55-01 (R55): a closed change\'s chip, in History\'s list and on its page, has the neutral class "chip" and reads "Cannot decide"', async () => {
+  const problems: string[] = [];
+  for (const [id] of acts()) problems.push(...(await C.closedChipProblems(world, id)));
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R48-01 (R48): "Dismiss" is one verb: on the bar, on its step\'s submit, in what its step says (what dismissing does, what the agent is told), never "Close it"; what is announced after it starts "Dismissed."', async () => {
+  const r = await C.dismissProblems(world, ids.recent, PASSPHRASE);
+  if (r.closed) closed.add(ids.recent);
+  assert.ok(r.closed, 'the dismissal was taken');
+  assert.deepEqual(r.problems, []);
+});
+
+/** A change being checked: serve started again with slow recovery, then a lost reply to COMMIT. Made once. */
+let checking: Promise<string> | undefined;
+function beingChecked(): Promise<string> {
+  checking ??= (async () => {
+    await restartServe(s, SLOW);
+    // Let the first round of the new serve read the open change before the new change is approved.
+    await sleep(1500);
+    const p = await s.agent.call('propose', { table: 'app.payouts', reason: 'Mark payout 7 as sent.', operations: [{ key: { id: '7' }, set: { status: 'sent' } }] });
+    const fired = s.proxy!.arm('COMMIT', 'drop-after');
+    assert.equal((await s.browser.decide(p.change_id, 'approve', PASSPHRASE)).status, 303);
+    await fired;
+    const st = await statusOf(p.change_id);
+    assert.ok(st.status === 'unknown' && !String(st.status_reason ?? '').includes(CANNOT), `the state: a change being checked: ${st.status} ${st.status_reason}`);
+    return p.change_id as string;
+  })();
+  return checking;
+}
+
+test('MY-R50-01 (R50): the Inbox header reads "1 waiting", "· 1 needs a look" and, while a change is being checked, "· 1 being checked" (no third part before); the sidebar\'s badge says 1', async () => {
+  const problems: string[] = [];
+  const before = (await s.browser.get(s.browser.path('/'))).text;
+  problems.push(...C.headerProblems(before, { waiting: 1, look: 1, checking: 0 }).map((p) => `with none being checked: ${p}`));
+  await beingChecked();
+  const during = (await s.browser.get(s.browser.path('/'))).text;
+  problems.push(...C.headerProblems(during, { waiting: 1, look: 1, checking: 1 }).map((p) => `with one being checked: ${p}`));
+  assert.deepEqual(problems, []);
+});
+
+test('MY-R46-01 (R46): while a change is being checked, History keeps one order over five loads that never contradicts the time shown on each item, newest first (any order within one shown second, the same on every load); the change dismissed a moment ago is where its time puts it on every load', async () => {
+  const id = await beingChecked();
+  const loads: { id: string; time?: string }[][] = [];
+  for (let i = 0; i < 5; i++) {
+    if (i > 0) await sleep(400);
+    loads.push(C.historyItems((await s.browser.get(s.browser.path('/history'))).text));
+  }
+  assert.ok(loads[0]!.some((x) => x.id === ids.applied), `not built: History lists the applied change: ${JSON.stringify(loads[0])}`);
+  assert.deepEqual(C.historyOrderProblems(loads, ids.recent), [], `the change being checked: ${id}`);
 });

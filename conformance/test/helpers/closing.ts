@@ -557,12 +557,22 @@ export async function closedInHistoryProblems(w: World, id: string, act: Act, re
 
 /** Ruling R42: History's note for a closed change, word for word. */
 export const HISTORY_NOTE: Record<Act, string> = { written: 'Recorded: written', 'not written': 'Recorded: not written', dismiss: 'Dismissed' };
-/** What the change's own page keeps saying of the person's act (detail.rs, the closed banner). */
-export const PAGE_SENTENCE: Record<Act, string> = {
-  written: 'a person recorded that it was written.',
-  'not written': 'a person recorded that it was not written.',
-  dismiss: 'a person closed it without recording whether it was written.',
+/**
+ * Ruling R47 (Addendum 11): the closed banner's first sentence, before its date. The person's act,
+ * by whom as far as Chopmark knows; "Dismiss" is one verb (R48).
+ */
+export const ACT_LEAD: Record<Act, string> = {
+  written: 'A person recorded that it was written',
+  'not written': 'A person recorded that it was not written',
+  dismiss: 'A person dismissed it without recording whether it was written',
 };
+/**
+ * What the change's own page keeps saying of the person's act. Ruling R47 changed it: it was the
+ * sentence of B18's banner, "On <date> a person recorded that it was written." (and "... that it
+ * was not written.", "... a person closed it without recording whether it was written."); now the
+ * banner leads with ACT_LEAD.
+ */
+export const PAGE_SENTENCE: Record<Act, string> = ACT_LEAD;
 
 /**
  * Ruling R42: History's list item for a closed change holds a note that reads exactly
@@ -627,6 +637,35 @@ export function beingCheckedProblems(html: string, checking: string[], waiting?:
     if (Number(header) !== g.said) problems.push(`"Waiting for you" says ${g.said}, the header says ${header ?? 'nothing'} waiting`);
     if (!badge || Number(badge[1]) !== g.said || Number(badge[2]) !== g.said) problems.push(`"Waiting for you" says ${g.said}, the sidebar's badge says ${badge ? `${badge[1]} (${badge[2]} waiting)` : 'nothing'}`);
   }
+  // Ruling R50 (Addendum 11) added this: the header counts every group it shows, "N being checked"
+  // last, as the page separates its parts ("· "), when any change is being checked.
+  const parts = headerParts(html);
+  const want = `· ${checking.length} being checked`;
+  if (checking.length > 0 && parts.at(-1) !== want) problems.push(`R50: the Inbox header does not end with ${JSON.stringify(want)}: its parts are ${JSON.stringify(parts)}`);
+  if (checking.length === 0 && parts.some((x) => /being checked/i.test(x))) problems.push(`R50: no change is being checked, but the Inbox header says ${JSON.stringify(parts)}`);
+  return problems;
+}
+
+/** The parts of the Inbox's header after its heading ("3 waiting", "· 1 needs a look", ...): each span.sub of .ph-t, as text. */
+export function headerParts(html: string): string[] {
+  const at = html.search(/<div class="ph-t">/);
+  return at < 0 ? [] : P.byClass(P.outer(html, at), 'sub', 'span').map((x) => P.text(x));
+}
+
+/**
+ * Ruling R50 (Addendum 11): the Inbox's header reads "N waiting", then "· N need a look" ("· 1
+ * needs a look") when any needs a look, then "· N being checked" when any is being checked, in that
+ * order, each in a span.sub of its own as today; the sidebar's badge is the waiting count.
+ */
+export function headerProblems(html: string, n: { waiting: number; look: number; checking: number }): string[] {
+  const want = [`${n.waiting} waiting`];
+  if (n.look > 0) want.push(`· ${n.look} ${n.look === 1 ? 'needs' : 'need'} a look`);
+  if (n.checking > 0) want.push(`· ${n.checking} being checked`);
+  const problems: string[] = [];
+  const got = headerParts(html);
+  if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`the Inbox header reads ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+  const badge = /<span>Inbox<\/span><span class="count"><span aria-hidden="true">(\d+)<\/span><span class="vh">(\d+) waiting<\/span><\/span>/.exec(html);
+  if (!badge || Number(badge[1]) !== n.waiting || Number(badge[2]) !== n.waiting) problems.push(`the sidebar's badge says ${badge ? `${badge[1]} (${badge[2]} waiting)` : 'nothing'}, not the ${n.waiting} waiting`);
   return problems;
 }
 
@@ -710,6 +749,270 @@ export function needsALookOrderProblems(reloads: string[][], created: Record<str
     if (mine.length !== ids.length) problems.push(`reload ${i + 1}: "Needs a look" holds ${mine.length} of the ${ids.length} changes: ${JSON.stringify(order)}`);
     else if (JSON.stringify(mine) !== JSON.stringify(newest) && JSON.stringify(mine) !== JSON.stringify(oldest)) {
       problems.push(`reload ${i + 1}: "Needs a look" is not ordered by the time each change was proposed, then its id: ${JSON.stringify(mine)}; by proposal, newest first ${JSON.stringify(newest)} (or oldest first)`);
+    }
+  }
+  return problems;
+}
+
+// ---- rulings R46 to R55 of the owner's decisions (Addendum 11, four reviews of the new screens) -------
+
+const escRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A date and time as the pages write one ("22 Dec 2026, 03:55:31"). */
+const FULL_TIME = '\\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \\d{4}, \\d\\d:\\d\\d:\\d\\d';
+
+/** Ruling R47: the closed banner's second sentence. */
+export const NEITHER = 'Chopmark could not decide this from the database, so it has no receipt and counts as neither applied nor not applied.';
+/** Ruling R47: the closed banner's third sentence, what the agent's status now tells it, true to view.rs `closed_next_step`. */
+export const AGENT_TOLD: Record<Act, string> = {
+  written: 'The agent is told that it was written and not to propose it again.',
+  'not written': 'The agent is told that it was not written, and to propose it again only if you ask.',
+  dismiss: 'The agent is told not to propose it again and to ask you what you want.',
+};
+/** What the agent's next step holds, for AGENT_TOLD to be true of it (view.rs, `closed_next_step`). */
+const NEXT_STEP_HOLDS: Record<Act, RegExp[]> = {
+  written: [/^Do not propose this change again\b/, /\brecorded that it was written\b/],
+  'not written': [/\brecorded that it was not written\b/, /\bPropose it again only if the person asks for it\b/],
+  dismiss: [/^Do not propose this change again\b/, /\bAsk the person what they want\b/],
+};
+/** Ruling R47: how a closed change's page title and the words said on load name it ("<title>, closed: dismissed · History · Chopmark"). */
+export const CLOSED_TITLE: Record<Act, string> = { written: 'closed: recorded as written', 'not written': 'closed: recorded as not written', dismiss: 'closed: dismissed' };
+
+/** The `data-say` of a page's main element (what the page script speaks on load), decoded. */
+export function sayOf(html: string): string | undefined {
+  const m = /<main\b[^>]*\sdata-say="([^"]*)"/.exec(html);
+  return m ? decodeHtml(m[1]!) : undefined;
+}
+
+/** The text of a banner before what Chopmark found (its label and box), split into sentences. */
+function bannerSentences(banner: string): string[] {
+  const cut = banner.search(/<p class="msg-l">|<div class="msgbox">/);
+  return P.text(cut >= 0 ? banner.slice(0, cut) : banner)
+    .split(/(?<=[.!?])\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Ruling R47: a closed change's page (History's view of it). The banner: first "<ACT_LEAD> on
+ * <date>.", then NEITHER, then AGENT_TOLD (one sentence of what the agent is told, and no other);
+ * the agent's next step holds what that sentence says; the Timeline's last entry has the banner's
+ * subject ("A person ...", never "You ..."); the page title and the words said on load say closed
+ * and how (CLOSED_TITLE), not "cannot decide".
+ */
+export async function closedPageProblems(w: World, id: string, act: Act): Promise<string[]> {
+  const what = `after "${ACT_WORDS[act]}"`;
+  const problems: string[] = [];
+  const html = (await w.browser().open(id, '?in=history')).html;
+  const pane = paneOf(html);
+  const banner = P.byClass(pane, 'banner', 'section')[0];
+  if (!banner) problems.push(`${what}: its page has no banner`);
+  else {
+    const said = bannerSentences(banner);
+    const lead = new RegExp(`^${escRe(ACT_LEAD[act])} on ${FULL_TIME}\\.$`);
+    if (!lead.test(said[0] ?? '')) problems.push(`${what}: the banner's first sentence is not "${ACT_LEAD[act]} on <date as the page writes it>.": ${JSON.stringify(said[0])} (the banner says ${JSON.stringify(said)})`);
+    if (said[1] !== NEITHER) problems.push(`${what}: the banner's second sentence is not ${JSON.stringify(NEITHER)}: ${JSON.stringify(said[1])}`);
+    if (said[2] !== AGENT_TOLD[act]) problems.push(`${what}: the banner's third sentence is not ${JSON.stringify(AGENT_TOLD[act])}: ${JSON.stringify(said[2])}`);
+    const more = said.filter((x, i) => i !== 2 && /\bagent\b[^.]*\b(?:is told|is asked|will)\b/i.test(x));
+    if (more.length > 0) problems.push(`${what}: the banner says more than one sentence of what the agent is told: ${JSON.stringify(more)}`);
+  }
+  const next = String((await w.agent().call('status', { change_id: id })).next_step ?? '');
+  for (const re of NEXT_STEP_HOLDS[act]) if (!re.test(next)) problems.push(`${what}: the banner says ${JSON.stringify(AGENT_TOLD[act])}, but the agent's next step does not hold ${re}: ${JSON.stringify(next)}`);
+  const entries = P.byClass(P.byClass(pane, 'timeline', 'ol')[0] ?? '', 'tl', 'li');
+  const last = P.text(P.byClass(entries.at(-1) ?? '', 'tl-x')[0] ?? '').replace(/\.$/, '');
+  if (last !== ACT_LEAD[act]) problems.push(`${what}: the Timeline's last entry reads ${JSON.stringify(last)}, not ${JSON.stringify(ACT_LEAD[act])}`);
+  for (const e of entries) if (/^You (?:recorded|closed|dismissed)\b/.test(P.text(P.byClass(e, 'tl-x')[0] ?? ''))) problems.push(`${what}: a Timeline entry says ${JSON.stringify(P.text(e))}`);
+  const title = decodeHtml(/<title>([\s\S]*?)<\/title>/.exec(html)?.[1] ?? '');
+  if (!(title.split(' · ')[0] ?? '').endsWith(`, ${CLOSED_TITLE[act]}`) || /cannot decide/i.test(title)) problems.push(`${what}: the page title ${JSON.stringify(title)} does not end its first part with ", ${CLOSED_TITLE[act]}" (and say no "cannot decide")`);
+  const say = sayOf(html) ?? '';
+  if (!new RegExp(`, ${escRe(CLOSED_TITLE[act])}(?:[,.]|$)`).test(say) || /cannot decide/i.test(say)) problems.push(`${what}: the words said on load (data-say) are ${JSON.stringify(say)}, not "..., ${CLOSED_TITLE[act]}, ..." (and no "cannot decide")`);
+  return problems;
+}
+
+/** Ruling R48: what the Dismiss step says before its passphrase field (what dismissing does, what the agent is told), and its label. */
+export const DISMISS_STEP = ['Dismissing closes it without recording whether it was written.', 'The agent is told not to propose it again and to ask you what you want.'];
+export const DISMISS_LABEL = 'Passphrase to dismiss it';
+/** Ruling R48: what is announced after a dismissal, first. */
+export const DISMISSED_SAY = 'Dismissed.';
+
+/** The passphrase form of a CloseForm's page, whole. */
+function formOf(form: CloseForm): string {
+  const forms = passwordForms(form.page);
+  return forms.find((f) => new RegExp(`\\saction="[^"]*${escRe(form.action.split('?')[0]!.split('/').slice(-2).join('/'))}"`).test(f)) ?? forms[0] ?? '';
+}
+
+/**
+ * Ruling R48: one verb for the third action. On a change Chopmark cannot decide (`id`): the bar's
+ * action reads "Dismiss"; its step's submit reads "Dismiss" (not "Close it"); the step says
+ * DISMISS_STEP and DISMISS_LABEL before the field; no "Close it" on the change's page, the step or
+ * History. Then the change is dismissed: the page the answer leads to is announced with
+ * DISMISSED_SAY first (not "Closed without an outcome"), and no "Close it" on it. `closed`: whether
+ * serve took the dismissal.
+ */
+export async function dismissProblems(w: World, id: string, passphrase: string): Promise<{ closed: boolean; problems: string[] }> {
+  const problems: string[] = [];
+  const b = w.browser();
+  const noCloseIt = (html: string, where: string) => {
+    if (html.includes('Close it') || P.text(html).includes('Close it')) problems.push(`${where} says "Close it"`);
+  };
+  const first = (await b.open(id)).html;
+  const bar = closeControls(first).filter((c) => c.act === 'dismiss');
+  if (bar.length !== 1 || P.text(bar[0]!.html) !== 'Dismiss') problems.push(`the bar's third action reads ${JSON.stringify(bar.map((c) => P.text(c.html)))}, not "Dismiss"`);
+  noCloseIt(first, 'the page of the change');
+  const form = await openClose(b, id, 'dismiss');
+  if (typeof form === 'string') return { closed: false, problems: [...problems, form] };
+  if (form.submitWords.length !== 1 || form.submitWords[0] !== 'Dismiss') problems.push(`the Dismiss step's submit reads ${JSON.stringify(form.submitWords)}, not "Dismiss"`);
+  for (const sentence of [...DISMISS_STEP, DISMISS_LABEL]) if (!form.before.includes(sentence)) problems.push(`before its passphrase field the Dismiss step does not say ${JSON.stringify(sentence)}: ${JSON.stringify(form.before.slice(-400))}`);
+  noCloseIt(form.page, 'the Dismiss step');
+  noCloseIt((await b.get(b.path('/history'))).text, 'History');
+  const r = await postClose(b, form, passphrase);
+  if (r.status !== 303 || typeof r.headers.location !== 'string') return { closed: r.status < 400, problems: [...problems, `the dismissal is answered ${r.status}, not a 303 that leads somewhere`] };
+  const after = await b.get(located(r.headers.location, form.action));
+  const say = sayOf(after.text) ?? '';
+  if (!say.startsWith(DISMISSED_SAY) || /closed without an outcome/i.test(say)) problems.push(`after the dismissal the page says on load ${JSON.stringify(say)}, not "${DISMISSED_SAY} ..."`);
+  noCloseIt(after.text, 'the page after the dismissal');
+  return { closed: true, problems };
+}
+
+/** Ruling R49: the decision bar's sentence of a change Chopmark cannot decide (a bold lead, then the instruction), and the banner's sentence that stays body text. */
+export const CANNOT_BAR = 'Cannot decide. Look at the rows, then record what you found.';
+export const NOT_AGAIN = 'Do not ask the agent to propose it again, or the change may be made twice.';
+
+/**
+ * Ruling R49: on a change Chopmark cannot decide, the bar's sentence (#decInfo) reads CANNOT_BAR
+ * with "Cannot decide." in <b>, and the bar does not repeat the banner's title; the banner keeps its
+ * title, holds NOT_AGAIN in a <p> with no class, as its first paragraph is (not in p.b-sm, the
+ * small print it is in on B20), and holds no "Reload" link.
+ */
+export async function cannotBarProblems(w: World, id: string): Promise<string[]> {
+  const problems: string[] = [];
+  const html = (await w.browser().open(id)).html;
+  const pane = paneOf(html);
+  const bar = P.byClass(pane, 'decide', 'div')[0] ?? '';
+  const info = P.byId(bar, 'decInfo') ?? P.byClass(bar, 'decide-info')[0] ?? '';
+  if (P.text(info) !== CANNOT_BAR) problems.push(`the decision bar's sentence reads ${JSON.stringify(P.text(info))}, not ${JSON.stringify(CANNOT_BAR)}`);
+  if (!/<b>Cannot decide\.<\/b>/.test(info)) problems.push(`"Cannot decide." is not the bar's bold lead: ${JSON.stringify(info.slice(0, 300))}`);
+  if (P.text(bar).includes('Chopmark cannot decide this from the database.')) problems.push(`the decision bar repeats the banner's title: ${JSON.stringify(P.text(bar))}`);
+  const banner = P.byClass(pane, 'banner', 'section')[0] ?? '';
+  if (!P.text(P.byId(banner, 'bnH') ?? '').startsWith('Chopmark cannot decide this from the database.')) problems.push(`the banner's title is not "Chopmark cannot decide this from the database.": ${JSON.stringify(P.text(P.byId(banner, 'bnH') ?? ''))}`);
+  const paragraphs = [...banner.matchAll(/<p\b[^>]*>/g)].map((m) => P.outer(banner, m.index!));
+  const holding = paragraphs.filter((p) => P.text(p).includes(NOT_AGAIN));
+  const main = paragraphs[0];
+  if (holding.length !== 1) problems.push(`the banner holds ${JSON.stringify(NOT_AGAIN)} in ${holding.length} paragraphs`);
+  else {
+    const cls = P.attrsOfElement(holding[0]!).class;
+    if (cls !== undefined) problems.push(`${JSON.stringify(NOT_AGAIN)} is in <p class="${cls}">, not body text (a <p> with no class, as the banner's first paragraph${main ? ` ${JSON.stringify(/^<p\b[^>]*>/.exec(main)![0])}` : ''})`);
+  }
+  for (const small of P.byClass(banner, 'b-sm')) if (P.text(small).includes(NOT_AGAIN)) problems.push(`${JSON.stringify(NOT_AGAIN)} is small print (class b-sm)`);
+  const reload = [...banner.matchAll(/<a\b[^>]*>/g)].map((m) => P.outer(banner, m.index!)).filter((a) => /\breload\b/i.test(P.text(a)));
+  if (reload.length > 0) problems.push(`the banner holds a "Reload" link: ${JSON.stringify(reload)}`);
+  return problems;
+}
+
+/** Ruling R52: the "working" words of a closing form, as an approval's form has them (data-writing, data-say-writing). */
+export const RECORDING = { writing: 'Recording…', say: 'Recording.' };
+
+/** Ruling R52 (the closing forms give the same "working" feedback as the other decisions): each of the three forms carries data-writing and data-say-writing, as the approve form does. */
+export async function closingFormWorkingProblems(w: World, id: string): Promise<string[]> {
+  const problems: string[] = [];
+  for (const act of ACTS) {
+    const form = await openClose(w.browser(), id, act);
+    if (typeof form === 'string') {
+      problems.push(form);
+      continue;
+    }
+    const a = P.attrsOfElement(formOf(form));
+    if (a['data-writing'] !== RECORDING.writing || a['data-say-writing'] !== RECORDING.say) problems.push(`"${ACT_WORDS[act]}": its form has data-writing=${JSON.stringify(a['data-writing'] ?? null)} and data-say-writing=${JSON.stringify(a['data-say-writing'] ?? null)}, not ${JSON.stringify(RECORDING.writing)} and ${JSON.stringify(RECORDING.say)}`);
+  }
+  return problems;
+}
+
+/** The class words of a form's one submit button, sorted, or a problem. */
+function submitClass(form: string): string[] | string {
+  const submits = [...form.matchAll(/<button\b[^>]*>/g)].map((m) => P.attrsOfElement(P.outer(form, m.index!))).filter((x) => (x.type ?? 'submit') === 'submit');
+  if (submits.length !== 1) return `${submits.length} submit buttons`;
+  return (submits[0]!.class ?? '').split(/\s+/).filter(Boolean).sort();
+}
+
+/**
+ * Rulings R54 and R55: "Record: it was not written" takes the class of Reject's submit (read from
+ * `pendingId`'s reject step; "btn lg danger" on B20), "Record: it was written" keeps the primary
+ * class ("btn lg primary"), and "Dismiss" the neutral one ("btn lg", as the bar's own buttons are).
+ */
+export async function submitClassProblems(w: World, id: string, pendingId: string): Promise<string[]> {
+  const problems: string[] = [];
+  const reject = (await w.browser().open(pendingId, '?decide=reject')).html;
+  const rejectForm = [...reject.matchAll(/<form\b[^>]*\/reject"[^>]*>/g)].map((m) => P.outer(reject, m.index!))[0] ?? '';
+  const danger = submitClass(rejectForm);
+  if (typeof danger === 'string') return [`Reject's form: ${danger}`];
+  const want: Record<Act, string[]> = { written: ['btn', 'lg', 'primary'], 'not written': danger, dismiss: ['btn', 'lg'] };
+  for (const act of ACTS) {
+    const form = await openClose(w.browser(), id, act);
+    if (typeof form === 'string') {
+      problems.push(form);
+      continue;
+    }
+    const got = submitClass(formOf(form));
+    if (typeof got === 'string') problems.push(`"${ACT_WORDS[act]}": ${got}`);
+    else if (JSON.stringify(got) !== JSON.stringify([...want[act]].sort())) problems.push(`"${ACT_WORDS[act]}": its submit has class "${got.join(' ')}", not "${want[act].join(' ')}"${act === 'not written' ? " (Reject's)" : ''}`);
+  }
+  return problems;
+}
+
+/** Ruling R55: a closed change's chip, in History's list and on its page, has the neutral chip class ("chip", as "Checking" has) and reads "Cannot decide". */
+export async function closedChipProblems(w: World, id: string): Promise<string[]> {
+  const problems: string[] = [];
+  const it = itemOf(listOf(await pageOf(w, '/history')), id);
+  const page = (await w.browser().open(id, '?in=history')).html;
+  const meta = P.byClass(paneOf(page), 'd-meta', 'div')[0] ?? '';
+  for (const [where, html] of [["History's item", it ?? ''], ['its page', meta]] as const) {
+    const chip = P.byClass(html, 'chip', 'span')[0];
+    if (!chip) {
+      problems.push(`${where}: no chip`);
+      continue;
+    }
+    const cls = P.attrsOfElement(chip).class ?? '';
+    if (cls !== 'chip' || P.text(chip) !== 'Cannot decide') problems.push(`${where}: the chip is class "${cls}" reading ${JSON.stringify(P.text(chip))}, not class "chip" reading "Cannot decide"`);
+  }
+  return problems;
+}
+
+const MONTH: Record<string, string> = { Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06', Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12' };
+
+/** History's list as shown: each item's id and the time its title shows, as "YYYY-MM-DD HH:MM:SS". */
+export function historyItems(html: string): { id: string; time?: string }[] {
+  const list = listOf(html);
+  return [...list.matchAll(/<a class="item" id="opt-([0-9a-f-]+)"/g)].map((m) => {
+    const it = P.outer(list, m.index!);
+    const title = P.attrsOfElement(P.byClass(it, 'i-time', 'span')[0] ?? '<span>').title ?? '';
+    const t = /(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* (\d{4}), (\d\d:\d\d(?::\d\d)?)/.exec(title);
+    return { id: m[1]!, time: t ? `${t[3]}-${MONTH[t[2]!]}-${t[1]!.padStart(2, '0')} ${t[4]!.length === 5 ? `${t[4]}:00` : t[4]}` : undefined };
+  });
+}
+
+/**
+ * Ruling R46, made exact by the director (22 December 2026): History is ordered by the exact time
+ * behind the time shown on each item (to the millisecond), newest first, then by id. The page shows
+ * seconds, so this reads what it can see: the order is the same on every load, and it never
+ * contradicts the times shown (an item with a later shown time is never below one with an earlier
+ * shown time); within one shown second any order is taken, as long as it is the same on every load.
+ * `recent`, a change closed a moment ago, is among the items of its own shown time on every load.
+ */
+export function historyOrderProblems(loads: { id: string; time?: string }[][], recent: string): string[] {
+  const problems: string[] = [];
+  const shown = loads.map((l) => JSON.stringify(l.map((x) => x.id)));
+  if (new Set(shown).size !== 1) problems.push(`History's order moved between loads: ${shown.join(' / ')}`);
+  for (const [i, load] of loads.entries()) {
+    const untimed = load.filter((x) => !x.time);
+    if (untimed.length > 0) problems.push(`load ${i + 1}: items whose time cannot be read: ${JSON.stringify(untimed.map((x) => x.id))}`);
+    const timed = load.filter((x) => x.time);
+    const against = timed.flatMap((x, n) => (n > 0 && timed[n - 1]!.time! < x.time! ? [`${timed[n - 1]!.id} (${timed[n - 1]!.time}) above ${x.id} (${x.time})`] : []));
+    if (against.length > 0) problems.push(`load ${i + 1}: History contradicts the times shown, newest first: ${against.join('; ')} (the list: ${JSON.stringify(load)})`);
+    const at = load.findIndex((x) => x.id === recent);
+    if (at < 0) problems.push(`load ${i + 1}: the change closed a moment ago (${recent}) is not in History's list`);
+    else {
+      const its = load[at]!.time!;
+      const above = load.slice(0, at).filter((x) => x.time && x.time < its);
+      const below = load.slice(at + 1).filter((x) => x.time && x.time > its);
+      if (above.length > 0 || below.length > 0) problems.push(`load ${i + 1}: the change closed a moment ago (shown ${its}) is item ${at + 1}, below later times or above earlier ones: ${JSON.stringify([...above, ...below])}`);
     }
   }
   return problems;

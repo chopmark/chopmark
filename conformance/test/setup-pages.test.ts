@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { Browser, decodeHtml, rawRequest } from './helpers/chopmark.ts';
+import { tablesRegionProblems } from './helpers/page-states.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `CREATE TABLE things (id integer PRIMARY KEY, v text);
@@ -105,6 +106,16 @@ test('PG-R44-01 (R44): the Postgres Database page never says "preview"', async (
   const text = decodeHtml(r.text.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
   const at = text.search(/\bpreview/i);
   assert.equal(at, -1, `the Postgres Database page says "preview": ${JSON.stringify(text.slice(Math.max(0, at - 120), at + 80))}`);
+});
+
+// Ruling R52 of the owner's decisions (Addendum 11, accessibility): the Database page's tables box
+// is a named region a keyboard can reach and scroll, as the rows table's wrapper is. R51 (a neutral
+// "Preview" chip beside the MySQL server's version) has no Postgres form: PG-R44-01 above holds it
+// (the Postgres page never says "preview").
+test('PG-R52-03 (R52): the Database page\'s tables box is a named region a keyboard can reach and scroll (role="region", tabindex="0", aria-label "Tables the agent may change, scrolls sideways")', async () => {
+  const r = await browser.get(browser.path('/database'));
+  assert.equal(r.status, 200);
+  assert.deepEqual(tablesRegionProblems(r.text), []);
 });
 
 test('the Setup pages are an unlocked session\'s own: locked, another session, and outside paths show nothing about the database or the agent', async () => {

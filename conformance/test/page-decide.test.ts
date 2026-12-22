@@ -35,6 +35,15 @@
 //             twice at the top of the page; the decision bar's sentence is at most 100 characters
 //             (one line at 1440)
 //
+// Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026), ruling
+// R52 (accessibility), written by the test author before the build:
+//
+//   PG-R52-01 not reachable: the "nothing was decided" banner carries a data-say (the words the page
+//             script speaks on load) that starts "Nothing was decided." and holds "Nothing was written"
+//   PG-R52-02 the reading role cannot log in: the banner's command block is
+//             <pre role="region" aria-label="The command for this setup" tabindex="0">, and holds the
+//             command
+//
 // R2 (Reject works while deciding is off) changed PG-X1-03: its off bar has Approve greyed and
 // Reject live. R6 ("Nothing was decided" also says that nothing was written) is added to PG-X4-01
 // and PG-X4-02.
@@ -827,5 +836,49 @@ test('PG-R6-01 (R6): refused: the Database page\'s banner says what happened, th
     if (!sentence) problems.push('the decision bar has no sentence');
     else if (sentence.length > 100) problems.push(`the decision bar's sentence is ${sentence.length} characters, more than 100 (one line at 1440): ${JSON.stringify(sentence)}`);
   });
+  assert.deepEqual(problems, []);
+});
+
+// ---- Addendum 11: R52 (accessibility) ------------------------------------------------------------------
+
+test('PG-R52-01 (R52): not reachable: the "nothing was decided" banner carries a data-say that starts "Nothing was decided." and holds "Nothing was written", so that the answer is announced', async () => {
+  const id = await propose(10, 'pro');
+  const form = await approvalForm(id);
+  const problems: string[] = [];
+  await inState('down', async () => {
+    const r = await approve(id, form);
+    assert.ok(notDecidedAt(P.text(r.text)) >= 0, `the answer (${r.status}) is the "nothing was decided" page: ${JSON.stringify(P.text(r.text).slice(0, 400))}`);
+    const banner = P.byClass(r.text, 'banner').find((b) => notDecidedAt(P.text(b)) >= 0);
+    if (!banner) problems.push('no banner says that nothing was decided');
+    else {
+      const say = P.attrsOfElement(banner)['data-say'];
+      if (say === undefined) problems.push(`the "nothing was decided" banner carries no data-say: ${JSON.stringify(/^<[^>]*>/.exec(banner)![0])}`);
+      else if (!say.startsWith('Nothing was decided.') || !say.includes('Nothing was written')) problems.push(`the banner's data-say is ${JSON.stringify(say)}, not "Nothing was decided. ... Nothing was written ..."`);
+    }
+  });
+  problems.push(...stillWaiting(id, 'approve'));
+  assert.deepEqual(problems, []);
+});
+
+test('PG-R52-02 (R52): the reading role cannot log in: the banner\'s command block is a named region a keyboard can reach and scroll (<pre role="region" aria-label="The command for this setup" tabindex="0">) and holds the command', async () => {
+  const { reader } = logins();
+  const problems: string[] = [];
+  await canLogIn(reader, false);
+  try {
+    await waitFor('the health answer to say that the reader cannot log in', async () => readerFields(await health()).some(([, v]) => saysReaderDown(v)), HEALTH_EVERY_MS * 3, 250);
+    const db = await page('/database');
+    const banner = P.byClass(db, 'banner').find((b) => saysReaderCannotLogIn(P.text(b)));
+    const pre = banner ? /<pre\b[^>]*>[\s\S]*?<\/pre>/.exec(banner)?.[0] : undefined;
+    if (!pre) problems.push('the banner holds no command block (pre)');
+    else {
+      const a = P.attrsOfElement(pre);
+      if (a.role !== 'region' || a['aria-label'] !== 'The command for this setup' || a.tabindex !== '0') problems.push(`the command block is ${JSON.stringify(/^<pre\b[^>]*>/.exec(pre)![0])}, not <pre role="region" aria-label="The command for this setup" tabindex="0">`);
+      // This setup's own command (the suite's binary and --dir), as the existing pin of R5 has it.
+      if (!/\binit --replace\b/.test(P.text(pre))) problems.push(`the command block does not hold this setup's \`init --replace\`: ${JSON.stringify(P.text(pre))}`);
+    }
+  } finally {
+    await canLogIn(reader, true);
+  }
+  await reach('normal');
   assert.deepEqual(problems, []);
 });

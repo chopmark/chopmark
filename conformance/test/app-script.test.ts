@@ -198,3 +198,14 @@ test('every page kind names the one script and nothing inline, and both decision
     await db.end();
   }
 });
+
+// Ruling R52 of the owner's decisions (Addendum 11, accessibility): "Try now" says when the database is
+// still not reachable (and leaves focus on a control, which a test without a browser cannot see). The
+// script speaks that sentence itself; until R52 a "Try now" that found the database still away said
+// nothing.
+test('PG-R52-06 (R52): the script holds the sentence "Try now" says when the database is still not reachable: "Still not reachable."', async () => {
+  const page = await new Browser(s.port).get('/');
+  const r = await rawRequest(s.port, 'GET', scriptOf(page.text, 'the passphrase page'), { Host: `localhost:${s.port}` });
+  const code = r.text.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  assert.ok(code.includes('Still not reachable.'), 'the script does not hold "Still not reachable."');
+});

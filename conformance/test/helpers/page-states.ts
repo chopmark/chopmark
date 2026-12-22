@@ -717,3 +717,48 @@ export function refusedTextSaid(s: Script): string[] {
   }
   return out;
 }
+
+// ---- ruling R52 of the owner's decisions (Addendum 11, accessibility) ---------------------------------
+
+/** Ruling R52: the label of the Database page's tables box, as the rows table's wrapper names its own ("Rows in <table>, scrolls sideways"). */
+export const TABLES_REGION = 'Tables the agent may change, scrolls sideways';
+
+/**
+ * Ruling R52: the Database page's tables box (the element that holds the table "Tables the agent
+ * may change") is a named region a keyboard can reach and scroll: role="region", tabindex="0" and
+ * aria-label TABLES_REGION, as the rows table's wrapper (div.tw) is.
+ */
+export function tablesRegionProblems(html: string): string[] {
+  const at = html.search(/<table\b[^>]*\saria-label="Tables the agent may change"/);
+  if (at < 0) return ['the Database page has no table "Tables the agent may change"'];
+  const box = ancestorsAt(html, at).at(-1);
+  if (!box) return ['the tables have no box'];
+  const a = box.attrs;
+  if (a.role !== 'region' || a.tabindex !== '0' || a['aria-label'] !== TABLES_REGION) {
+    return [`the tables box <${box.name} class="${a.class ?? ''}"> has role=${JSON.stringify(a.role ?? null)}, tabindex=${JSON.stringify(a.tabindex ?? null)}, aria-label=${JSON.stringify(a['aria-label'] ?? null)}; want role="region", tabindex="0", aria-label=${JSON.stringify(TABLES_REGION)}`];
+  }
+  return [];
+}
+
+/**
+ * Ruling R52: each row the banner names to look at (its links to #row-N) says so in its header cell
+ * (a visually hidden span.vh holding "to look at") and can take focus from those links
+ * (tabindex="-1" on the row); a row not named says no "to look at".
+ */
+export function lookRowProblems(pane: string): string[] {
+  const problems: string[] = [];
+  const banner = byClass(pane, 'banner', 'section')[0] ?? '';
+  const named = new Set([...banner.matchAll(/<a\b[^>]*\shref="#(row-\d+)"/g)].map((m) => m[1]!));
+  if (named.size === 0) return ['the banner names no row to look at (no link to #row-N)'];
+  for (const m of pane.matchAll(/<tr\b[^>]*\sid="(row-\d+)"[^>]*>/g)) {
+    const row = outer(pane, m.index!);
+    const a = attrsOfElement(row);
+    const head = /<th\b[^>]*\sscope="row"[^>]*>[\s\S]*?<\/th>/.exec(row)?.[0] ?? '';
+    const says = byClass(head, 'vh', 'span').some((x) => text(x).includes('to look at'));
+    if (named.has(m[1]!)) {
+      if (a.tabindex !== '-1') problems.push(`${m[1]} is named to look at, but has tabindex=${JSON.stringify(a.tabindex ?? null)}, not "-1"`);
+      if (!says) problems.push(`${m[1]} is named to look at, but its header cell holds no visually hidden "to look at": ${JSON.stringify(head.slice(0, 300))}`);
+    } else if (text(row).includes('to look at')) problems.push(`${m[1]} is not named to look at, but says "to look at"`);
+  }
+  return problems;
+}

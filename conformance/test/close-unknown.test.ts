@@ -30,6 +30,42 @@
 //             Inbox address shows it in History
 //   PG-R42-01 (ruling R42) History's note for a closed change reads exactly "Recorded: written",
 //             "Recorded: not written" or "Dismissed"; the change's own page keeps the full sentence
+//             (ruling R47 changed that sentence: it was "a person recorded that it was written." and
+//             the two others, from "On <date> a person recorded ..."; now the banner's lead, "A person
+//             recorded that it was written", "... that it was not written", "A person dismissed it
+//             without recording whether it was written")
+//
+// Addendum 11 of the owner's decisions (four reviews of the new screens, 22 December 2026), written
+// by the test author before the build:
+//
+//   PG-R47-01 a closed change's page, for each act: the banner's first sentence is the act with its
+//             date ("A person recorded that it was written on 22 Dec 2026, 03:55:31."), then "Chopmark
+//             could not decide this from the database, so it has no receipt and counts as neither
+//             applied nor not applied.", then one sentence of what the agent is told, true to its
+//             next step; the Timeline says "A person ...", not "You ..."; the title and the words said
+//             on load say ", closed: recorded as written" (", closed: recorded as not written",
+//             ", closed: dismissed")
+//   PG-R49-01 the "cannot decide" bar reads "<b>Cannot decide.</b> Look at the rows, then record what
+//             you found."; the banner holds "Do not ask the agent to propose it again, or the change may
+//             be made twice." in a <p> with no class (not p.b-sm) and no "Reload" link
+//   PG-R52-05 the three closing forms carry data-writing="Recording…" and data-say-writing="Recording."
+//   PG-R54-01 the submit classes: "Record: it was not written" Reject's ("btn lg danger"), "Record: it
+//             was written" "btn lg primary", "Dismiss" "btn lg"
+//   PG-R55-01 a closed change's chip, in History's list and on its page, is class "chip" (as
+//             "Checking") and reads "Cannot decide"
+//   PG-R48-01 one verb: the bar's "Dismiss", the step's submit "Dismiss", the step says what dismissing
+//             does and what the agent is told, no "Close it" on those pages; after the dismissal the
+//             page says on load "Dismissed. ..."
+//   PG-R50-01 the Inbox header: "1 waiting", "· 1 needs a look", and "· 1 being checked" while a change
+//             is being checked (absent before); the badge says 1
+//   PG-R46-01 while that change is being checked, History keeps one order over five loads, and it never
+//             contradicts the time each item shows, newest first (the order is by the exact time behind
+//             it, then id; within one shown second any order, the same on every load); the change
+//             dismissed a moment ago (PG-R48-01) is where its time puts it on every load
+//
+// The change being checked (PG-R50-01, PG-R46-01): another change's reply to COMMIT is lost and
+// recovery's next look is held at the fault proxy (as in cannotDecide), so the change stays
+// "Checking" while the pages are read; its marker row stays, and once let go recovery finds it applied.
 //
 // How "cannot decide" is reached (as PG-E1-05 in two-witnesses.test.ts): the change commits and
 // the reply to COMMIT is lost (the fault proxy), recovery's first look is paused, the change's
@@ -59,7 +95,7 @@ const CANNOT_DECIDE = 'Chopmark cannot decide this from the database';
 const MARKER_ROW_REMOVED = 'chopmark.applied holds no row for this change';
 
 let s: Scenario;
-const ids = {} as Record<'written' | 'notWritten' | 'dismissed' | 'twice' | 'open' | 'pending' | 'applied', string>;
+const ids = {} as Record<'written' | 'notWritten' | 'dismissed' | 'twice' | 'open' | 'recent' | 'pending' | 'applied', string>;
 /** The changes closed (PG-R1-03 to PG-R1-05, PG-R1-07), and when, for PG-R1-08. */
 const closedAt = new Map<string, number>();
 
@@ -92,6 +128,7 @@ before(async () => {
   ids.dismissed = await cannotDecide(4);
   ids.twice = await cannotDecide(5);
   ids.open = await cannotDecide(6);
+  ids.recent = await cannotDecide(7);
   for (const id of [ids.written, ids.open]) assert.ok(String(recordOf(id).statusReason).includes(MARKER_ROW_REMOVED), `the state: ${recordOf(id).statusReason}`);
   ids.applied = (await s.agent.call('propose', { table: 'public.t', reason: 'Change v of row 11.', operations: [{ key: { id: '11' }, set: { v: 'after 11' } }] })).change_id;
   assert.equal((await s.browser.decide(ids.applied, 'approve', PASSPHRASE)).status, 303);
@@ -100,6 +137,7 @@ before(async () => {
 });
 
 after(async () => {
+  if (s?.proxy?.holding()) s.proxy.release('forward');
   await s?.stop();
 });
 
@@ -221,4 +259,84 @@ test('PG-R1-08 (R1): recovery sends no statement for a closed change after it wa
 test('PG-R30-01 (R30): the submit buttons of "It was written" and "It was not written" read exactly "Record: it was written" and "Record: it was not written"', async () => {
   assert.deepEqual(await C.submitProblems(world, ids.open), []);
   assert.equal(recordOf(ids.open).status, 'unknown', 'opening the forms posts nothing');
+});
+
+// ---- Addendum 11 (R46 to R55, four reviews of the new screens) --------------------------------------
+// After PG-R1-08: the change being checked below holds recovery's round at the proxy.
+
+const acts = () => [[ids.written, 'written'], [ids.notWritten, 'not written'], [ids.dismissed, 'dismiss']] as const;
+
+test('PG-R47-01 (R47): a closed change\'s banner leads with the act and its date, then that Chopmark could not decide it (no receipt, neither applied nor not applied), then one sentence of what the agent is told, true to its next step; the Timeline says "A person ..."; the title and the words said on load say closed and how', async () => {
+  const problems: string[] = [];
+  for (const [id, act] of acts()) problems.push(...(await C.closedPageProblems(world, id, act)));
+  assert.deepEqual(problems, []);
+});
+
+test('PG-R49-01 (R49): the "cannot decide" bar reads "Cannot decide." in bold, then "Look at the rows, then record what you found."; the banner holds "Do not ask the agent to propose it again, or the change may be made twice." as body text, and no "Reload" link', async () => {
+  assert.deepEqual(await C.cannotBarProblems(world, ids.open), []);
+});
+
+test('PG-R52-05 (R52): the three closing forms carry data-writing="Recording…" and data-say-writing="Recording.", as the approve form carries its own', async () => {
+  assert.deepEqual(await C.closingFormWorkingProblems(world, ids.open), []);
+  assert.equal(recordOf(ids.open).status, 'unknown', 'opening the forms posts nothing');
+});
+
+test('PG-R54-01 (R54): "Record: it was not written" has the class of Reject\'s submit, "Record: it was written" the primary class, "Dismiss" the neutral "btn lg"', async () => {
+  assert.deepEqual(await C.submitClassProblems(world, ids.open, ids.pending), []);
+});
+
+test('PG-R55-01 (R55): a closed change\'s chip, in History\'s list and on its page, has the neutral class "chip" and reads "Cannot decide"', async () => {
+  const problems: string[] = [];
+  for (const [id] of acts()) problems.push(...(await C.closedChipProblems(world, id)));
+  assert.deepEqual(problems, []);
+});
+
+test('PG-R48-01 (R48): "Dismiss" is one verb: on the bar, on its step\'s submit, in what its step says (what dismissing does, what the agent is told), never "Close it"; what is announced after it starts "Dismissed."', async () => {
+  const { closed, problems } = await C.dismissProblems(world, ids.recent, PASSPHRASE);
+  if (closed) closedAt.set(ids.recent, Date.now());
+  assert.ok(closed, 'the dismissal was taken');
+  assert.deepEqual(problems, []);
+});
+
+/** A change being checked: its reply to COMMIT lost, recovery's next look held at the proxy. Made once. */
+let checking: Promise<string> | undefined;
+function beingChecked(): Promise<string> {
+  checking ??= (async () => {
+    const id = (await s.agent.call('propose', { table: 'public.t', reason: 'Change v of row 13.', operations: [{ key: { id: '13' }, set: { v: 'after 13' } }] })).change_id as string;
+    const committed = s.proxy!.arm('COMMIT', 'drop-after');
+    const decided = s.browser.decide(id, 'approve', PASSPHRASE);
+    await committed;
+    const paused = s.proxy!.arm('LOCK TABLE chopmark.applied IN ACCESS SHARE MODE', 'pause');
+    assert.equal((await decided).status, 303);
+    await paused;
+    const st = await statusOf(id);
+    assert.ok(st.status === 'unknown' && !String(st.status_reason ?? '').includes(CANNOT_DECIDE), `the state: a change being checked: ${st.status} ${st.status_reason}`);
+    return id;
+  })();
+  return checking;
+}
+
+test('PG-R50-01 (R50): the Inbox header reads "1 waiting", "· 1 needs a look" and, while a change is being checked, "· 1 being checked" (no third part before); the sidebar\'s badge says 1', async () => {
+  const problems: string[] = [];
+  const before = (await s.browser.get(s.browser.path('/'))).text;
+  problems.push(...C.headerProblems(before, { waiting: 1, look: 1, checking: 0 }).map((p) => `with none being checked: ${p}`));
+  await beingChecked();
+  const during = (await s.browser.get(s.browser.path('/'))).text;
+  problems.push(...C.headerProblems(during, { waiting: 1, look: 1, checking: 1 }).map((p) => `with one being checked: ${p}`));
+  assert.deepEqual(problems, []);
+});
+
+test('PG-R46-01 (R46): while a change is being checked, History keeps one order over five loads that never contradicts the time shown on each item, newest first (any order within one shown second, the same on every load); the change dismissed a moment ago is where its time puts it on every load', async () => {
+  const id = await beingChecked();
+  try {
+    const loads: { id: string; time?: string }[][] = [];
+    for (let i = 0; i < 5; i++) {
+      if (i > 0) await sleep(400);
+      loads.push(C.historyItems((await s.browser.get(s.browser.path('/history'))).text));
+    }
+    assert.ok(loads[0]!.some((x) => x.id === ids.applied), `not built: History lists the applied change: ${JSON.stringify(loads[0])}`);
+    assert.deepEqual(C.historyOrderProblems(loads, ids.recent), [], `the change being checked: ${id}`);
+  } finally {
+    if (s.proxy!.holding()) s.proxy!.release('forward');
+  }
 });
