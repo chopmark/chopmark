@@ -216,7 +216,10 @@ test('R10: a delete that Chopmark could not undo says so before approval, in pro
   assert.match((await s.browser.changeJson(proposal.change_id)).undo_note, /^column "code" of the row with primary key \["1"\] holds a value/);
   const page = await s.browser.open(proposal.change_id);
   // The page says it in one short sentence; the agent and the view keep the full one (design section 23.16, S8).
-  assert.match(page.html, /<p class="note flag" data-undo="none">Chopmark will not be able to undo this delete: column code of public\.refs holds a value that a new row cannot hold\.<\/p>/);
+  // Design section 26: it is in the facts, where a delete says how to get its rows back, and
+  // the Inbox marks the change "Cannot be undone" (interface section 2).
+  assert.match(page.html, /<div class="fact"><div class="fact-l warn"><svg [^>]*>[\s\S]*?<\/svg>If you need them back<\/div><div class="fact-v plain warn"><span data-undo="none">Chopmark will not be able to undo this delete: column code of public\.refs holds a value that a new row cannot hold\.<\/span><\/div><\/div>/);
+  assert.match(new RegExp(`<a class="item" id="opt-${proposal.change_id}"[^>]*>[\\s\\S]*?</a>`).exec(page.html)![0], /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Cannot be undone<\/span>/);
   // Not a refusal: the delete is applied.
   assert.equal((await approve(proposal.change_id)).status, 'applied');
   // A number from a sequence another default shares cannot be given back either (R2).

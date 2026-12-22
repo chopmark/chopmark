@@ -107,3 +107,29 @@ test('read: a read whose request is dropped is cancelled in the database', async
   const next = await s.agent.call('read', { sql: 'SELECT v FROM public.t' });
   assert.deepEqual(next.rows, [['one']]);
 });
+
+test('the Database page gives up on a catalog read after 5 seconds and has it cancelled in the database (fix round 1, audit A10)', async () => {
+  // A fresh serve, so the page's read is not one it kept from before.
+  await restartWith({});
+  /** The Database page's catalog reads that are waiting on a lock. */
+  const waiting = async () =>
+    (await s.db.query("SELECT pid FROM pg_stat_activity WHERE application_name = 'chopmark describe' AND state = 'active' AND wait_event_type = 'Lock'")).rows;
+  // The page's read looks at pg_trigger; while another session holds it locked, that statement waits.
+  const holder = await s.cluster.connect('app');
+  try {
+    await holder.query('BEGIN');
+    await holder.query('LOCK TABLE pg_catalog.pg_trigger IN ACCESS EXCLUSIVE MODE');
+    const started = Date.now();
+    const asked = s.browser.get(s.browser.path('/database'));
+    await waitFor('the catalog read to wait on the lock', async () => (await waiting()).length === 1, 4_000, 50);
+    const page = await asked;
+    assert.equal(page.status, 200);
+    assert.match(page.text, /the catalogs did not answer within 5 seconds\./);
+    assert.ok(Date.now() - started >= 4_500, `the page waited ${Date.now() - started} ms`);
+    // The statement does not keep waiting in the database after the page gave up on it.
+    await waitFor('the given-up catalog read to be cancelled in the database', async () => (await waiting()).length === 0, 3_000, 50);
+  } finally {
+    await holder.query('ROLLBACK').catch(() => {});
+    await holder.end();
+  }
+});

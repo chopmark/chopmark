@@ -78,7 +78,8 @@ test('old record: a pending update in release 0.2 form, with its 0.2 digest, is 
   assert.equal(view.digest, record.digest);
   assert.equal(view.action, 'update', 'a record without an action is an update');
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /This change updates 1 row of <span class="name">public\.customers<\/span>\./);
+  // The page reads it as an update too: its title and Chopmark's summary (design section 26.6).
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="update">Update 1 row in <span class="mono"><span class="name">public\.<wbr>customers<\/span><\/span><\/h2><p class="d-sub">Changes <b class="mono"><span class="name">plan<\/span><\/b>\. Nothing else changes\.<\/p>/);
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
   const status = await s.agent.call('status', { change_id: proposal.change_id });
   assert.equal(status.status, 'applied', status.status_reason);

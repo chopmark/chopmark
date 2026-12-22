@@ -37,7 +37,7 @@
 
 use crate::catalog::{TableSettings, Compatibility, TableInfo, compatibility, identity_difference, read_identity, read_installation_id, read_table, shape_difference, table_label, table_shape};
 use crate::config::Limits;
-use crate::model::{Action, Attempt, Change, Execution, Key, RowDigest, key_text, row_digest};
+use crate::model::{Action, Attempt, Change, Execution, Key, RowDigest, StaleRows, key_text, row_digest};
 use crate::privileges::{Access, Expected, problems_sentence};
 use crate::pg::{Cell, CommitReply, Conn, ConnInfo, OverBudget, PgError, RowBudget, reply_deadline, row_size};
 use crate::preview::json_string;
@@ -49,7 +49,9 @@ use std::time::Duration;
 
 pub enum ApplyOutcome {
     Applied { execution: Execution, applied_rows: Option<Vec<Vec<Cell>>> },
-    Stale(String),
+    /// The message, and the rows whose values had changed or that were gone when that is
+    /// why (design section 24.15, M2).
+    Stale(String, Option<StaleRows>),
     NotApplied(String),
     Unknown(String),
 }
@@ -86,6 +88,9 @@ pub fn lock_key(secret: &str, change: &Change) -> String {
 
 enum Stop {
     Stale(String),
+    /// Stale because a row compared had other values or was gone: the same message, and the
+    /// rows that differ, from the rows already read.
+    StaleRows(String, Option<StaleRows>),
     NotApplied(String),
     /// Whether an earlier attempt applied the change could not be read (design section 22.8).
     Unknown(String),
@@ -488,16 +493,21 @@ fn compare_before(change: &Change, current_by_key: &HashMap<String, Vec<Cell>>) 
     let pk = &change.primary_key;
     for row in &change.rows {
         let k = key_text(pk, &row.key);
+        // For the page (design section 24.15, M2): every reviewed row that differs or is
+        // gone, from the rows already read. The message and the decision are as before.
         let Some(now) = current_by_key.get(&k) else {
-            return Err(Stop::Stale(format!("the row with primary key {k} no longer exists, or its key changed")));
+            return Err(Stop::StaleRows(format!("the row with primary key {k} no longer exists, or its key changed"), StaleRows::of(change, current_by_key)));
         };
         if let Some(i) = (0..row.before.len().max(now.len())).find(|i| row.before.get(*i) != now.get(*i)) {
             let column = change.columns.get(i).map(|c| c.name.as_str()).unwrap_or("?");
-            return Err(Stop::Stale(format!(
-                "the row with primary key {k} changed since the review: column \"{column}\" was {} and is now {}",
-                show(row.before.get(i)),
-                show(now.get(i))
-            )));
+            return Err(Stop::StaleRows(
+                format!(
+                    "the row with primary key {k} changed since the review: column \"{column}\" was {} and is now {}",
+                    show(row.before.get(i)),
+                    show(now.get(i))
+                ),
+                StaleRows::of(change, current_by_key),
+            ));
         }
     }
     Ok(())
@@ -667,7 +677,7 @@ pub async fn apply_change(
     // Previewed under rules this release does not support (design section 21.2): never
     // applied, whatever the table is like now. Nothing is connected to or written.
     if let Some(why) = change.earlier_rules() {
-        return ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&why)));
+        return ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&why)), None);
     }
     let started_at = now_iso();
     let mut conn = match Conn::connect(writer, "apply", Duration::from_secs(10)).await {
@@ -685,14 +695,15 @@ pub async fn apply_change(
         }
         Err(stop) => {
             let outcome = match stop {
-                Stop::Stale(reason) => ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&reason))),
+                Stop::Stale(reason) => ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&reason)), None),
+                Stop::StaleRows(reason, rows) => ApplyOutcome::Stale(format!("{}. Nothing was written.", capitalise(&reason)), rows),
                 Stop::NotApplied(reason) => ApplyOutcome::NotApplied(format!("{}. Nothing was written.", capitalise(&reason))),
                 Stop::Unknown(reason) => ApplyOutcome::Unknown(format!("{}.", capitalise(&reason))),
                 Stop::Db(e) if e.conversation_lost() => ApplyOutcome::NotApplied(format!(
                     "The connection was lost before COMMIT was sent ({e}). The transaction cannot have committed. Nothing was written."
                 )),
                 Stop::Db(PgError::TooLarge(_)) => {
-                    ApplyOutcome::Stale(format!("The target rows are now larger than the limit of {} bytes. Nothing was written.", limits.max_image_bytes))
+                    ApplyOutcome::Stale(format!("The target rows are now larger than the limit of {} bytes. Nothing was written.", limits.max_image_bytes), None)
                 }
                 Stop::Db(e) if e.code() == Some("55P03") => {
                     ApplyOutcome::NotApplied(format!("The rows or this change were locked by another session ({e}). Nothing was written."))

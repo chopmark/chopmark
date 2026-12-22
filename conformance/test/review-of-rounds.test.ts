@@ -225,14 +225,30 @@ test('T7: names that differ only in the number of spaces keep their spaces on th
     operations: [{ key: { id: '1' }, set: { '"a b"': 'x2', '"a  b"': 'y2' } }],
   });
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /\.name,\[data-undo\]\{white-space:pre-wrap/);
-  assert.match(page.html, /<td class="col"><span class="name">&quot;a b&quot;<\/span>/);
-  assert.match(page.html, /<td class="col"><span class="name">&quot;a  b&quot;<\/span>/);
-  assert.match(page.html, /<h1>Change to <span class="name">public\.&quot;two  spaces&quot;<\/span><\/h1>/);
+  // A name keeps its spaces: in every name element, on one line in a list item, and wrapping in
+  // a header, where it is never cut (design section 26.14, C9).
+  const style = /<style>([\s\S]*?)<\/style>/.exec(page.html)![1]!;
+  assert.match(style, /(?:^|\n)code,\.v,\.name\{white-space:pre-wrap;overflow-wrap:anywhere\}/);
+  const onOneLine = style.split('\n').find((rule) => rule.split('{')[0]!.split(',').includes('.i-tbl .name'));
+  assert.ok(onOneLine?.endsWith('{white-space:pre}'), 'a list item keeps a name\'s spaces on one line');
+  assert.ok(!style.split('\n').some((rule) => rule.split('{')[0]!.split(',').includes('.th-n .name') && /white-space:(?:pre|nowrap)[;}]/.test(rule)), 'a header keeps a name\'s spaces and wraps it');
+  // Design section 26.6: each column's header names it; the title, Technical details and the
+  // summary name the table and the columns; the key heads the row.
+  assert.match(page.html, /<th scope="col" class="hc" id="h-1" tabindex="-1" data-col="a b" title="&quot;a b&quot;"><span class="th-n"><span class="name">&quot;a b&quot;<\/span><\/span>/);
+  assert.match(page.html, /<th scope="col" class="hc" id="h-2" tabindex="-1" data-col="a  b" title="&quot;a  b&quot;"><span class="th-n"><span class="name">&quot;a  b&quot;<\/span><\/span>/);
+  assert.match(page.html, /<span class="cn" aria-hidden="true"><span class="name">&quot;a  b&quot;<\/span><\/span>/);
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="update">Update 1 row in <span class="mono"><span class="name">public\.<wbr>&quot;two  spaces&quot;<\/span><\/span><\/h2>/);
   assert.match(page.html, /<dt>Table<\/dt><dd><span class="name">public\.&quot;two  spaces&quot;<\/span><\/dd>/);
-  assert.match(page.html, /This change updates 1 row of <span class="name">public\.&quot;two  spaces&quot;<\/span>\./);
-  assert.match(page.html, /<h2>Row <span class="name">id<\/span> = /);
+  assert.match(page.html, /<p class="d-sub">Changes <b class="mono"><span class="name">&quot;a b&quot;<\/span><\/b> and <b class="mono"><span class="name">&quot;a  b&quot;<\/span><\/b>\. Nothing else changes\.<\/p>/);
+  // The list item's table, with its whole name in the title too (accessibility F8).
+  assert.match(page.html, /<span class="i-tbl" title="public\.&quot;two  spaces&quot;"><span class="name">public\.&quot;two  spaces&quot;<\/span><\/span>/);
+  assert.match(page.html, /<tr class="" id="row-0"><td class="g">1<\/td><th scope="row" class="k r" data-col="id"><svg [^>]*>[\s\S]*?<\/svg><code data-text="">1<\/code><\/th>/);
   await s.browser.decide(proposal.change_id, 'reject', PASSPHRASE);
+  // The sentence a delete that cannot be undone says names its table and columns in plain
+  // text, in the element marked data-undo; design section 24 kept its white space with
+  // \`.name,[data-undo]{white-space:pre-wrap}\`. The stylesheet of design section 26 has no rule
+  // for it, so two spaces in a name there would show as one.
+  assert.ok(style.split('\n').some((rule) => /(?:^|,)\s*(?:\.fact-v )?\[data-undo(?:="none")?\](?:,|\{)/.test(rule) && /white-space:pre(?:-wrap)?[;}]/.test(rule)), 'the undo sentence keeps the spaces of the names it holds');
 });
 
 test('T8: a statistics object removed after the review is seen when another of the same name in another schema stays', async () => {

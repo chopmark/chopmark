@@ -619,6 +619,12 @@ async fn preview_in(
         applied_rows: None,
         recovery: None,
         keyed_lock: false,
+        reject_message: None,
+        stale_row: None,
+        stale_rows: None,
+        dismissed_at: None,
+        table_rows_estimate: None,
+        agent_name: None,
     })
 }
 

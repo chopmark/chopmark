@@ -46,18 +46,30 @@ async function status(id: string): Promise<any> {
 
 /**
  * Approves a change and holds its COMMIT at the proxy (its outcome is unknown, and
- * recovery cannot take the change's lock while the transaction is open); then sends
- * new connections, recovery's among them, to a port where nothing listens, and lets
- * the COMMIT through. The change is committed, and recovery cannot reach the
- * database until reconnect() is called.
+ * recovery cannot take the change's lock while the transaction is open); new
+ * connections, recovery's among them, go to a port where nothing listens from that
+ * moment; then the COMMIT is let through. The change is committed, and recovery
+ * cannot reach the database until reconnect() is called.
+ *
+ * The cut is made in the same turn of the event loop as the hold: the promise's
+ * reaction runs before the proxy can accept another connection. Recovery opens a new
+ * connection each round, and only once Chopmark has saved the outcome as unknown,
+ * which it does after the proxy closed its side; so no round can be connected to the
+ * database when the COMMIT goes through. Cut any later, a round that connected in
+ * between waits for the change's lock, gets it when the COMMIT ends the transaction,
+ * finds the marker and says applied, rightly (fix round 1: the failure seen once in a
+ * full run, where the wait for the status and a free port gave a round time to connect).
  */
 async function committedButUnread(id: string): Promise<{ changeId: string; reconnect: () => void }> {
   const proposal = await s.agent.call('propose', { table: 'public.notes', reason: 'Relabel a note.', operations: [{ key: { id }, set: { label: 'changed' } }] });
-  const fired = s.proxy!.arm('COMMIT', 'hold');
+  const nowhere = await freePort();
+  const fired = s.proxy!.arm('COMMIT', 'hold').then((info) => {
+    s.proxy!.retarget(nowhere);
+    return info;
+  });
   assert.equal((await s.browser.decide(proposal.change_id, 'approve', PASSPHRASE)).status, 303);
   await fired;
   assert.equal((await status(proposal.change_id)).status, 'unknown');
-  s.proxy!.retarget(await freePort());
   s.proxy!.release('forward');
   await waitFor('the held COMMIT to commit', async () => {
     const r = await s.db.query('SELECT count(*)::text AS n FROM chopmark.applied WHERE change_id = $1', [proposal.change_id]);

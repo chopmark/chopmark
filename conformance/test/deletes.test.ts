@@ -87,10 +87,19 @@ test('delete: the rows are shown whole with their before text and removed on app
   assert.deepEqual([c.kind, c.before, 'after' in c], ['deleted', 'x   ', false]);
   assert.equal((await rowsAsText(s.db, 'plain')).length, 4, 'the preview wrote nothing');
   const page = await s.browser.open(proposal.change_id);
-  assert.match(page.html, /<p class="action" data-action="delete">This change deletes 2 rows from <span class="name">public\.plain<\/span>\.<\/p>/);
-  assert.match(page.html, /<h2>Row to delete: <span class="name">id<\/span> = <code data-text="">1<\/code><\/h2>/);
-  assert.match(page.html, /<tr data-col="c" data-kind="deleted">\n<td class="col"><span class="name">c<\/span><span class="type">character\(4\)<\/span><\/td>\n<td class="before" data-label="Before"><code data-text="">x {3}<\/code><\/td>/);
-  assert.match(page.html, /Approve and apply: delete 2 rows/);
+  // Design section 26.6: the title is the pane's h2, and Chopmark's summary follows it; the rows
+  // are one table whose rows are headed by their key, after the row's mark; char(n)'s padding
+  // is white space at the end, shown as the token.
+  assert.match(page.html, /<h2 class="d-title" id="dTitle" tabindex="-1" data-action="delete">Delete 2 rows from <span class="mono"><span class="name">public\.<wbr>plain<\/span><\/span><\/h2><p class="d-sub">Removes 2 rows\. Nothing else changes\.<\/p>/);
+  assert.match(page.html, /<tr class="r-del" id="row-0"><td class="g"><span aria-hidden="true">−<\/span><span class="vh">row to delete 1<\/span><\/td><th scope="row" class="k r" data-col="id" id="c-0-0" tabindex="-1"><svg class="i sm kk"[^>]*>[\s\S]*?<\/svg><code data-text="">1<\/code><\/th>/);
+  assert.match(page.html, /<td class="" data-col="c" data-kind="deleted" id="c-0-2" tabindex="-1"><span class="cn" aria-hidden="true"><span class="name">c<\/span><\/span><code data-text="">x<span class="tok" data-u="3 spaces" title="white space at the end"><span class="vh"> {3}<\/span><\/span><\/code><\/td>/);
+  // Each column's header says its name and its type. (The cards of design section 24, with a
+  // heading per row, are gone: on a phone the stylesheet draws this table as cards, design
+  // section 26.1.)
+  assert.match(page.html, /<th scope="col" class="" id="h-2" tabindex="-1" data-col="c" title="c"><span class="th-n"><span class="name">c<\/span><\/span><span class="ty">character\(4\)<\/span><\/th>/);
+  const approving = await s.browser.open(proposal.change_id, '?decide=approve');
+  assert.match(approving.html, /<label class="one" for="passphrase">Passphrase to delete 2 rows<\/label>/);
+  assert.match(approving.html, /<button type="submit" class="btn lg destroy">Delete 2 rows <kbd aria-hidden="true">↵<\/kbd><\/button>/);
   const status = await approve(proposal.change_id);
   assert.equal(status.status, 'applied', status.status_reason);
   assert.equal(status.receipt.execution.row_digests.length, 2);
