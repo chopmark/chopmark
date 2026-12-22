@@ -1,0 +1,22 @@
+{
+  "name": "chopmark",
+  "owner": {
+    "name": "Chopmark",
+    "url": "https://chopmark.dev"
+  },
+  "metadata": {
+    "description": "Chopmark's own plugins. The Chopmark plugin connects an agent to the Chopmark server you run on your machine."
+  },
+  "plugins": [
+    {
+      "name": "chopmark",
+      "source": "./plugins/claude",
+      "description": "Postgres and MySQL (preview) MCP server: the agent reads and proposes row changes, and a person approves every write.",
+      "homepage": "https://chopmark.dev",
+      "repository": "https://github.com/chopmark/chopmark",
+      "license": "Apache-2.0",
+      "category": "database",
+      "keywords": ["postgres", "postgresql", "mysql", "database", "mcp", "approval", "human-in-the-loop"]
+    }
+  ]
+}

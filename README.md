@@ -55,6 +55,18 @@ For other MCP clients, `chopmark mcp` carries the agent's messages to `chopmark 
 
 While `chopmark serve` is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run `chopmark init --replace` to make a new one.
 
+After `init`, one click adds the same entry:
+
+<a href="https://insiders.vscode.dev/redirect/mcp/install?name=chopmark&inputs=%5B%7B%22type%22%3A%22promptString%22%2C%22id%22%3A%22chopmark-agent-token%22%2C%22password%22%3Atrue%2C%22description%22%3A%22Chopmark%20agent%20token%2C%20printed%20by%20npx%20chopmark%20init%22%7D%5D&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22chopmark%22%2C%22mcp%22%5D%2C%22env%22%3A%7B%22CHOPMARK_AGENT_TOKEN%22%3A%22%24%7Binput%3Achopmark-agent-token%7D%22%7D%7D"><img src="https://img.shields.io/badge/Install_in-VS_Code-3f3f46?style=flat-square&labelColor=18181b" alt="Install in VS Code"></a> <a href="https://cursor.com/en/install-mcp?name=chopmark&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImNob3BtYXJrIiwibWNwIl0sImVudiI6eyJDSE9QTUFSS19BR0VOVF9UT0tFTiI6IiR7ZW52OkNIT1BNQVJLX0FHRU5UX1RPS0VOfSJ9fQ%3D%3D"><img src="https://img.shields.io/badge/Install_in-Cursor-3f3f46?style=flat-square&labelColor=18181b" alt="Install in Cursor"></a>
+
+VS Code asks for the token. Cursor reads it from `CHOPMARK_AGENT_TOKEN` in the environment it was started in.
+
+Claude Code has a plugin, which asks for the token and keeps it in Claude Code's credential store (Claude Code 2.1.275 or later):
+
+```
+/plugin install chopmark --marketplace chopmark/chopmark
+```
+
 <details>
 <summary>Claude Code by hand, Cursor, VS Code and Codex</summary>
 
