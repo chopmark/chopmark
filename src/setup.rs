@@ -101,6 +101,12 @@ fn command_block(label: &str, command: &str) -> String {
     code_block(label, &text_markup(&text), &text)
 }
 
+/// A command block that is also a named region a keyboard can reach and scroll, where it stands
+/// in a banner (ruling R52 of the owner's decisions, Addendum 11).
+fn command_region(label: &str, command: &str) -> String {
+    command_block(label, command).replacen("<pre tabindex=\"0\"", "<pre role=\"region\" tabindex=\"0\"", 1)
+}
+
 /// The MCP settings init writes for Claude Code, with `<token>` where the agent token goes.
 pub fn client_settings(mcp_url: &str) -> String {
     format!(
@@ -595,7 +601,7 @@ fn reader_banner(reader: &str, writer: &str, replace: &str) -> String {
         icon::WARN,
         text_markup(reader),
         text_markup(writer),
-        command_block("The command for this setup", replace)
+        command_region("The command for this setup", replace)
     )
 }
 
@@ -664,9 +670,12 @@ pub fn database_page(d: &DatabaseView) -> String {
     // Ruling U1 of the page states: while serve refuses the sessions, the Server fact shows both
     // versions, not the old one as current. Ruling U4: a socket is named so, its path whole.
     // Ruling R6 of the owner's decisions: the server as the normal page names it.
+    // Ruling R51 of the owner's decisions: on MySQL a neutral "Preview" chip beside the server's
+    // version.
+    let preview = if d.words.product == crate::engine::words::MYSQL.product { " <span class=\"chip\">Preview</span>" } else { "" };
     let server = match d.health.and_then(|h| h.refused.as_ref()) {
-        Some(refused) => format!("<div class=\"fact-v plain warn\">{}</div>", esc(&refused_server(&refused.server, &(d.words.server_line)(&db.server_version)))),
-        None => format!("<div class=\"fact-v plain\">{}</div>", esc(&(d.words.server_line)(&db.server_version))),
+        Some(refused) => format!("<div class=\"fact-v plain warn\">{}{preview}</div>", esc(&refused_server(&refused.server, &(d.words.server_line)(&db.server_version)))),
+        None => format!("<div class=\"fact-v plain\">{}{preview}</div>", esc(&(d.words.server_line)(&db.server_version))),
     };
     let facts = format!(
         "<div class=\"facts f5\">{}{}{}{}{}</div>",
@@ -714,7 +723,7 @@ pub fn database_page(d: &DatabaseView) -> String {
                 once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_INSERTS_PAGE));
             }
             format!(
-                "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3><span class=\"sub\">{} of {} · {reads}</span></div><div class=\"tbl rows\"><table class=\"grid\" aria-label=\"Tables the agent may change\"><thead><tr><th scope=\"col\">Table</th><th scope=\"col\">Agent may propose</th><th scope=\"col\">Limits</th></tr></thead><tbody>{rows}</tbody></table></div>{once}",
+                "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3><span class=\"sub\">{} of {} · {reads}</span></div><div class=\"tbl rows\" role=\"region\" tabindex=\"0\" aria-label=\"Tables the agent may change, scrolls sideways\"><table class=\"grid\" aria-label=\"Tables the agent may change\"><thead><tr><th scope=\"col\">Table</th><th scope=\"col\">Agent may propose</th><th scope=\"col\">Limits</th></tr></thead><tbody>{rows}</tbody></table></div>{once}",
                 changeable.len(),
                 all.len()
             )

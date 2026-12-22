@@ -80,10 +80,17 @@ pub struct Words {
     /// for a change to it (MySQL's generated columns and index expressions, ruling H3); none
     /// elsewhere, and none for a table with no such thing.
     pub computed_on_write: fn(&str) -> Option<String>,
+    /// The same, with each name as `name` gives it (the page: in code type, ruling R57 of the
+    /// owner's decisions); the rest of the sentence holds nothing to escape.
+    pub computed_on_write_named: fn(&str, &dyn Fn(&str) -> String) -> Option<String>,
 }
 
 fn no_auto_updated(_: &str) -> Vec<String> {
     Vec::new()
+}
+
+fn no_computed_named(_: &str, _: &dyn Fn(&str) -> String) -> Option<String> {
+    None
 }
 
 fn no_computed(_: &str) -> Option<String> {
@@ -147,6 +154,7 @@ pub static POSTGRES: Words = Words {
     auto_summary: no_summary,
     not_read: no_auto_updated,
     computed_on_write: no_computed,
+    computed_on_write_named: no_computed_named,
 };
 
 const HOW: &str = "Call propose with one table, up to the row limit of operations, and one sentence of reason. Every operation of one change is the same action: \
@@ -464,6 +472,7 @@ pub static MYSQL: Words = Words {
     auto_summary: mysql_auto_summary,
     not_read: mysql_not_read,
     computed_on_write: mysql_computed_on_write,
+    computed_on_write_named: mysql_computed_on_write_named,
 };
 
 /// The expressions of a MySQL table's owner (ruling H4), each named as the reviewer reads it, from
@@ -474,13 +483,19 @@ pub static MYSQL: Words = Words {
 /// `RecordShape` ({"table": {"columns": [{"name", "dataType", "default", "extra"}], "indexes":
 /// [{"name", "parts"}], "checks": [{"name", "enforced"}]}}); a part in brackets is an expression,
 /// "?" a part Chopmark could not read.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
 pub fn mysql_owner_expressions(shape: &str) -> Vec<String> {
+    mysql_owner_expressions_named(shape, &|n| n.to_string())
+}
+
+/// The same, with each name (of a column, an index, a CHECK constraint) as `name_as` gives it.
+fn mysql_owner_expressions_named(shape: &str, name_as: &dyn Fn(&str) -> String) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(shape) else { return Vec::new() };
     let text = |x: &serde_json::Value, k: &str| x.get(k).and_then(|e| e.as_str()).unwrap_or("").to_string();
     let mut named: Vec<String> = Vec::new();
     for c in v.pointer("/table/columns").and_then(|c| c.as_array()).into_iter().flatten() {
         let extra = text(c, "extra").to_ascii_uppercase();
-        let name = mysql_shown_name(&text(c, "name"));
+        let name = name_as(&mysql_shown_name(&text(c, "name")));
         if extra.contains("VIRTUAL GENERATED") {
             named.push(format!("{name} (a virtual generated column)"));
         } else if extra.contains("STORED GENERATED") {
@@ -494,7 +509,7 @@ pub fn mysql_owner_expressions(shape: &str) -> Vec<String> {
     }
     let column_names: Vec<String> = v.pointer("/table/columns").and_then(|c| c.as_array()).into_iter().flatten().map(|c| text(c, "name")).collect();
     for index in v.pointer("/table/indexes").and_then(|i| i.as_array()).into_iter().flatten() {
-        let name = mysql_shown_name(&text(index, "name"));
+        let name = name_as(&mysql_shown_name(&text(index, "name")));
         let parts: Vec<&str> = index.get("parts").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let kinds: Vec<&str> = index.get("kinds").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).collect();
         // Ruling K3: what a part is comes from the catalog (`kinds`); a record of an earlier build
@@ -518,7 +533,7 @@ pub fn mysql_owner_expressions(shape: &str) -> Vec<String> {
     }
     for check in v.pointer("/table/checks").and_then(|c| c.as_array()).into_iter().flatten() {
         if check.get("enforced").and_then(|e| e.as_bool()).unwrap_or(true) {
-            named.push(format!("CHECK constraint {}", mysql_shown_name(&text(check, "name"))));
+            named.push(format!("CHECK constraint {}", name_as(&mysql_shown_name(&text(check, "name")))));
         }
     }
     named
@@ -547,7 +562,12 @@ fn listed(items: &[String]) -> String {
 /// write, the cost and whose it is; ruling R6 of the owner's decisions: it opens with short
 /// sentences, and the list comes last. None for a table with no such expression.
 pub fn mysql_computed_on_write(shape: &str) -> Option<String> {
-    let named = mysql_owner_expressions(shape);
+    mysql_computed_on_write_named(shape, &|n| n.to_string())
+}
+
+/// The same, with each name as `name_as` gives it.
+fn mysql_computed_on_write_named(shape: &str, name_as: &dyn Fn(&str) -> String) -> Option<String> {
+    let named = mysql_owner_expressions_named(shape, name_as);
     (!named.is_empty()).then(|| {
         format!(
             "MySQL computes some of this table's values every time it writes its rows, at a cost that is the table's own and Chopmark cannot bound. The agent did not ask for these values, and this change's preview and apply are writes too. They are: {}.",
@@ -689,6 +709,7 @@ static OTHER: Words = Words {
     auto_summary: no_summary,
     not_read: no_auto_updated,
     computed_on_write: no_computed,
+    computed_on_write_named: no_computed_named,
 };
 
 #[allow(dead_code)]

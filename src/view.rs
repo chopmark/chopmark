@@ -151,7 +151,8 @@ pub struct ChangeView {
     #[serde(skip)]
     pub not_read: Vec<String>,
     /// What the database computes by itself when it writes rows of the table (MySQL's generated
-    /// columns and index expressions, ruling H3), as one note; for the page.
+    /// columns and index expressions, ruling H3), as one note; for the page, as markup, each name
+    /// in code type (ruling R57 of the owner's decisions).
     #[serde(skip)]
     pub computed_note: Option<String>,
     /// Every column (exact name, type) in table order, for the page.
@@ -386,7 +387,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
     let not_read: Vec<String> = (words.not_read)(change.shape.text()).into_iter().filter(|n| !change.columns.iter().any(|c| c.name == *n)).collect();
     ChangeView {
         not_read,
-        computed_note: (words.computed_on_write)(change.shape.text()),
+        computed_note: (words.computed_on_write_named)(change.shape.text(), &crate::detail::code_name),
         change_id: change.id.clone(),
         kind: change.kind.clone(),
         engine: change.engine.clone(),

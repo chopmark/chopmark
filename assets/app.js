@@ -1021,13 +1021,17 @@
         });
         cur.replaceChildren.apply(cur, nodes);
         cur.scrollTop = top;
-        var a1 = doc.getElementById('waitSub');
-        var b1 = next.getElementById('waitSub');
-        if (a1 && b1) a1.textContent = b1.textContent;
-        var look = doc.querySelector('.list-pane .ph-t .look');
-        var look2 = next.querySelector('.list-pane .ph-t .look');
-        if (look && look2) look.textContent = look2.textContent;
-        else if (look) look.hidden = true;
+        // The header's counts, each group's (ruling R50 of the owner's decisions): taken whole.
+        var head = doc.querySelector('.list-pane .ph-t');
+        var head2 = next.querySelector('.list-pane .ph-t');
+        if (head && head2) {
+          head.querySelectorAll('.sub').forEach(function (x) {
+            x.remove();
+          });
+          Array.prototype.slice.call(head2.querySelectorAll('.sub')).forEach(function (x) {
+            head.appendChild(doc.adoptNode(x));
+          });
+        }
         var count = doc.querySelector('.side .nav-item .count');
         var count2 = next.querySelector('.side .nav-item .count');
         if (count && count2) count.replaceWith(doc.adoptNode(count2));
@@ -1148,6 +1152,9 @@
     return ask(location.href, 'text/html').then(function (next) {
       var bar = doc.getElementById('sysbar');
       var bar2 = next.getElementById('sysbar');
+      // Focus in the bar ("Try now") stays on a control once the bar is replaced (ruling R52 of
+      // the owner's decisions, Addendum 11).
+      var had = !!(bar && bar.contains(doc.activeElement));
       if (bar && bar2) bar.replaceWith(doc.adoptNode(bar2));
       var ws = doc.querySelector('.side .ws');
       var ws2 = next.querySelector('.side .ws');
@@ -1164,7 +1171,21 @@
         if (!holds()) return;
         enhance(adopted);
       }
+      var shown = doc.getElementById('sysbar');
+      if (had && !(shown && shown.contains(doc.activeElement))) keepFocus();
     });
+  }
+  // A control to stand on when the one in focus went with the part it was in: the bar's own
+  // "Try now", the decision bar's main action or its first, the selected change, or the page's
+  // place in the sidebar.
+  function keepFocus() {
+    var to =
+      doc.querySelector('#sysbar:not([hidden]) [data-act=try-now]') ||
+      doc.querySelector('#decide .decide-actions .primary[href]') ||
+      doc.querySelector('#decide .decide-actions a[href], #decide .decide-actions button:not([disabled])') ||
+      selectedItem() ||
+      doc.querySelector('.side .nav-item[aria-current=page]');
+    if (to) to.focus();
   }
   function checkHealth(now) {
     var inbox = inboxRoot();
@@ -1177,6 +1198,9 @@
         var refused = h.reachable !== true && typeof h.refused === 'string';
         var state = h.reachable === true ? (h.readerCanLogIn === false ? 'reader' : 'ok') : refused ? 'refused' : 'down';
         if (healthy === null) healthy = shownState();
+        // "Try now" that finds the database still away says so (ruling R52 of the owner's
+        // decisions, Addendum 11); focus stays on it.
+        if (now && state === 'down' && healthy === 'down') say('Still not reachable.');
         // Said once, when the state begins, also on a move between "not reachable" and
         // "refused"; after refused sessions the database had answered all along, so "reachable
         // again" is not true then, nor after the reader's login was refused.

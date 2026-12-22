@@ -957,7 +957,7 @@ impl Web {
             (None, false, None) if chosen.is_some() => said,
             _ => String::new(),
         };
-        let title = format!("{}, {} · Inbox", title_text(&view), crate::app::chip_of(view.status, crate::detail::cannot_decide_view(&view)).2.to_lowercase());
+        let title = format!("{}, {} · Inbox", title_text(&view), crate::detail::state_words(&view));
         Ok((200, crate::app::app_page_with(&title, &shell, if chosen.is_some() { "detail-open" } else { "" }, &page, &say, &toasts)))
     }
 
@@ -1040,7 +1040,7 @@ impl Web {
         };
         let (page_html, said) = split_view(&shell, Beside::History(&list), &view, &cx, now, selected.is_some());
         if selected.is_some() {
-            title = format!("{}, {} · History", title_text(&view), crate::app::chip_of(view.status, crate::detail::cannot_decide_view(&view)).2.to_lowercase());
+            title = format!("{}, {} · History", title_text(&view), crate::detail::state_words(&view));
         }
         let say = if say.is_empty() && selected.is_some() { said } else { say };
         html(200, app_page(&title, &shell, if selected.is_some() { "detail-open" } else { "" }, &page_html, &say))

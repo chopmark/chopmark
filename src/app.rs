@@ -625,6 +625,13 @@ pub fn status_chip(status: Status, cannot_decide: bool) -> String {
     format!("<span class=\"chip{class}\">{svg}{word}</span>")
 }
 
+/// The chip of a change a person closed (ruling R55 of the owner's decisions): the neutral chip,
+/// with the words of "Cannot decide" (`chip_of`).
+pub fn closed_chip() -> String {
+    let (_, svg, word) = chip_of(Status::Unknown, true);
+    format!("<span class=\"chip\">{svg}{word}</span>")
+}
+
 /// The chip's words for a change Chopmark cannot decide from the database (ruling U5 of the page
 /// states): the start of the banner's lead, `engine::words::CANNOT_DECIDE`.
 pub const CANNOT_DECIDE_CHIP: &str = "Cannot decide";
@@ -765,15 +772,18 @@ impl InboxList<'_> {
 /// Past this many waiting changes the Inbox groups them by time (design section 26.12).
 pub const TIME_GROUPS_OVER: usize = 20;
 
-/// The Inbox pane: its header ("Inbox 9 waiting · 1 needs a look"), the two groups, and the
+/// The Inbox pane: its header ("Inbox 9 waiting · 1 needs a look · 1 being checked"), the groups, and the
 /// hints bar. `selected` is the change shown beside it.
 pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_ms: i64) -> String {
     let root = esc(shell.root);
     let attention = list.look();
     let needing = list.needing.max(attention.len());
     let look = if needing > 0 { format!("<span class=\"sub look\">· {needing} {}</span>", if needing == 1 { "needs a look" } else { "need a look" }) } else { String::new() };
+    // Ruling R50 of the owner's decisions: the header counts every group the list shows.
+    let checking = list.checking().len();
+    let checking = if checking > 0 { format!("<span class=\"sub\">· {checking} being checked</span>") } else { String::new() };
     let head = format!(
-        "<header class=\"pane-head\"><div class=\"ph-t\"><h1 id=\"listH\" tabindex=\"-1\">Inbox</h1><span class=\"sub\" id=\"waitSub\">{} waiting</span>{look}</div>{}</header>",
+        "<header class=\"pane-head\"><div class=\"ph-t\"><h1 id=\"listH\" tabindex=\"-1\">Inbox</h1><span class=\"sub\" id=\"waitSub\">{} waiting</span>{look}{checking}</div>{}</header>",
         list.waiting.len(),
         phone_lock(shell)
     );
@@ -1026,7 +1036,7 @@ pub fn history_pane(shell: &Shell, list: &HistoryList, selected: Option<&str>, n
                 .map(|c| {
                     let at = c.decided_at.as_deref().unwrap_or(&c.updated_at);
                     let t = ms_from_iso(at).map(local_time).unwrap_or(today);
-                    let mut third = status_chip(c.status, c.cannot_decide);
+                    let mut third = if c.closed.is_some() { closed_chip() } else { status_chip(c.status, c.cannot_decide) };
                     // An engine that gives no transaction id (MySQL) names none: no bare "tx"
                     // (ruling U8 of the page states).
                     if let (Status::Applied, Some(tx)) = (c.status, c.transaction_id.as_ref().filter(|t| !t.is_empty())) {

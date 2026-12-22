@@ -882,6 +882,7 @@ details.tech.steps-more{margin-top:0}
 .rc-undo{grid-template-columns:var(--icon-sm) minmax(0,1fr) auto;align-items:start}
 .rc-undo>svg{margin-top:var(--s-4)}
 .rc-undo code.ask{font-family:var(--mono);font-size:var(--fs-12);color:var(--text);overflow-wrap:anywhere}
+.rc-undo:not(:has(.ask)){max-width:calc(80ch * 12 / 13)}
 .tz{color:var(--text-3)}
 @media (max-width:1180px){
  .cols2.even{grid-template-columns:minmax(0,1fr)}
@@ -934,15 +935,18 @@ table.diff:not(.wide) th.k,.tw.only th.k{width:1%}
 .list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}
 @media (min-width:761px){
  .decide:not(.reject) .decide-in{flex-wrap:wrap;row-gap:var(--s-12);padding:var(--s-10) 0}
- .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}
+ .decide:not(.reject) .decide-info{min-width:min(40ch,100%)}
+ .decide:not([data-mode=approve]) .decide-info .one{text-wrap:balance}
  .decide[data-mode=approve] .decide-info{min-width:min(180px,100%)}
  .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{margin-left:auto;flex:1 1 120px;min-width:0;max-width:240px}
  .decide[data-mode=close] .decide-in{padding:var(--s-16) 0}
  .decide[data-mode=close] .decide-info{flex-basis:100%}
+ .decide[data-mode=close] .pass{margin-left:calc(var(--icon) + var(--s-8));flex-basis:0}
 }
 @media (min-width:761px) and (max-width:1039px),(min-width:1220px) and (max-width:1407px){
  .decide[data-mode=approve] .decide-in{padding:var(--s-16) 0}
  .decide[data-mode=approve] .decide-info{flex-basis:100%}
+ .decide[data-mode=approve] .pass{margin-left:calc(var(--icon) + var(--s-8))}
 }
 @media (min-width:761px) and (max-width:1219px){
  .split{grid-template-columns:minmax(0,1fr)}
@@ -962,6 +966,10 @@ table.diff:not(.wide) th.k,.tw.only th.k{width:1%}
  .split.first-run .dscroll{overflow:visible;flex:none}
  .d-meta{flex-wrap:wrap;height:auto;row-gap:var(--s-6)}
  .sec-h{flex-wrap:wrap}
+ .seg a{flex:0 1 calc((var(--list) - 2 * var(--s-8) - 3 * var(--s-2)) / 4)}
+ .list .item{max-width:70ch}
+ .dh .back{width:auto;grid-auto-flow:column;gap:var(--s-6);padding:0 var(--s-8) 0 var(--s-6)}
+ .dh .back::after{content:attr(aria-label);font-size:var(--fs-12);line-height:var(--lh-16)}
 }
 .diff th:not(.g) .th-n{width:max-content}
 .fact-v.chips .chip.col{flex-wrap:wrap}
@@ -970,4 +978,8 @@ table.diff:not(.wide) th.k,.tw.only th.k{width:1%}
  .banner .code{flex-direction:column;align-items:stretch;padding:0 0 var(--s-8)}
  .banner .code pre{padding:var(--s-12)}
  .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}
+}
+@media (max-width:360px){
+ .decide[data-mode=close] .pass{flex-basis:100%}
+ .decide[data-mode=close] .decide-actions{width:100%}
 }

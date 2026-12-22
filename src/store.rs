@@ -198,8 +198,8 @@ pub enum Listing {
     /// closed, and changes that went stale or were not applied in the last 24 hours (rulings R1
     /// and R6 of the owner's decisions).
     Attention,
-    /// Every change of any of these statuses, most recently updated first (History's filters,
-    /// design section 26.5).
+    /// Every change of any of these statuses (History's filters, design section 26.5), in History's
+    /// order (ruling R46 of the owner's decisions).
     Any(&'static [Status]),
 }
 
@@ -233,13 +233,27 @@ pub const UNWRITTEN: &[Status] = &[Status::Stale, Status::NotApplied];
 /// A key that sorts records by when they were last updated (then by id).
 type Order = (String, String);
 
+/// A key that sorts records by the exact time behind the time History shows on each (when it
+/// took its present status, or for an unknown change when it was approved; else its last update),
+/// to the millisecond, then by id (ruling R46 of the owner's decisions, made exact). Records with
+/// the same time to the millisecond (copies of one record, never two decisions) keep the order of
+/// their last update between them, as Needs a look does (ruling R39), then their id.
+type Shown = (i64, String, String);
+
+/// The time History shows on a change's item (`app::history_pane`), as a key.
+fn shown_key(summary: &ChangeSummary) -> Shown {
+    let at = summary.decided_at.as_deref().unwrap_or(&summary.updated_at);
+    (ms_from_iso(at).unwrap_or(i64::MIN), summary.updated_at.clone(), summary.id.clone())
+}
+
 /// The index: every record's summary, and the same records in order of their last update,
-/// all together and per status.
+/// all together and per status, and per status in the order History shows them.
 #[derive(Default)]
 struct Index {
     entries: HashMap<String, ChangeSummary>,
     all: BTreeSet<Order>,
     by_status: HashMap<Status, BTreeSet<Order>>,
+    shown: HashMap<Status, BTreeSet<Shown>>,
 }
 
 impl Index {
@@ -248,6 +262,7 @@ impl Index {
         let order = (summary.updated_at.clone(), summary.id.clone());
         self.all.insert(order.clone());
         self.by_status.entry(summary.status).or_default().insert(order);
+        self.shown.entry(summary.status).or_default().insert(shown_key(&summary));
         self.entries.insert(summary.id.clone(), summary);
     }
 
@@ -258,7 +273,28 @@ impl Index {
             if let Some(set) = self.by_status.get_mut(&old.status) {
                 set.remove(&order);
             }
+            if let Some(set) = self.shown.get_mut(&old.status) {
+                set.remove(&shown_key(&old));
+            }
         }
+    }
+
+    /// History's listings (ruling R46 of the owner's decisions): one order that does not move
+    /// while recovery saves its rounds, by the exact time behind the time each item shows
+    /// (`Shown`), newest first. The first `take` after `skip` of the changes of any of `statuses`,
+    /// merged from the sorted sets, and how many there are.
+    fn shown_newest(&self, statuses: &[Status], skip: usize, take: usize) -> (usize, Vec<String>) {
+        let wanted = skip.saturating_add(take);
+        let mut candidates: Vec<&Shown> = Vec::new();
+        let mut total = 0;
+        for status in statuses {
+            if let Some(set) = self.shown.get(status) {
+                total += set.len();
+                candidates.extend(set.iter().rev().take(wanted));
+            }
+        }
+        candidates.sort_by(|a, b| b.cmp(a));
+        (total, candidates.into_iter().skip(skip).take(take).map(|o| o.2.clone()).collect())
     }
 
     /// The ids of one status, most recently updated first.
@@ -286,21 +322,6 @@ impl Index {
         // the order of their last update between them, as before, then their id.
         let proposed = |o: &Order| self.entries.get(&o.1).map(|e| e.created_at.as_str()).unwrap_or("");
         candidates.sort_by(|a, b| (proposed(b), b.0.as_str(), b.1.as_str()).cmp(&(proposed(a), a.0.as_str(), a.1.as_str())));
-        (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
-    }
-
-    /// The changes of any of `statuses`, most recently updated first, and how many there are:
-    /// the first `take` after `skip`, merged from the sorted sets, so the work is bounded by
-    /// what is asked for.
-    fn any(&self, statuses: &[Status], skip: usize, take: usize) -> (usize, Vec<String>) {
-        let wanted = skip.saturating_add(take);
-        let mut candidates: Vec<&Order> = Vec::new();
-        let mut total = 0;
-        for status in statuses {
-            total += self.by_status.get(status).map_or(0, |s| s.len());
-            candidates.extend(self.newest(*status).take(wanted));
-        }
-        candidates.sort_by(|a, b| b.cmp(a));
         (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
     }
 
@@ -480,16 +501,18 @@ impl ChangeStore {
     }
 
 
-    /// One page of History (design sections 24.7 and 24.12), most recently updated first,
-    /// and how many there are in all. From the index alone, without sorting.
+    /// One page of History (design sections 24.7 and 24.12), by the exact time behind the time each
+    /// item shows, newest first, then by id (ruling R46 of the owner's decisions; what needs a look
+    /// keeps the order of ruling R39), and how many there are in all. From the index alone.
     pub fn history(&self, listing: Listing, page: usize, per_page: usize, now_ms: i64) -> Result<(usize, Vec<ChangeSummary>), String> {
         let index = self.index.lock().expect("index");
         let skip = page.saturating_sub(1).saturating_mul(per_page);
         let (total, ids): (usize, Vec<String>) = match listing {
             Listing::All => (index.all.len(), index.all.iter().rev().skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
-            Listing::Status(s) => (index.by_status.get(&s).map_or(0, |set| set.len()), index.newest(s).skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
+            Listing::Status(s) => index.shown_newest(&[s], skip, per_page),
+            // As the Inbox's Needs a look, in its order (ruling R39); ruling R46 is History's own lists.
             Listing::Attention => index.attention(now_ms, skip, per_page),
-            Listing::Any(statuses) => index.any(statuses, skip, per_page),
+            Listing::Any(statuses) => index.shown_newest(statuses, skip, per_page),
         };
         Ok((total, index.summaries(ids)))
     }
