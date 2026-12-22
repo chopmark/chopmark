@@ -10,7 +10,8 @@
 // The ring of calls holds, for each call, the tool, the time, whether it was answered or
 // refused, and what it touched: a table's name as describe shows it, a change id Chopmark
 // made, a status, and counts. Never a value from a table, never a reason, never SQL, and
-// never the text of a refused call. It holds at most RING calls.
+// never the text of a refused call: for a refusal Chopmark knows, its own short words from a
+// fixed list (ruling U8 of the page states, `refusal_gist`). It holds at most RING calls.
 
 use crate::model::{Action, Status};
 use std::collections::VecDeque;
@@ -75,6 +76,160 @@ pub enum Target {
     Change { table: String, action: Action, rows: usize, change: String },
     /// status: the change asked about, and its status.
     Status { change: String, status: Status },
+    /// A call that stopped on an internal error in Chopmark (a panic, caught): not a refusal, and
+    /// shown as its own outcome (ruling B5). Recorded with `ok: false`.
+    InternalError,
+    /// A refused call, with Chopmark's own short words for why when the refusal is one it knows
+    /// (ruling U8 of the page states), from a fixed list: never the refusal's text. Recorded with
+    /// `ok: false`.
+    Refused(Option<&'static str>),
+}
+
+/// Refusals whose reason is the database's own text (ruling X6 of the page states): the page does
+/// not repeat that text, so it says "the agent's answer said why". Each is Chopmark's fixed words
+/// at the start of the refusal, then what the database (or its driver) said.
+pub const DATABASE_TEXT: [&str; 6] = ["The database refused", "The query failed:", "The read failed:", "The preview failed:", "Could not read the catalogs:", "Chopmark could not read the catalogs:"];
+
+/// Every kind of refusal serve itself makes, and Chopmark's own short words for it (rulings U8 and
+/// X6 of the page states): the first entry whose words the refusal holds, outside its quoted
+/// parts, names the kind. The order matters where one refusal holds the words of two kinds.
+pub const KINDS: [(&[&str], &str); 41] = [
+    // Any tool: Chopmark's own limits.
+    (&["Chopmark is already doing"], "Chopmark was already doing as much for the agent as it does at once"),
+    (&["changes are waiting for review, the most Chopmark keeps"], "as many changes are waiting as Chopmark keeps"),
+    (&["The changes waiting for review"], "the changes waiting would hold more bytes than Chopmark keeps"),
+    (&["maxSequenceValuesPerHour"], "previews took as many sequence numbers this hour as they may"),
+    // status and propose_undo.
+    (&["Give the change id."], "no change id was given"),
+    (&["No such change."], "no change has that id"),
+    (&["Only an applied change can be undone"], "only an applied change can be undone"),
+    (&["Undoing this insert would delete its rows"], "undoing it would delete rows, and MySQL takes no deletes in this build"),
+    (&["does not hold the rows as this change wrote them"], "Chopmark does not hold the rows as the change wrote them"),
+    (&["record holds a table shape Chopmark cannot read"], "the change's record cannot be read for an undo"),
+    (&[crate::store::OTHER_ENGINE_REASON], "the change was reviewed on another kind of database"),
+    (&["Stale:"], "the table changed since the change was applied"),
+    // propose: the arguments.
+    (&["Give one sentence of reason", "The reason is longer than"], "the reason was missing or too long"),
+    (&["Give at least one operation."], "no operation was given"),
+    (&["A change may touch at most", "and one change names at most"], "the change was larger than one change may be"),
+    (&["Every operation of one change must be the same action"], "the operations mixed actions"),
+    (
+        &[
+            "an operation holds only",
+            "or be an insert",
+            "must map each column to text or null",
+            "must map every primary key column to its text",
+            "values must be text",
+            "names the column",
+            "names no column",
+            "cannot hold the NUL character",
+            "an operation names each column at most once",
+        ],
+        "an operation was not in the form Chopmark takes",
+    ),
+    (&["Name the table as", "names more than one table given to Chopmark", "More than one table given to Chopmark is named"], "the table's name did not name exactly one table"),
+    (&["was not given to Chopmark", "is no longer given to Chopmark"], "the table was not given to Chopmark"),
+    (&["and how Chopmark shows the column"], "a column's name did not name exactly one column"),
+    (&["has no column"], "a column the table does not have"),
+    (
+        &["is not a primary key column", "the key must give every primary key column", "Two operations name the same row", "is part of the primary key; give it a value", "cannot tell the primary key of the inserted row"],
+        "the key did not match the table's primary key",
+    ),
+    (
+        &["is generated by the database and cannot be set", "cannot be changed: it is", "cannot be given:", "must be null in an inserted row", "must be given as null", "cannot be left to the database", "must be given:", "cannot be given back"],
+        "a column cannot take a value that way",
+    ),
+    (&["has exactly the primary key text"], "no row has that key"),
+    // propose: the table and the database.
+    (&["Deletes are not possible on MySQL"], "MySQL takes no deletes in this build"),
+    (&["is not supported:", "Rows cannot be inserted into", "Rows cannot be deleted from"], "the table does not take this change in this build"),
+    (&["by an earlier version, which granted its writer role updates only", "init did not grant Chopmark's writer role"], "init did not grant Chopmark's writer what the change needs"),
+    (&["can now reach more than the tables they were given", "roles now have settings of their own", "can reach more or less than init grants it"], "Chopmark's roles can reach more than init gave them"),
+    (&["Chopmark will not read its marker tables"], "Chopmark's marker tables are not as init made them"),
+    (&["is not the database Chopmark was set up for"], "the database is not the one Chopmark was set up for"),
+    (&["is a standby server"], "the database is a standby"),
+    (&["Chopmark will not preview a change here"], "Chopmark will not preview a change on this server as it is now"),
+    (&["Chopmark's turn for", "its turn for", "approvals come before previews"], "another change of such a table had Chopmark's turn"),
+    (&["The target rows are locked by another session"], "the rows were locked by another session"),
+    (&["changed while the preview ran", "changed as the preview began"], "the table or its rows changed during the preview"),
+    (&["The before and after images of this change are"], "the change's rows were larger than Chopmark keeps"),
+    (&["The session variable insert_id is"], "a session setting would change the new row's number"),
+    (&["which is part of an index. MySQL does not show Chopmark the foreign keys"], "the update would change an indexed column"),
+    (
+        &[
+            "could not be updated in the preview",
+            "could not be read back",
+            "did not return exactly one row",
+            "the insert returned the primary key",
+            "The insert returned the primary key",
+            "was still there after the delete",
+            "MySQL answered an INSERT with rows",
+            "rows, not one",
+            "rows in the preview, not one",
+            "The preview's transaction did not end plainly",
+            "The preview's connection closed as its transaction ended",
+            "Chopmark could not record the table's shape",
+            "The database changed column",
+            "Chopmark could not keep this preview",
+        ],
+        "the preview did not pass Chopmark's checks",
+    ),
+    // read.
+    (&["advisory lock function"], "the read calls an advisory lock function"),
+    (&["The read takes one statement of this form", "the read takes only the tables themselves", "Give one SELECT statement.", "The query is longer than", "The query holds a NUL character"], "the read was not of a form Chopmark takes"),
+];
+
+/// Kinds named by the refusal's first words, whatever follows them (the text of a driver or of
+/// the database can follow): asked before the kinds above.
+pub const LEAD_KINDS: [(&[&str], &str); 3] = [
+    (&["Chopmark could not connect", "Could not connect as"], "Chopmark could not connect to the database"),
+    (&["The read did not finish within its time limit"], "the read ran past its time limit"),
+    // MySQL: an answer larger than Chopmark takes on the read's connection (its own words).
+    (&["The read was refused:"], "the read's answer was larger than Chopmark takes"),
+];
+
+/// Kinds asked after the kinds above, whose words also begin refusals of those.
+pub const LATE_KINDS: [(&[&str], &str); 2] = [
+    (&["read-only transaction could not be started"], "the read's transaction could not be started"),
+    (&["Chopmark refused the read:", "Chopmark refused the preview:"], "a session setting was not the one Chopmark sets"),
+];
+
+/// A refusal's text with each quoted part (a JSON string: a name, a key or a value, which can be
+/// the agent's own text) left out, so that words in it never name the kind.
+fn outside_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if quoted {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => quoted = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Chopmark's own short words for a refusal, from the fixed list, or None for a refusal whose
+/// reason is the database's own text, or one Chopmark does not know (rulings U8 and X6 of the page
+/// states). Only fixed text is returned: nothing of the refusal's own text, which can hold a value
+/// or SQL, reaches the ring.
+pub fn refusal_gist(refusal: &str) -> Option<&'static str> {
+    if DATABASE_TEXT.iter().any(|lead| refusal.starts_with(lead)) {
+        return None;
+    }
+    if let Some((_, gist)) = LEAD_KINDS.iter().find(|(said, _)| said.iter().any(|s| refusal.starts_with(s))) {
+        return Some(gist);
+    }
+    let text = outside_quotes(refusal);
+    KINDS.iter().chain(LATE_KINDS.iter()).find(|(said, _)| said.iter().any(|s| text.contains(s))).map(|(_, gist)| *gist)
 }
 
 /// One call to a tool.
@@ -82,7 +237,7 @@ pub enum Target {
 pub struct Call {
     pub at_ms: i64,
     pub tool: Tool,
-    /// Answered (true) or refused (false).
+    /// Answered (true), or refused or stopped on an internal error (false; the target says which).
     pub ok: bool,
     pub target: Target,
 }

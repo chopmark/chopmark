@@ -1,0 +1,179 @@
+{
+  "format": 1,
+  "id": "1fd9fdf2-fe3b-455d-a3a4-f6e92c9c31a8",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:09.737Z",
+  "updatedAt": "2026-12-17T23:14:10.143Z",
+  "database": {
+    "label": "app on 127.0.0.1:57210",
+    "host": "127.0.0.1",
+    "port": "57210",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415227101251691",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "3fe288b5-2703-4e73-a60b-14baf075f991"
+  },
+  "table": {
+    "schema": "public",
+    "name": "customers"
+  },
+  "reason": "Goes stale and is dismissed, made by B0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "name",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "plan",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "updated_at",
+        "typeOid": "1184",
+        "type": "timestamp with time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": [
+      {
+        "schema": "public",
+        "name": "customers_name_plan",
+        "keys": "2 3",
+        "kinds": "{d,f,m}",
+        "expressions": ""
+      }
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "name",
+      "type": "text"
+    },
+    {
+      "name": "plan",
+      "type": "text"
+    },
+    {
+      "name": "updated_at",
+      "type": "timestamp with time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "update",
+  "operations": [
+    {
+      "key": {
+        "id": "3"
+      },
+      "set": {
+        "plan": "pro"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "3"
+      },
+      "afterKey": {
+        "id": "3"
+      },
+      "asked": {
+        "plan": "pro"
+      },
+      "before": [
+        "3",
+        "Linus",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ],
+      "after": [
+        "3",
+        "Linus",
+        "pro",
+        "2025-01-01 00:00:00+00"
+      ]
+    }
+  ],
+  "digest": "b24075861cab9356ac4ea797525c7787cbffe17a7b096d6b29d8eaff3dcd50c9",
+  "status": "stale",
+  "statusReason": "The row with primary key [\"3\"] changed since the review: column \"name\" was \"Linus\" and is now \"Linus T.\". Nothing was written.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:09.737Z",
+      "status": "pending",
+      "note": "proposed"
+    },
+    {
+      "at": "2026-12-17T23:14:10.047Z",
+      "status": "approved",
+      "note": "Approved; applying now."
+    },
+    {
+      "at": "2026-12-17T23:14:10.143Z",
+      "status": "stale",
+      "note": "The row with primary key [\"3\"] changed since the review: column \"name\" was \"Linus\" and is now \"Linus T.\". Nothing was written."
+    }
+  ],
+  "authorisation": {
+    "changeId": "1fd9fdf2-fe3b-455d-a3a4-f6e92c9c31a8",
+    "digest": "b24075861cab9356ac4ea797525c7787cbffe17a7b096d6b29d8eaff3dcd50c9",
+    "database": "app on 127.0.0.1:57210",
+    "approver": "test reviewer",
+    "method": "passphrase",
+    "approvedAt": "2026-12-17T23:14:10.047Z",
+    "note": "Unsigned. Approved with the passphrase, the weaker mode: it shows that someone who knew the passphrase approved this digest; it does not prove who, and it does not show that the change committed."
+  },
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "keyedLock": true,
+  "staleRows": {
+    "rows": [
+      {
+        "row": 0,
+        "cells": [
+          {
+            "column": 1,
+            "now": "Linus T."
+          }
+        ],
+        "moreCells": 0
+      }
+    ],
+    "moreRows": 0
+  },
+  "dismissedAt": "2026-12-17T23:14:10.170Z",
+  "tableRowsEstimate": 4,
+  "agentName": "chopmark-tests"
+}

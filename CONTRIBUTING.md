@@ -7,10 +7,10 @@ Thank you for wanting to help. Chopmark has one maintainer, who may decline a ch
 You need Rust 1.89 or later and a C compiler. Then:
 
 ```sh
-tools/build-release.sh      # cargo build --release
+tools/build-release.sh      # cargo build --release --features mysql
 ```
 
-[README.md](README.md#build-and-run-from-source) has the details.
+The README's "Build and run from source", under [Install](README.md#install), has the details. A build without `--features mysql` serves Postgres alone.
 
 ## Run the tests
 

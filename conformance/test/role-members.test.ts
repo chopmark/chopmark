@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer } from './helpers/chopmark.ts';
-import { APP_OWNER, APP_OWNER_PASSWORD, createAppDatabase, freePort } from './helpers/cluster.ts';
+import { APP_OWNER, APP_OWNER_PASSWORD, PG_MAJOR, createAppDatabase, freePort } from './helpers/cluster.ts';
 import { PASSPHRASE, startScenario, type Scenario, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -90,12 +90,16 @@ two"`);
   assert.equal((await s.agent.call('status', { change_id: again.change_id })).status, 'applied');
 });
 
-test('members: the operator is a member of both roles (Postgres made it so when it created them), and that is allowed', async () => {
+// Ruling P3-3: one rule on every version (the operator may be a member), and a fact that
+// differs. From Postgres 16 on, the server makes the creator of a role a member of it; before
+// 16 nothing does. init-createrole.test.ts makes the operator a member by hand there.
+test('members: from Postgres 16 on, the operator is a member of both roles (Postgres made it so when it created them), and that is allowed; before 16 it is not', async () => {
   const rows = await s.db.query(
     `SELECT g.rolname AS granted FROM pg_auth_members am JOIN pg_roles g ON g.oid = am.roleid JOIN pg_roles m ON m.oid = am.member WHERE m.rolname = $1 AND g.rolname LIKE 'chopmark%' ORDER BY 1`,
     [APP_OWNER],
   );
-  assert.deepEqual(rows.rows.map((r) => r.granted), ['chopmark_reader', 'chopmark_writer']);
+  const expected = PG_MAJOR >= 16 ? ['chopmark_reader', 'chopmark_writer'] : [];
+  assert.deepEqual(rows.rows.map((r) => r.granted), expected, `Postgres ${PG_MAJOR}: the operator's memberships in the roles init made`);
 });
 
 test('marker owner: chopmark.applied given to another owner stops apply and serve start', async () => {
@@ -152,6 +156,9 @@ test('init: a reused role with a member that is not the operator is refused, nam
   assert.equal(result.code, 1, result.stdout + result.stderr);
   const said = unwrapped(result.stdout + result.stderr);
   assert.match(said, /"squatter" is a member of "taken_reader"/);
+  // The operator made the role: it may change it on every version (ruling P3-2), so the
+  // member is the only reason given.
+  assert.doesNotMatch(said, /ADMIN OPTION|cannot change it/, 'a reason other than the member');
   assert.match(said, /Nothing was changed/);
   assert.equal((await s.db.query("SELECT count(*)::text AS n FROM pg_roles WHERE rolname = 'taken_writer'")).rows[0].n, '0');
 });

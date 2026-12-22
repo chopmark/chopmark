@@ -10,8 +10,6 @@
 // tables are now refused at propose, before any preview runs; the checks stay.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
 
@@ -60,11 +58,6 @@ after(async () => {
   await s?.stop();
 });
 
-/** The data directory's configuration file, as text. */
-function readConfig(): string {
-  return readFileSync(join(s.dataDir, 'config.json'), 'utf8');
-}
-
 test('settings: a table whose trigger would change a setting during the preview is refused at propose, before any preview runs', async () => {
   for (const [which, value] of [
     ['timezone_abbreviations', 'India'],
@@ -83,10 +76,27 @@ test('settings: a table whose trigger names a function without its schema is ref
   assert.deepEqual(await rowsAsText(s.db, 'codes'), [{ id: '1', code: 'a' }]);
 });
 
-test('settings: an operator in another schema cannot run during the read after the update (search_path is the system schema; the check follows the last read)', async () => {
-  const { writer } = JSON.parse(readConfig()).roles;
-  await s.db.query(`ALTER ROLE ${writer} SET search_path = public, pg_catalog`);
+/** A new session on the application database: what a setting on the database gives it. */
+async function newSessionSettings(names: string[]): Promise<string[]> {
+  const fresh = await s.cluster.connect('app');
   try {
+    const r = await fresh.query({ text: `SELECT ${names.map((_, i) => `pg_catalog.current_setting($${i + 1})`).join(', ')}`, values: names, rowMode: 'array' });
+    return r.rows[0];
+  } finally {
+    await fresh.end();
+  }
+}
+
+// Ruling E1 (Addendum 5 of P3-rulings-postgres-13-15.md): the two cases below set their
+// settings on the database, not on Chopmark's roles. Ruling C3 refuses a role that carries a
+// setting (role-settings.test.ts has those cases); a setting on the database is the database
+// owner's choice and is not refused, so Chopmark's fixed session settings must stand above it.
+
+test('settings: an operator in another schema cannot run during the read after the update (search_path is the system schema; the check follows the last read)', async () => {
+  await s.db.query('ALTER DATABASE app SET search_path = public, pg_catalog');
+  try {
+    // Every new session on the database, Chopmark's included, now starts with public first.
+    assert.deepEqual(await newSessionSettings(['search_path']), ['public, pg_catalog']);
     const result = await s.agent.raw('propose', { table: 'public.sneaky', reason: 'Change the note.', operations: [{ key: { id: '1' }, set: { note: 'm' } }] });
     if (result.isError) {
       assert.match(result.text, /DateStyle/);
@@ -96,23 +106,25 @@ test('settings: an operator in another schema cannot run during the read after t
     const d = cells.find((c: { column: string }) => c.column === 'd');
     assert.equal(d, undefined, `the preview shows d changed from ${d?.before} to ${d?.after}: a function ran during the last read and changed DateStyle unseen`);
   } finally {
-    await s.db.query(`ALTER ROLE ${writer} RESET search_path`);
+    await s.db.query('ALTER DATABASE app RESET search_path');
   }
 });
 
-test('settings: read sets the same fixed settings, whatever the role\'s defaults', async () => {
-  const { reader } = JSON.parse(readConfig()).roles;
-  await s.db.query(`ALTER ROLE ${reader} SET timezone_abbreviations = 'India'`);
-  await s.db.query(`ALTER ROLE ${reader} SET lc_numeric = 'POSIX'`);
-  await s.db.query(`ALTER ROLE ${reader} SET array_nulls = off`);
-  await s.db.query(`ALTER ROLE ${reader} SET search_path = public`);
+test('settings: read sets the same fixed settings, whatever the database\'s defaults', async () => {
+  const names = ['timezone_abbreviations', 'lc_numeric', 'array_nulls', 'search_path'];
+  await s.db.query(`ALTER DATABASE app SET timezone_abbreviations = 'India'`);
+  await s.db.query(`ALTER DATABASE app SET lc_numeric = 'POSIX'`);
+  await s.db.query(`ALTER DATABASE app SET array_nulls = off`);
+  await s.db.query(`ALTER DATABASE app SET search_path = public`);
   try {
+    // Every new session on the database, the reader's included, now starts with these.
+    assert.deepEqual(await newSessionSettings(names), ['India', 'POSIX', 'off', 'public']);
     const read = await s.agent.call('read', {
       sql: "SELECT pg_catalog.current_setting('timezone_abbreviations'), pg_catalog.current_setting('lc_numeric'), pg_catalog.current_setting('lc_time'), pg_catalog.current_setting('array_nulls'), pg_catalog.current_setting('quote_all_identifiers'), pg_catalog.current_setting('search_path')",
     });
     assert.deepEqual(read.rows[0], ['Default', 'C', 'C', 'on', 'off', 'pg_catalog, pg_temp']);
   } finally {
-    await s.db.query(`ALTER ROLE ${reader} RESET ALL`);
+    for (const name of names) await s.db.query(`ALTER DATABASE app RESET ${name}`);
   }
 });
 

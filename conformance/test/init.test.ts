@@ -235,7 +235,7 @@ test('serve refuses a configuration written by an earlier version that holds a r
   assert.equal(again.code, 0, again.stdout + again.stderr);
   const replaced = readFileSync(configPath, 'utf8');
   for (const gone of ['automaticColumns', 'acknowledgedTriggers', 'acceptUnseenEffects', 'allowUnencryptedRemoteDatabase']) assert.ok(!replaced.includes(gone), gone);
-  const server = await startServer({ cwd: project, dir, port: await freePort() });
+  const server = await startServer({ cwd: project, dir });
   await server.stop();
 });
 
@@ -346,6 +346,6 @@ test('finding 11: an owner password given as a query parameter is stored nowhere
   const holding = filesUnder(dir).filter((file) => readFileSync(file, 'utf8').includes(APP_OWNER_PASSWORD));
   assert.deepEqual(holding, [], `the owner's password is stored in ${holding.join(', ')}`);
   assert.ok(!result.stdout.includes(APP_OWNER_PASSWORD), 'the password was printed');
-  const server = await startServer({ cwd: project, dir, port: await freePort() });
+  const server = await startServer({ cwd: project, dir });
   await server.stop();
 });

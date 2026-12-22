@@ -45,9 +45,14 @@ export interface Scenario {
 
 export async function startScenario(options: ScenarioOptions): Promise<Scenario> {
   const cluster = await startCluster({ logStatements: options.logStatements });
+  // What a failed start must close again: an open listener, child process or connection keeps
+  // the test file's process alive after its tests have failed, and the run waits for it (P3-7).
+  let proxy: FaultProxy | null = null;
+  let server: RunningServer | undefined;
+  let agent: Agent | undefined;
+  let db: pg.Client | undefined;
   try {
     const appUrl = await createAppDatabase(cluster, 'app', options.schema, options.superuserSchema);
-    let proxy: FaultProxy | null = null;
     let initUrl = appUrl;
     if (options.viaProxy) {
       proxy = new FaultProxy(cluster.port);
@@ -80,9 +85,10 @@ export async function startScenario(options: ScenarioOptions): Promise<Scenario>
     );
     assert.equal(init.code, 0, `init failed:\n${init.stdout}\n${init.stderr}`);
     const token = tokenFrom(projectDir);
-    const server = await startServer({ cwd: projectDir, dir: dataDir, port, env: options.serveEnv });
-    const agent = options.noAgent ? (undefined as unknown as Agent) : await connectAgent(server.base, token);
-    const db = await cluster.connect('app');
+    server = await startServer({ cwd: projectDir, dir: dataDir, port, env: options.serveEnv });
+    agent = options.noAgent ? undefined : await connectAgent(server.base, token);
+    db = await cluster.connect('app');
+    const own = { db, proxy };
     const scenario: Scenario = {
       cluster,
       appUrl,
@@ -91,7 +97,7 @@ export async function startScenario(options: ScenarioOptions): Promise<Scenario>
       port,
       token,
       server,
-      agent,
+      agent: agent as Agent,
       browser: await Browser.unlocked(port, PASSPHRASE),
       db,
       proxy,
@@ -100,13 +106,17 @@ export async function startScenario(options: ScenarioOptions): Promise<Scenario>
       stop: async () => {
         await scenario.agent?.close().catch(() => {});
         await scenario.server.stop();
-        await db.end().catch(() => {});
-        await proxy?.stop();
+        await own.db.end().catch(() => {});
+        await own.proxy?.stop();
         cluster.stop();
       },
     };
     return scenario;
   } catch (error) {
+    await agent?.close().catch(() => {});
+    await server?.stop().catch(() => {});
+    await db?.end().catch(() => {});
+    await proxy?.stop().catch(() => {});
     cluster.stop();
     throw error;
   }

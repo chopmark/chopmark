@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { Browser, connectAgent, runCli, startServer, type Agent, type RunningServer } from './helpers/chopmark.ts';
-import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
+import { createAppDatabase, freePort, skipBefore, startCluster, type Cluster } from './helpers/cluster.ts';
 import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -159,7 +159,10 @@ test('privileges: grants to everyone beyond the defaults are reported: a system 
   await db.query(`GRANT SELECT ON LARGE OBJECT ${largeObject} TO PUBLIC`);
   await db.query("CREATE FUNCTION public.raw_lo(oid) RETURNS bytea LANGUAGE internal STRICT AS 'be_lo_get'");
   await db.query('CREATE EXTENSION pgcrypto');
-  await db.query('GRANT SET ON PARAMETER lo_compat_privileges TO PUBLIC');
+  // Grants on a parameter came with Postgres 15 (GRANT ... ON PARAMETER, pg_parameter_acl).
+  // Before 15 there is none to make, and so none to report.
+  const parameterGrants = !skipBefore(15, 'grants on parameters');
+  if (parameterGrants) await db.query('GRANT SET ON PARAMETER lo_compat_privileges TO PUBLIC');
   try {
     const server = await startServer({ cwd: project, dir, port });
     const agent = await connectAgent(server.base, token());
@@ -177,7 +180,7 @@ test('privileges: grants to everyone beyond the defaults are reported: a system 
       assert.match(output, /raw_lo/);
       assert.match(output, /pgcrypto/);
       assert.match(output, /Large objects anyone can read or write/);
-      assert.deepEqual(described.settings_anyone_may_change, ['lo_compat_privileges (SET)']);
+      assert.deepEqual(described.settings_anyone_may_change, parameterGrants ? ['lo_compat_privileges (SET)'] : [], 'a setting anyone may change');
     } finally {
       await agent.close();
       await server.stop();
@@ -187,7 +190,7 @@ test('privileges: grants to everyone beyond the defaults are reported: a system 
     await db.query(`REVOKE SELECT ON LARGE OBJECT ${largeObject} FROM PUBLIC`);
     await db.query('DROP FUNCTION public.raw_lo(oid)');
     await db.query('DROP EXTENSION pgcrypto');
-    await db.query('REVOKE SET ON PARAMETER lo_compat_privileges FROM PUBLIC');
+    if (parameterGrants) await db.query('REVOKE SET ON PARAMETER lo_compat_privileges FROM PUBLIC');
   }
 });
 

@@ -1,0 +1,111 @@
+{
+  "format": 1,
+  "id": "4bc20df7-84d4-4ea2-a0fb-3d2c1b8a15d6",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:10.736Z",
+  "updatedAt": "2026-12-17T23:14:10.736Z",
+  "database": {
+    "label": "app on 127.0.0.1:57210",
+    "host": "127.0.0.1",
+    "port": "57210",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415227101251691",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "3fe288b5-2703-4e73-a60b-14baf075f991"
+  },
+  "table": {
+    "schema": "public",
+    "name": "tickets"
+  },
+  "reason": "Delete a ticket from a table that takes no inserts through Chopmark, made by B0.",
+  "shape": {
+    "tableOid": "16402",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "title",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [
+      {
+        "name": "tickets_stamp",
+        "enabled": "O",
+        "definition": "CREATE TRIGGER tickets_stamp BEFORE INSERT ON public.tickets FOR EACH ROW EXECUTE FUNCTION public.tickets_stamp()",
+        "functionDigest": "21ed4f0c51e6820ecf6530d18141baf62bb91c5f9cc5a6bfbd7c0cfb425a291e"
+      }
+    ],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "title",
+      "type": "text"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "delete",
+  "undoNote": "rows cannot be inserted into public.tickets: trigger \"tickets_stamp\" runs on insert (a row trigger); changing a table with a trigger that runs on insert is not supported in this release",
+  "undoSummary": "public.tickets does not take new rows through Chopmark",
+  "operations": [
+    {
+      "delete": {
+        "id": "1"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {},
+      "before": [
+        "1",
+        "first"
+      ]
+    }
+  ],
+  "digest": "c8eb74782837e3b35c733f03045bf7e7f64d5efff24ff76100ecc1f62c69c0e5",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:10.736Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "agentName": "chopmark-tests"
+}

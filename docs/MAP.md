@@ -2,6 +2,8 @@
 
 For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the reasons are in [DESIGN.md](DESIGN.md). This page says where things are.
 
+The code is a neutral core and one adapter per database engine (design section 27). Postgres is the only engine; its files are in `src/engine/postgres/`. The core reaches them only through `src/engine/mod.rs`. Elsewhere on this page a Postgres file is named without its folder (`catalog.rs` is `src/engine/postgres/catalog.rs`).
+
 ## The files
 
 | File | What it owns |
@@ -9,24 +11,32 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 | `src/main.rs` | The program's entry: parses the command line, works out how the person started the program (`CHOPMARK_INVOKED_AS`, `PATH`, the current folder), and runs init or serve. |
 | `src/cli.rs` | The command line: options, the help text, usage errors, and the options removed in release 0.1, refused by name. |
 | `src/term.rs` | The terminal (design section 25): whether each stream is styled and how wide it is, the one function every printed text passes through (control characters become `<U+XXXX>`), headings, rows of two columns, wrapping, the done mark, the form of an error and of `To fix`, and the program's name in printed commands. |
-| `src/init.rs` | `chopmark init`: checks what the user can do, reports which actions each table supports, prints and runs the SQL (with each action and sequence granted only where supported and named by `--actions`), sets the passphrase, writes the configuration with what was granted. |
+| `src/init_common.rs` | The parts of `chopmark init` every engine shares: the options, the run and its errors, how a path and the next commands are said, the terminal's notes, the MCP client file and git. |
+| `src/engine/postgres/init.rs` | `chopmark init` on Postgres: checks what the user can do, reports which actions each table supports, prints and runs the SQL (with each action and sequence granted only where supported and named by `--actions`), sets the passphrase, writes the configuration with what was granted. |
 | `src/replace.rs` | `init --replace` onto another database: moves the old records aside, step by step, so a crash can be undone or finished. |
 | `src/prompt.rs` | Questions in the terminal for init, including hidden input. |
 | `src/config.rs` | The data directory and `config.json`: durable writes, limits, and the refusal of a configuration that holds removed settings. |
 | `src/serve.rs` | `chopmark serve`: start-up checks, the lock on the data directory, and the background work (recovery, retention). |
-| `src/web.rs` | The HTTP server on the loopback address: the review app's routes (Inbox, History, a change beside its list, Lock, the typefaces, the script), the Content-Security-Policy, sessions, unlock, approve and reject with the message to the agent, connection limits. |
+| `src/web.rs` | The HTTP server on the loopback address: the review app's routes (Inbox, History, a change beside its list, Lock, the typefaces, the script), the Content-Security-Policy, sessions, unlock, approve and reject with the message to the agent, a person's close of a change Chopmark cannot decide, connection limits. |
 | `src/mcp.rs` | The agent's endpoint: the MCP protocol and its five tools. None of them writes. |
-| `src/service.rs` | The change lifecycle: describe, read, propose, approve, reject, apply, recover, undo. It ties the other modules together. |
-| `src/read.rs` | The `read` tool: one query, read only, as the reader role, with time and size limits; the time limit set again before every FETCH, and a cancel when Chopmark stops waiting. |
-| `src/preview.rs` | Propose: checks the input (one action per change), runs the update, insert or delete in a transaction that is rolled back, and records the before and after images. |
-| `src/apply.rs` | Apply and recovery: the one transaction that writes an approved update, insert or delete, and the decision after a lost reply. |
-| `src/rows.rs` | The SQL that reads, updates, inserts and deletes target rows by primary key, and reads where a sequence stands. |
-| `src/catalog.rs` | Reads the catalogs: a table's columns and their effective defaults, keys, triggers, code that runs when a row is written, its shape; decides, per action, whether it can be changed. |
-| `src/defaults.rs` | Which defaults may run in an insert's preview and which sequences may feed one, judged from the stored expression tree and the catalogs (design section 23). Pure logic. |
-| `src/privileges.rs` | What the two roles can actually reach, read from Postgres's own records; refuses any grant Chopmark did not make. |
-| `src/marker.rs` | Checks that `chopmark.applied` and `chopmark.installation` are exactly as init made them. |
-| `src/model.rs` | The change record (its action, operations and row images), its digest, the cell kinds and the allowed status transitions. |
-| `src/store.rs` | The change records on disk, one file each, and the index: their statuses, the fields the Inbox and History show, and the records in order of their last update, so that listing reads no record. |
+| `src/bridge.rs` | `chopmark mcp`, the stdio bridge: reads MCP messages from standard input, sends each to the running serve over a small loopback HTTP client of its own, and writes serve's answers to standard output. It checks the address and reads the agent token; serve decides everything else. |
+| `src/service.rs` | The change lifecycle: describe, read, propose, approve, reject, apply, recover, undo, and a person's close of a change Chopmark cannot decide (kept beside its status; recovery leaves it). It ties the other modules together, and asks the database for everything through the engine. |
+| `src/engine/mod.rs` | The boundary between the core and the engines: the trait `Engine`, the facade `AnyEngine` the core holds, the neutral types that cross (`ProposalInput`, `PreviewOptions`, `Work`, `Described`, `StartReport`, `ApplyOutcome`, `RecoveryOutcome`), and which engine a configuration, a record or a connection string names. |
+| `src/engine/words.rs` | The words that differ by engine, for the pages, the terminal and the agent's tool texts: one table per engine, always compiled, so a record of any engine can be drawn. |
+| `src/engine/rows.rs` | The rows family's input: the agent's propose arguments checked for shape (one action, at most maxRows operations, a reason), before any database work. |
+| `src/refusal.rs` | What Chopmark says when it refuses the agent, and the reason's own checks. |
+| `src/engine/postgres/mod.rs`, `engine.rs` | The Postgres engine: today's Postgres code behind the trait, with its connection targets, lock secret, expected grants and last reach report. |
+| `src/engine/postgres/describe.rs` | `describe` on Postgres: what the agent is told about each table, and the Database page's summary. |
+| `src/engine/postgres/read.rs` | The `read` tool: one query, read only, as the reader role, with time and size limits; the time limit set again before every FETCH, and a cancel when Chopmark stops waiting. |
+| `src/engine/postgres/preview.rs` | Propose: checks the input (one action per change), runs the update, insert or delete in a transaction that is rolled back, and records the before and after images. |
+| `src/engine/postgres/apply.rs` | Apply and recovery: the one transaction that writes an approved update, insert or delete, and the decision after a lost reply. |
+| `src/engine/postgres/rows.rs` | The SQL that reads, updates, inserts and deletes target rows by primary key, and reads where a sequence stands. |
+| `src/engine/postgres/catalog.rs` | Reads the catalogs: a table's columns and their effective defaults, keys, triggers, code that runs when a row is written, its shape; decides, per action, whether it can be changed. |
+| `src/engine/postgres/defaults.rs` | Which defaults may run in an insert's preview and which sequences may feed one, judged from the stored expression tree and the catalogs (design section 23). Pure logic. |
+| `src/engine/postgres/privileges.rs` | What the two roles can actually reach, read from Postgres's own records; refuses any grant Chopmark did not make. |
+| `src/engine/postgres/marker.rs` | Checks that `chopmark.applied` and `chopmark.installation` are exactly as init made them. |
+| `src/model.rs` | The change record (its action, operations and row images, its engine and its shape as JSON the core never reads), its digest, the cell kinds and the allowed status transitions. |
+| `src/store.rs` | The change records on disk, one file each, read by their format (1: rows; 2: documents; a newer one is listed and never read), and the index: their statuses, the fields the Inbox and History show, and the records in order of their last update, so that listing reads no record. |
 | `src/view.rs` | What a change looks like to the person and to the agent (one shape for both); `status`'s `person_message` and `next_step`. |
 | `src/page.rs` | What every page writes values with: escaping, the token for what cannot be seen, the notes for characters that do not show and for words that mix alphabets, names, statuses and times (design sections 24.3 and 26). |
 | `src/app.rs` | The review app's shell (the sidebar, the list pane, the detail pane, the shortcuts panel), Unlock, the not-found page, and the Inbox and History lists (design section 26). |
@@ -38,9 +48,9 @@ For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the 
 | `src/style.rs` | The stylesheet, its hash for the policy, the embedded typefaces and the script with their hashed paths, and the tests of the token sheet, contrast, white space and the script's limits. |
 | `src/unicode_tables.rs` | Generated by `tools/unicode-tables.py` from Unicode's own data (its first line names the version): what does not show, letters and marks, and the Latin, Cyrillic and Greek letters. Not edited by hand. |
 | `src/passphrase.rs` | The approval passphrase: a slow salted hash, and the limit on wrong attempts. |
-| `src/pg.rs` | Chopmark's own Postgres client: connection strings, which address a host means, the encryption rules, the login rules, the wire protocol, the fixed session settings, and the cancel request. |
-| `src/tls.rs` | Encrypted connections: which roots are trusted for which mode, and how certificate errors are said. |
-| `src/sql.rs` | Quoting of names and of the one literal Chopmark writes; how a name is shown to a person or the agent (`shown_name`); names in SQL a person is shown, written `U&"..."` when they hold a control character (`quote_visible`). |
+| `src/engine/postgres/pg.rs` | Chopmark's own Postgres client: connection strings, which address a host means, the encryption rules, the login rules, the wire protocol, the fixed session settings, and the cancel request. |
+| `src/tls.rs` | Encrypted connections: which roots are trusted for which mode, and how certificate errors are said. Neutral: an engine maps its own setting onto `TlsMode` and names its settings for the sentences in `TlsWords`. |
+| `src/engine/postgres/sql.rs` | Quoting of names and of the one literal Chopmark writes; how a name is shown to a person or the agent (`shown_name`); names in SQL a person is shown, written `U&"..."` when they hold a control character (`quote_visible`). |
 | `src/canonical.rs` | Canonical JSON, the text every digest is taken over. |
 | `src/util.rs` | Small helpers: random bytes, ids, hashes, times (and local times, from the system's zone rules), shell quoting. |
 | `assets/fonts/` | The two typefaces the pages use (Hanken Grotesk, Commit Mono; Latin), embedded in the binary, and their licence texts (SIL Open Font License 1.1). |
@@ -105,10 +115,11 @@ cd conformance && npm ci && cd ..       # once, for the conformance suite
 node conformance/run.mjs                # every conformance file, against target/release/chopmark
 node conformance/run.mjs trigger tls    # only files whose names contain these words
 CHOPMARK_TEST_COMMAND=/path/to/chopmark node conformance/run.mjs   # against another build
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs   # another engine's files (postgres, the default; mysql; mongodb; all)
 ```
 
 The conformance suite drives the program only from outside. It starts throwaway Postgres clusters (it needs `initdb` and `pg_ctl`; `CHOPMARK_TEST_PG_BIN` says where they are), makes throwaway certificates with `openssl`, and checks that nothing is left behind. `tools/build-release.sh` builds without this machine's paths in the binary; `tools/audit.sh` checks the dependencies against published advisories; `tools/unicode-tables.py` writes `src/unicode_tables.rs` from ICU's export of Unicode's data.
 
-`.github/workflows/ci.yml` runs the unit tests, a release build, the conformance suite and the npm launcher test on Linux for every push and pull request. `.github/workflows/release.yml` builds and tests every release target; [RELEASING.md](RELEASING.md) says how, with `tools/release-target.sh`, `tools/release-linux.sh`, `tools/npm-pack.mjs` (the npm packages, from `npm/`) and `tools/npm-test.mjs` (the launcher test), `tools/npm-stage.sh` (stages the npm packages for a maintainer to approve) and `tools/npm-placeholder.mjs` (the one-time placeholders).
+`.github/workflows/ci.yml` runs the unit tests, a release build, the conformance suite and the npm launcher test on Linux for every push and pull request, the conformance suite with that release build against PostgreSQL 14, 15, 17 and 18 as well as 16, and on PostgreSQL 13 only the case that init refuses a server older than 14 (`tools/ci-earlier-releases.sh` fetches releases 0.2.0 and 0.3.0 for its upgrade cases), and `tools/listing-versions.mjs`, which checks that the listing files name the version in `Cargo.toml`. The listing files are `server.json` (the official MCP Registry), `glama.json`, `gemini-extension.json`, and the plugins in `plugins/claude/` and `plugins/cursor/`; [RELEASING.md](RELEASING.md) says how to publish them. `.github/workflows/release.yml` builds and tests every release target; [RELEASING.md](RELEASING.md) says how, with `tools/release-target.sh`, `tools/release-linux.sh`, `tools/npm-pack.mjs` (the npm packages, from `npm/`) and `tools/npm-test.mjs` (the launcher test), `tools/npm-stage.sh` (stages the npm packages for a maintainer to approve) and `tools/npm-placeholder.mjs` (the one-time placeholders).
 
 [NOTES.md](NOTES.md) holds the things to know when running Chopmark and the status of this build; [TESTING.md](TESTING.md) holds the unit tests and the conformance suite. Both were part of the README.

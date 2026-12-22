@@ -1,0 +1,1322 @@
+{
+  "about": [
+    "Differences from B0 that the rulings of release 0.4.0 demand, beyond the refactor's own (refactor-expected.json), each as exact text (P1-rulings-postgres-0.4.0.md: ruling P1-3 with Addendum 2, B1; ruling B6; Addendum 3, C1. P2-rulings-postgres-0.4.0.md: rulings P2-2 and P2-3, with engines/T12/RULINGS-T12.md for their exact form).",
+    "\"paragraphs\": a paragraph the build under test must add to each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"\\n\", the lines joined by \"\\n\", and \"\\n\" put right after the one place where \"after\" occurs.",
+    "\"sentences\": words the build under test must say instead of others in each capture item it lists. A listed item is expected only when the candidate's text is the baseline's text with \"old\", which occurs there exactly once, replaced by \"new\".",
+    "tools/prove-refactor.mjs always reads this file. A listed item without the change, with a word of it changed, with it in another place, with the old words kept, or with any other difference, is different, and the proof fails.",
+    "The conformance suites hold the same paragraph (conformance/test/helpers/separate-user.ts): init's standard output, on Postgres and on MySQL, ends with a blank line and it. The unit tests of src/mcp.rs hold the same new words. Change either only by a ruling, in every place at once.",
+    "\"statements\" (REF-1): edits of the statements the build sends, applied to the baseline's sessions and loop rounds (the suite's clusters, the scenario's and the records run's) before they are compared. \"statement\": every event whose statement text is \"old\" has \"new\" instead, and \"addParameter\" appended to its parameters (\", \" + addParameter) when given. \"after\": after every event that is exactly \"after\", the event \"insert\". \"count-sessions\": in every session whose \"who\" starts with \"sessions\", that holds an event starting with \"roles\" (init giving an existing role a new password) and the event \"afterLast\" (it committed), the event \"insert\" right after the last \"afterLast\", with {reader} and {writer} the names in the session's first and second such events. The baseline so edited must then equal the candidate exactly; a session or round the edits changed that the candidate holds unchanged is a difference that names the ruling. A session named in \"commitNotReturned\" (by file and \"who\") is one whose COMMIT never returned to init: no count is expected after it.",
+    "\"records\" (REF-3): in every change record (a stored path that ends in changes/<name>.json) of the suite's and the scenario's clusters, \"old\", which occurs at most once, is replaced by \"new\"; the records run's records, which releases wrote, are compared unchanged. A record the edit changes that the candidate holds unchanged is a difference that names the ruling.",
+    "\"changedFiles\": test files of the ordinary suite whose expectations a ruling changed, so that the build under test runs other statements and writes other records there on purpose. Their clusters are reported as not comparable, with the ruling and the reason; their tests still run, and the suite's counts and failures must still match the baseline's.",
+    "The seal is named by its place (Addendum 3, D-5): in the parameters of the marker INSERT (INSERT INTO chopmark.applied (change_id, digest, approver, mac) ...), a $4 of 64 lowercase hex digits is written <seal> before 64-digit values are numbered, so no number moves; nothing is worked out from a configuration. The same digits anywhere else are numbered as any 64-digit hex value is. Ports are rewritten only where a port stands: after a host and a colon, or after the word \"port\"; never digits inside another value.",
+    "\"configs\" (REF-3, Addendum 1 of the P2 rulings, A3): a config.json the build writes records that the installation is sealed, as its last field. A config.json is right when it is the baseline's, or the baseline's with its end \"pretty\"[0] (or, written on one line, \"compact\"[0]) replaced by \"pretty\"[1] (\"compact\"[1]); in the scenario's cluster, whose installation the build makes, the field is required. Any other difference in a config.json is different.",
+    "\"downgrade\" (REF-9, Addendum 1, A1): once the build has made the installation, release 0.3.0 refuses it. REF-9 is expected when its item \"item\" is exactly \"text\" (what 0.3.0 printed before it stopped), the checks named in \"failingChecks\" fail and every other check passes, and the items named in \"missingItems\" are not captured. 0.3.0 starting, another word, another check failing or another item is different, and names the ruling.",
+    "Addendum 4 of the P2 rulings. \"after-in-rounds\" (E1): in every round of a loop whose name starts with \"loops\", right after each event that begins with \"after\" (the marker read and its DETAIL line, whatever number the change's id has), one of the events of \"insert\" (the normaliser names the parameter of pg_xact_status <xid> by its place). \"rolled-back\" (E1): in a change record that holds an attempt, every \"old\" becomes \"new\" with {xid} the attempt's transactionId as the record gives it. \"changedFiles\" (E6): \"cases\" names the test cases of the file that a ruling changed; \"parts\" what they touch: \"storedUnder\" (stored paths with that prefix are not compared), \"extraRounds\" (rounds of loops with that prefix may be added; every baseline round must still be there), \"newOn\" (sessions and loops of that database are new, not compared), \"gone\" (these baseline sessions, by who and the sha256 of their text, and these stored paths are no longer captured). Everything else in the file is compared as in any file. \"configs\" (E6) names the field and its value, and requires them in every config.json written in the pretty form.",
+    "Addendum 6 of the P2 rulings, G2: the marker read takes the row's xmin as text in the same statement (\"SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\"), in the apply's sessions and in recovery's rounds; P2-2's read entry and P2-E1's \"after\" name it.",
+    "Ruling S1-10 of the stdio bridge (S1-rulings-stdio-bridge.md; engines/T13/RULINGS-T13.md, section 8): `chopmark help` lists the command `mcp`, its option and its three variables, as three \"sentences\" entries of REF-7's help item, each adding lines right after its place. That item also carries plan step R9's line (refactor-expected.json): the tool makes the plan step's edit of an item first, then the ruled ones, and the item is expected only with both, named \"as plan R9 and ruling S1-10 intend\".",
+    "Round P3 (P3-rulings-postgres-13-15.md, Addendum 1 and 2). \"inside\" (rulings P3-A3 and P3-A2): in the one statement whose whole text, as the baseline holds it, has the sha256 \"sha256\", \"old\", which occurs there exactly once, becomes \"new\", wherever that statement runs (every session and loop round, and the STATEMENT: line of an error); any other statement is left as it is. \"statement\" entries of P3-A2 and P3-2 replace the whole text of the query of the columns a generated column reads and of init's query of the existing roles. \"again\", a part of a changedFiles entry (P3-B4): baseline sessions, by who and the sha256 of their text, that the changed cases run once more; the candidate must hold each one more time, exactly the baseline's session with the list's edits. Ruling P3-2's words under \"To fix\" show in no captured item, so no entry names them.",
+    "Round P3, Addendum 3 (rulings C1 to C10) and Addendum 5 (E1), on Postgres 16 where the proof runs. The entries of a list are made in its order: an \"inside\" entry after another on the same statement names, by \"sha256\", the text the entries before it leave (P3-C7 the privileges review as P3-A3 leaves it, P3-C3 as P3-C7 leaves it), and the \"sentences\" of one item are made one after the other (P3-C3's count of init --replace edits the count P2-2's entry gives). \"statement\" P3-C6: init's question about the schema chopmark. \"existing-role\" (P3-C3): in every session whose who starts with \"sessions\", each event that is one line, \"old\" with {role} a name in double quotes and then the rest of the line (the password), becomes \"new\" with the same name and rest, and the events of \"insert\" follow it, with {role} that name and {database} the session's database (from its who) in double quotes; any other event or session is left as it is. The question init asks only on Postgres 14 and 15 (C4) runs nowhere in the proof, and the sessions C2 closes before they send anything are only in server-version.test.ts, which is left out. settings.test.ts (E1) sets its settings on the database now; Chopmark's sessions there are as B0's with these edits, so it is not a changed file.",
+    "Round P3, the last pass (Addendum 9, H1 and H2; Addendum 6, F6, with Addendum 10, K4). No statement Chopmark sends changes. \"sentences\" P3-F6: init --replace's summary of its SQL gains one line, as init prints it through a pipe, right after the line on the existing roles' new passwords (made after P3-C3's entries). \"pageScript\" (H1): the review app's one script changed, so its path (\"/app-<first 12 hex digits of its SHA-256>.js\") and its integrity value (\"sha256-<base64 of its SHA-256>\") change. In every captured item of each listed case, each \"old\" path becomes the \"new\" path and each integrity=\"<old integrity>\" becomes integrity=\"<new integrity>\", in the item's text and in its name (the script's own response); this is made before any plan step's or ruled edit of the same item. Each side names the SHA-256 of the script's bytes, and its path and integrity must be the ones the build makes from it. Another script, the old one kept in any response, or any other change of an item is different. The script's own response holds its bytes only as a digest, which the normaliser numbers (<hex64-1>), so the bytes are compared through the path and the integrity, which are made from them.",
+    "The page states (U1-rulings-page-states.md, rulings U1 to U8 and Addendum 1, V1 to V4). No statement Chopmark sends changes. \"pageScript\" U1: the review app's script changed a second time in this release; its entry follows P3-H1's and names as its old side the script P3-H1 names as new, so that in every captured item P3-H1's edit is made first and U1's on the text it leaves; the script P3-H1 names as new, kept in any response, is different, as is any other script. \"pageStyle\" (rulings U1, U4, U7 and U8): the review app's one stylesheet, which every page holds inline between <style> and </style> and whose hash the Content-Security-Policy header names (style-src 'sha256-<base64 of its SHA-256>', src/style.rs and src/web.rs). Each side is named by the SHA-256 of the stylesheet's text and the hash the build makes from it; \"edits\" are the exact changes of the text, each with its ruling, made in order, each \"old\" occurring exactly once in the text the edits before it leave. The old text is the one the baseline's items of each listed case hold with the old SHA-256, and the edits must make exactly the text with the new SHA-256. In every item of a listed case, that old text between <style> and </style> becomes the new, and style-src '<old hash>' becomes style-src '<new hash>'; this is made after the pageScript entries and before any plan step's or ruled edit of the same item. The old stylesheet kept in any page or header, the new hash with the old text or the other way round, an edit left out or changed, or any other change of an item, is different. \"sentences\" U8: on the Agent page, the refused propose_undo and the refused status of the scenario say why they were refused. Every other difference of rulings U1 to U8 and V1 to V4 is in pages or states the scenario does not reach (a database that is not reachable, serve's refusal, MySQL, a first run, a change that was not applied), so no entry names it; page-states.test.ts, written for these rulings, is left out of the proof's suite run.",
+    "The decide path (U1-rulings-page-states.md, Addendum 2, X1 and X2; Addendum 3, X6; Addendum 4, Y1 and Y2). No statement's text changes; who sends two of them does. \"loop-role\" (X1): every loop whose name starts with \"loops\" and that runs as the role a configuration of its cluster names \"from\" (in its \"roles\", for the loop's database) runs as the role that configuration names \"to\", with the same rounds; a loop that no configuration names so, or that configurations name with two roles, is left as it is. \"beside-loop\" (X1): beside every loop whose name starts with \"loops\", sessions named \"sessions\" run as the role the configuration names \"role\", on the same database (over TLS when the loop is), each exactly \"events\". How many run follows how many rounds the loop ran, which is timing, so on both sides such sessions are compared as a loop's rounds are: the set of distinct sessions, each whole; at least one beside each such loop, none anywhere else; their number, and that an approval's runs before its passphrase is tried, are not compared (a rejection runs neither, ruling R2 of the owner's decisions). \"pageScript\" X1: the script changed a third time, from the script U1 names as new. \"sentences\" X6: the scenario's six refused proposes say their short reasons on the Agent page, each entry naming its row by the reason of the row before it, which U8's entry or the X6 entry before it made, so they are made in the list's order; the two refused reads, whose refusal is the database's own text, still say that the agent's answer said why. \"sentences\" Y1: the health answer has the field readerCanLogIn. page-decide.test.ts, written for X1 to X4 (Y2), is left out of the proof's suite run; setup-pages.test.ts, changed for X6, sends what B0's sent and needs no changedFiles entry.",
+    "The owner's decisions of 21 December (R1-rulings-owner-decisions.md, R1 to R31). No statement Chopmark sends on Postgres changes: a rejection no longer runs the decision's health check and reader check (R2), which changes no loop's set of distinct rounds, and a close (R1) runs in none of the proof's cases. \"pageScript\" R1, R2: the review app's script changed a fourth time in this release, from the script X1 names as new. \"pageStyle\" R1: the stylesheet changed a second time, from the text the page states' entry names as new; its edits give a close's bar the passphrase field's room and entrance that Approve's has, and let the three buttons of a change Chopmark cannot decide wrap on a phone; it is made after the first. \"sentences\" R8: the help's last line on the build that ships, which has MySQL support, made after plan step R9's line. Every other change of these rulings (the bars and the decision bar while deciding is off, the reading role that cannot log in, the refused Database page, a change Chopmark cannot decide and its close, the \"Checking\" changes in the Inbox, MySQL's pages) is in states the scenario does not reach, so no entry names it; close-unknown.test.ts (R1), close-outage.test.ts (R27) and preview-notice.test.ts (R8), written for them, are left out of the proof's suite run; the cases changed in review-pages.test.ts send what B0's sent.",
+    "The version commit of release 0.4.0 (ruling RELEASE-0.4.0: docs/RELEASING.md, release step 1, the last step of the order of work in R1-rulings-owner-decisions.md, on the owner's word). \"sentences\" RELEASE-0.4.0: the build says 0.4.0 where B0 says 0.3.0, in exactly five forms, each in the items it lists: the version beside the name on every page (REF-4, REF-5), the server's name and version in MCP answers (REF-4), the first line of help and of serve's ready lines (REF-7, REF-5, REF-2), init's first line (REF-7, REF-9), and chopmark version (REF-7). The version anywhere else, or kept in a listed item, is different. \"deps\" (REF-6), a kind of its own: in cargo tree's two trees and in its set of crates and features, the whole line \"line\".old, exactly once, becomes \"line\".new (the set is sorted again); Cargo.lock's sha256 must be \"cargoLock\".sha256.old in B0 and \"cargoLock\".sha256.new now, the new being the old file with \"cargoLock\".old made \"cargoLock\".new, once (tools/prove-refactor.test.ts checks that against the repository's Cargo.lock). Any other change of a tree, a feature or Cargo.lock is different.",
+    "Addenda 9 and 10 of the owner's decisions (R32 to R45; the build of 22 December). No statement Chopmark sends on Postgres changes: R33 keeps a change marked \"cannot decide\" when a recovery round cannot read it, which runs in none of the proof's cases but close-lock-held.test.ts, left out. \"pageScript\" R36: the script changed a fifth time (every width up to 1219 pixels shows one pane), from the script R1 and R2 name as new. \"pageStyle\" R36, R38, R43: the stylesheet changed a third time, from the text R1's entry names as new, by four edits that each add rules at its end. \"addedCases\" (REF-1), a kind of its own: cases a ruling added to a test file of the baseline, by file and exact name; the run has exactly that many tests and passes more than the baseline, each such case passed once by name (the capture keeps the names of the tests that passed), and the failed and skipped tests are the baseline's; a named case that did not run or did not pass, another test more, or a capture without names, is a difference. R44 adds one case to setup-pages.test.ts. Every other change of these rulings (R39's order of Needs a look, R40's History for a closed change, R41's group \"Being checked\" and the count of \"Waiting for you\", R42's notes, R43's command spans in the reader banner, R34, R44 and R45 on MySQL) is in states the scenario does not reach, so no entry names it; inbox-order.test.ts, written for R39, is left out; the cases changed in review-pages, setup-pages, close-unknown and close-outage send what B0's sent or are left out.",
+    "Addenda 11 and 12 of the owner's decisions (R46 to R57; the last build of 22 December). No statement Chopmark sends on Postgres changes. \"pageScript\" R50, R52: the script changed a sixth time (the Inbox header's parts taken whole; \"Try now\" keeps focus and says \"Still not reachable.\"), from the script R36 names as new. \"pageStyle\" R53, R56, R57: the stylesheet changed a fourth time, from the text the third entry names as new, by six edits. \"sentences\" R52: the Database page's box of the table of tables is a named region a keyboard can reach and scroll. \"addedCases\" R52: one case added to app-script.test.ts and one to setup-pages.test.ts (the cases R52 added to page-decide.test.ts are in a file left out). Every other change of these rulings is in states the scenario does not reach (R46's order of History, which the scenario's History holds already; R47 to R49, R54 and R55 on changes Chopmark cannot decide and closed ones; R50's third part of the Inbox header while a change is being checked; R52's banners while deciding is off and the reader banner; R51 and the code-type names on MySQL), so no entry names it."
+  ],
+  "paragraphs": [
+    {
+      "ruling": "P1-3",
+      "name": "init: where the database passwords are kept, and the separate user",
+      "lines": [
+        "  An agent running as the same operating-system user as Chopmark can read the",
+        "  database passwords in its configuration file and use them. Running Chopmark",
+        "  as a separate user stops that; the guide has the steps and their limits:",
+        "  https://github.com/chopmark/chopmark/blob/main/docs/SEPARATE-USER.md"
+      ],
+      "after": "     with your passphrase.\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        },
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "serve on a marker table without the seal column says so, once",
+      "lines": [
+        "chopmark.applied has no column for Chopmark's seal, so the marker rows",
+        "Chopmark writes now carry none and prove a change applied by their digest",
+        "alone, as in release 0.3.0, until chopmark init --replace (with the same",
+        "--dir) adds the column."
+      ],
+      "after": "Chopmark 0.3.0\n",
+      "items": [
+        {
+          "case": "REF-5",
+          "item": "serve: the ready lines"
+        },
+        {
+          "case": "REF-5",
+          "item": "serve: everything it printed"
+        }
+      ]
+    }
+  ],
+  "sentences": [
+    {
+      "ruling": "B6",
+      "name": "the words an agent gets when it connects",
+      "old": "You cannot write to the database. A person approves every change on a page you cannot use.",
+      "new": "You have no tool that writes to the database. A person approves every change with a passphrase you do not have.",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-06-18"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-11-25"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern server/discover"
+        }
+      ]
+    },
+    {
+      "ruling": "C1",
+      "name": "the propose tool's description, sent at connect",
+      "old": "Nothing is written until a person approves it on a page you cannot use;",
+      "new": "Nothing is written until a person approves it with a passphrase you do not have;",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy tools/list"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern tools/list"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: the statement that adds the seal column, right after the table is made",
+      "old": "pg_catalog.pg_current_xact_id()\n  );\n  COMMENT ON TABLE chopmark.applied",
+      "new": "pg_catalog.pg_current_xact_id()\n  );\n  ALTER TABLE chopmark.applied ADD COLUMN IF NOT EXISTS mac pg_catalog.text;\n  COMMENT ON TABLE chopmark.applied",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        },
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-7, a first init)",
+      "old": "  30 statements as app_owner on app.",
+      "new": "  31 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-7, init --replace)",
+      "old": "  41 statements as app_owner on app.",
+      "new": "  42 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init: one statement more (REF-9, the install the build makes)",
+      "old": "  21 statements as app_owner on app.",
+      "new": "  22 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the command mcp in Usage",
+      "old": "  chopmark serve [options]   serve the MCP endpoint and the review page\n",
+      "new": "  chopmark serve [options]   serve the MCP endpoint and the review page\n  chopmark mcp [options]     connect an agent over stdio to a running serve\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the section Options for mcp",
+      "old": "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n",
+      "new": "  --port <n>               port (default: CHOPMARK_PORT, else init's port)\n\nOptions for mcp\n  --url <address>          serve's MCP address (default: CHOPMARK_MCP_URL)\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "S1-10",
+      "name": "help: the three variables of mcp",
+      "old": "  CHOPMARK_PORT            port for serve\n",
+      "new": "  CHOPMARK_PORT            port for serve\n  CHOPMARK_MCP_URL         serve's address for mcp (default port 7420)\n  CHOPMARK_AGENT_TOKEN     agent token for mcp (never as an argument)\n  CHOPMARK_AGENT_TOKEN_FILE   a file that holds the agent token, for mcp\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: four statements more, two resets for each role that exists (after P2-2's count)",
+      "old": "  42 statements as app_owner on app.",
+      "new": "  46 statements as app_owner on app.",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: the reader's ALTER ROLE with no connection limit and no end of validity, and its two resets",
+      "old": "  ALTER ROLE \"chopmark_reader\" WITH LOGIN NOINHERIT PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n",
+      "new": "  ALTER ROLE \"chopmark_reader\" WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n  ALTER ROLE \"chopmark_reader\" RESET ALL;\n  ALTER ROLE \"chopmark_reader\" IN DATABASE \"app\" RESET ALL;\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init --replace: the writer's ALTER ROLE with no connection limit and no end of validity, and its two resets",
+      "old": "  ALTER ROLE \"chopmark_writer\" WITH LOGIN NOINHERIT PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n",
+      "new": "  ALTER ROLE \"chopmark_writer\" WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD '(a SCRAM-SHA-256 verifier; the password is stored only in Chopmark's configuration)';\n  ALTER ROLE \"chopmark_writer\" RESET ALL;\n  ALTER ROLE \"chopmark_writer\" IN DATABASE \"app\" RESET ALL;\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "P3-F6",
+      "name": "init --replace: its summary of the SQL says, right after the existing roles' new passwords, that it removes the roles' own settings and limits (with ruling K4's words for VALID UNTIL)",
+      "old": "  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n",
+      "new": "  - give the existing roles new passwords: chopmark_reader (reads the tables\n    above) and chopmark_writer (previews and writes the changes you approve)\n  - remove the roles' own settings and limits (each setting, the connection\n    limit, the date the password stops working): Chopmark's roles must\n    have none\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        }
+      ]
+    },
+    {
+      "ruling": "U8",
+      "name": "the Agent page's recent calls: the refused propose_undo (of a change that is pending) says why it was refused",
+      "old": "<span class=\"tool\">propose_undo</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"tool\">propose_undo</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· only an applied change can be undone</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "U8",
+      "name": "the Agent page's recent calls: the refused status (of a change id Chopmark does not know) says why it was refused",
+      "old": "<span class=\"tool\">status</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"tool\">status</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· no change has that id</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of a row that is not there (its refusal: no row has exactly the primary key text given) says why in Chopmark's own short words, \"no row has that key\"; named by the reason of the row before it, which U8's entry made",
+      "old": "<span class=\"dim\">· no change has that id</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· no change has that id</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· no row has that key</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of a table with a trigger on update (its refusal: the table is not supported) says why in Chopmark's own short words, \"the table does not take this change in this build\"; named by the reason of the row before it, which the entry before this one made",
+      "old": "<span class=\"dim\">· no row has that key</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· no row has that key</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the table does not take this change in this build</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of no operations (its refusal: give at least one operation) says why in Chopmark's own short words, \"no operation was given\"; named by the reason of the row before it, which the entry before this one made",
+      "old": "<span class=\"dim\">· the table does not take this change in this build</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· the table does not take this change in this build</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· no operation was given</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of a column that is not the key (its refusal: it is not a primary key column) says why in Chopmark's own short words, \"the key did not match the table's primary key\"; named by the reason of the row before it, which the entry before this one made",
+      "old": "<span class=\"dim\">· no operation was given</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· no operation was given</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the key did not match the table&#39;s primary key</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of an unknown column (its refusal: the table has no column of that name) says why in Chopmark's own short words, \"a column the table does not have\"; named by the reason of the row before it, which the entry before this one made",
+      "old": "<span class=\"dim\">· the key did not match the table&#39;s primary key</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· the key did not match the table&#39;s primary key</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· a column the table does not have</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "X6",
+      "name": "the Agent page's recent calls: the refused propose of an unknown table (its refusal: the table was not given to Chopmark) says why in Chopmark's own short words, \"the table was not given to Chopmark\"; named by the reason of the row before it, which the entry before this one made",
+      "old": "<span class=\"dim\">· a column the table does not have</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>⏎\n",
+      "new": "<span class=\"dim\">· a column the table does not have</span>⏎\n</span>⏎\n</div>⏎\n<div class=\"feed-row\" role=\"listitem\" data-outcome=\"refused\">⏎\n<span class=\"t\">⏎\n<clock>⏎\n</span>⏎\n<span class=\"tool\">propose</span>⏎\n<span class=\"x\">⏎\n<span class=\"ref\">Refused</span> <span class=\"dim\">· the table was not given to Chopmark</span>⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        }
+      ]
+    },
+    {
+      "ruling": "Y1",
+      "name": "the health answer has a field of its own for the reader, readerCanLogIn (true when the reader's check logged in), which never turns deciding off; serde_json writes the answer's keys in order",
+      "old": "{\"reachable\":true,\"roundTripMs\":<ms>,\"since\":null}",
+      "new": "{\"reachable\":true,\"readerCanLogIn\":true,\"roundTripMs\":<ms>,\"since\":null}",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page health"
+        }
+      ]
+    },
+    {
+      "ruling": "R8",
+      "name": "help: the last line names MySQL as a preview, on the build that ships (it has MySQL support); plan step R9's line, made first, names PostgreSQL alone, as a build from source without the feature still says",
+      "old": "  Databases this build supports: PostgreSQL.\n",
+      "new": "  Databases this build supports: PostgreSQL, MySQL (preview).\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        }
+      ]
+    },
+    {
+      "ruling": "R52",
+      "name": "the Database page: the box that holds the table of tables is a named region a keyboard can reach and scroll (\"Tables the agent may change, scrolls sideways\"), as the rows table's wrapper is",
+      "old": "<div class=\"tbl rows\">⏎\n<table class=\"grid\" aria-label=\"Tables the agent may change\">⏎\n",
+      "new": "<div class=\"tbl rows\" role=\"region\" tabindex=\"0\" aria-label=\"Tables the agent may change, scrolls sideways\">⏎\n<table class=\"grid\" aria-label=\"Tables the agent may change\">⏎\n",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Database"
+        }
+      ]
+    },
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: every page of the review app gives the version beside the product's name as 0.4.0",
+      "old": "<span class=\"ver\">0.3.0</span>",
+      "new": "<span class=\"ver\">0.4.0</span>",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Inbox"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page History"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page History, page 2"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Database"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page Agent"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 1"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 1 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 1 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 1 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 1 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 2"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 2 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 2 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 2 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 2 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 3"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 3 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 3 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 3 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 3 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 4"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 4 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 4 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 4 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 4 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 5"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 5 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 5 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 5 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 5 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 6"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 6 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 6 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 6 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 6 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 7"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 7 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 7 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 7 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 7 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 8"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 8 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 8 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 8 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 8 ?cols=changed"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 9"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 9 ?decide=approve"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 9 ?decide=reject"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 9 ?in=history"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 page change 9 ?cols=changed"
+        },
+        {
+          "case": "REF-5",
+          "item": "page: pending, then approved"
+        },
+        {
+          "case": "REF-5",
+          "item": "page: unknown, then recovered"
+        },
+        {
+          "case": "REF-5",
+          "item": "page: applied by 0.3.0"
+        },
+        {
+          "case": "REF-5",
+          "item": "page: History"
+        }
+      ]
+    },
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: the server's name and version in MCP answers (initialize, server/discover, and the answers of the modern protocol that carry them) give 0.4.0",
+      "old": "{\"name\":\"chopmark\",\"version\":\"0.3.0\"}",
+      "new": "{\"name\":\"chopmark\",\"version\":\"0.4.0\"}",
+      "items": [
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-06-18"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp legacy initialize 2025-11-25"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern server/discover"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern tools/list"
+        },
+        {
+          "case": "REF-4",
+          "item": "REF-4 mcp modern tools/call describe: every table"
+        }
+      ]
+    },
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: the first line of help and of serve's ready lines says Chopmark 0.4.0 (in REF-5 made after P2-2's paragraph, which follows that line)",
+      "old": "Chopmark 0.3.0\n",
+      "new": "Chopmark 0.4.0\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark help"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 serve: the ready lines"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 serve: everything it printed, to \"Stopping.\""
+        },
+        {
+          "case": "REF-5",
+          "item": "serve: the ready lines"
+        },
+        {
+          "case": "REF-5",
+          "item": "serve: everything it printed"
+        },
+        {
+          "case": "REF-2",
+          "item": "serve: the ready lines"
+        }
+      ]
+    },
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: init's first line says Chopmark 0.4.0 setup",
+      "old": "Chopmark 0.3.0 setup\n",
+      "new": "Chopmark 0.4.0 setup\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: a refused connection string"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init: success, with a table Chopmark cannot support (a trigger on update)"
+        },
+        {
+          "case": "REF-7",
+          "item": "REF-7 init --replace"
+        },
+        {
+          "case": "REF-9",
+          "item": "init by the build under test"
+        }
+      ]
+    },
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: chopmark version prints 0.4.0",
+      "old": "--- stdout\n0.3.0\n",
+      "new": "--- stdout\n0.4.0\n",
+      "items": [
+        {
+          "case": "REF-7",
+          "item": "REF-7 chopmark version"
+        }
+      ]
+    }
+  ],
+  "pageScript": [
+    {
+      "ruling": "P3-H1",
+      "name": "the review app's script says aloud, when serve refuses the database's sessions, what the bar says, so its bytes, its path and its integrity value change",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "e5e94589861dd0ae41bfbafdbabf236f3c0907e4cf2644c05dc532abe53baadb",
+        "path": "/app-e5e94589861d.js",
+        "integrity": "sha256-5elFiYYd0K5Bv7r9ur8jbzwJB+TPJkTAXcUyq+U7qts="
+      },
+      "new": {
+        "sha256": "305dfb6a30f53d300d1a27e99677fd755be45a7ea86fb4978a90d9ca7623017c",
+        "path": "/app-305dfb6a30f5.js",
+        "integrity": "sha256-MF37ajD1PTANGifplnf9dVvkWn6ob7SXipDZynYjAXw="
+      }
+    },
+    {
+      "ruling": "U1",
+      "name": "the review app's script follows the page states of rulings U1, U3 and V1 (a greyed Approve or Reject, or the keys A and R, says the decision bar's own sentence in either state where deciding is off; one short sentence of its own is said once when serve's refusal begins; the first run's line about the database is taken from the page again when the state changes), so its bytes, its path and its integrity value change a second time in this release, from the script P3-H1 names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "305dfb6a30f53d300d1a27e99677fd755be45a7ea86fb4978a90d9ca7623017c",
+        "path": "/app-305dfb6a30f5.js",
+        "integrity": "sha256-MF37ajD1PTANGifplnf9dVvkWn6ob7SXipDZynYjAXw="
+      },
+      "new": {
+        "sha256": "55bd057ea899b7224f6e59f6538cef74026bfe1e87e943d76d361f19c76ecbb0",
+        "path": "/app-55bd057ea899.js",
+        "integrity": "sha256-Vb0FfqiZtyJPbln2U4zvdAJr/h6H6UPXbTYfGcduy7A="
+      }
+    },
+    {
+      "ruling": "X1",
+      "name": "the review app's script follows the decide path of rulings X1 and X2 (it reads the health answer's field for the reader, shows the state in which Chopmark's reading role cannot log in while deciding stays on, and says once when that state begins and ends), so its bytes, its path and its integrity value change a third time in this release, from the script U1 names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "55bd057ea899b7224f6e59f6538cef74026bfe1e87e943d76d361f19c76ecbb0",
+        "path": "/app-55bd057ea899.js",
+        "integrity": "sha256-Vb0FfqiZtyJPbln2U4zvdAJr/h6H6UPXbTYfGcduy7A="
+      },
+      "new": {
+        "sha256": "fbc3b3b68bd2474445a2a064f8a230c01cae52972e8453f4f5179458aa79dc55",
+        "path": "/app-fbc3b3b68bd2.js",
+        "integrity": "sha256-+8OztovSR0RFoqBk+KIwwByuUpcuhFP09ReUWKp53FU="
+      }
+    },
+    {
+      "ruling": "R1, R2",
+      "name": "the review app's script follows the owner's decisions: a close's link opens the passphrase in the decision bar, Cancel goes back to the button it came from, the wait for an undecided change also watches one Chopmark cannot decide, and the address after a close is put right (R1); while deciding is off the A key says why Approve is off and R opens the rejection, and the two sentences said when that state begins say that you can read and reject (R2); so its bytes, its path and its integrity value change a fourth time in this release, from the script X1 names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "fbc3b3b68bd2474445a2a064f8a230c01cae52972e8453f4f5179458aa79dc55",
+        "path": "/app-fbc3b3b68bd2.js",
+        "integrity": "sha256-+8OztovSR0RFoqBk+KIwwByuUpcuhFP09ReUWKp53FU="
+      },
+      "new": {
+        "sha256": "96beeca6d36355d09db2eb321e8dc06934b151c50a41c2ea42d0f84e791fe2f2",
+        "path": "/app-96beeca6d363.js",
+        "integrity": "sha256-lr7sptNjVdCdsusyHo3AaTSxUcUKQcLqQtD4Tnkf4vI="
+      }
+    },
+    {
+      "ruling": "R36",
+      "name": "the review app's script treats every width up to 1219 pixels as one where the list and a change are pages of their own, as the stylesheet's rule for those widths does, also for Escape's way back (R36: the page is usable between the phone and the desktop), so its bytes, its path and its integrity value change a fifth time in this release, from the script R1 and R2 name as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "96beeca6d36355d09db2eb321e8dc06934b151c50a41c2ea42d0f84e791fe2f2",
+        "path": "/app-96beeca6d363.js",
+        "integrity": "sha256-lr7sptNjVdCdsusyHo3AaTSxUcUKQcLqQtD4Tnkf4vI="
+      },
+      "new": {
+        "sha256": "c6795fe68fd29f748f28eea27bf9743c1b4232b9ee18e9de5642419c63bcb2e6",
+        "path": "/app-c6795fe68fd2.js",
+        "integrity": "sha256-xnlf5o/Sn3SPKO6ie/l0PBtCMrnuGOneVkJBnGO8suY="
+      }
+    },
+    {
+      "ruling": "R50, R52",
+      "name": "the review app's script takes the Inbox header's parts whole when the list is fetched again, so the header counts every group it shows (R50); \"Try now\" leaves focus on a control and says \"Still not reachable.\" when the database is still away (R52); so its bytes, its path and its integrity value change a sixth time in this release, from the script R36 names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "c6795fe68fd29f748f28eea27bf9743c1b4232b9ee18e9de5642419c63bcb2e6",
+        "path": "/app-c6795fe68fd2.js",
+        "integrity": "sha256-xnlf5o/Sn3SPKO6ie/l0PBtCMrnuGOneVkJBnGO8suY="
+      },
+      "new": {
+        "sha256": "6d3ac27ae2555a52666542c723d65e755b11b9130e1b7e18255dbcc63f976394",
+        "path": "/app-6d3ac27ae255.js",
+        "integrity": "sha256-bTrCeuJVWlJmZULHI9ZedVsRuRMOG34YJV28xj+XY5Q="
+      }
+    }
+  ],
+  "pageStyle": [
+    {
+      "ruling": "U1, U4, U7, U8",
+      "name": "the review app's one stylesheet, inline in every page, changes in four rules for the page states, so its text in every page and its hash in the Content-Security-Policy header change",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "d048a43a0eb81cf0340f46a25a1a2ed5a781bfa256a0629da94f828d0b90c1a4",
+        "hash": "sha256-0EikOg64HPA0D0aiWhou1aeBv6JWoGKdqU+CjQuQwaQ="
+      },
+      "new": {
+        "sha256": "2ed7bbb9dae059e26cafc84103632caad285aafe927d71ab4eeb84beb9eaf186",
+        "hash": "sha256-Lte7udrgWeJsr8hBA2MsqtKFqv6SfXGrTuuEvrnq8YY="
+      },
+      "edits": [
+        {
+          "ruling": "U1",
+          "name": "the bar across the app has a least height, not a fixed one, and room above and below, so its line never wraps inside a fixed height",
+          "old": ".sysbar{flex:none;display:flex;align-items:center;gap:var(--s-8);height:var(--h-40);padding:0 var(--s-16);",
+          "new": ".sysbar{flex:none;display:flex;align-items:center;gap:var(--s-8);min-height:var(--h-40);padding:var(--s-4) var(--s-16);"
+        },
+        {
+          "ruling": "U4",
+          "name": "a fact's value on the Database page breaks inside its own box",
+          "old": "line-height:var(--lh-20);min-height:var(--h-24);min-width:0}\n.fact-v.chips",
+          "new": "line-height:var(--lh-20);min-height:var(--h-24);min-width:0;overflow-wrap:anywhere}\n.fact-v.chips"
+        },
+        {
+          "ruling": "U8",
+          "name": "the Agent page's recent calls give the tool name a column as wide as it needs, at least 96 pixels, so it does not run into \"Refused\"",
+          "old": ".feed-row{display:grid;grid-template-columns:60px 72px minmax(0,1fr);",
+          "new": ".feed-row{display:grid;grid-template-columns:60px minmax(96px,max-content) minmax(0,1fr);"
+        },
+        {
+          "ruling": "U7",
+          "name": "the note on the columns the database sets itself is shown at every width, as a grid with its icon",
+          "old": ".colnote{display:none}\n",
+          "new": ".colnote{display:none}\n.colnote[data-auto]{display:grid;grid-template-columns:var(--icon) minmax(0,1fr);gap:var(--s-8);align-items:start;margin:0 0 var(--s-8);color:var(--text-2);font-size:var(--fs-12);line-height:var(--lh-16)}\n.colnote[data-auto]>svg{color:var(--text-3)}\n"
+        }
+      ]
+    },
+    {
+      "ruling": "R1",
+      "name": "the review app's one stylesheet gives a close's bar the passphrase field's entrance and room that Approve's has, and lets the three buttons of a change Chopmark cannot decide wrap on a phone, so its text in every page and its hash in the Content-Security-Policy header change a second time in this release, from the stylesheet the page states' entry names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "2ed7bbb9dae059e26cafc84103632caad285aafe927d71ab4eeb84beb9eaf186",
+        "hash": "sha256-Lte7udrgWeJsr8hBA2MsqtKFqv6SfXGrTuuEvrnq8YY="
+      },
+      "new": {
+        "sha256": "6ff25459c22b252095e73296f5ac91ecbb149a9119936e91df6f09dcb171a8c2",
+        "hash": "sha256-b/JUWcIrJSCV5zKW9ayR7LsUmpEZk26R328J3LFxqMI="
+      },
+      "edits": [
+        {
+          "ruling": "R1",
+          "name": "the passphrase field of a close comes in as Approve's does",
+          "old": ".decide[data-mode=approve].enter .pass{animation:passin var(--t-enter) var(--ease)}\n",
+          "new": ".decide[data-mode=approve].enter .pass,.decide[data-mode=close].enter .pass{animation:passin var(--t-enter) var(--ease)}\n"
+        },
+        {
+          "ruling": "R1",
+          "name": "on a phone, a close's bar gives the passphrase field and its buttons the room Approve's gives them, and hides Cancel's key as Approve's does",
+          "old": " .decide[data-mode=approve] .pass{flex:1 1 0;min-width:0}\n .decide[data-mode=approve] .decide-actions{width:auto;flex:none}\n .decide[data-mode=approve] .dk-cancel{display:none}\n",
+          "new": " .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{flex:1 1 0;min-width:0}\n .decide[data-mode=approve] .decide-actions,.decide[data-mode=close] .decide-actions{width:auto;flex:none}\n .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n"
+        },
+        {
+          "ruling": "R1",
+          "name": "on a phone, the three buttons of a change Chopmark cannot decide wrap onto more lines",
+          "old": " .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n",
+          "new": " .decide[data-mode=approve] .dk-cancel,.decide[data-mode=close] .dk-cancel{display:none}\n .decide[data-mode=cannot] .decide-actions{flex-wrap:wrap}\n"
+        }
+      ]
+    },
+    {
+      "ruling": "R36, R38, R43",
+      "name": "the review app's one stylesheet makes the page usable between the phone and the desktop (R36), gives Approve's and a close's passphrase steps one layout (R38) and adds three small wraps and the phone's banner command (R43), so its text in every page and its hash in the Content-Security-Policy header change a third time in this release, from the stylesheet R1's entry names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "6ff25459c22b252095e73296f5ac91ecbb149a9119936e91df6f09dcb171a8c2",
+        "hash": "sha256-b/JUWcIrJSCV5zKW9ayR7LsUmpEZk26R328J3LFxqMI="
+      },
+      "new": {
+        "sha256": "e71adfae8ecbfdf68c28cfa3c4c698c92293c8cf4d0b304a8bab55f317bc861c",
+        "hash": "sha256-5xrfro7L/faMKM+jxMaYySKTyM9NCzBKi6tV8xe8hhw="
+      },
+      "edits": [
+        {
+          "ruling": "R36",
+          "name": "from 761 pixels up the decision bar may wrap, its sentence keeping at least 34 characters' width, and the buttons go under it (R36, with R37's two lines where three actions stand beside the sentence)",
+          "old": ".list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}\n",
+          "new": ".list-foot{height:auto;min-height:var(--h-40);flex-wrap:wrap;row-gap:var(--s-4)}\n@media (min-width:761px){\n .decide:not(.reject) .decide-in{flex-wrap:wrap;row-gap:var(--s-12);padding:var(--s-10) 0}\n .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n}\n"
+        },
+        {
+          "ruling": "R38",
+          "name": "the passphrase steps of Approve and of a close read alike from 761 pixels up: the field keeps its place and width at the bar's end, a close's label and warning stand above it at the pane's width, and so does Approve's where the bar is narrow (761 to 1039 and 1220 to 1407 pixels)",
+          "old": " .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n}\n",
+          "new": " .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n .decide[data-mode=approve] .decide-info{min-width:min(180px,100%)}\n .decide[data-mode=approve] .pass,.decide[data-mode=close] .pass{margin-left:auto;flex:1 1 120px;min-width:0;max-width:240px}\n .decide[data-mode=close] .decide-in{padding:var(--s-16) 0}\n .decide[data-mode=close] .decide-info{flex-basis:100%}\n}\n@media (min-width:761px) and (max-width:1039px),(min-width:1220px) and (max-width:1407px){\n .decide[data-mode=approve] .decide-in{padding:var(--s-16) 0}\n .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n"
+        },
+        {
+          "ruling": "R36",
+          "name": "from 761 to 1219 pixels, where the three panes do not fit, the page shows one pane at a time as a phone does, and the change's meta line and section headers wrap",
+          "old": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n",
+          "new": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n@media (min-width:761px) and (max-width:1219px){\n .split{grid-template-columns:minmax(0,1fr)}\n .split .detail-pane{display:none}\n .split.show-detail .list-pane{display:none}\n .split.show-detail .detail-pane{display:flex}\n .list-pane{border-right:0}\n .dh .back{display:inline-grid}\n .item[aria-selected=true],.item[aria-current=true]{background:none;box-shadow:none}\n .item[aria-selected=true]::before,.item[aria-current=true]::before{display:none}\n .list div.empty-m{display:grid}\n .split.first-run{display:flex;flex-direction:column;overflow-y:auto}\n .split.first-run .list-pane{flex:none}\n .split.first-run .list{flex:none;overflow:visible}\n .split.first-run .detail-pane{display:flex;flex:none}\n .split.first-run .detail-pane .dh{display:none}\n .split.first-run .dscroll{overflow:visible;flex:none}\n .d-meta{flex-wrap:wrap;height:auto;row-gap:var(--s-6)}\n .sec-h{flex-wrap:wrap}\n}\n"
+        },
+        {
+          "ruling": "R43",
+          "name": "three small wraps: a column's name in a table header and a column's chip break between words, not inside a name, and a socket path wraps inside its box; and on a phone a banner's command block stands above its copy button",
+          "old": " .sec-h{flex-wrap:wrap}\n}\n",
+          "new": " .sec-h{flex-wrap:wrap}\n}\n.diff th:not(.g) .th-n{width:max-content}\n.fact-v.chips .chip.col{flex-wrap:wrap}\n.cfg{overflow-wrap:anywhere}\n@media (max-width:760px){\n .banner .code{flex-direction:column;align-items:stretch;padding:0 0 var(--s-8)}\n .banner .code pre{padding:var(--s-12)}\n .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n"
+        }
+      ]
+    },
+    {
+      "ruling": "R53, R56, R57",
+      "name": "the review app's one stylesheet puts the passphrase field under its label's first letter (R53), keeps History's tabs, the rows and the back control readable between 761 and 1219 pixels (R56), and balances a two-line decision sentence of at least forty letters and fits the note under an insert's receipt (R57), so its text in every page and its hash in the Content-Security-Policy header change a fourth time in this release, from the stylesheet R36, R38 and R43's entry names as new",
+      "cases": [
+        "REF-4",
+        "REF-5"
+      ],
+      "old": {
+        "sha256": "e71adfae8ecbfdf68c28cfa3c4c698c92293c8cf4d0b304a8bab55f317bc861c",
+        "hash": "sha256-5xrfro7L/faMKM+jxMaYySKTyM9NCzBKi6tV8xe8hhw="
+      },
+      "new": {
+        "sha256": "e3bcb29e79c8c69164a868c339ebfa7677b27f4d4c5c61cb20f520316386d601",
+        "hash": "sha256-47yynnnIxpFkqGjDOev6dneyf01MXGHLIPUgMWOG1gE="
+      },
+      "edits": [
+        {
+          "ruling": "R57",
+          "name": "the note under an insert's receipt, which holds no request to paste, takes the width of the paragraph above it",
+          "old": ".rc-undo code.ask{font-family:var(--mono);font-size:var(--fs-12);color:var(--text);overflow-wrap:anywhere}\n",
+          "new": ".rc-undo code.ask{font-family:var(--mono);font-size:var(--fs-12);color:var(--text);overflow-wrap:anywhere}\n.rc-undo:not(:has(.ask)){max-width:calc(80ch * 12 / 13)}\n"
+        },
+        {
+          "ruling": "R57",
+          "name": "from 761 pixels up a decision bar's sentence keeps at least forty letters' width, and a two-line sentence is balanced, but for the approve step's (Addendum 12)",
+          "old": " .decide:not(.reject) .decide-info{min-width:min(34ch,100%)}\n",
+          "new": " .decide:not(.reject) .decide-info{min-width:min(40ch,100%)}\n .decide:not([data-mode=approve]) .decide-info .one{text-wrap:balance}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "a close's passphrase field starts under its label's first letter, with the buttons kept to the right",
+          "old": " .decide[data-mode=close] .decide-info{flex-basis:100%}\n}\n",
+          "new": " .decide[data-mode=close] .decide-info{flex-basis:100%}\n .decide[data-mode=close] .pass{margin-left:calc(var(--icon) + var(--s-8));flex-basis:0}\n}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "where the approve step's label stands above the field, the field starts under its first letter too",
+          "old": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n}\n",
+          "new": " .decide[data-mode=approve] .decide-info{flex-basis:100%}\n .decide[data-mode=approve] .pass{margin-left:calc(var(--icon) + var(--s-8))}\n}\n"
+        },
+        {
+          "ruling": "R56",
+          "name": "from 761 to 1219 pixels History's filter tabs keep their desktop width, the single list's rows are capped so a title and its time stay together, and the back control shows its name beside the arrow",
+          "old": " .sec-h{flex-wrap:wrap}\n}\n",
+          "new": " .sec-h{flex-wrap:wrap}\n .seg a{flex:0 1 calc((var(--list) - 2 * var(--s-8) - 3 * var(--s-2)) / 4)}\n .list .item{max-width:70ch}\n .dh .back{width:auto;grid-auto-flow:column;gap:var(--s-6);padding:0 var(--s-8) 0 var(--s-6)}\n .dh .back::after{content:attr(aria-label);font-size:var(--fs-12);line-height:var(--lh-16)}\n}\n"
+        },
+        {
+          "ruling": "R53",
+          "name": "at 360 pixels and less a close's passphrase field takes the row and its buttons go under it",
+          "old": " .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n",
+          "new": " .banner .code .btn{margin:0 0 0 var(--s-12);align-self:flex-start}\n}\n@media (max-width:360px){\n .decide[data-mode=close] .pass{flex-basis:100%}\n .decide[data-mode=close] .decide-actions{width:100%}\n}\n"
+        }
+      ]
+    }
+  ],
+  "statements": [
+    {
+      "ruling": "P2-2",
+      "name": "the marker row carries the seal, as a parameter",
+      "kind": "statement",
+      "old": "INSERT INTO chopmark.applied (change_id, digest, approver) VALUES ($1, $2, $3) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
+      "new": "INSERT INTO chopmark.applied (change_id, digest, approver, mac) VALUES ($1, $2, $3, $4) ON CONFLICT (change_id) DO NOTHING RETURNING xact_id, applied_at",
+      "addParameter": "$4 = '<seal>'"
+    },
+    {
+      "ruling": "P2-2",
+      "name": "apply and recovery read the seal with the marker row",
+      "kind": "statement",
+      "old": "SELECT digest, xact_id, applied_at FROM chopmark.applied WHERE change_id = $1",
+      "new": "SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1"
+    },
+    {
+      "ruling": "P2-2",
+      "name": "init adds the seal column right after making the table",
+      "kind": "after",
+      "after": "LOG: statement: CREATE TABLE IF NOT EXISTS chopmark.applied (\n      change_id  pg_catalog.text PRIMARY KEY,\n      digest     pg_catalog.text NOT NULL,\n      applied_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),\n      approver   pg_catalog.text NOT NULL,\n      xact_id    pg_catalog.xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id()\n  )",
+      "insert": "LOG: statement: ALTER TABLE chopmark.applied ADD COLUMN IF NOT EXISTS mac pg_catalog.text"
+    },
+    {
+      "ruling": "P2-3",
+      "name": "init counts the roles' other sessions after giving them new passwords",
+      "kind": "count-sessions",
+      "sessions": "init as ",
+      "roles": "LOG: statement: ALTER ROLE ",
+      "afterLast": "LOG: statement: COMMIT",
+      "insert": "LOG: execute <unnamed>: SELECT a.usename::pg_catalog.text, pg_catalog.count(*)::pg_catalog.text FROM pg_catalog.pg_stat_activity a WHERE a.usename IN ($1, $2) AND a.pid <> pg_catalog.pg_backend_pid() GROUP BY 1 ORDER BY 1\nDETAIL: parameters: $1 = '{reader}', $2 = '{writer}'",
+      "commitNotReturned": [
+        {
+          "file": "init-replace-order.test.ts",
+          "who": "init as app_owner on slowcommit",
+          "why": "the test kills init while its COMMIT waits for a synchronous standby that does not exist; the server logged the COMMIT, but it never returned to init, so no count can follow it (Addendum 3, D-4)"
+        }
+      ]
+    },
+    {
+      "ruling": "P2-E1",
+      "name": "recovery asks Postgres for the status of the attempt's transaction",
+      "kind": "after-in-rounds",
+      "loops": "recovery as ",
+      "after": "LOG: execute <unnamed>: SELECT digest, xact_id, applied_at, mac, xmin::pg_catalog.text FROM chopmark.applied WHERE change_id = $1\nDETAIL: parameters: $1 = '<uuid-",
+      "insert": [
+        "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = '<xid>'",
+        "LOG: execute <unnamed>: SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)::pg_catalog.text\nDETAIL: parameters: $1 = NULL"
+      ]
+    },
+    {
+      "ruling": "P3-A3",
+      "name": "the privileges review also asks for each schema where everyone may create objects, right after its part on large objects",
+      "kind": "inside",
+      "sha256": "db70df363c57d1767d3bb03fe91f9a6d3ed6364ee9adf3604a7e0f9547c5d78e",
+      "old": "HAVING pg_catalog.count(*) > 0\n",
+      "new": "HAVING pg_catalog.count(*) > 0\nUNION ALL\nSELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname), NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n"
+    },
+    {
+      "ruling": "P3-A2",
+      "name": "the columns a generated column reads, found where Postgres 15 and later record them and where Postgres 14 does",
+      "kind": "statement",
+      "old": "SELECT ga.attname, sa.attname\n               FROM pg_catalog.pg_attrdef d\n               JOIN pg_catalog.pg_attribute ga ON ga.attrelid = d.adrelid AND ga.attnum = d.adnum AND ga.attgenerated <> '' AND NOT ga.attisdropped\n               JOIN pg_catalog.pg_depend dp ON dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dp.objid = d.oid\n                AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = d.adrelid AND dp.refobjsubid > 0 AND dp.refobjsubid <> d.adnum\n               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = d.adrelid AND sa.attnum = dp.refobjsubid AND NOT sa.attisdropped\n              WHERE d.adrelid = $1::pg_catalog.oid\n              ORDER BY ga.attnum, sa.attnum",
+      "new": "SELECT ga.attname, sa.attname\n               FROM pg_catalog.pg_attribute ga\n               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ga.attrelid AND sa.attnum > 0 AND sa.attnum <> ga.attnum AND NOT sa.attisdropped\n              WHERE ga.attrelid = $1::pg_catalog.oid AND ga.attnum > 0 AND ga.attgenerated <> '' AND NOT ga.attisdropped\n                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend dp\n                             WHERE dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.refobjid = sa.attrelid AND dp.refobjsubid = sa.attnum\n                               AND ((dp.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass\n                                     AND dp.objid IN (SELECT d.oid FROM pg_catalog.pg_attrdef d WHERE d.adrelid = ga.attrelid AND d.adnum = ga.attnum))\n                                 OR (dp.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dp.objid = ga.attrelid AND dp.objsubid = ga.attnum)))\n              ORDER BY ga.attnum, sa.attnum"
+    },
+    {
+      "ruling": "P3-A2",
+      "name": "the code query also reads what a generated column's expression uses where Postgres 14 records it",
+      "kind": "inside",
+      "sha256": "5c8f5668c1dcee62f09764e9bd3b07e767a11fc23af60752f12b691bbbf14e09",
+      "old": "        AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))\n     UNION ALL\n",
+      "new": "        AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))\n     UNION ALL\n     -- Postgres 14 records what a generated column's expression uses on the column itself\n     -- (pg_class, with the column's number), as automatic dependencies, not on its pg_attrdef\n     -- row (ruling P3-A2). A column's own type is a normal dependency, and is not taken here.\n     SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'\n                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END,\n            d.refobjid, ''::pg_catalog.text\n       FROM pg_catalog.pg_attrdef ad\n       JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum\n      WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'\n        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)\n     UNION ALL\n"
+    },
+    {
+      "ruling": "P3-2",
+      "name": "init reads whether each existing role is a superuser or a replication role, in name order",
+      "kind": "statement",
+      "old": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2",
+      "new": "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls), rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1 OR rolname = $2 ORDER BY 1"
+    },
+    {
+      "ruling": "P3-C6",
+      "name": "init asks whether the schema chopmark exists, whether it may use it, and who owns it, and looks for the marker table only where it may",
+      "kind": "statement",
+      "old": "SELECT (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'chopmark'), pg_catalog.to_regclass('chopmark.applied'), pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE')",
+      "new": "SELECT n.oid, CASE WHEN pg_catalog.has_schema_privilege(n.oid, 'USAGE') THEN pg_catalog.to_regclass('chopmark.applied') END,\n                pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE'), pg_catalog.has_schema_privilege(n.oid, 'USAGE'),\n                pg_catalog.pg_get_userbyid(n.nspowner)\n           FROM (VALUES (1)) AS one (x) LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = 'chopmark'"
+    },
+    {
+      "ruling": "P3-C7",
+      "name": "the privileges review's part on schemas where everyone may create objects gives one row per role that granted it, with the schema's owner, that role and the database's owner",
+      "kind": "inside",
+      "sha256": "0419b6d94717b74ece04b21616d5c6d4c51b05d2b846956b9b4984c7aad02b33",
+      "old": "NULL, NULL, NULL\n  FROM pg_catalog.pg_namespace n\n WHERE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CREATE')\n",
+      "new": "pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text,\n       pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text,\n       (SELECT pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text FROM pg_catalog.pg_database d WHERE d.oid = (SELECT db FROM me))\n  FROM pg_catalog.pg_namespace n\n CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x\n WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\n"
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "the privileges review also reads each setting Chopmark's roles carry, for all databases or for this one, right after its part on schemas where everyone may create objects",
+      "kind": "inside",
+      "sha256": "d50b04e2df4d93f018be3a467a3913439fb8ef4689b138c8561c775178ebe3af",
+      "old": " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\n",
+      "new": " WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'\nUNION ALL\nSELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL\n  FROM pg_catalog.pg_db_role_setting s\n  JOIN roles r ON r.oid = s.setrole\n CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS x(setting)\n WHERE s.setdatabase = ANY (ARRAY[0::pg_catalog.oid, (SELECT db FROM me)])\n"
+    },
+    {
+      "ruling": "P3-C3",
+      "name": "init's ALTER ROLE of a role that exists restates no connection limit and no end of validity, and two statements right after it reset the role's settings, for all databases and for this one",
+      "kind": "existing-role",
+      "sessions": "init as ",
+      "old": "LOG: statement: ALTER ROLE {role} WITH LOGIN NOINHERIT PASSWORD ",
+      "new": "LOG: statement: ALTER ROLE {role} WITH LOGIN NOINHERIT CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD ",
+      "insert": [
+        "LOG: statement: ALTER ROLE {role} RESET ALL",
+        "LOG: statement: ALTER ROLE {role} IN DATABASE {database} RESET ALL"
+      ]
+    },
+    {
+      "ruling": "X1",
+      "name": "the review page's health check (the session named chopmark health) logs in as the writer, the role that applies, instead of the reader, whose sessions the agent's own reads could end, and sends what it sent: the session's settings, then SELECT 1",
+      "kind": "loop-role",
+      "loops": "health as ",
+      "from": "reader",
+      "to": "writer"
+    },
+    {
+      "ruling": "X1",
+      "name": "beside each health check, a session of its own named chopmark reader check logs in as the reader and sends only the session's settings, so that the page can say whether the reader can log in (rulings X2 and Y1); an approval for a pending change runs a health check and a reader check of its own before the passphrase is tried (ruling Z2); a rejection runs neither, since it sends nothing to the database (ruling R2 of the owner's decisions)",
+      "kind": "beside-loop",
+      "loops": "health as ",
+      "sessions": "reader check as ",
+      "role": "reader",
+      "events": [
+        "LOG: statement: SET search_path = pg_catalog, pg_temp; SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET IntervalStyle = 'iso_8601'; SET timezone_abbreviations = 'Default'; SET bytea_output = 'hex'; SET extra_float_digits = 3; SET lc_monetary = 'C'; SET lc_numeric = 'C'; SET lc_time = 'C'; SET client_encoding = 'UTF8'; SET standard_conforming_strings = on; SET array_nulls = on; SET quote_all_identifiers = off; SET constraint_exclusion = off"
+      ]
+    }
+  ],
+  "records": [
+    {
+      "ruling": "P2-2",
+      "name": "the attempt on record says its marker row was sealed",
+      "old": "\"attempt\": {\n    \"startedAt\": ",
+      "new": "\"attempt\": {\n    \"markerSealed\": true,\n    \"startedAt\": "
+    },
+    {
+      "ruling": "P2-E1",
+      "name": "a change whose attempt Postgres rolled back says so",
+      "kind": "rolled-back",
+      "old": "The transaction ended without committing (no marker row). Nothing was written.",
+      "new": "The database rolled this attempt back: Postgres reports its transaction {xid} as aborted, and chopmark.applied holds no row for this change.",
+      "xidFrom": "\"transactionId\": \""
+    }
+  ],
+  "changedFiles": [
+    {
+      "ruling": "P2-2",
+      "file": "marker-first.test.ts",
+      "why": "its first test approves, from a copy of the records made before the change's attempt, a change whose sealed marker row is there; release 0.3.0 and B0 call it applied, and ruling P2-2 makes it unknown (no attempt on record), so the copy's apply ends unknown and recovery then reads the change in rounds B0 never ran",
+      "cases": [
+        "marker first: a sealed marker row beside a record with no attempt (a copy) ends unknown, not stale, although the table changed since"
+      ],
+      "parts": {
+        "storedUnder": [
+          "project/copy/"
+        ],
+        "extraRounds": [
+          "recovery as "
+        ]
+      }
+    },
+    {
+      "ruling": "P2-2",
+      "file": "once.test.ts",
+      "why": "its third test applies one change from two copies of one installation; the copy whose record holds no attempt finds the first copy's sealed marker row, and ruling A2 (Addendum 3, D-2) makes it unknown where 0.3.0 and B0 said applied from the marker of an earlier attempt, so the copy's session and records differ on purpose",
+      "cases": [
+        "twice: two Chopmark processes applying the same change concurrently (copied data directory) write it exactly once; the copy, whose record holds no attempt, ends unknown"
+      ],
+      "parts": {
+        "storedUnder": [
+          "project/copy-of-chopmark/"
+        ],
+        "extraRounds": [
+          "recovery as "
+        ]
+      }
+    },
+    {
+      "ruling": "P2-2",
+      "file": "old-record.test.ts",
+      "why": "release 0.2 cannot serve an installation this build sealed (Addendum 1, A1), so its third test now has release 0.2 make its own installation and record in a database of its own, and this build reads it after init --replace (Addendum 3, D-3): other sessions and files than B0's",
+      "cases": [
+        "old record: a change proposed by a release 0.2 build, on an installation it made, is read, approved and applied by this one"
+      ],
+      "parts": {
+        "newOn": [
+          "earlier"
+        ],
+        "storedUnder": [
+          "earlier-project/"
+        ],
+        "gone": {
+          "sessions": [
+            {
+              "who": "serve check as chopmark_reader on app",
+              "sha256": "adeb4c45c8a7b74bbc16bde13ab7f704678396258f2b36f5286cee13d25fa534"
+            },
+            {
+              "who": "serve check as chopmark_writer on app",
+              "sha256": "17fc30ca74b294eeb1220dad58aef4ee0582b79cf5236d89fab53f03dda9c8fc"
+            },
+            {
+              "who": "preview as chopmark_writer on app",
+              "sha256": "33590cd6dd3e92c357befa7aba9c7f788c3295b2e3f15ff3a1a05fb4d483fa7b"
+            },
+            {
+              "who": "serve check as chopmark_reader on app",
+              "sha256": "ee3b63dfe1bd75765459c07cf3f83dbaf1c310c9415658c15590d42b8a0069b5"
+            },
+            {
+              "who": "serve check as chopmark_writer on app",
+              "sha256": "3a2f236c046c01f56bf6211bc2d1634e960ac70235a87f1b475496f375c446cf"
+            },
+            {
+              "who": "apply as chopmark_writer on app",
+              "sha256": "9c59c616e72b91667fb7a74133fad86480db0486fcd8b50c09fb2a42fb5899fe"
+            }
+          ],
+          "stored": [
+            "project/.chopmark/changes/<record update public.customers 'Upgrade.' #2>.json"
+          ]
+        }
+      }
+    },
+    {
+      "ruling": "P3-B4",
+      "file": "cold-review.test.ts",
+      "why": "ruling P3-A2 has each of these two cases propose two guesses and read the server's statement log; the case on public.gen_in made one guess before, so its second guess runs once more the preview session B0 ran for the first, refused before anything runs on the table",
+      "cases": [
+        "cold review: a column read by a generated column in a key to a table not given is locked too, before anything runs",
+        "cold review: a column read by a generated column that another table references with ON UPDATE CASCADE is locked too"
+      ],
+      "parts": {
+        "again": {
+          "sessions": [
+            {
+              "who": "preview as chopmark_writer on app",
+              "sha256": "cda07e94caba9d63863022ed8970b90358dd5fc9acb4af214c29ce1f314839a2"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configs": [
+    {
+      "ruling": "P2-A3",
+      "name": "the configuration records that the installation is sealed",
+      "pretty": [
+        "\n}\n",
+        ",\n  \"markerSealed\": true\n}\n"
+      ],
+      "compact": [
+        "}",
+        ",\"markerSealed\":true}"
+      ],
+      "requiredIn": "every config.json written in the pretty form (ending in \"\\n}\\n\") in the suite's and the scenario's clusters",
+      "field": "markerSealed",
+      "value": true
+    }
+  ],
+  "downgrade": [
+    {
+      "ruling": "P2-A1",
+      "name": "release 0.3.0 refuses an installation the build sealed",
+      "case": "REF-9",
+      "item": "0.3.0 serve: the ready lines",
+      "text": "chopmark: chopmark.applied and chopmark.installation are not as init made them, so Chopmark will not start:\n  NO:  chopmark.applied has a column Chopmark did not make: mac.\nTo put them right, an administrator can run:\n  ALTER TABLE chopmark.applied DROP COLUMN mac;\nWhether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security.\n",
+      "failingChecks": [
+        "0.3.0 loads the configuration and starts",
+        "0.3.0 loads the record as pending",
+        "0.3.0 takes the approval",
+        "0.3.0 applies the change",
+        "its row changed"
+      ],
+      "missingItems": [
+        "0.3.0 status"
+      ]
+    }
+  ],
+  "deps": [
+    {
+      "ruling": "RELEASE-0.4.0",
+      "name": "the version commit: what the release is built from names the package's new version, in cargo tree's line for the package and in Cargo.lock's entry for it; no crate or feature changes",
+      "line": {
+        "old": "chopmark v0.3.0 (<source>)",
+        "new": "chopmark v0.4.0 (<source>)"
+      },
+      "cargoLock": {
+        "old": "[[package]]\nname = \"chopmark\"\nversion = \"0.3.0\"\n",
+        "new": "[[package]]\nname = \"chopmark\"\nversion = \"0.4.0\"\n",
+        "sha256": {
+          "old": "6ee1f76cf7cd2ed64fbef02730f67f4d65aee779c603d64c27f008cb2f84aa1e",
+          "new": "6d7dc98e888929786438600cfef52736e3155bc365cb468b91537fa0ed8ec8ad"
+        }
+      }
+    }
+  ],
+  "addedCases": [
+    {
+      "ruling": "R44",
+      "file": "setup-pages.test.ts",
+      "cases": [
+        "PG-R44-01 (R44): the Postgres Database page never says \"preview\""
+      ],
+      "why": "ruling R44 has the MySQL Database page say once that MySQL support in this release is a preview; this case, added to a file of the baseline, checks that the Postgres Database page never says so. It reads the Database page as the file's other cases do, so its sessions are compared as any."
+    },
+    {
+      "ruling": "R52",
+      "file": "app-script.test.ts",
+      "cases": [
+        "PG-R52-06 (R52): the script holds the sentence \"Try now\" says when the database is still not reachable: \"Still not reachable.\""
+      ],
+      "why": "ruling R52 has \"Try now\" say when the database is still not reachable; this case, added to a file of the baseline, reads the page script as the file's other cases do and checks that it holds the sentence."
+    },
+    {
+      "ruling": "R52",
+      "file": "setup-pages.test.ts",
+      "cases": [
+        "PG-R52-03 (R52): the Database page's tables box is a named region a keyboard can reach and scroll (role=\"region\", tabindex=\"0\", aria-label \"Tables the agent may change, scrolls sideways\")"
+      ],
+      "why": "ruling R52 makes the Database page's tables box a named region a keyboard can reach and scroll; this case, added to a file of the baseline, reads the Database page as the file's other cases do."
+    }
+  ]
+}

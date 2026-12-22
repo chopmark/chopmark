@@ -11,7 +11,7 @@
 
 use crate::model::Action;
 use crate::page::{edge_space, mixed_alphabet_letters, name_unseen, unseen_characters};
-use crate::pg::Cell;
+use crate::model::Cell;
 use crate::view::{CellView, ChangeView};
 
 /// Where a flag is.
@@ -215,9 +215,15 @@ pub fn flags(view: &ChangeView) -> Vec<Flag> {
         }
     }
     let keys: Vec<usize> = view.primary_key.iter().filter_map(|k| view.columns.iter().position(|c| &c.0 == k)).collect();
+    // Ruling R3 of the owner's decisions: a column MySQL sets itself (ON UPDATE, generated, a time
+    // it fills on an insert) is not a flagged value; the page says it in one plain line.
+    let mysql = view.engine.as_deref() == Some(crate::engine::MYSQL);
     for (r, row) in view.rows.iter().enumerate() {
         for cell in &row.changed {
             for kind in cell_flags(view.action, cell) {
+                if mysql && matches!(kind, Kind::ByDatabase | Kind::Time) {
+                    continue;
+                }
                 out.push(Flag { place: Place::Cell { row: r, col: cell.index }, kind });
             }
         }

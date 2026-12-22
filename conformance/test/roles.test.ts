@@ -9,8 +9,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import { textTypes } from './helpers/cluster.ts';
-import { startScenario, type Scenario } from './helpers/scenario.ts';
+import { PG_MAJOR, textTypes } from './helpers/cluster.ts';
+import { startScenario, unwrapped, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
 CREATE TABLE chosen (id integer PRIMARY KEY, v text);
@@ -94,6 +94,23 @@ test('roles: the writer can update a chosen supported table, but not a chosen ta
   assert.equal((await reader.query('SELECT v FROM no_pk')).rows[0].v, 'x');
 });
 
+/** Whether `client` can create a table in `schema`, in a transaction rolled back so nothing stays. */
+async function creates(client: pg.Client, schema: string): Promise<boolean> {
+  await client.query('BEGIN');
+  try {
+    await client.query(`CREATE TABLE ${schema}.sneaky (id int)`);
+    return true;
+  } catch (error) {
+    assert.equal((error as { code?: string }).code, '42501', `not a refusal of permission: ${String(error)}`);
+    return false;
+  } finally {
+    await client.query('ROLLBACK');
+  }
+}
+
+// Ruling A3: the roles get one expectation per state of the schema public. Before Postgres 15
+// everyone (PUBLIC) may create objects there by default, and this database is fresh, so the
+// state is the version's default; privileges-create.test.ts makes the state by hand on every version.
 test('roles: neither role is a superuser, owns a table, or can create objects', async () => {
   const roles = await s.db.query(
     "SELECT rolname, rolsuper::text, rolcreaterole::text, rolcreatedb::text, rolbypassrls::text FROM pg_roles WHERE rolname IN ('chopmark_reader', 'chopmark_writer') ORDER BY 1",
@@ -104,8 +121,33 @@ test('roles: neither role is a superuser, owns a table, or can create objects', 
   ]);
   const owned = await s.db.query("SELECT count(*)::text AS n FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname IN ('chopmark_reader', 'chopmark_writer')");
   assert.equal(owned.rows[0].n, '0');
-  await denied(writer, 'CREATE TABLE public.sneaky (id int)');
-  await denied(writer, 'CREATE TABLE chopmark.sneaky (id int)');
+  if (PG_MAJOR >= 15) {
+    // Where everyone may not create in public: the roles can create nothing.
+    await denied(writer, 'CREATE TABLE public.sneaky (id int)');
+    await denied(writer, 'CREATE TABLE chopmark.sneaky (id int)');
+    return;
+  }
+  // Where everyone may create in public (the default before 15): init's report names the schema,
+  // both roles and the statement that removes it, and the roles can create there and nowhere else.
+  const open = await s.db.query(
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) x WHERE n.nspname = 'public' AND x.grantee = 0 AND x.privilege_type = 'CREATE')::text AS open",
+  );
+  assert.equal(open.rows[0].open, 'true', `Postgres ${PG_MAJOR}: everyone may create in the schema public by default`);
+  const revoke = /REVOKE CREATE ON SCHEMA "?public"? FROM PUBLIC\b/;
+  const report = s.initOutput.split(/\n[ \t]*\n/).map(unwrapped).find((p) => revoke.test(p));
+  assert.ok(report, `init gives no statement that takes CREATE on the schema public back from everyone:\n${s.initOutput}`);
+  const words = report.replace(new RegExp(revoke.source, 'g'), ' ');
+  for (const fact of [/(?<![\w.])"?public"?(?!\w|\.\w)/, /\bchopmark_reader\b/, /\bchopmark_writer\b/, /\bcreate\b/i]) assert.match(words, fact, `init's report on the schema public: ${report}`);
+  for (const client of [reader, writer]) {
+    assert.equal(await creates(client, 'public'), true, 'a role cannot create in public, where everyone may');
+    assert.equal(await creates(client, 'chopmark'), false, 'a role can create in chopmark');
+  }
+  // Once the statement is run, the roles can create nothing.
+  await s.db.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+  for (const client of [reader, writer]) {
+    await denied(client, 'CREATE TABLE public.sneaky (id int)');
+    await denied(client, 'CREATE TABLE chopmark.sneaky (id int)');
+  }
 });
 
 test('roles: a login with a wrong password is refused (the server holds only a SCRAM verifier)', async () => {

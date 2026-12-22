@@ -1,6 +1,6 @@
 [package]
 name = "chopmark"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -21,7 +21,8 @@ postgres-protocol = { version = "=0.6.13", default-features = false }
 fallible-iterator = { version = "=0.2.0", default-features = false, features = ["std"] }
 # JSON.
 serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+# raw_value: a record's shape is kept as the bytes its engine wrote (adds no crate).
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "raw_value"] }
 # The approval passphrase hash.
 scrypt = { version = "=0.12.0", default-features = false }
 unicode-normalization = { version = "=0.1.26", default-features = false, features = ["std"] }
@@ -41,6 +42,15 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "t
 tokio-rustls = { version = "=0.26.6", default-features = false }
 # The operating system's trusted certificate authorities.
 rustls-native-certs = { version = "=0.8.5", default-features = false }
+
+# The database engines built in (plan section 4). Each gates its adapter's code, never a
+# crate: the default build is Postgres only, and its dependency tree is the one above.
+[features]
+default = ["postgres"]
+postgres = []
+# MySQL (plan section 6): Chopmark's own client and adapter; it adds no crate. Not in the
+# default build until its audit is done.
+mysql = []
 
 [profile.release]
 lto = true

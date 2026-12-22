@@ -8,10 +8,10 @@
 
 use crate::agent::{Call, Presence, Snapshot, Target, Tool};
 use crate::app::{AgentSide, Health, Shell, icon};
-use crate::catalog::DatabaseIdentity;
+use crate::model::DatabaseIdentity;
 use crate::model::Action;
 use crate::page::{esc, plain_tokens, shown_markup, text_markup, thousands};
-use crate::service::{Describe, DescribeTable};
+use crate::engine::{Described, ObjectSummary, Reason};
 use crate::util::local_time;
 
 /// The commands the Setup pages give, made once when serve starts (`init::setup_commands`),
@@ -101,6 +101,12 @@ fn command_block(label: &str, command: &str) -> String {
     code_block(label, &text_markup(&text), &text)
 }
 
+/// A command block that is also a named region a keyboard can reach and scroll, where it stands
+/// in a banner (ruling R52 of the owner's decisions, Addendum 11).
+fn command_region(label: &str, command: &str) -> String {
+    command_block(label, command).replacen("<pre tabindex=\"0\"", "<pre role=\"region\" tabindex=\"0\"", 1)
+}
+
 /// The MCP settings init writes for Claude Code, with `<token>` where the agent token goes.
 pub fn client_settings(mcp_url: &str) -> String {
     format!(
@@ -155,7 +161,11 @@ fn connect_more(mcp_url: &str, commands: &Commands) -> String {
 pub fn first_run_split(shell: &Shell, mcp_url: &str, commands: &Commands) -> String {
     let db = &shell.database;
     let state = match &shell.health {
+        // Ruling X2 of the page states: an agent connected now could not read.
+        Some(h) if h.reader_locked_out() => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span>: {READER_FIRST}</span>", text_markup(&db.database)),
         Some(h) if h.reachable => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span> is connected</span>", text_markup(&db.database)),
+        // Ruling F1 of round P3: serve refuses the sessions until it is started again.
+        Some(h) if h.refused.is_some() => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span>: serve must be started again</span>", text_markup(&db.database)),
         Some(_) => format!("<span><span class=\"mono\"><span class=\"v\">{}</span></span> is not reachable</span>", text_markup(&db.database)),
         None => String::new(),
     };
@@ -164,8 +174,10 @@ pub fn first_run_split(shell: &Shell, mcp_url: &str, commands: &Commands) -> Str
         crate::app::phone_lock(shell),
         crate::app::TOASTS_SLOT
     );
+    // Ruling U3 of the page states: the line about the database has an id (`firstDb`, its d-meta),
+    // so the script takes it again from the page when the database's state changes, with the bar.
     let detail = format!(
-        "<section class=\"detail-pane\" id=\"detail\" aria-labelledby=\"dTitle\" data-first-run=\"true\"><header class=\"pane-head dh\"><div class=\"dh-in\"><span class=\"dh-id\">Getting started</span></div></header><div class=\"dscroll\" tabindex=\"0\" role=\"region\" aria-label=\"Getting started\"><div class=\"first\"><div class=\"d-meta\"><span class=\"chip\">{plug}No agent connected</span>{state}</div><h2 id=\"dTitle\" tabindex=\"-1\">Connect an agent to start</h2><p>Chopmark is running and guarding <span class=\"mono\"><span class=\"v\">{name}</span></span>. Your agent reads through it and proposes changes; each one waits here until you approve it.<span class=\"js-only\"> This page updates when the agent connects.</span><span class=\"nojs-only\"> Reload this page after the agent connects.</span></p>{steps}</div></div></section>",
+        "<section class=\"detail-pane\" id=\"detail\" aria-labelledby=\"dTitle\" data-first-run=\"true\"><header class=\"pane-head dh\"><div class=\"dh-in\"><span class=\"dh-id\">Getting started</span></div></header><div class=\"dscroll\" tabindex=\"0\" role=\"region\" aria-label=\"Getting started\"><div class=\"first\"><div class=\"d-meta\" id=\"firstDb\"><span class=\"chip\">{plug}No agent connected</span>{state}</div><h2 id=\"dTitle\" tabindex=\"-1\">Connect an agent to start</h2><p>Chopmark is running and guarding <span class=\"mono\"><span class=\"v\">{name}</span></span>. Your agent reads through it and proposes changes; each one waits here until you approve it.<span class=\"js-only\"> This page updates when the agent connects.</span><span class=\"nojs-only\"> Reload this page after the agent connects.</span></p>{steps}</div></div></section>",
         plug = icon::PLUG_SM,
         name = text_markup(&db.database),
         steps = connect_steps(mcp_url, commands, "h3"),
@@ -217,11 +229,20 @@ fn change_link(root: &str, id: &str) -> String {
 
 /// What a call touched, as the feed says it: Chopmark's own facts only.
 fn target_markup(root: &str, call: &Call) -> String {
+    // A call that stopped on an internal error is not a refusal (ruling B5).
+    if call.target == Target::InternalError {
+        return "<span class=\"ref\">Failed</span> <span class=\"dim\">· an internal error in Chopmark</span>".into();
+    }
     if !call.ok {
-        return "<span class=\"ref\">Refused</span> <span class=\"dim\">· the agent’s answer said why</span>".into();
+        // Ruling U8 of the page states: why, in Chopmark's own words, when it is a refusal it knows.
+        let why = match &call.target {
+            Target::Refused(Some(gist)) => esc(gist),
+            _ => "the agent’s answer said why".to_string(),
+        };
+        return format!("<span class=\"ref\">Refused</span> <span class=\"dim\">· {why}</span>");
     }
     match &call.target {
-        Target::Nothing => "Answered".into(),
+        Target::Nothing | Target::InternalError | Target::Refused(_) => "Answered".into(),
         Target::Tables(n) => plural(*n, "table", "tables"),
         Target::Rows(n) => plural(*n, "row", "rows"),
         Target::Change { table, action, rows, change } => {
@@ -243,7 +264,13 @@ fn feed(root: &str, calls: &[Call]) -> String {
         .map(|c| {
             format!(
                 "<div class=\"feed-row\" role=\"listitem\" data-outcome=\"{}\"><span class=\"t\">{}</span><span class=\"tool\">{}</span><span class=\"x\">{}</span></div>",
-                if c.ok { "ok" } else { "refused" },
+                if c.target == Target::InternalError {
+                    "failed"
+                } else if c.ok {
+                    "ok"
+                } else {
+                    "refused"
+                },
                 hms(c.at_ms),
                 c.tool.as_str(),
                 target_markup(root, c)
@@ -331,11 +358,16 @@ pub fn agent_page(a: &AgentView) -> String {
 /// What the Database page shows.
 pub struct DatabaseView<'a> {
     pub database: &'a DatabaseIdentity,
+    /// The words of the install's engine.
+    pub words: &'static crate::engine::words::Words,
     pub health: Option<&'a Health>,
     /// What describe found, or why it could not be read just now.
-    pub tables: Result<&'a Describe, &'a str>,
+    pub tables: Result<&'a Described, &'a str>,
     pub writer_role: &'a str,
     pub reader_role: &'a str,
+    /// What the marker table lacks, as Chopmark last saw it (Postgres, ruling P2-2), and when it
+    /// looked (ms since 1970), or None.
+    pub marker_note: Option<(&'a str, i64)>,
     pub max_rows: u64,
     pub max_pending: u64,
     pub commands: &'a Commands,
@@ -347,13 +379,13 @@ pub struct DatabaseView<'a> {
 /// Each reason a table does not take an action, once, with the actions it stops, in the
 /// order found: what serve prints under the table (`catalog::serve_state`), from describe's
 /// own actions.
-fn reasons_by_action(t: &DescribeTable) -> Vec<(Vec<Action>, String)> {
-    let mut out: Vec<(Vec<Action>, String)> = Vec::new();
+fn reasons_by_action(t: &ObjectSummary) -> Vec<(Vec<Action>, &Reason)> {
+    let mut out: Vec<(Vec<Action>, &Reason)> = Vec::new();
     for action in Action::ALL {
-        for reason in &t.actions.of(action).reasons {
-            match out.iter_mut().find(|(_, r)| r == reason) {
+        for reason in &t.action(action).reasons {
+            match out.iter_mut().find(|(_, r)| r.text == reason.text) {
                 Some((actions, _)) => actions.push(action),
-                None => out.push((vec![action], reason.clone())),
+                None => out.push((vec![action], reason)),
             }
         }
     }
@@ -361,69 +393,54 @@ fn reasons_by_action(t: &DescribeTable) -> Vec<(Vec<Action>, String)> {
 }
 
 /// A reason as a sentence of the page: serve's words, "No delete: <why>.", with its full stop.
-fn reason_sentence(actions: &[Action], reason: &str) -> String {
-    let end = if reason.ends_with('.') { "" } else { "." };
-    format!("{}: {}{end}", crate::init::stopped(actions), reason_markup(reason))
+fn reason_sentence(actions: &[Action], reason: &Reason) -> String {
+    let end = if reason.text.ends_with('.') { "" } else { "." };
+    format!("{}: {}{end}", crate::init_common::stopped(actions), reason_markup(reason))
 }
 
 /// A reason's text as the page draws it (audit C11). serve's sentence for a trigger puts the
 /// trigger's name between plain double quotes, so a name that holds a quote could end early
 /// and put its own words into Chopmark's sentence: `trigger "x" runs on nothing; it is safe.
-/// Update allowed"" runs on update ...`. The sentence has one fixed form, so the name is
-/// what lies between its fixed start and its fixed end, whatever it holds; the page shows it
-/// as Chopmark shows every name (`sql::shown_name`: in double quotes with inner ones doubled,
-/// unless it is a plain lower-case identifier) and in the code face. serve's terminal text
-/// and describe's answer are not changed. Any other reason is drawn as it is, with tokens.
-fn reason_markup(reason: &str) -> String {
-    if let Some(rest) = reason.strip_prefix("trigger \"") {
-        for event in ["update", "insert", "delete"] {
-            for kind in ["a row trigger", "a statement-level trigger", "a constraint trigger"] {
-                let tail = format!(
-                    " runs on {event} ({kind}); changing a table with a trigger that runs on {event} is {}",
-                    crate::catalog::NOT_IN_THIS_RELEASE
-                );
-                if let Some(name) = rest.strip_suffix(&format!("\"{tail}")) {
-                    return format!("trigger {}{}", shown_markup(&crate::sql::shown_name(name)), esc(&tail));
-                }
-            }
-        }
+/// Update allowed"" runs on update ...`. So the page draws a trigger's reason from its parts,
+/// which the engine gives beside the sentence (plan step R6), and shows the name as the
+/// engine shows every name (Postgres: in double quotes with inner ones doubled, unless it is a
+/// plain lower-case identifier) and in the code face. serve's terminal text and describe's
+/// answer are not changed. Any other reason is drawn as it is, with tokens.
+fn reason_markup(reason: &Reason) -> String {
+    if let Some(trigger) = &reason.trigger
+        && let [event] = trigger.events.as_slice()
+    {
+        let event = event.as_str();
+        let tail = format!(" runs on {event} ({}); changing a table with a trigger that runs on {event} is {}", trigger.kind, crate::model::NOT_IN_THIS_RELEASE);
+        return format!("trigger {}{}", shown_markup(&trigger.shown), esc(&tail));
     }
-    text_markup(reason)
+    // Rulings R4 and R6 of the owner's decisions: MySQL's sentence on deletes, in the page's words.
+    if let Some(said) = crate::engine::words::page_reason(&reason.text) {
+        return esc(said);
+    }
+    text_markup(&reason.text)
 }
 
-/// The parts of serve's sentence for a trigger: its name, the event and the kind. The
-/// sentence has one fixed form (`catalog`), so the name is what lies between its fixed start
-/// and its fixed end, whatever it holds (audit C11).
-fn trigger_parts(reason: &str) -> Option<(String, &'static str, &'static str)> {
-    let rest = reason.strip_prefix("trigger \"")?;
-    for event in ["update", "insert", "delete"] {
-        for kind in ["a row trigger", "a statement-level trigger", "a constraint trigger"] {
-            let tail = format!("\" runs on {event} ({kind}); changing a table with a trigger that runs on {event} is {}", crate::catalog::NOT_IN_THIS_RELEASE);
-            if let Some(name) = rest.strip_suffix(&tail) {
-                return Some((name.to_string(), event, kind));
-            }
-        }
-    }
-    None
-}
-
-/// A trigger's sentence, once for every action it stops (name, events, kind).
-type TriggerLine = (Vec<Action>, Option<(String, Vec<&'static str>, &'static str)>, String);
+/// A trigger's sentence, once for every action it stops (name, shown name, events, kind).
+type TriggerLine<'a> = (Vec<Action>, Option<(String, String, Vec<&'static str>, &'static str)>, &'a Reason);
 
 /// The reasons of a table as the page says them: serve's, each once with the actions it stops,
 /// and one sentence for a trigger that stops several actions, where serve says one per action
 /// (craft S8, walk-through F20): "Not supported: trigger audit_all runs on update, insert and
 /// delete (a row trigger), which this release does not support."
-fn reason_lines(t: &DescribeTable) -> Vec<String> {
+fn reason_lines(t: &ObjectSummary) -> Vec<String> {
     let mut lines: Vec<TriggerLine> = Vec::new();
     for (actions, reason) in reasons_by_action(t) {
-        match trigger_parts(&reason) {
-            Some((name, event, kind)) => match lines.iter_mut().find(|(_, tr, _)| tr.as_ref().is_some_and(|(n, _, k)| *n == name && *k == kind)) {
-                Some((acts, Some((_, events, _)), _)) => {
+        match reason.trigger.as_ref().and_then(|tr| match tr.events.as_slice() {
+            [event] => Some((tr, event.as_str())),
+            _ => None,
+        }) {
+            Some((tr, event)) => match lines.iter_mut().find(|(_, x, _)| x.as_ref().is_some_and(|(n, _, _, k)| *n == tr.name && *k == tr.kind)) {
+                Some((acts, Some((_, _, events, _)), _)) => {
                     acts.extend(actions);
                     events.push(event);
                 }
-                _ => lines.push((actions, Some((name, vec![event], kind)), reason)),
+                _ => lines.push((actions, Some((tr.name.clone(), tr.shown.clone(), vec![event], tr.kind)), reason)),
             },
             None => lines.push((actions, None, reason)),
         }
@@ -431,7 +448,7 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
     lines
         .into_iter()
         .map(|(mut actions, trigger, reason)| match trigger {
-            Some((name, events, kind)) if events.len() > 1 => {
+            Some((_, shown, events, kind)) if events.len() > 1 => {
                 actions.sort_by_key(|a| Action::ALL.iter().position(|x| x == a));
                 actions.dedup();
                 let events = match events.as_slice() {
@@ -440,11 +457,11 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
                 };
                 format!(
                     "{}: trigger {} runs on {events} ({kind}), which this release does not support.",
-                    crate::init::stopped(&actions),
-                    shown_markup(&crate::sql::shown_name(&name))
+                    crate::init_common::stopped(&actions),
+                    shown_markup(&shown)
                 )
             }
-            _ => reason_sentence(&actions, &reason),
+            _ => reason_sentence(&actions, reason),
         })
         .collect()
 }
@@ -455,17 +472,56 @@ fn reason_lines(t: &DescribeTable) -> Vec<String> {
 /// the browser check of fix round 1, phase 3; craft S9). Shorter names keep the mock's layout.
 const LONG_TABLE_NAME: usize = 24;
 
-fn table_row(t: &DescribeTable, max_rows: u64) -> String {
-    let can: Vec<Action> = Action::ALL.into_iter().filter(|a| t.actions.of(*a).possible).collect();
+/// A reason longer than this many characters that several tables share is said once, under the
+/// tables, and each row says only which action it stops (ruling U8 of the page states).
+const SHARED_REASON_OVER: usize = 80;
+
+/// How many characters a person reads in a piece of the page's markup: tags left out, an entity
+/// counted as one.
+fn text_len(markup: &str) -> usize {
+    let (mut n, mut tag, mut entity) = (0, false, false);
+    for c in markup.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if tag => {}
+            '&' => {
+                entity = true;
+                n += 1;
+            }
+            ';' if entity => entity = false,
+            _ if entity => {}
+            _ => n += 1,
+        }
+    }
+    n
+}
+
+/// The long reasons that more than one table that takes an action gives, each once, in order.
+fn shared_reasons(tables: &[&ObjectSummary]) -> Vec<String> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for t in tables {
+        for line in reason_lines(t) {
+            match seen.iter_mut().find(|(l, _)| *l == line) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((line, 1)),
+            }
+        }
+    }
+    seen.into_iter().filter(|(line, n)| *n > 1 && text_len(line) > SHARED_REASON_OVER).map(|(line, _)| line).collect()
+}
+
+fn table_row(t: &ObjectSummary, max_rows: u64, shared: &[String]) -> String {
+    let can: Vec<Action> = Action::ALL.into_iter().filter(|a| t.action(*a).possible).collect();
     // A long name wraps at its parts, in a column of at most 320 pixels (craft S9).
-    let name = crate::page::with_breaks(&shown_markup(&t.table));
-    let class = if t.table.chars().count() > LONG_TABLE_NAME { "t long" } else { "t" };
+    let name = crate::page::with_breaks(&shown_markup(&t.shown));
+    let class = if t.shown.chars().count() > LONG_TABLE_NAME { "t long" } else { "t" };
     let reasons = reason_lines(t);
     if can.is_empty() {
         let why: String = reasons.iter().map(|r| format!("<span class=\"lim\">{r}</span>")).collect();
         return format!(
             "<tr class=\"ro\" data-table=\"{}\"><th scope=\"row\" class=\"{class}\">{name}</th><td><span class=\"act ro\">{}Read only</span></td><td class=\"wrap\">{why}</td></tr>",
-            esc(&t.table),
+            esc(&t.shown),
             icon::WARN_SM
         );
     }
@@ -483,14 +539,19 @@ fn table_row(t: &DescribeTable, max_rows: u64) -> String {
     };
     let mut lines: Vec<String> = Vec::new();
     if can.contains(&Action::Update) {
-        for c in t.columns.iter().filter(|c| !c.changeable) {
+        for c in t.fields.iter().filter(|c| !c.changeable) {
             let note = c.note.as_deref().unwrap_or("");
             let note = note.strip_prefix("not changeable: ").unwrap_or(note);
-            lines.push(format!("<span class=\"lim\"><span class=\"mono\">{}</span> cannot change: {}.</span>", shown_markup(&c.name), text_markup(note)));
+            lines.push(format!("<span class=\"lim\"><span class=\"mono\">{}</span> cannot change: {}.</span>", shown_markup(&c.shown), text_markup(note)));
         }
     }
     for r in &reasons {
-        lines.push(format!("<span class=\"lim\">{r}</span>"));
+        // A long reason several tables share stands once under the tables: here, the actions it
+        // stops ("No delete.").
+        match shared.contains(r).then(|| r.split(": ").next()).flatten() {
+            Some(stopped) => lines.push(format!("<span class=\"lim\">{stopped}.</span>")),
+            None => lines.push(format!("<span class=\"lim\">{r}</span>")),
+        }
     }
     let limits = if lines.is_empty() {
         let default = crate::config::Limits::default().max_rows == max_rows;
@@ -500,11 +561,67 @@ fn table_row(t: &DescribeTable, max_rows: u64) -> String {
     };
     format!(
         "<tr data-table=\"{}\"><th scope=\"row\" class=\"{class}\">{name}</th><td><span class=\"acts\">{}{}{}</span></td>{limits}</tr>",
-        esc(&t.table),
+        esc(&t.shown),
         slot(Action::Update),
         slot(Action::Insert),
         slot(Action::Delete)
     )
+}
+
+/// The Database page's sentence after what serve's log says, while serve refuses the sessions
+/// (ruling U1 of the page states); ruling R6 of the owner's decisions puts it before what to do.
+pub const REFUSED_ANOTHER: &str = "If you did not change the database, find out why its version changed before you start serve again: another server may be answering.";
+
+/// The heading of the Database page's banner while serve refuses the sessions: what happened
+/// first (ruling R6 of the owner's decisions).
+pub const REFUSED_HEADING: &str = "The server's version changed.";
+
+/// The first run's line after the database's name while the server refuses the reader's login
+/// (ruling X2 of the page states).
+pub const READER_FIRST: &str = "Chopmark's reading role cannot log in";
+
+/// The Database page's banner while the database answers the writer and refuses the reader's
+/// login (ruling X2 of the page states): its heading, and its last sentence. Between them, which
+/// role it is and that deciding works (`reader_banner`).
+pub const READER_HEADING: &str = "Chopmark's reading role cannot log in.";
+pub const READER_FIND: &str = "Find out what changed for that role: its password, whether it may log in, or the database's rules for logins. Something changed it.";
+/// Ruling R5 of the owner's decisions: then how to set both roles up again.
+pub const READER_REPLACE: &str = "Then, to set both roles up again, stop serve and run npx chopmark init --replace: it gives both roles new passwords.";
+/// The command in `READER_REPLACE`, which the page shows in code type and breaks only at its
+/// spaces, never inside its flag (ruling R43 of the owner's decisions).
+const READER_COMMAND: &str = "npx chopmark init --replace";
+
+/// The banner's middle: the reader's name, what does not work, and what still does; then what to
+/// find out, and how to set both roles up again (ruling R5 of the owner's decisions), with the
+/// exact command of this setup to copy.
+fn reader_banner(reader: &str, writer: &str, replace: &str) -> String {
+    let sentence = READER_REPLACE.replacen(READER_COMMAND, "<span class=\"mono\">npx chopmark init <span class=\"nw\">--replace</span></span>", 1);
+    format!(
+        "<section class=\"banner warn\" aria-labelledby=\"rdH\">{}<div><h3 id=\"rdH\">{READER_HEADING}</h3><p>The database refused the login of <span class=\"mono\"><span class=\"name\">{}</span></span>, the role the agent reads as. Until it can log in, the agent cannot read the tables. Approving and rejecting work as before: changes are written as <span class=\"mono\"><span class=\"name\">{}</span></span>.</p><p>{READER_FIND}</p><p>{sentence}</p>{}</div></section>",
+        icon::WARN,
+        text_markup(reader),
+        text_markup(writer),
+        command_region("The command for this setup", replace)
+    )
+}
+
+/// The table list's line while the reading role cannot log in (ruling R5 of the owner's decisions).
+pub const READER_TABLES_LINE: &str = "Chopmark cannot read the tables until its reading role can log in.";
+
+/// The Server fact while serve refuses the sessions (ruling R6 of the owner's decisions): what the
+/// login names now, then the version serve itself found at its start, the one the banner names
+/// (ruling R25: never the version init recorded), both in the product's own naming, as the normal
+/// page names the server. `said`: the engine's fact ("Postgres 14.12 at login now; Postgres 15 when
+/// serve started"). `normal`: the server as the normal page names it, for a fact that does not say
+/// what serve found.
+fn refused_server(said: &str, normal: &str) -> String {
+    let product = |t: &str| t.strip_prefix("Postgres ").map(|v| format!("PostgreSQL {v}")).unwrap_or_else(|| t.to_string());
+    let mut parts = said.splitn(2, "; ");
+    let now = product(parts.next().unwrap_or(said));
+    match parts.next().filter(|t| t.ends_with(" when serve started")) {
+        Some(then) => format!("{now}; {}", product(then)),
+        None => format!("{now}; {normal} when serve started"),
+    }
 }
 
 /// The Database page (design section 26.13): the database, whether it answers, the roles,
@@ -513,11 +630,26 @@ fn table_row(t: &DescribeTable, max_rows: u64) -> String {
 pub fn database_page(d: &DatabaseView) -> String {
     let db = d.database;
     let meta = match d.health {
+        // Ruling X2 of the page states: the database answers the writer and refused the reader's
+        // login; a short line here, as for the two states in which deciding is off, and the banner
+        // below says the rest.
+        Some(h) if h.reader_locked_out() => format!(
+            "<span class=\"chip warn\">{}{}</span><span>since {} · you can still decide</span>",
+            icon::WARN_SM,
+            crate::app::READER_LABEL,
+            esc(&hm(h.reader_since.unwrap_or(h.checked)))
+        ),
         Some(h) if h.reachable => format!(
             "<span class=\"chip ok\">{}Connected</span><span>every health check since {} has answered</span>",
             icon::OK_CIRCLE_SM,
             esc(&hm_day(h.answering_since.unwrap_or(h.checked), d.now_ms))
         ),
+        // Ruling F1 of round P3: the database answers, and serve refuses its sessions until it is
+        // started again. Ruling U1 of the page states: a short line here, as for "not reachable";
+        // the banner below says the whole of what serve's log says.
+        // Ruling R6 of the owner's decisions: the bar and the banner's heading say what happened;
+        // this line says since when, so the problem is not said three times at the top.
+        Some(h) if h.refused.is_some() => format!("<span class=\"chip warn\">{}Restart serve</span><span>since {}</span>", icon::WARN_SM, esc(&hm(h.since.unwrap_or(h.checked)))),
         Some(h) => format!(
             "<span class=\"chip warn\">{}Not reachable</span><span>since {}<span class=\"js-only\"> · Chopmark checks again every 5 s</span></span>",
             icon::WARN_SM,
@@ -530,40 +662,116 @@ pub fn database_page(d: &DatabaseView) -> String {
             let ms = h.round_trip_ms.unwrap_or(0);
             format!("{}, checked {}", if ms == 0 { "under 1 ms".to_string() } else { format!("{ms} ms") }, hm(h.checked))
         }
+        Some(h) if h.refused.is_some() => format!("Sessions refused, checked {}", hm(h.checked)),
         Some(h) => format!("No answer, checked {}", hm(h.checked)),
         None => "Not checked yet".into(),
     };
+    let reader_out = d.health.is_some_and(Health::reader_locked_out);
+    // Ruling U1 of the page states: while serve refuses the sessions, the Server fact shows both
+    // versions, not the old one as current. Ruling U4: a socket is named so, its path whole.
+    // Ruling R6 of the owner's decisions: the server as the normal page names it.
+    // Ruling R51 of the owner's decisions: on MySQL a neutral "Preview" chip beside the server's
+    // version.
+    let preview = if d.words.product == crate::engine::words::MYSQL.product { " <span class=\"chip\">Preview</span>" } else { "" };
+    let server = match d.health.and_then(|h| h.refused.as_ref()) {
+        Some(refused) => format!("<div class=\"fact-v plain warn\">{}{preview}</div>", esc(&refused_server(&refused.server, &(d.words.server_line)(&db.server_version)))),
+        None => format!("<div class=\"fact-v plain\">{}{preview}</div>", esc(&(d.words.server_line)(&db.server_version))),
+    };
     let facts = format!(
         "<div class=\"facts f5\">{}{}{}{}{}</div>",
-        fact("Host", &format!("<div class=\"fact-v\"><span class=\"mono\">{}:{}</span></div>", esc(&db.host), esc(&db.port))),
-        fact("Server", &format!("<div class=\"fact-v plain\">PostgreSQL {}</div>", esc(&db.server_version))),
+        fact(if crate::app::is_socket(&db.host) { "Socket" } else { "Host" }, &format!("<div class=\"fact-v\"><span class=\"mono\">{}</span></div>", esc(&crate::app::address(db)))),
+        fact("Server", &server),
         fact("Writes as", &format!("<div class=\"fact-v\"><span class=\"mono\"><span class=\"name\">{}</span></span></div>", text_markup(d.writer_role))),
-        fact("Agent reads as, read only", &format!("<div class=\"fact-v\"><span class=\"mono\"><span class=\"name\">{}</span></span></div>", text_markup(d.reader_role))),
+        // Ruling X2 of the page states: the role whose login the server refused, in amber.
+        fact(
+            "Agent reads as, read only",
+            &format!("<div class=\"fact-v{}\"><span class=\"mono\"><span class=\"name\">{}</span></span></div>", if reader_out { " warn" } else { "" }, text_markup(d.reader_role))
+        ),
         fact("Round trip", &format!("<div class=\"fact-v plain\">{}</div>", esc(&round_trip))),
     );
     let tables = match d.tables {
         Ok(describe) => {
-            let all = &describe.tables;
-            let changeable: Vec<&DescribeTable> = all.iter().filter(|t| Action::ALL.iter().any(|a| t.actions.of(*a).possible)).collect();
-            let read_only: Vec<&DescribeTable> = all.iter().filter(|t| !Action::ALL.iter().any(|a| t.actions.of(*a).possible)).collect();
+            let all = &describe.objects;
+            let changeable: Vec<&ObjectSummary> = all.iter().filter(|t| Action::ALL.iter().any(|a| t.action(*a).possible)).collect();
+            let read_only: Vec<&ObjectSummary> = all.iter().filter(|t| !Action::ALL.iter().any(|a| t.action(*a).possible)).collect();
             let found = all.iter().filter(|t| t.found).count();
             // "it can read all 4", but "it can read 1" when there is one table.
             let reads = if found == all.len() && found > 1 { format!("it can read all {found}") } else { format!("it can read {found}") };
-            let rows: String = changeable.iter().chain(read_only.iter()).map(|t| table_row(t, d.max_rows)).collect();
+            let shared = shared_reasons(&changeable);
+            let rows: String = changeable.iter().chain(read_only.iter()).map(|t| table_row(t, d.max_rows, &shared)).collect();
+            // Ruling R44 of the owner's decisions: on MySQL, once, that MySQL support in this
+            // release is a preview, as a sentence of its own after the one that states this
+            // build's limits (no deletes), or alone when no table shares that sentence.
+            let mysql = d.words.product == crate::engine::words::MYSQL.product;
+            let deletes = esc(crate::engine::words::MYSQL_DELETES_PAGE);
+            let mut preview = mysql;
+            let mut once = String::new();
+            for line in &shared {
+                let said = if preview && line.contains(&deletes) {
+                    preview = false;
+                    format!(" {}", crate::engine::words::MYSQL_PREVIEW_PAGE)
+                } else {
+                    String::new()
+                };
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{line}{said}</span></p>", icon::WARN_SM));
+            }
+            if preview {
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_PREVIEW_PAGE));
+            }
+            // Ruling R4 of the owner's decisions: on MySQL, once, that an insert cannot be undone.
+            if mysql && changeable.iter().any(|t| t.action(Action::Insert).possible) {
+                once.push_str(&format!("<p class=\"cfg\">{}<span>{}</span></p>", icon::WARN_SM, crate::engine::words::MYSQL_INSERTS_PAGE));
+            }
             format!(
-                "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3><span class=\"sub\">{} of {} · {reads}</span></div><div class=\"tbl rows\"><table class=\"grid\" aria-label=\"Tables the agent may change\"><thead><tr><th scope=\"col\">Table</th><th scope=\"col\">Agent may propose</th><th scope=\"col\">Limits</th></tr></thead><tbody>{rows}</tbody></table></div>",
+                "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3><span class=\"sub\">{} of {} · {reads}</span></div><div class=\"tbl rows\" role=\"region\" tabindex=\"0\" aria-label=\"Tables the agent may change, scrolls sideways\"><table class=\"grid\" aria-label=\"Tables the agent may change\"><thead><tr><th scope=\"col\">Table</th><th scope=\"col\">Agent may propose</th><th scope=\"col\">Limits</th></tr></thead><tbody>{rows}</tbody></table></div>{once}",
                 changeable.len(),
                 all.len()
             )
         }
+        // Ruling R5 of the owner's decisions: the tables are read as the reading role, and cannot
+        // be read until it can log in; a reload does not help.
+        Err(_) if reader_out => format!(
+            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}{READER_TABLES_LINE}</p>",
+            icon::WARN_SM
+        ),
         Err(why) => format!(
-            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}Chopmark could not read the tables just now: {} Reload this page to try again.</p>",
+            "<div class=\"sec-h\"><h3 id=\"tblH\">Tables the agent may change</h3></div><p class=\"cfg\">{}Chopmark could not read the tables just now: {} {}</p>",
             icon::WARN_SM,
-            text_markup(why)
+            text_markup(why),
+            // Ruling K1 of round P3: while serve refuses the sessions, a reload alone reads nothing.
+            if d.health.is_some_and(|h| h.refused.is_some()) { "Reload this page after serve is started again." } else { "Reload this page to try again." }
         ),
     };
+    // The seal column of the marker table, when it lacks one (ruling P2-2): one sentence.
+    // It is as Chopmark saw it when last checked (audit P2A-10): the time says when.
+    let seal = d
+        .marker_note
+        .map(|(said, at)| format!("<p class=\"cfg\">{}<span>{} This is as Chopmark saw it when last checked, at {}.</span></p>", icon::WARN_SM, esc(said), esc(&crate::app::full_time_ms(at))))
+        .unwrap_or_default();
+    // Ruling U1 of the page states: the whole explanation of refused sessions stands once, here.
+    // Ruling R6 of the owner's decisions: what happened, then to find out why if the person did
+    // not change the database, then to stop serve and start it again.
+    let refused = d
+        .health
+        .and_then(|h| h.refused.as_ref())
+        .map(|r| {
+            let (happened, todo) = match r.note.find(crate::pg::VERSION_RESTART) {
+                Some(at) => (r.note[..at].trim_end(), crate::pg::VERSION_RESTART),
+                None => (r.note.as_str(), ""),
+            };
+            let todo = if todo.is_empty() { String::new() } else { format!("<p>{}</p>", esc(todo)) };
+            format!(
+                "<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">{REFUSED_HEADING}</h3><p>{}</p><p>{REFUSED_ANOTHER}</p>{todo}</div></section>",
+                icon::WARN,
+                esc(happened)
+            )
+        })
+        .unwrap_or_default();
+    // Ruling X2 of the page states: the database answers the writer and refused the reader's
+    // login; the page says what that stops and what it does not, once, in the same place.
+    let refused = if reader_out { reader_banner(d.reader_role, d.writer_role, &d.commands.change) } else { refused };
     let body = format!(
-        "<div class=\"d-meta\">{meta}</div><div class=\"p-title\"><h2><span class=\"v\">{name}</span></h2></div><p class=\"p-sub\">The database Chopmark guards. Your agent reads through Chopmark and can only propose changes. Each change is written when you approve it here, as the writer role below.</p>{facts}<section class=\"sec\" aria-labelledby=\"tblH\">{tables}<p class=\"cfg\">{file}<span>Set when you ran <span class=\"mono\">{init}</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">{change}</span>.</span></p></section><section class=\"sec\" aria-labelledby=\"ruleH\"><div class=\"sec-h\"><h3 id=\"ruleH\">Safety rules</h3><span class=\"sub\">the same for every table</span></div><div class=\"facts\">{r1}{r2}{r3}{r4}</div></section>",
+        "<div class=\"d-meta\">{meta}</div><div class=\"p-title\"><h2><span class=\"v\">{name}</span></h2></div><p class=\"p-sub\">The database Chopmark guards. Your agent reads through Chopmark and can only propose changes. Each change is written when you approve it here, as the writer role below.</p>{refused}{facts}{seal}<section class=\"sec\" aria-labelledby=\"tblH\">{tables}<p class=\"cfg\">{file}<span>Set when you ran <span class=\"mono\">{init}</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">{change}</span>.</span></p></section><section class=\"sec\" aria-labelledby=\"ruleH\"><div class=\"sec-h\"><h3 id=\"ruleH\">Safety rules</h3><span class=\"sub\">the same for every table</span></div><div class=\"facts\">{r1}{r2}{r3}{r4}</div></section>",
         name = text_markup(&db.database),
         file = icon::FILE_SM,
         init = text_markup(&d.commands.init),
@@ -625,11 +833,11 @@ mod tests {
     }
 
     fn shell<'a>(db: &'a DatabaseIdentity, place: Place, agent: AgentSide, health: Option<Health>) -> Shell<'a> {
-        Shell { root: "./", csrf: "t", database: db, waiting: 2, place, health, ends: None, agent }
+        Shell { product: "Postgres", root: "./", csrf: "t", database: db, waiting: 2, place, health, ends: None, agent, try_href: None }
     }
 
     fn healthy(now: i64) -> Health {
-        Health { reachable: true, round_trip_ms: Some(2), since: None, checked: now, answering_since: Some(now - 60_000) }
+        Health { reachable: true, refused: None, round_trip_ms: Some(2), since: None, checked: now, answering_since: Some(now - 60_000), reader_can_log_in: Some(true), reader_since: None }
     }
 
     #[test]
@@ -638,13 +846,13 @@ mod tests {
         // does nothing in a table's layout, so a long name marks its cell, and the stylesheet
         // gives that column a fixed width on a wide screen; a phone's cards are as wide as the screen.
         let long = "public.customer_billing_adjustments_archive_2026_q4_reconciliation";
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.customers", [vec![], vec![], vec![]], vec![("id", true, None)], true),
             (long, [vec![], vec![], vec![]], vec![("id", true, None)], true),
             ("public.subscriptions_202", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
             ("public.subscriptions_2026", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
         ]);
-        let html: String = describe.tables.iter().map(|t| table_row(t, 500)).collect();
+        let html: String = describe.objects.iter().map(|t| table_row(t, 500, &[])).collect();
         assert!(html.contains("<tr data-table=\"public.customers\"><th scope=\"row\" class=\"t\"><span class=\"name\">public.<wbr>customers</span></th>"), "{html}");
         assert!(html.contains(&format!("<tr data-table=\"{long}\"><th scope=\"row\" class=\"t long\"><span class=\"name\">public.<wbr>customer_<wbr>billing_<wbr>adjustments_<wbr>archive_<wbr>2026_<wbr>q4_<wbr>reconciliation</span></th>")), "{html}");
         // 24 characters keep the auto layout; 25 take the fixed column, read-only rows too.
@@ -659,17 +867,17 @@ mod tests {
     fn a_trigger_on_one_event_keeps_serves_sentence_and_one_on_several_is_one_sentence() {
         let on = |event: &str, name: &str| format!("trigger \"{name}\" runs on {event} (a row trigger); changing a table with a trigger that runs on {event} is not supported in this release");
         let (u, d) = (on("update", "audit"), on("delete", "audit"));
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.half", [vec![u.as_str()], vec![], vec![]], vec![("id", true, None)], true),
             ("public.two", [vec![u.as_str()], vec![], vec![d.as_str()]], vec![("id", true, None)], true),
         ]);
         // On one event, serve's own sentence.
-        assert_eq!(reason_lines(&describe.tables[0]), ["No update: trigger <span class=\"name\">audit</span> runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release."]);
+        assert_eq!(reason_lines(&describe.objects[0]), ["No update: trigger <span class=\"name\">audit</span> runs on update (a row trigger); changing a table with a trigger that runs on update is not supported in this release."]);
         // On two, one sentence that names both actions and both events.
-        assert_eq!(reason_lines(&describe.tables[1]), ["No update or delete: trigger <span class=\"name\">audit</span> runs on update and delete (a row trigger), which this release does not support."]);
+        assert_eq!(reason_lines(&describe.objects[1]), ["No update or delete: trigger <span class=\"name\">audit</span> runs on update and delete (a row trigger), which this release does not support."]);
         // The name is what lies between the sentence's fixed start and end, whatever it holds.
-        assert_eq!(trigger_parts(&on("delete", "x\" runs on")), Some(("x\" runs on".to_string(), "delete", "a row trigger")));
-        assert_eq!(trigger_parts("it has no primary key"), None);
+        assert_eq!(crate::engine::trigger_parts(&on("delete", "x\" runs on")), Some(("x\" runs on".to_string(), "delete", "a row trigger")));
+        assert_eq!(crate::engine::trigger_parts("it has no primary key"), None);
     }
 
     #[test]
@@ -678,7 +886,7 @@ mod tests {
         let ledger_insert = "trigger \"audit\" runs on insert (a row trigger); changing a table with a trigger that runs on insert is not supported in this release";
         let ledger_delete = "trigger \"audit\" runs on delete (a row trigger); changing a table with a trigger that runs on delete is not supported in this release";
         let not_granted = "init did not grant Chopmark's writer role DELETE on public.notes (the table did not support it when init ran, or --actions left it out), so it may not delete from public.notes. To grant it, run chopmark init --replace (with the same --dir)";
-        let describe = crate::service::describe_sample(vec![
+        let describe = crate::engine::describe_sample(vec![
             ("public.events", [vec!["it has no primary key"], vec!["it has no primary key"], vec!["it has no primary key"]], vec![], true),
             ("public.customers", [vec![], vec![], vec![]], vec![("id", true, None), ("email", false, Some("generated by the database"))], true),
             ("public.ledger", [vec![ledger_update], vec![ledger_insert], vec![ledger_delete]], vec![], true),
@@ -691,11 +899,13 @@ mod tests {
         let health = healthy(now);
         let cmds = commands();
         let view = DatabaseView {
+            words: crate::engine::words::words_for(None),
             database: &db,
             health: Some(&health),
             tables: Ok(&describe),
             writer_role: "chopmark_writer",
             reader_role: "chopmark_reader",
+            marker_note: None,
             max_rows: 500,
             max_pending: 50,
             commands: &cmds,
@@ -738,11 +948,51 @@ mod tests {
         assert!(html.contains("Set when you ran <span class=\"mono\">npx chopmark init</span>. This page shows the rules; it does not change them. To change them, run <span class=\"mono\">npx chopmark init --replace</span>."));
         assert!(html.contains("<div class=\"fact-l\">Waiting at once</div><div class=\"fact-v plain\">Up to 50 changes</div>"));
         // Unreachable: what it is, and no tables read.
-        let down = Health { reachable: false, round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None };
+        let down = Health { reachable: false, refused: None, round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None, reader_can_log_in: None, reader_since: None };
         let body = database_page(&DatabaseView { health: Some(&down), tables: Err("app is not reachable at h:1."), ..view });
         assert!(body.contains("Not reachable</span><span>since ") && body.contains("No answer, checked "));
         assert!(body.contains("Chopmark could not read the tables just now: app is not reachable at h:1. Reload this page to try again."));
         assert!(!body.contains("<table"));
+        // Rulings F1 and K1 of round P3: serve refuses the database's sessions; to reload once serve
+        // was started again, not that a reload alone tries again. Ruling U1 of the page states: a
+        // short line beside the chip, the whole of serve's words once, in a banner, with one sentence
+        // more, and the Server fact with both versions. Ruling R6 of the owner's decisions (21
+        // December 2026): the banner says what happened, then to find out why if the person did not
+        // change the database, then to stop serve and start it again (serve's words were whole,
+        // then that sentence); the status line says since when only (it said the version changed
+        // too: the problem is not said three times at the top); the Server fact names the server in
+        // the product's own naming, as the normal page does ("PostgreSQL"; it said "Postgres").
+        // Ruling R25 (Addendum 7, 22 December 2026): "when serve started" is the version serve
+        // itself found at its start, the one the banner names, never the version init recorded. So
+        // the three differ here: init recorded Postgres 16 (the configuration this page is drawn
+        // from), serve found 15 when it started, and the login names 14.12 now.
+        assert_eq!(db.server_version, "16", "the version init recorded");
+        let note = crate::pg::version_changed_note(Some("14.12"), 15);
+        let server = crate::pg::version_changed_server(Some("14.12"), 15);
+        let refused = Health { reachable: false, refused: Some(crate::engine::SessionsRefused { note: note.clone(), server }), round_trip_ms: None, since: Some(now - 5_000), checked: now, answering_since: None, reader_can_log_in: None, reader_since: None };
+        let body = database_page(&DatabaseView { health: Some(&refused), tables: Err("the server's version changed."), ..view });
+        assert!(body.contains(&format!("<div class=\"d-meta\"><span class=\"chip warn\">{}Restart serve</span><span>since {}</span></div>", icon::WARN_SM, esc(&hm(now - 5_000)))), "{body}");
+        assert!(!body.contains(" · the server's version changed</span>") && body.contains("Sessions refused, checked "), "{body}");
+        assert!(body.contains("Chopmark could not read the tables just now: the server&#39;s version changed. Reload this page after serve is started again.</p>") && !body.contains("Reload this page to try again.") && !body.contains("not reachable"), "{body}");
+        assert_eq!(body.matches("pooler").count(), 1, "{body}");
+        assert_eq!(REFUSED_HEADING, "The server's version changed.");
+        let happened = "The server named Postgres 14.12 at login, but serve found Postgres 15 when it started, so serve refuses each session whose login does not name Postgres 15.";
+        assert_eq!(note, format!("{happened} {}", crate::pg::VERSION_RESTART), "the log's words: what happened, then what to do");
+        assert!(
+            body.contains(&format!("<section class=\"banner warn\" aria-labelledby=\"rfH\">{}<div><h3 id=\"rfH\">The server's version changed.</h3><p>{}</p><p>{}</p><p>{}</p></div></section>", icon::WARN, esc(happened), esc(REFUSED_ANOTHER), esc(crate::pg::VERSION_RESTART))),
+            "{body}"
+        );
+        // Ruling R25: the version serve found at its start (15, as the banner says), not init's (16).
+        assert!(body.contains("<div class=\"fact-l\">Server</div><div class=\"fact-v plain warn\">PostgreSQL 14.12 at login now; PostgreSQL 15 when serve started</div>"), "{body}");
+        let label = "<div class=\"fact-l\">Server</div>";
+        let value = &body[body.find(label).unwrap() + label.len()..];
+        let value = &value[..value.find("</div>").unwrap()];
+        assert!(!value.contains("16"), "the Server fact names the version init recorded: {value}");
+        assert!(!body.contains("16 when serve started"), "the page names init's version as serve's: {body}");
+        let meta = &body[body.find("<div class=\"d-meta\">").unwrap()..];
+        let meta = &meta[..meta.find("</div>").unwrap()];
+        assert!(text_len(meta) <= 80, "{meta}");
+        assert!(!meta.contains("version"), "{meta}");
         // One is one: "1 row", "1 change".
         let body = database_page(&DatabaseView { max_rows: 1, max_pending: 1, ..view });
         assert!(body.contains("<td>Up to 1 row per change</td>") && body.contains("<div class=\"fact-v plain\">Up to 1 change</div>"), "singular");
@@ -766,15 +1016,17 @@ mod tests {
         fn refs(v: &[String]) -> Vec<&str> {
             v.iter().map(String::as_str).collect()
         }
-        let describe = crate::service::describe_sample(vec![("public.ledger", [refs(u), refs(i), refs(d)], vec![], true)]);
+        let describe = crate::engine::describe_sample(vec![("public.ledger", [refs(u), refs(i), refs(d)], vec![], true)]);
         let db = db();
         let cmds = commands();
         let body = database_page(&DatabaseView {
             database: &db,
+            words: crate::engine::words::words_for(None),
             health: None,
             tables: Ok(&describe),
             writer_role: "chopmark_writer",
             reader_role: "chopmark_reader",
+            marker_note: None,
             max_rows: 500,
             max_pending: 50,
             commands: &cmds,
@@ -824,6 +1076,60 @@ mod tests {
             lock: "",
         });
         app_page("Agent", &shell(&db, Place::Agent, side.clone(), None), "", &body, "")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b5_a_call_that_ended_in_an_internal_error_shows_as_failed_not_refused() {
+        // Ruling B5 (P1A-5): the Agent page shows a third outcome. A call that stopped on an
+        // internal error is "Failed · an internal error in Chopmark", in the manner of the two
+        // labels there are; a refusal stays "Refused · the agent's answer said why". The calls
+        // go through the MCP layer as serve's do, so the page shows what the ring kept.
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-b5-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
+        let adapter = crate::engine::fake::FakeEngine { panics: true, reports: Some(crate::engine::POSTGRESQL), ..Default::default() };
+        let service = std::sync::Arc::new(crate::service::ChangeService::new(config, crate::config::Limits::default(), &dir, "http://localhost:7420".into(), crate::engine::AnyEngine::Test(adapter)).unwrap());
+        let headers = || crate::mcp::Headers { accept: Some("application/json, text/event-stream".into()), content_type: Some("application/json".into()), ..Default::default() };
+        let call = |tool: &str, args: serde_json::Value| serde_json::to_vec(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } })).unwrap();
+        // describe panics in the adapter (an internal error); status without an id is refused.
+        let s = service.clone();
+        let body = call("describe", serde_json::json!({}));
+        let failed = tokio::spawn(async move { crate::mcp::handle_post(&s, &headers(), &body).await }).await.expect("an answer");
+        assert_eq!(failed.body.expect("a body")["result"]["isError"], serde_json::json!(true));
+        let refused = crate::mcp::handle_post(&service, &headers(), &call("status", serde_json::json!({}))).await;
+        assert_eq!(refused.body.expect("a body")["result"]["content"][0]["text"], serde_json::json!("Give the change id."));
+        let snapshot = service.agent.snapshot();
+        let now = crate::util::now_ms();
+        let side = AgentSide { name: None, connected: true, last_call_ms: None, first_run: false };
+        let html = agent_html(&snapshot, &side, now);
+        assert_page(&html, "the Agent page with a failed call");
+        // Each feed row, as text without its tags.
+        let rows: Vec<String> = html
+            .split("<div class=\"feed-row\"")
+            .skip(1)
+            .map(|row| {
+                let row = &row[..row.find("</div>").unwrap_or(row.len())];
+                let mut text = String::new();
+                // The piece starts inside the row's own opening tag.
+                let mut in_tag = true;
+                for c in row.chars() {
+                    match c {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        _ if !in_tag => text.push(c),
+                        _ => {}
+                    }
+                }
+                text
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let describe = rows.iter().find(|r| r.contains("describe")).expect("the describe call's row");
+        assert!(describe.contains("Failed · an internal error in Chopmark"), "the failed call's row (ruling B5): {describe}");
+        assert!(!describe.contains("Refused"), "a call that failed is not a refusal: {describe}");
+        let status = rows.iter().find(|r| r.contains("status")).expect("the status call's row");
+        // Ruling U8 of the page states: a refusal Chopmark knows says why, in its own words.
+        assert!(status.contains("Refused · no change id was given") && !status.contains("Failed"), "a refusal stays a refusal: {status}");
     }
 
     #[test]
@@ -928,11 +1234,12 @@ mod tests {
         let table = |schema: &str, name: &str| crate::catalog::TableSettings { schema: schema.into(), name: name.into(), actions: None, sequences: vec![] };
         let config = |tables: Vec<crate::catalog::TableSettings>| crate::config::Config {
             version: 1,
+            engine: None,
             created_at: String::new(),
             database: db(),
             reader_url: String::new(),
             writer_url: String::new(),
-            roles: crate::config::Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into() },
+            roles: crate::config::Roles { reader: "chopmark_reader".into(), writer: "chopmark_writer".into(), host: None },
             tables,
             port: 7440,
             token_sha256: String::new(),
@@ -942,20 +1249,22 @@ mod tests {
             limits: None,
             lock_secret: None,
             operator: None,
+            marker_sealed: false,
+            marker_lost_at: None,
         };
         let program = crate::term::Program { command: "npx chopmark".into(), name: "npx chopmark".into() };
         let dir = std::path::Path::new("/p/.chopmark");
         let cwd = std::path::Path::new("/p");
         // A plain name is named, and nothing more is said.
-        let fine = crate::init::setup_commands(&program, dir, cwd, &config(vec![table("public", "things")]), 7440);
+        let fine = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table("public", "things")]), 7440);
         assert_eq!(fine.connect, "npx chopmark init --tables public.things --port 7440 --client claude --replace");
         assert!(!fine.asks_tables);
         // One evil name among plain ones: no --tables at all.
-        let bad = crate::init::setup_commands(&program, dir, cwd, &config(vec![table("public", "things"), table("public", evil)]), 7440);
+        let bad = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table("public", "things"), table("public", evil)]), 7440);
         assert_eq!(bad.connect, "npx chopmark init --port 7440 --client claude --replace");
         assert!(bad.asks_tables);
         for (schema, name) in [("s\u{202E}", "t"), ("public", "p\u{430}ypal"), ("public", "a\u{200B}b")] {
-            let c = crate::init::setup_commands(&program, dir, cwd, &config(vec![table(schema, name)]), 7440);
+            let c = crate::init_common::setup_commands(&program, dir, cwd, &config(vec![table(schema, name)]), 7440);
             assert!(!c.connect.contains("--tables") && c.asks_tables, "{schema}.{name}: {}", c.connect);
         }
         // The page: the command shown and copied as one text, and the sentence near it.
@@ -993,7 +1302,7 @@ mod tests {
         assert!(html.contains("<h1 id=\"listH\" tabindex=\"-1\">Inbox</h1><span class=\"sub\" id=\"waitSub\">nothing yet</span>"));
         assert!(html.contains("<div class=\"list\" id=\"list\" data-list=\"inbox\" aria-labelledby=\"listH\"><p class=\"list-empty\">No changes yet.</p></div>"));
         assert!(html.contains("<section class=\"detail-pane\" id=\"detail\" aria-labelledby=\"dTitle\" data-first-run=\"true\">"));
-        assert!(html.contains("No agent connected</span><span><span class=\"mono\"><span class=\"v\">app</span></span> is connected</span>"));
+        assert!(html.contains("<div class=\"d-meta\" id=\"firstDb\">") && html.contains("No agent connected</span><span><span class=\"mono\"><span class=\"v\">app</span></span> is connected</span>"));
         assert!(html.contains("<h2 id=\"dTitle\" tabindex=\"-1\">Connect an agent to start</h2>"));
         assert!(html.contains("<span class=\"js-only\"> This page updates when the agent connects.</span><span class=\"nojs-only\"> Reload this page after the agent connects.</span>"));
         // The same steps as the Agent page, open: two steps, then --replace under its own heading.

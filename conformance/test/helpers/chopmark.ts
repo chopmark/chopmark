@@ -6,10 +6,12 @@
 // against another build (for example the TypeScript prototype).
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readdirSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { freePort } from './ports.ts';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -72,7 +74,57 @@ export interface RunningServer {
   kill(): Promise<void>;
 }
 
-export async function startServer(options: { cwd: string; dir: string; port: number; env?: Record<string, string> }): Promise<RunningServer> {
+/** How many ports startServer picks, at most, when it picks the port itself. */
+const PICKS = 5;
+
+/**
+ * Starts serve and waits for its ready line. With `port`, serve listens there. Without it, the
+ * helper picks one with freePort. The pick and serve's bind are two steps. freePort keeps other
+ * test files and the system away from the port in between (helpers/ports.ts), but a program
+ * outside the tests can still take it. So when serve exits 1 saying that this very port is
+ * already in use, and the data directory is as it was before serve started, the helper picks
+ * again, at most PICKS times. Any other failure is the test's failure, as before. A taken port
+ * after serve changed the data directory is one too, as a serve started again would start from
+ * another state. Without `port`, the test reads the port from the result. With `port` (a port
+ * from freePort written in the agent's settings, or a restart), the port stays reserved for the
+ * test process, so nothing in the tests takes it between a stop and a start.
+ */
+export async function startServer(options: { cwd: string; dir: string; port?: number; env?: Record<string, string> }): Promise<RunningServer> {
+  if (options.port !== undefined) return serveOn({ ...options, port: options.port });
+  const taken: number[] = [];
+  for (;;) {
+    const port = await freePort();
+    const before = dataDirState(options.dir);
+    try {
+      return await serveOn({ ...options, port });
+    } catch (error) {
+      const said = ((error as { output?: string }).output ?? '').replace(/\s+/g, ' ');
+      const portTaken = (error as { code?: number | null }).code === 1 && new RegExp(`Port ${port} on (127\\.0\\.0\\.1|\\[::1\\]) is already in use\\.`).test(said) && !said.includes('Review page:');
+      if (!portTaken || taken.length + 1 >= PICKS || dataDirState(options.dir) !== before) {
+        if (taken.length > 0 && error instanceof Error) error.message += `\n(the ports picked before, ${taken.join(', ')}, were taken before serve could listen)`;
+        throw error;
+      }
+      taken.push(port);
+    }
+  }
+}
+
+/** Every file under `dir` but serve.lock, with its size and time of change: what serve changed there. */
+function dataDirState(dir: string): string {
+  try {
+    return (readdirSync(dir, { recursive: true }) as string[])
+      .filter((name) => name !== 'serve.lock')
+      .map((name) => [name, statSync(join(dir, name))] as const)
+      .filter(([, stat]) => stat.isFile())
+      .map(([name, stat]) => `${name} ${stat.size} ${stat.mtimeMs}`)
+      .sort()
+      .join('\n');
+  } catch (error) {
+    return `not read: ${(error as Error).message}`;
+  }
+}
+
+async function serveOn(options: { cwd: string; dir: string; port: number; env?: Record<string, string> }): Promise<RunningServer> {
   const [command, ...prefix] = chopmarkCommand();
   const child = spawn(command!, [...prefix, 'serve', '--dir', options.dir, '--port', String(options.port)], {
     cwd: options.cwd,
@@ -83,6 +135,8 @@ export async function startServer(options: { cwd: string; dir: string; port: num
   let output = '';
   child.stdout!.on('data', (d: Buffer) => (output += d.toString()));
   child.stderr!.on('data', (d: Buffer) => (output += d.toString()));
+  // 'close', not 'exit', for a serve that ends before it is ready: the error then holds all it said.
+  let ended: ((code: number | null) => void) | undefined;
   await new Promise<void>((resolveReady, reject) => {
     const timer = setTimeout(() => reject(new Error(`serve did not start:\n${output}`)), 30_000);
     const check = () => {
@@ -92,12 +146,14 @@ export async function startServer(options: { cwd: string; dir: string; port: num
       }
     };
     child.stdout!.on('data', check);
-    child.on('exit', (code) => {
+    ended = (code) => {
       clearTimeout(timer);
-      reject(new Error(`serve exited with ${code}:\n${output}`));
-    });
+      servers.delete(child);
+      reject(Object.assign(new Error(`serve exited with ${code}:\n${output}`), { code, output }));
+    };
+    child.once('close', ended);
   });
-  child.removeAllListeners('exit');
+  child.off('close', ended!);
   // 'close', not 'exit': 'exit' can come before the last of the output has been read from the
   // pipes, and a test that reads output() after stop() must see all of it ("Stopping." too).
   const exited = new Promise<void>((resolveExit) => child.once('close', () => resolveExit()));

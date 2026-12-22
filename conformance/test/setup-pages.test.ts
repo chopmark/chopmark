@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { Browser, rawRequest } from './helpers/chopmark.ts';
+import { Browser, decodeHtml, rawRequest } from './helpers/chopmark.ts';
+import { tablesRegionProblems } from './helpers/page-states.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `CREATE TABLE things (id integer PRIMARY KEY, v text);
@@ -96,6 +97,27 @@ test('the Database page without the script: each table, its three action slots, 
   assert.equal(/<tbody>[\s\S]*?<\/tbody>/.exec(again.text)![0], /<tbody>[\s\S]*?<\/tbody>/.exec(html)![0]);
 });
 
+// Ruling R44 of the owner's decisions (Addendum 10): the MySQL Database page says that MySQL support
+// in this release is a preview (mysql/page-states.test.ts, MY-R44-01); the Postgres one never says
+// "preview".
+test('PG-R44-01 (R44): the Postgres Database page never says "preview"', async () => {
+  const r = await browser.get(browser.path('/database'));
+  assert.equal(r.status, 200);
+  const text = decodeHtml(r.text.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+  const at = text.search(/\bpreview/i);
+  assert.equal(at, -1, `the Postgres Database page says "preview": ${JSON.stringify(text.slice(Math.max(0, at - 120), at + 80))}`);
+});
+
+// Ruling R52 of the owner's decisions (Addendum 11, accessibility): the Database page's tables box
+// is a named region a keyboard can reach and scroll, as the rows table's wrapper is. R51 (a neutral
+// "Preview" chip beside the MySQL server's version) has no Postgres form: PG-R44-01 above holds it
+// (the Postgres page never says "preview").
+test('PG-R52-03 (R52): the Database page\'s tables box is a named region a keyboard can reach and scroll (role="region", tabindex="0", aria-label "Tables the agent may change, scrolls sideways")', async () => {
+  const r = await browser.get(browser.path('/database'));
+  assert.equal(r.status, 200);
+  assert.deepEqual(tablesRegionProblems(r.text), []);
+});
+
 test('the Setup pages are an unlocked session\'s own: locked, another session, and outside paths show nothing about the database or the agent', async () => {
   const leaks = ['public.things', 'ledger', 'chopmark_reader', 'chopmark_writer', 'PostgreSQL', 'chopmark-tests', 'side-agent', 'class="ws"', 'mcpServers', `:${s.cluster.port}`, s.token];
   // The stylesheet names every class; the page is what is outside it.
@@ -166,11 +188,13 @@ test('the agent\'s name: escaped and shown with tokens on every page, stored on 
     ['ok', 'describe', '4 tables'],
     ['ok', 'status', `<a class="link mono" href="${browser.prefix}/changes/${id}">${id.slice(0, 8)}</a> → pending`],
     ['ok', 'read', '1 row'],
-    // A refused call keeps none of the agent's words; the line says where the reason went
-    // (design section 26.14, walk-through F13).
-    ['refused', 'propose', '<span class="ref">Refused</span> <span class="dim">· the agent’s answer said why</span>'],
+    // A refused call keeps none of the agent's words; the line says why in Chopmark's own short
+    // words from a fixed list (design section 26.14, walk-through F13; rulings U8 and X6 of the page states).
+    ['refused', 'propose', '<span class="ref">Refused</span> <span class="dim">· the table was not given to Chopmark</span>'],
     ['ok', 'propose', `<span class="name">public.things</span> · 1 row → <a class="link mono" href="${browser.prefix}/changes/${id}">${id.slice(0, 8)}</a>`],
   ]);
+  // Ruling X6: serve made this refusal itself, so the row never says "the agent's answer said why".
+  assert.ok(!rows[3]![2]!.includes('the agent’s answer said why'), 'the refused propose gives its own short reason');
   // Never a value, a reason, SQL, or the text of a refused call.
   assert.ok(!agent.text.includes('SECRET'), 'the Agent page holds no value, reason or SQL');
   // The tools the agent has, counted since serve started.

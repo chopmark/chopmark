@@ -1,0 +1,132 @@
+{
+  "format": 1,
+  "id": "7b06faed-79dd-44a2-93e8-e7aef74d41a9",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-17T23:14:02.840Z",
+  "updatedAt": "2026-12-17T23:14:02.840Z",
+  "database": {
+    "label": "app on 127.0.0.1:57177",
+    "host": "127.0.0.1",
+    "port": "57177",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7720415200277645276",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "2430f30d-42c8-4d09-94c6-bef0a9a0fae2"
+  },
+  "table": {
+    "schema": "public",
+    "name": "customers"
+  },
+  "reason": "Pending, made by release 0.2.0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "name",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "plan",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "updated_at",
+        "typeOid": "1184",
+        "type": "timestamp with time zone",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "name",
+      "type": "text"
+    },
+    {
+      "name": "plan",
+      "type": "text"
+    },
+    {
+      "name": "updated_at",
+      "type": "timestamp with time zone"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "operations": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "set": {
+        "plan": "pro"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {
+        "plan": "pro"
+      },
+      "before": [
+        "1",
+        "Ada",
+        "free",
+        "2025-01-01 00:00:00+00"
+      ],
+      "after": [
+        "1",
+        "Ada",
+        "pro",
+        "2025-01-01 00:00:00+00"
+      ]
+    }
+  ],
+  "digest": "d784a00f8cb60de731f2c013b759140f377e5951e146095c2d14bdefe6ea7e30",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-17T23:14:02.840Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null
+}

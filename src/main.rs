@@ -2,31 +2,25 @@
 
 mod agent;
 mod app;
-mod apply;
+mod arena;
+mod bridge;
 mod canonical;
-mod catalog;
 mod cli;
 mod config;
-mod defaults;
 mod detail;
+mod engine;
 mod flags;
-mod init;
-mod marker;
+mod init_common;
 mod mcp;
 mod model;
 mod page;
 mod passphrase;
-mod pg;
-mod preview;
-mod privileges;
 mod prompt;
-mod read;
+mod refusal;
 mod replace;
-mod rows;
 mod serve;
 mod service;
 mod setup;
-mod sql;
 mod store;
 mod style;
 mod term;
@@ -35,6 +29,34 @@ mod unicode_tables;
 mod util;
 mod view;
 mod web;
+#[cfg(test)]
+mod separate_user_tests;
+#[cfg(test)]
+mod panic_hook_tests;
+#[cfg(test)]
+mod p2_docs_tests;
+#[cfg(test)]
+mod p3_docs_tests;
+#[cfg(test)]
+mod p2_e8_tests;
+#[cfg(test)]
+mod log_line_tests;
+#[cfg(test)]
+mod p2_addendum_tests;
+#[cfg(test)]
+mod s1_docs_tests;
+#[cfg(test)]
+mod bridge_tests;
+#[cfg(test)]
+mod page_states_tests;
+#[cfg(test)] mod m7_docs_tests;
+#[cfg(test)] mod r8_docs_tests;
+
+// The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
+// move into src/engine/postgres/ (plan step R2).
+pub(crate) use engine::postgres::sql;
+#[cfg(feature = "postgres")]
+pub(crate) use engine::postgres::{apply, catalog, defaults, marker, pg, preview, privileges, read, rows};
 
 use cli::{UsageError, parse, port, positive};
 use std::path::PathBuf;
@@ -48,12 +70,12 @@ fn os_user() -> String {
 /// and 25): the npm launcher's words when it gives them in CHOPMARK_INVOKED_AS (one of
 /// a fixed set); else `chopmark` when the first `chopmark` on PATH is this program;
 /// else its path from the current folder when it is under it; else its absolute path.
-fn program_name(argv0: Option<&String>) -> Program {
+fn program_name(argv0: Option<&std::ffi::OsString>) -> Program {
     let invoked_as = std::env::var("CHOPMARK_INVOKED_AS").ok();
     let exe = std::env::current_exe().ok();
     let path = match &exe {
         Some(path) => path.to_string_lossy().into_owned(),
-        None => argv0.cloned().unwrap_or_else(|| "chopmark".into()),
+        None => argv0.map_or_else(|| "chopmark".into(), |a| a.to_string_lossy().into_owned()),
     };
     let on_path = exe.as_deref().is_some_and(first_on_path_is);
     let cwd = std::env::current_dir().ok();
@@ -105,8 +127,38 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
-    let parsed = parse(argv.get(1..).unwrap_or(&[]))?;
+/// The usage error for a command line that is not repeated: one that is not text, or that names
+/// `mcp` (Addendum 2 of the stdio bridge's rulings, H2).
+const NOT_REPEATED: &str = "Chopmark does not understand this command line. It is not repeated here, in case it holds the agent token.";
+
+/// The arguments after the program, read without converting them first: no argument is ever
+/// printed where it could be the agent token, and none that is not text makes the program fail.
+async fn run(argv: Vec<std::ffi::OsString>, program: &Program, arenas: arena::Arenas) -> Result<i32, Failure> {
+    let args = argv.get(1..).unwrap_or(&[]);
+    // The stdio bridge takes its own arguments, before the general parser, so that none of them is
+    // ever repeated in a message: one could be the agent token (rulings S1-2 and H2).
+    if args.first().is_some_and(|c| c == "mcp") {
+        return bridge::command(&args[1..], &program.command).await.map_err(|stop| match stop {
+            bridge::Stop::Usage(message) => Failure::Usage(UsageError(message)),
+            bridge::Stop::Refused(sentence) => Failure::Error(sentence.into()),
+        });
+    }
+    let Some(args) = args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+        return Err(UsageError(NOT_REPEATED.into()).into());
+    };
+    if args.iter().any(|a| bridge::names_token(a)) {
+        return Err(UsageError(bridge::USAGE_TOKEN.into()).into());
+    }
+    let names_mcp = args.iter().any(|a| a == "mcp");
+    match general(args, program, arenas).await {
+        Err(Failure::Usage(_)) if names_mcp => Err(UsageError(NOT_REPEATED.into()).into()),
+        other => other,
+    }
+}
+
+/// Every command but `mcp`, with the general parser.
+async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) -> Result<i32, Failure> {
+    let parsed = parse(&args)?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
         None => config::default_dir(),
@@ -128,7 +180,7 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
             let port_value = port(parsed.single("port")?, "--port")?;
             let retention = positive(parsed.single("retention-days")?, "--retention-days")?;
             let actions = if parsed.has("actions") { Some(cli::actions(&parsed.list("actions"))?) } else { None };
-            let options = init::InitOptions {
+            let options = init_common::InitOptions {
                 dir,
                 cwd: std::env::current_dir().map_err(|e| Failure::Error(format!("Could not read the current directory: {e}").into()))?,
                 database_url: env_nonempty("CHOPMARK_DATABASE_URL"),
@@ -145,22 +197,24 @@ async fn run(argv: Vec<String>, program: &Program) -> Result<i32, Failure> {
                 actions: actions.unwrap_or_else(|| model::Action::ALL.to_vec()),
                 program: program.clone(),
             };
-            Ok(init::run_init(options, &prompt::Io::console()).await)
+            Ok(init_common::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
-            serve::serve(&dir, chosen, program).await?;
+            serve::serve(&dir, chosen, program, arenas).await?;
             Ok(0)
         }
-        other => Err(UsageError(format!("Unknown command {}.", preview::json_string(other))).into()),
+        other => Err(UsageError(format!("Unknown command {}.", refusal::json_string(other))).into()),
     }
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().collect();
+    // First, before any thread starts: on Linux with glibc, glibc's malloc keeps one arena.
+    let arenas = arena::limit_to_one();
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let program = program_name(argv.first());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a tokio runtime");
-    let code = match runtime.block_on(run(argv, &program)) {
+    let code = match runtime.block_on(run(argv, &program, arenas)) {
         Ok(code) => code,
         Err(Failure::Usage(e)) => {
             // Exit code 2 and the "chopmark:" prefix are the contract (interface section 1).

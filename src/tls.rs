@@ -1,4 +1,7 @@
-// Encrypted connections to Postgres (design sections 15.2, 16.1 and 20).
+// Encrypted connections (design sections 15.2, 16.1 and 20). Neutral since plan step R8: an
+// engine maps its own setting onto `TlsMode`, and gives the names its connection strings use
+// for the sentences here in `TlsWords` (Postgres: sslmode, sslrootcert, ~/.postgresql/root.crt).
+// The rules below are written in Postgres's terms, the engine that uses them today.
 //
 // rustls does the TLS, with its default cryptography provider (aws-lc-rs).
 // The root certificate file is the one named by sslrootcert, else the
@@ -26,7 +29,6 @@
 //   prefer       (loopback only) encrypt if the server agrees; check nothing.
 // Whatever the mode, the handshake's own signatures are always verified.
 
-use crate::pg::SslMode;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WebPkiServerVerifier, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -39,6 +41,59 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The value of sslrootcert that means "the operating system's roots" (as in Postgres 16).
 pub const SYSTEM_ROOTS: &str = "system";
+
+/// How a connection is encrypted and what is checked of the server's certificate. Each
+/// engine maps its own setting onto it (Postgres: `pg::SslMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsLevel {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+/// The names an engine's connection string gives these settings, for the sentences that
+/// tell the person what to change.
+pub struct TlsWords {
+    /// The setting of the mode: "sslmode".
+    pub mode: &'static str,
+    /// The setting that names the root certificate file: "sslrootcert".
+    pub root: &'static str,
+    /// The per-user root certificate file, as messages name it.
+    pub per_user_root: &'static str,
+    /// Each level as the mode's setting writes it.
+    pub level: fn(TlsLevel) -> &'static str,
+    /// The protocol name offered in the handshake (ALPN).
+    pub alpn: &'static [u8],
+}
+
+/// A level, and the words of the engine that asked for it.
+#[derive(Clone, Copy)]
+pub struct TlsMode {
+    pub level: TlsLevel,
+    pub words: &'static TlsWords,
+}
+
+fn postgres_level(level: TlsLevel) -> &'static str {
+    match level {
+        TlsLevel::Disable => "disable",
+        TlsLevel::Prefer => "prefer",
+        TlsLevel::Require => "require",
+        TlsLevel::VerifyCa => "verify-ca",
+        TlsLevel::VerifyFull => "verify-full",
+    }
+}
+
+/// Postgres's words (libpq's parameters).
+pub static POSTGRES_TLS: TlsWords = TlsWords { mode: "sslmode", root: "sslrootcert", per_user_root: PER_USER_ROOT, level: postgres_level, alpn: b"postgresql" };
+
+impl TlsWords {
+    /// "sslmode=verify-full".
+    fn mode_is(&self, level: TlsLevel) -> String {
+        format!("{}={}", self.mode, (self.level)(level))
+    }
+}
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -67,37 +122,39 @@ pub fn effective_root(root_cert: Option<&str>) -> Option<String> {
 static ROOT_WARNING_GIVEN: AtomicBool = AtomicBool::new(false);
 
 /// Says, once per run, that loading the operating system's roots went partly wrong.
-fn report_root_errors(errors: &[rustls_native_certs::Error], loaded: usize) {
+fn report_root_errors(errors: &[rustls_native_certs::Error], loaded: usize, words: &TlsWords) {
     if errors.is_empty() || ROOT_WARNING_GIVEN.swap(true, Ordering::SeqCst) {
         return;
     }
     let listed: Vec<String> = errors.iter().take(5).map(|e| e.to_string()).collect();
     // The errors can name files: they are made visible like any text (design section 25).
     crate::term::Printer::err().error(&format!(
-        "Warning: while loading the operating system's trusted certificate authorities: {}{}. The {loaded} that loaded are used; a certificate that chains only to one that did not load will be refused. Name the server's root with sslrootcert=<file> to depend on one file only.",
+        "Warning: while loading the operating system's trusted certificate authorities: {}{}. The {loaded} that loaded are used; a certificate that chains only to one that did not load will be refused. Name the server's root with {}=<file> to depend on one file only.",
         listed.join("; "),
-        if errors.len() > 5 { format!(" (and {} more)", errors.len() - 5) } else { String::new() }
+        if errors.len() > 5 { format!(" (and {} more)", errors.len() - 5) } else { String::new() },
+        words.root
     ));
 }
 
 /// The operating system's trusted certificate authorities. Used only by
 /// verify-full, which also checks the host name; never by the chain-only check.
-fn system_roots() -> Result<RootCertStore, String> {
+fn system_roots(words: &TlsWords) -> Result<RootCertStore, String> {
     let mut store = RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     let (added, _ignored) = store.add_parsable_certificates(loaded.certs);
     if added == 0 {
         let why = loaded.errors.first().map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(format!(
-            "Chopmark found no trusted certificate authorities on this system{why}. Name the server's root certificate with sslrootcert=<file> in the connection string."
+            "Chopmark found no trusted certificate authorities on this system{why}. Name the server's root certificate with {}=<file> in the connection string.",
+            words.root
         ));
     }
-    report_root_errors(&loaded.errors, added);
+    report_root_errors(&loaded.errors, added, words);
     Ok(store)
 }
 
 mod file_roots {
-    use super::SYSTEM_ROOTS;
+    use super::{SYSTEM_ROOTS, TlsLevel, TlsWords};
     use rustls::RootCertStore;
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
@@ -109,9 +166,19 @@ mod file_roots {
     pub struct FileRoots(RootCertStore);
 
     impl FileRoots {
+        /// Postgres's words (the engine that uses this today).
+        #[cfg(test)]
         pub fn read(path: &str) -> Result<FileRoots, String> {
+            FileRoots::read_for(path, &super::POSTGRES_TLS)
+        }
+
+        pub fn read_for(path: &str, words: &TlsWords) -> Result<FileRoots, String> {
             if path == SYSTEM_ROOTS {
-                return Err("sslrootcert=system names the operating system's certificate authorities, not a file; only sslmode=verify-full can use them.".into());
+                return Err(format!(
+                    "{}={SYSTEM_ROOTS} names the operating system's certificate authorities, not a file; only {} can use them.",
+                    words.root,
+                    words.mode_is(TlsLevel::VerifyFull)
+                ));
             }
             let mut store = RootCertStore::empty();
             let certs = CertificateDer::pem_file_iter(path).map_err(|e| format!("Could not read the root certificate file {path}: {e}"))?;
@@ -205,7 +272,7 @@ pub struct Tls {
 
 /// The client configuration for a mode that encrypts. Called before any
 /// network connection is made, so a refusal here means nothing was sent.
-pub fn client_config(mode: SslMode, root_cert: Option<&str>, sni: bool) -> Result<Tls, String> {
+pub fn client_config(mode: impl Into<TlsMode>, root_cert: Option<&str>, sni: bool) -> Result<Tls, String> {
     config_for(mode, effective_root(root_cert).as_deref(), sni)
 }
 
@@ -224,26 +291,33 @@ enum Check {
 
 /// As `client_config`, with the root already chosen: sslrootcert as given,
 /// else the per-user file; None when there is neither.
-fn config_for(mode: SslMode, root: Option<&str>, sni: bool) -> Result<Tls, String> {
+fn config_for(mode: impl Into<TlsMode>, root: Option<&str>, sni: bool) -> Result<Tls, String> {
+    let TlsMode { level: mode, words } = mode.into();
     let root_file = root.filter(|r| *r != SYSTEM_ROOTS);
     // With a root file, require checks the chain, as Postgres does.
-    let mode = if mode == SslMode::Require && root_file.is_some() { SslMode::VerifyCa } else { mode };
+    let mode = if mode == TlsLevel::Require && root_file.is_some() { TlsLevel::VerifyCa } else { mode };
     // Design section 20, item 1: verify-ca checks the chain and not the name, so it
     // needs roots the person chose. Decided, and refused, before anything is sent.
     let check = match (mode, root_file) {
-        (SslMode::Disable, _) => return Err("sslmode=disable does not encrypt.".into()),
-        (SslMode::VerifyCa, None) => {
+        (TlsLevel::Disable, _) => return Err(format!("{} does not encrypt.", words.mode_is(TlsLevel::Disable))),
+        (TlsLevel::VerifyCa, None) => {
             return Err(format!(
-                "sslmode=verify-ca needs a root certificate file, and none is given (no sslrootcert, and no {PER_USER_ROOT}). verify-ca checks who issued the server's certificate but not the host name in it, so with the operating system's certificate authorities it would accept a certificate anyone can get for a site of their own. Chopmark made no connection. Name the server's root certificate with sslrootcert=<file>, or use sslmode=verify-full."
+                "{} needs a root certificate file, and none is given (no {}, and no {}). {} checks who issued the server's certificate but not the host name in it, so with the operating system's certificate authorities it would accept a certificate anyone can get for a site of their own. Chopmark made no connection. Name the server's root certificate with {}=<file>, or use {}.",
+                words.mode_is(TlsLevel::VerifyCa),
+                words.root,
+                words.per_user_root,
+                (words.level)(TlsLevel::VerifyCa),
+                words.root,
+                words.mode_is(TlsLevel::VerifyFull)
             ));
         }
         // The chain, from the file's roots only (require with a file arrives here too).
-        (SslMode::VerifyCa, Some(path)) => Check::Chain(FileRoots::read(path)?),
+        (TlsLevel::VerifyCa, Some(path)) => Check::Chain(FileRoots::read_for(path, words)?),
         // The chain and the name: from the file's roots, or else (sslrootcert=system,
         // or no file) from the operating system's.
-        (SslMode::VerifyFull, Some(path)) => Check::ChainAndName(FileRoots::read(path)?.into_store()),
-        (SslMode::VerifyFull, None) => Check::ChainAndName(system_roots()?),
-        (SslMode::Require | SslMode::Prefer, _) => Check::Nothing,
+        (TlsLevel::VerifyFull, Some(path)) => Check::ChainAndName(FileRoots::read_for(path, words)?.into_store()),
+        (TlsLevel::VerifyFull, None) => Check::ChainAndName(system_roots(words)?),
+        (TlsLevel::Require | TlsLevel::Prefer, _) => Check::Nothing,
     };
     let verified = !matches!(check, Check::Nothing);
     let provider = provider();
@@ -260,22 +334,26 @@ fn config_for(mode: SslMode, root: Option<&str>, sni: bool) -> Result<Tls, Strin
         Check::Chain(roots) => builder.dangerous().with_custom_certificate_verifier(Arc::new(ChainOnly { roots, provider })).with_no_client_auth(),
         Check::Nothing => builder.dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate(provider))).with_no_client_auth(),
     };
-    // Postgres 17 servers accept this name for the protocol; older ones ignore it.
-    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    // The engine's protocol name (Postgres 17 servers accept "postgresql"; older ones ignore it).
+    config.alpn_protocols = vec![words.alpn.to_vec()];
     // sslsni=0: no host name in the handshake (an IP address is never sent anyway).
     config.enable_sni = sni;
     Ok(Tls { config: Arc::new(config), verified })
 }
 
 /// A plain sentence for a failed handshake.
-pub fn handshake_error(host: &str, port: u16, error: &std::io::Error) -> String {
+pub fn handshake_error(host: &str, port: u16, error: &std::io::Error, words: &TlsWords) -> String {
     let inner = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
     match inner {
         Some(Error::InvalidCertificate(CertificateError::UnknownIssuer)) => format!(
-            "The certificate of the server at {host}:{port} was not issued by a certificate authority Chopmark trusts for this connection: one in the root certificate file (named by sslrootcert, or {PER_USER_ROOT}), or, for sslmode=verify-full with no root file, one the operating system trusts. Chopmark did not log in."
+            "The certificate of the server at {host}:{port} was not issued by a certificate authority Chopmark trusts for this connection: one in the root certificate file (named by {}, or {}), or, for {} with no root file, one the operating system trusts. Chopmark did not log in.",
+            words.root,
+            words.per_user_root,
+            words.mode_is(TlsLevel::VerifyFull)
         ),
         Some(Error::InvalidCertificate(CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. })) => format!(
-            "The certificate of the server at {host}:{port} is not valid for the host name {host}. Chopmark did not log in. Connect with the name the certificate gives, or use sslmode=verify-ca to check only who issued it."
+            "The certificate of the server at {host}:{port} is not valid for the host name {host}. Chopmark did not log in. Connect with the name the certificate gives, or use {} to check only who issued it.",
+            words.mode_is(TlsLevel::VerifyCa)
         ),
         Some(Error::InvalidCertificate(CertificateError::Expired | CertificateError::ExpiredContext { .. })) => {
             format!("The certificate of the server at {host}:{port} has expired. Chopmark did not log in.")
@@ -296,6 +374,33 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Postgres's mode, which maps onto the neutral one (plan step R8).
+    use crate::pg::SslMode;
+
+    #[test]
+    fn postgres_sentences_are_release_0_3_0s_text() {
+        // Plan step R8: the sentences take the engine's names from TlsWords; with Postgres's
+        // they are exactly B0's (copied here from B0's source).
+        assert_eq!(config_for(SslMode::Disable, None, true).err().as_deref(), Some("sslmode=disable does not encrypt."));
+        assert_eq!(
+            config_for(SslMode::VerifyCa, None, true).err().as_deref(),
+            Some(format!("sslmode=verify-ca needs a root certificate file, and none is given (no sslrootcert, and no {PER_USER_ROOT}). verify-ca checks who issued the server's certificate but not the host name in it, so with the operating system's certificate authorities it would accept a certificate anyone can get for a site of their own. Chopmark made no connection. Name the server's root certificate with sslrootcert=<file>, or use sslmode=verify-full.").as_str())
+        );
+        assert_eq!(
+            FileRoots::read(SYSTEM_ROOTS).err().as_deref(),
+            Some("sslrootcert=system names the operating system's certificate authorities, not a file; only sslmode=verify-full can use them.")
+        );
+        let io = |e: Error| std::io::Error::other(e);
+        assert_eq!(
+            handshake_error("db.example", 5432, &io(Error::InvalidCertificate(CertificateError::UnknownIssuer)), &POSTGRES_TLS),
+            format!("The certificate of the server at db.example:5432 was not issued by a certificate authority Chopmark trusts for this connection: one in the root certificate file (named by sslrootcert, or {PER_USER_ROOT}), or, for sslmode=verify-full with no root file, one the operating system trusts. Chopmark did not log in.")
+        );
+        assert_eq!(
+            handshake_error("db.example", 5432, &io(Error::InvalidCertificate(CertificateError::NotValidForName)), &POSTGRES_TLS),
+            "The certificate of the server at db.example:5432 is not valid for the host name db.example. Chopmark did not log in. Connect with the name the certificate gives, or use sslmode=verify-ca to check only who issued it."
+        );
+        assert_eq!(POSTGRES_TLS.alpn, b"postgresql");
+    }
     use std::path::Path;
 
     /// A throwaway certificate authority, made with openssl in `dir`.

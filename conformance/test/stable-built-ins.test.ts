@@ -11,16 +11,24 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { skipBefore } from './helpers/cluster.ts';
 import { PASSPHRASE, reportOf, rowsAsText, startScenario, type Scenario } from './helpers/scenario.ts';
+
+// pg_input_is_valid came with Postgres 16: before 16 its table is not made, and its case is skipped.
+const NO_INPUT_IS_VALID = skipBefore(16, 'pg_input_is_valid');
+
+const TYPED_INPUT = `
+CREATE TABLE typed_input (id integer PRIMARY KEY, v text, kind text,
+  CONSTRAINT typed_input_check CHECK (pg_catalog.pg_input_is_valid(v, kind)));
+INSERT INTO typed_input VALUES (1, 'a', 'text');
+`;
 
 const SCHEMA = `
 CREATE VIEW peek AS SELECT 1 AS one;
 CREATE TABLE via_view (id integer PRIMARY KEY, v text,
   CONSTRAINT via_view_check CHECK (pg_catalog.table_to_xml('public.peek'::pg_catalog.regclass, true, false, '') IS NOT NULL));
 INSERT INTO via_view VALUES (1, 'a');
-CREATE TABLE typed_input (id integer PRIMARY KEY, v text, kind text,
-  CONSTRAINT typed_input_check CHECK (pg_catalog.pg_input_is_valid(v, kind)));
-INSERT INTO typed_input VALUES (1, 'a', 'text');
+${NO_INPUT_IS_VALID ? '' : TYPED_INPUT}
 CREATE TABLE shown (id integer PRIMARY KEY, at timestamptz, v text,
   CONSTRAINT shown_check CHECK (pg_catalog.to_char(at, 'YYYY') <> ''));
 INSERT INTO shown VALUES (1, '2026-01-01', 'a');
@@ -29,7 +37,7 @@ CREATE TABLE times (id integer PRIMARY KEY, d date, at timestamptz, v text,
 INSERT INTO times VALUES (1, '2026-01-01', '2026-01-02', 'a'), (2, '2026-01-01', '2026-01-02', 'a');
 `;
 
-const TABLES = ['via_view', 'typed_input', 'shown', 'times'].map((t) => `public.${t}`);
+const TABLES = ['via_view', ...(NO_INPUT_IS_VALID ? [] : ['typed_input']), 'shown', 'times'].map((t) => `public.${t}`);
 
 let s: Scenario;
 let described: any;
@@ -51,12 +59,12 @@ function propose(table: string, id = '1'): Promise<{ isError: boolean; text: str
   return s.agent.raw('propose', { table, reason: 'Change v.', operations: [{ key: { id }, set: { v: 'b' } }] });
 }
 
-for (const [table, said] of [
-  ['public.via_view', /check constraint via_view_check runs pg_catalog\.table_to_xml\(regclass, boolean, boolean, text\), a built-in function marked stable/],
-  ['public.typed_input', /check constraint typed_input_check runs pg_catalog\.pg_input_is_valid\(text, text\), a built-in function marked stable/],
-  ['public.shown', /check constraint shown_check runs pg_catalog\.to_char\(timestamp with time zone, text\), a built-in function marked stable/],
+for (const [table, said, skip] of [
+  ['public.via_view', /check constraint via_view_check runs pg_catalog\.table_to_xml\(regclass, boolean, boolean, text\), a built-in function marked stable/, false],
+  ['public.typed_input', /check constraint typed_input_check runs pg_catalog\.pg_input_is_valid\(text, text\), a built-in function marked stable/, NO_INPUT_IS_VALID],
+  ['public.shown', /check constraint shown_check runs pg_catalog\.to_char\(timestamp with time zone, text\), a built-in function marked stable/, false],
 ] as const) {
-  test(`stable built-ins: ${table} is not supported at init, in describe and at propose, and the reason names the function`, async () => {
+  test(`stable built-ins: ${table} is not supported at init, in describe and at propose, and the reason names the function`, { skip }, async () => {
     const result = await propose(table);
     assert.ok(result.isError, `${table} was proposed: ${result.text.slice(0, 300)}`);
     assert.match(result.text, said);

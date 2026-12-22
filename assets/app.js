@@ -38,9 +38,10 @@
   var autoMove = pref('chopmark.autoMove', true);
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
-  // A phone's width: the list and a change are pages of their own there.
+  // A width where the list and a change are pages of their own: a phone's, and up to where the
+  // three panes fit (ruling R36 of the owner's decisions; the stylesheet's 1219px rule).
   function narrow() {
-    return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);
+    return !!(window.matchMedia && window.matchMedia('(max-width: 1219px)').matches);
   }
 
   // ---- the live region ---------------------------------------------------------------
@@ -396,9 +397,13 @@
       load(t.href, { push: true, focus: 'item' });
       return;
     }
-    if (act === 'approve' || act === 'reject' || act === 'cancel') {
+    // The bar's modes: Approve, Reject, and the three actions that close a change Chopmark cannot
+    // decide (ruling R1 of the owner's decisions); Cancel goes back to the button it came from.
+    if (act === 'approve' || act === 'reject' || act === 'cancel' || (act && act.indexOf('close-') === 0)) {
       e.preventDefault();
-      load(t.href, { mode: true, back: act === 'cancel' ? (location.search.indexOf('decide=reject') >= 0 ? 'reject' : 'approve') : null });
+      var from = /[?&]decide=([a-z-]+)/.exec(location.search);
+      var back = !from || from[1] === 'approve' ? 'approve' : from[1] === 'reject' ? 'reject' : 'close-' + from[1];
+      load(t.href, { mode: true, back: act === 'cancel' ? back : null });
       return;
     }
     if (act === 'only') {
@@ -448,8 +453,9 @@
       checkHealth(true);
       return;
     }
-    if (act === 'off') {
-      unreachableSay();
+    if (act === 'off' || act === 'refused') {
+      // The greyed Approve while deciding is off says why: the bar's own sentence.
+      offSay(t);
       return;
     }
     if (act === 'kbd') {
@@ -822,7 +828,7 @@
         cancel.click();
         return;
       }
-      if (doc.body.classList.contains('detail-open') && window.matchMedia('(max-width: 760px)').matches) {
+      if (doc.body.classList.contains('detail-open') && window.matchMedia('(max-width: 1219px)').matches) {
         var back = doc.querySelector('.dh .back');
         if (back) {
           e.preventDefault();
@@ -865,9 +871,11 @@
     } else if (key === 'k' || key === 'K') {
       e.preventDefault();
       step(-1);
-    } else if ((key === 'a' || key === 'A' || key === 'r' || key === 'R') && doc.querySelector('.decide [data-act=off]')) {
+    } else if ((key === 'a' || key === 'A') && doc.querySelector('.decide [aria-disabled=true]')) {
+      // Ruling R2 of the owner's decisions: while deciding is off only Approve is greyed; R still
+      // opens the rejection.
       e.preventDefault();
-      unreachableSay();
+      offSay(doc.querySelector('.decide [aria-disabled=true]'));
     } else if (key === 'a' || key === 'A') {
       var a = doc.querySelector('.decide [data-act=approve]');
       if (a) {
@@ -1013,13 +1021,17 @@
         });
         cur.replaceChildren.apply(cur, nodes);
         cur.scrollTop = top;
-        var a1 = doc.getElementById('waitSub');
-        var b1 = next.getElementById('waitSub');
-        if (a1 && b1) a1.textContent = b1.textContent;
-        var look = doc.querySelector('.list-pane .ph-t .look');
-        var look2 = next.querySelector('.list-pane .ph-t .look');
-        if (look && look2) look.textContent = look2.textContent;
-        else if (look) look.hidden = true;
+        // The header's counts, each group's (ruling R50 of the owner's decisions): taken whole.
+        var head = doc.querySelector('.list-pane .ph-t');
+        var head2 = next.querySelector('.list-pane .ph-t');
+        if (head && head2) {
+          head.querySelectorAll('.sub').forEach(function (x) {
+            x.remove();
+          });
+          Array.prototype.slice.call(head2.querySelectorAll('.sub')).forEach(function (x) {
+            head.appendChild(doc.adoptNode(x));
+          });
+        }
         var count = doc.querySelector('.side .nav-item .count');
         var count2 = next.querySelector('.side .nav-item .count');
         if (count && count2) count.replaceWith(doc.adoptNode(count2));
@@ -1078,7 +1090,7 @@
   var unknownTimer = null;
   function watchUnknown() {
     window.clearTimeout(unknownTimer);
-    if (!doc.querySelector('.decide[data-mode=checking]')) return;
+    if (!doc.querySelector('.decide[data-mode=checking],.decide[data-mode=cannot]')) return;
     unknownTimer = window.setTimeout(function () {
       var before = doc.querySelector('#detail .d-meta');
       if (!idle() || !before) return watchUnknown();
@@ -1099,22 +1111,57 @@
   }
 
   // ---- the database's health: every 5 s while the tab is visible -----------------------------
+  // The state the last check found: 'ok', 'down' (the database does not answer) or 'refused'
+  // (serve refuses its sessions; ruling F1 of round P3), both of which turn deciding off, or
+  // 'reader' (the writer answers and the reader cannot log in; ruling X2 of the page states),
+  // which does not. Null until the first check, which compares with what the page was drawn with.
   var healthy = null;
+  // What the bar across the app shows: the same four states.
+  function shownState() {
+    var bar = doc.getElementById('sysbar');
+    if (!bar || bar.hidden) return 'ok';
+    var drawn = bar.getAttribute('data-state');
+    return drawn === 'refused' || drawn === 'reader' ? drawn : 'down';
+  }
   function unreachableSay() {
     var ws = doc.querySelector('.side .ws[data-name]');
-    say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. Deciding waits until it is back.');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ' is not reachable. You can read and reject; approving waits until it is back.');
   }
-  // When the database comes or goes, the parts that say so are taken from the page asked for
-  // again: the bar across the app, the sidebar's database, and the decision bar when nothing
-  // in it is in use (design sections 26.12 and 26.14, B7 and F5).
+  // Ruling X2 of the page states: said once, when the state begins; deciding stays on.
+  function readerSay() {
+    var ws = doc.querySelector('.side .ws[data-name]');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ": Chopmark's reading role cannot log in. You can still decide.");
+  }
+  // Ruling U1 of the page states: one short sentence of the script's own, said once when the
+  // state begins; the bar is not a live region of its own (ruling V1).
+  function refusedSay() {
+    var ws = doc.querySelector('.side .ws[data-name]');
+    say((ws ? ws.getAttribute('data-name') : 'The database') + ": the server's version changed. You can read and reject; approving waits until serve is started again.");
+  }
+  // The greyed Approve of the decision bar, pressed or asked for with A: the sentence that
+  // describes it (aria-describedby), which says why deciding is off, in either state.
+  function offSay(button) {
+    var why = button && doc.getElementById(button.getAttribute('aria-describedby') || 'offWhy');
+    if (why) say(why.textContent);
+  }
+  // When the state changes, the parts that say it are taken from the page asked for again: the
+  // bar across the app, the sidebar's database, the first run's line about the database, and
+  // the decision bar when nothing in it is in use (design sections 26.12 and 26.14, B7 and F5;
+  // ruling U3 of the page states).
   function healthParts() {
     return ask(location.href, 'text/html').then(function (next) {
       var bar = doc.getElementById('sysbar');
       var bar2 = next.getElementById('sysbar');
+      // Focus in the bar ("Try now") stays on a control once the bar is replaced (ruling R52 of
+      // the owner's decisions, Addendum 11).
+      var had = !!(bar && bar.contains(doc.activeElement));
       if (bar && bar2) bar.replaceWith(doc.adoptNode(bar2));
       var ws = doc.querySelector('.side .ws');
       var ws2 = next.querySelector('.side .ws');
       if (ws && ws2) ws.replaceWith(doc.adoptNode(ws2));
+      var line = doc.getElementById('firstDb');
+      var line2 = next.getElementById('firstDb');
+      if (line && line2) line.replaceWith(doc.adoptNode(line2));
       var decide = doc.getElementById('decide');
       var decide2 = next.getElementById('decide');
       var pane2 = next.getElementById('detail');
@@ -1124,7 +1171,21 @@
         if (!holds()) return;
         enhance(adopted);
       }
+      var shown = doc.getElementById('sysbar');
+      if (had && !(shown && shown.contains(doc.activeElement))) keepFocus();
     });
+  }
+  // A control to stand on when the one in focus went with the part it was in: the bar's own
+  // "Try now", the decision bar's main action or its first, the selected change, or the page's
+  // place in the sidebar.
+  function keepFocus() {
+    var to =
+      doc.querySelector('#sysbar:not([hidden]) [data-act=try-now]') ||
+      doc.querySelector('#decide .decide-actions .primary[href]') ||
+      doc.querySelector('#decide .decide-actions a[href], #decide .decide-actions button:not([disabled])') ||
+      selectedItem() ||
+      doc.querySelector('.side .nav-item[aria-current=page]');
+    if (to) to.focus();
   }
   function checkHealth(now) {
     var inbox = inboxRoot();
@@ -1134,15 +1195,23 @@
     }
     ask(inbox + 'health', 'application/json')
       .then(function (h) {
-        var reachable = h.reachable === true;
-        var bar = doc.getElementById('sysbar');
-        var shownDown = !!bar && !bar.hidden;
-        if (healthy !== null && reachable !== healthy) {
-          if (reachable) say('The database is reachable again.');
+        var refused = h.reachable !== true && typeof h.refused === 'string';
+        var state = h.reachable === true ? (h.readerCanLogIn === false ? 'reader' : 'ok') : refused ? 'refused' : 'down';
+        if (healthy === null) healthy = shownState();
+        // "Try now" that finds the database still away says so (ruling R52 of the owner's
+        // decisions, Addendum 11); focus stays on it.
+        if (now && state === 'down' && healthy === 'down') say('Still not reachable.');
+        // Said once, when the state begins, also on a move between "not reachable" and
+        // "refused"; after refused sessions the database had answered all along, so "reachable
+        // again" is not true then, nor after the reader's login was refused.
+        if (state !== healthy) {
+          if (state === 'ok') say(healthy === 'refused' ? 'Serve accepts sessions again.' : healthy === 'reader' ? "Chopmark's reading role can log in again." : 'The database is reachable again.');
+          else if (state === 'reader') readerSay();
+          else if (refused) refusedSay();
           else unreachableSay();
         }
-        healthy = reachable;
-        if (shownDown === reachable) return healthParts();
+        healthy = state;
+        if (shownState() !== state) return healthParts();
       })
       .catch(function () {})
       .then(function () {
@@ -1184,7 +1253,7 @@
     // never the form's address (design section 26.14, B8).
     var pane = doc.getElementById('detail');
     var here = pane && pane.getAttribute('data-here');
-    if (here && /\/(approve|reject|dismiss)$/.test(location.pathname)) {
+    if (here && /\/(approve|reject|dismiss|close)$/.test(location.pathname)) {
       var to = new URL(here, location.href);
       if (to.origin === location.origin && to.pathname !== location.pathname) history.replaceState(null, '', to.href + location.hash);
     }

@@ -1,6 +1,6 @@
 # chopmark
 
-Chopmark is a small local server that lets a coding agent read a Postgres database and propose exact row updates, but not write them. A person approves each change on a local page.
+Chopmark is a small local server that lets a coding agent read a Postgres database, or a MySQL database as a preview, and propose exact row changes, but not write them. A person approves each change on a local page.
 
 ```sh
 npx chopmark init --client claude

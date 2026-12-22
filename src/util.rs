@@ -5,6 +5,83 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Runs work that can take a while on one thread (reading, parsing and drawing a large record)
+/// so that it does not hold one of serve's runtime threads: on the multi-thread runtime the
+/// thread hands its other tasks on first (`block_in_place`), so the review page, the agent's
+/// other calls and recovery go on meanwhile (ruling G2). Elsewhere (a test's runtime, no
+/// runtime) it simply runs. What it returns is the same either way.
+pub fn off_runtime<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// The text of a fault (a panic's message), as serve writes it to its log (rulings E6, B7 and C3):
+/// every control character is dropped, and so is every character the pages name as one a person
+/// cannot see or that turns the text around it (`page::unseen_characters`); then at most 500
+/// characters are kept. So the text is one line, shows as it is, and stays short. One rule for
+/// every such line.
+pub fn for_the_log(text: &str) -> String {
+    let unseen = crate::page::unseen_characters(text);
+    text.chars().filter(|c| !c.is_control() && !unseen.contains(c)).take(500).collect()
+}
+
+/// At most this many of the agent's large records are read and drawn, or checked and saved, at
+/// once, off the runtime's threads (`agent_heavy`): so the agent's calls cannot hold the
+/// machine's cores, or serve's memory, by asking at once for many large records (ruling G2).
+static AGENT_HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// A record at least this large counts as large for `agent_heavy`.
+pub const LARGE_RECORD: u64 = 256 * 1024;
+
+/// `off_runtime` for work the agent's calls ask for on a large record: it waits its turn, without
+/// holding a thread, behind at most AGENT_HEAVY others. The review page's own work does not wait
+/// here.
+pub async fn agent_heavy<R>(work: impl FnOnce() -> R) -> R {
+    let _turn = AGENT_HEAVY.acquire().await;
+    off_runtime(work)
+}
+
+/// At most this many of the agent's large requests (a body of LARGE_RECORD bytes or more) are
+/// parsed and answered at once (ruling P2-1): the JSON of one such body takes many times its size
+/// in memory while the request is answered, so four sent at once would hold four times that.
+static AGENT_LARGE_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// The turn of one large request of the agent's, waited for without holding a thread, and held
+/// until the request is answered. A request never waits for it while it holds another turn.
+pub async fn large_request_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    AGENT_LARGE_REQUESTS.acquire().await.ok()
+}
+
+/// A change's page is a heavy render when its record on disk is at least this large (ruling A4
+/// of the second Postgres round; the same line as the agent's large records).
+pub const HEAVY_PAGE_RECORD: u64 = 256 * 1024;
+
+/// At most this many heavy renders of a change's page run at once (ruling A4).
+pub const HEAVY_PAGE_RENDERS: usize = 2;
+
+static PAGE_HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HEAVY_PAGE_RENDERS);
+
+/// `off_runtime` for drawing a heavy page (ruling A4): it waits its turn, without holding a
+/// thread, behind at most HEAVY_PAGE_RENDERS others; the person gets the page when its turn
+/// comes, with no error. Reading the record, drawing the page and the page itself are made
+/// inside the turn, so eight loads at once hold the memory of two.
+pub async fn page_heavy<R>(work: impl FnOnce() -> R) -> R {
+    let _turn = PAGE_HEAVY.acquire().await;
+    off_runtime(work)
+}
+
+/// Writes one line of serve's log (the line and a newline, in one write) to standard error, and
+/// ignores a failed write: a log that cannot be written never ends serve (ruling P1A-17).
+pub fn log_line(line: &str) {
+    use std::io::Write;
+    let mut text = String::with_capacity(line.len() + 1);
+    text.push_str(line);
+    text.push('\n');
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
 /// Fills a buffer from the operating system's random source. A machine
 /// without one cannot run Chopmark safely, so this stops the process.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -107,26 +184,52 @@ pub fn iso_from_ms(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{mss:03}Z")
 }
 
-/// Reads `YYYY-MM-DDTHH:MM:SS[.fff]Z` back into milliseconds. Anything else is None.
+/// A future whose panic is caught where it is polled: the value, or what the panic said. What
+/// the future held is dropped with it. Recovery runs each change's round in one (audit P2A-9).
+pub struct CatchPanic<F>(pub std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Ready(v)) => std::task::Poll::Ready(Ok(v)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => {
+                let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_string());
+                std::task::Poll::Ready(Err(said))
+            }
+        }
+    }
+}
+
+/// Reads `YYYY-MM-DDTHH:MM:SS[.fff]Z` back into milliseconds. Anything else is None, and nothing
+/// panics (audit P2A-9): the text is read as bytes, so no position can fall inside a character,
+/// and any text that is not plain ASCII is not a time.
 pub fn ms_from_iso(text: &str) -> Option<i64> {
+    if !text.is_ascii() {
+        return None;
+    }
     let b = text.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || *b.last()? != b'Z' {
         return None;
     }
-    let num = |s: &str| -> Option<i64> { if s.bytes().all(|c| c.is_ascii_digit()) { s.parse().ok() } else { None } };
-    let (y, mo, d) = (num(&text[0..4])?, num(&text[5..7])?, num(&text[8..10])?);
-    let (h, mi, s) = (num(&text[11..13])?, num(&text[14..16])?, num(&text[17..19])?);
+    let num = |s: &[u8]| -> Option<i64> {
+        if !s.is_empty() && s.iter().all(u8::is_ascii_digit) { std::str::from_utf8(s).ok()?.parse().ok() } else { None }
+    };
+    let (y, mo, d) = (num(&b[0..4])?, num(&b[5..7])?, num(&b[8..10])?);
+    let (h, mi, s) = (num(&b[11..13])?, num(&b[14..16])?, num(&b[17..19])?);
     let mut ms = 0;
-    let rest = &text[19..text.len() - 1];
+    let rest = &b[19..b.len() - 1];
     if !rest.is_empty() {
-        let frac = rest.strip_prefix('.')?;
-        if frac.is_empty() || frac.len() > 9 {
+        let frac = rest.strip_prefix(b".")?;
+        if frac.is_empty() || frac.len() > 9 || !frac.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        let mut digits = frac.to_string();
-        digits.truncate(3);
-        while digits.len() < 3 {
-            digits.push('0');
+        let mut digits = [b'0'; 3];
+        for (i, c) in frac.iter().take(3).enumerate() {
+            digits[i] = *c;
         }
         ms = num(&digits)?;
     }
@@ -198,6 +301,11 @@ pub fn local_time(ms: i64) -> LocalTime {
 /// dates; `2026-12-17 05:58:05.910032+00`, the offset as `+HH`, `+HH:MM` or `+HH:MM:SS`)
 /// into milliseconds, the fraction cut to whole milliseconds. Anything else is None.
 pub fn ms_from_pg_time(text: &str) -> Option<i64> {
+    // Such a time is plain ASCII; anything else is not one, and no slice below can then fall
+    // inside a character (audit P2A-9).
+    if !text.is_ascii() {
+        return None;
+    }
     let b = text.as_bytes();
     if b.len() < 22 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' || !text.is_char_boundary(19) {
         return None;

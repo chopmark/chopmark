@@ -118,7 +118,7 @@ function replaceArgs(project: string, database: string): { args: string[]; env: 
 
 /** serve on the project: it must start on A and still show the change waiting. Returns its first lines. */
 async function serveStillOnA(project: string): Promise<string> {
-  const server = await startServer({ cwd: project, dir: join(project, '.chopmark'), port: await freePort() });
+  const server = await startServer({ cwd: project, dir: join(project, '.chopmark') });
   try {
     // The agent's token for A, as every copy had it before init --replace.
     const agent = await connectAgent(server.base, tokenFrom(template));
@@ -177,7 +177,11 @@ test('init --replace onto another database, killed while its COMMIT waits: the d
   try {
     await waitFor(
       'init to wait in its COMMIT',
-      async () => Number((await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = 'chopmark init' AND wait_event = 'SyncRep'")).rows[0].n) > 0,
+      async () => {
+        // An init that ended has nothing left to wait in: the case did not run, and what init said is why.
+        if (child.exitCode !== null || child.signalCode !== null) assert.fail(`init ended (exit ${child.exitCode ?? child.signalCode}) before it waited in its COMMIT:\n${output}`);
+        return Number((await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = 'chopmark init' AND wait_event = 'SyncRep'")).rows[0].n) > 0;
+      },
       30_000,
     );
     child.kill('SIGKILL');
@@ -255,7 +259,7 @@ test('a move left half-finished: following serve\'s instructions to finish it gi
   const finish = commandAfter(said, /^ {2}To finish setting up for ok on 127\.0\.0\.1:\d+/);
   const ran = spawnSync('sh', ['-c', finish], { encoding: 'utf8' });
   assert.equal(ran.status, 0, `${finish}\n${ran.stderr}`);
-  const server = await startServer({ cwd: project, dir: join(project, '.chopmark'), port: await freePort() });
+  const server = await startServer({ cwd: project, dir: join(project, '.chopmark') });
   try {
     assert.match(server.output(), new RegExp(`\\nDatabase\\n {2}ok on 127\\.0\\.0\\.1:${b.port}, Postgres `));
   } finally {

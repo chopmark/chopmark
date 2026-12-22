@@ -11,14 +11,16 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, rawRequest, startServer } from './helpers/chopmark.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
+import { beingCheckedProblems, groupsOf, offered } from './helpers/closing.ts';
+import { attrsOfElement, byClass, outer } from './helpers/page-states.ts';
 
 /** The small warning mark before a cell's "Now ..., was ... when proposed" line (design section 26.6). */
 const WARN_MARK = '<svg class="i sm" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10.3 4.6 2.9 17.5a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 10v3.5"/><path d="M12 17h.01"/></svg>';
 
-// Autovacuum is off for the table. Once it analyses the table, Postgres has an estimate of its
-// rows, and an update's or a delete's facts gain "of about N rows in the table" (design section
-// 26.14, D3). Autovacuum does that about 80 s after the cluster starts, so in a slow full run
-// "Rows deleted" lost its exact match and alone it never did. With it off the table has no
+// Autovacuum is off for the table (Addendum 10, J3). Once it analyses the table, Postgres has an
+// estimate of its rows, and an update's or a delete's facts gain "of about N rows in the table"
+// (design section 26.14, D3). Autovacuum does that about 80 s after the cluster starts, so in a slow
+// full run "Rows deleted" lost its exact match and alone it never did. With it off the table has no
 // estimate for the whole file, whatever the run's speed; live-states.test.ts tests the estimate.
 const SCHEMA = `
 CREATE TABLE customers (id integer PRIMARY KEY, plan text, note text);
@@ -585,12 +587,28 @@ test('every change page, in every status and mode, keeps the rules and is titled
   checkTitled(naPage, 'not applied', changeTitle('Update 1 row in public.customers', 'not applied'));
   checkWhole(naPage, 'not applied', notApplied, 'banner');
   checkDecided(naPage, 'not applied');
-  assert.match(naPage, /<h3 id="bnH">Not applied\. Nothing was written\.<\/h3><pre class="msgbox reason-code">The database refused the change: duplicate key value/);
+  // Ruling U8 of the page states (20 December 2026) changed what stood here (the heading "Not
+  // applied. Nothing was written." and Chopmark's reason in the agent's message box): the cause
+  // is in the heading, as the stale and locked pages have it; the message for the agent is in the
+  // box with Copy; Chopmark's own reason is not drawn in that box. The database's words stay on the page.
+  const naBanner = /<section class="banner (?:info|warn|bad)" aria-labelledby="bnH">[\s\S]*?<\/section>/.exec(naPage)?.[0] ?? '';
+  const naHeading = textOf(/<h3 id="bnH">([\s\S]*?)<\/h3>/.exec(naBanner)?.[1] ?? '');
+  assert.match(naHeading, /^Not applied\./, 'the heading says Not applied');
+  assert.ok(naHeading.replace(/^Not applied\.\s*/, '').replace(/Nothing was written\.?/, '').trim().length >= 10, `the heading names the cause: ${JSON.stringify(naHeading)}`);
+  const naTell = /<div class="msgbox"><span id="tell">([^<]*)<\/span><button class="btn sm" type="button" data-copy="([^"]*)" data-copy-label="Message for the agent"/.exec(naBanner);
+  assert.ok(naTell, `the message for the agent, in the box with Copy: ${naBanner.slice(0, 600)}`);
+  assert.ok(naTell[1]!.includes(notApplied) && decodeHtml(naTell[2]!) === decodeHtml(naTell[1]!), 'the message names the change, and Copy copies it');
+  for (const box of naBanner.matchAll(/<[a-z]+\b[^>]*\bclass="[^"]*\bmsgbox\b[^"]*"[^>]*>/g)) {
+    assert.match(outer(naBanner, box.index!), /\sdata-copy="/, `Chopmark's own reason is drawn in a message box without Copy: ${box[0]}`);
+  }
+  assert.ok(textOf(naPage).includes('duplicate key value violates unique constraint'), "the database's own words are still on the page");
   const unknownPage = (await s.browser.open(unknown)).html;
   checkTitled(unknownPage, 'unknown', changeTitle('Update 1 row in public.customers', 'unknown'));
   checkWhole(unknownPage, 'unknown', unknown, 'banner');
   checkDecided(unknownPage, 'unknown');
   assert.match(unknownPage, /<h3 id="bnH">Checking whether this was written\.<\/h3>/);
+  // Ruling U5 of the page states: a change Chopmark is still settling keeps "Checking", neutral.
+  assert.match(unknownPage, /<div class="d-meta" data-status="unknown"><span class="chip(?: (?!warn\b|bad\b)[a-z]+)?"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span>/, 'the status chip: Checking, neutral');
   assert.match(unknownPage, /It asks <span class="mono"><span class="v">[^<]+<\/span><\/span> again every 2 seconds and marks this change Applied or Not applied\./);
   assert.match(unknownPage, /<h3 id="tlH">Timeline<\/h3>/);
   // What was to be written: the rows, and a safety check that ran but whose outcome is not known.
@@ -601,6 +619,12 @@ test('every change page, in every status and mode, keeps the rules and is titled
   // proposal yet, and the bar says why its choices are off.
   assert.match(unknownPage, /Do not ask the agent to propose it again yet, or the change may be made twice\./);
   assert.match(unknownPage, /<b>Checking whether the rows were written\.<\/b><span class="dk-only"> Approve and Reject are off until this settles\.<\/span>/);
+  // Ruling R6 of the owner's decisions (21 December 2026): the decision bar of a change Chopmark is
+  // still settling has a neutral icon, not the warning one. Ruling R1: such a change offers none of
+  // the three actions that close a change Chopmark cannot decide.
+  const checkingInfo = attrsOfElement(byClass(unknownPage, 'decide-info')[0] ?? '<div>').class ?? '';
+  assert.doesNotMatch(checkingInfo, /\b(?:warn|bad)\b/, `the decision bar of a change Chopmark is still settling is not neutral: class "${checkingInfo}"`);
+  for (const q of ['', '?in=history', '?decide=approve']) assert.deepEqual(offered((await s.browser.open(unknown, q)).html), [], `a change Chopmark is still settling offers none of the three actions (${q || 'the Inbox'})`);
   // The records' own note ("Unsigned.") is never shown; the receipt's honest one is (audit E15).
   for (const [what, html] of [['unknown', unknownPage], ['not applied', naPage]] as const) {
     assert.match(html, HONEST, what);
@@ -616,28 +640,45 @@ test('every change page, in every status and mode, keeps the rules and is titled
   checkTitled(inbox, 'inbox', titleOfPane(inbox));
   // Waiting: the large update, the delete, the insert and the one that clears a note. The
   // count of what needs a look is text, not a link (design section 24.13, S5).
-  assert.match(inbox, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">4 waiting<\/span><span class="sub look">· 3 need a look<\/span>/);
+  // Ruling R6 of the owner's decisions (21 December 2026) changed what stood here ("Checking"
+  // under Needs a look and in its count, "3 need a look"): a change Chopmark is still settling is
+  // not under Needs a look and not in its count. It sits where the approved mock puts it, with
+  // the changes waiting for you, or in a group of its own; this case does not fix which.
+  assert.match(inbox, /<h1 id="listH" tabindex="-1">Inbox<\/h1><span class="sub" id="waitSub">4 waiting<\/span>/);
+  assert.match(inbox, /<span class="sub look">· 2 need a look<\/span>/, 'the header counts what needs a look, without the change Chopmark is still settling');
   assert.match(inbox, /<span>Inbox<\/span><span class="count"><span aria-hidden="true">4<\/span><span class="vh">4 waiting<\/span><\/span>/);
   const list = listPane(inbox);
-  const needsAt = list.indexOf('<div role="group" aria-label="Needs a look, 3 changes"><div class="grp look" aria-hidden="true"><span>Needs a look</span><span class="n">3</span></div>');
-  const waitAt = list.indexOf('<div role="group" aria-label="Waiting for you, 4 changes"><div class="grp" aria-hidden="true"><span>Waiting for you</span><span class="n">4</span></div>');
-  assert.ok(needsAt >= 0 && waitAt > needsAt, 'Needs a look, then Waiting for you');
-  const needsList = list.slice(needsAt, waitAt);
-  const waitingList = list.slice(waitAt);
-  // One status chip on each item that needs a look, with a short note; none in the waiting list (design section 24.14, D4).
+  const groups = groupsOf(inbox);
+  const needs = groups.find((g) => g.name === 'Needs a look');
+  const waiting = groups.find((g) => g.name === 'Waiting for you');
+  assert.ok(needs && waiting && groups.indexOf(needs) < groups.indexOf(waiting), `Needs a look, then Waiting for you: ${JSON.stringify(groups.map((g) => g.name))}`);
+  assert.match(list, /<div role="group" aria-label="Needs a look, 2 changes"><div class="grp look" aria-hidden="true"><span>Needs a look<\/span><span class="n">2<\/span><\/div>/);
+  assert.deepEqual([...needs.ids].sort(), [stale, notApplied].sort(), 'Needs a look holds the two that were not applied, not the change Chopmark is still settling');
+  // Ruling R41 of the owner's decisions (Addendum 10, 22 December 2026) changed what stood here
+  // (the change Chopmark is still settling was only asserted to be in the Inbox, in any group, and
+  // "Waiting for you" was read without it: it held and counted five, "Waiting for you, 5 changes",
+  // while the header and the badge said 4): it has a group of its own, headed "Being checked" with
+  // its count, between "Needs a look" and "Waiting for you"; "Waiting for you" holds and counts only
+  // the four changes that wait, as the header and the badge do.
+  assert.deepEqual(beingCheckedProblems(inbox, [unknown]), [], 'R41: the change being checked has a group of its own');
+  const waitingIds = waiting.ids;
+  assert.equal(waitingIds.length, 4, 'Waiting for you holds the four changes that wait, and no other');
+  // One status chip on each item that needs a look, with a short note; none on a change that waits (design section 24.14, D4).
   const item = (part: string, id: string) => new RegExp(`<a class="item" id="opt-${id}"[^>]*>[\\s\\S]*?</a>`).exec(part)?.[0] ?? '';
-  assert.equal(count(needsList, /<a class="item" /), 3);
-  assert.equal(count(needsList, /<span class="chip(?: [a-z]+)?"><svg/), 3);
-  assert.match(item(needsList, unknown), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span><span class="i-note">whether it was written<\/span>/);
-  assert.match(item(needsList, stale), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">rows changed first<\/span>/);
-  assert.match(item(needsList, notApplied), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">nothing was written<\/span>/);
+  assert.equal(needs.ids.map((id) => count(item(list, id), /<span class="chip(?: [a-z]+)?"><svg/)).reduce((a, b) => a + b, 0), 2);
+  // Ruling U5 of the page states (20 December 2026) changed the chip asserted here: "Checking"
+  // is kept for a change Chopmark is still settling by itself (this one: its page says Chopmark
+  // asks again every 2 seconds), and is shown neutral, not with the warning chip.
+  assert.match(item(list, unknown), /<span class="chip(?: (?!warn\b|bad\b)[a-z]+)?"><svg [^>]*>[\s\S]*?<\/svg>Checking<\/span><span class="i-note">whether it was written<\/span>/);
+  assert.match(item(list, stale), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">rows changed first<\/span>/);
+  assert.match(item(list, notApplied), /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>Not applied<\/span><span class="i-note">nothing was written<\/span>/);
   assert.doesNotMatch(textOf(inbox), /Stale: not applied/);
-  assert.equal(count(waitingList, /<a class="item" /), 4);
-  assert.doesNotMatch(waitingList, /Waiting for you<\/span><\/span>|>(?:Applied|Rejected|Not applied|Checking)<\/span>/, 'no status chip in the waiting list');
+  const waitingList = waitingIds.map((id) => item(list, id)).join('');
+  assert.doesNotMatch(waitingList, /Waiting for you<\/span><\/span>|>(?:Applied|Rejected|Not applied|Checking)<\/span>/, 'no status chip on a change that waits');
   assert.equal(count(waitingList, /<span class="chip warn"><svg [^>]*>[\s\S]*?<\/svg>1 flagged value<\/span>/), 1, 'the change that clears a note has a flag');
-  // That is the one chip in the waiting list (fix round 1, audit E17: a chip followed by a note
-  // slipped past the text match above).
-  assert.equal(count(waitingList, /<span class="chip(?: [a-z]+)?"><svg/), 1, 'one chip in the waiting list, the flag count');
+  // That is the one chip on the changes that wait (fix round 1, audit E17: a chip followed by a
+  // note slipped past the text match above).
+  assert.equal(count(waitingList, /<span class="chip(?: [a-z]+)?"><svg/), 1, 'one chip on the changes that wait, the flag count');
   // Every status in every mode, over HTTP (fix round 1, audit M2): a decision form only for a
   // change waiting in the Inbox, in the mode asked for; then it is for the change the pane
   // shows, with the digest of its record.

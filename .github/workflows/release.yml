@@ -91,6 +91,9 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
       - name: Unit tests
         run: cargo test --locked
+      - name: Unit tests with MySQL support
+        # The release binary has MySQL support, as a preview (ruling R8 of the owner's decisions).
+        run: cargo test --locked --features mysql
       - name: Build, check and pack
         run: tools/release-target.sh "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -128,6 +131,8 @@ jobs:
       - name: Unit tests
         # On the runner, whose openssl (3.5) the unit tests use.
         run: cargo test --locked
+      - name: Unit tests with MySQL support
+        run: cargo test --locked --features mysql
       - name: Build, check and pack in AlmaLinux 8
         run: docker run --rm -e RUSTUP_TOOLCHAIN -v "$PWD:/chopmark" -w /chopmark "$BUILD_IMAGE" tools/release-linux.sh "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

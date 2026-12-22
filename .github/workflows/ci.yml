@@ -1,5 +1,12 @@
-# Checks every push and pull request on Linux: the unit tests, a release build,
-# the conformance suite against PostgreSQL 16, and the npm launcher test.
+# Checks every push and pull request on Linux: the unit tests, with and without
+# MySQL support, the release build (with MySQL support, as a preview: ruling R8 of
+# the owner's decisions), the conformance suite against PostgreSQL 16, and the npm
+# launcher test; then the same release binary against PostgreSQL 14, 15, 17 and 18,
+# and against 13 only the case that init refuses it; the same release binary against
+# the MySQL conformance suite on MySQL 26.10; the Linux steps of
+# docs/SEPARATE-USER.md, run as written on the runner; and that the files the MCP
+# directories read name the version in Cargo.toml. The MySQL job installs PostgreSQL
+# 16 as well, since the shared test helpers read its version when they load.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -26,6 +33,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      binary: ${{ steps.kept.outputs.binary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,8 +46,27 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
 
+      - name: Unit tests with MySQL support
+        run: cargo test --locked --features mysql
+
       - name: Release build
+        # With MySQL support (ruling R8): the binary that ships, which every job below tests.
         run: tools/build-release.sh
+
+      - name: Pack the release binary for the other PostgreSQL versions
+        # A tar keeps the file's mode, which an artifact does not.
+        run: tar -czf "$RUNNER_TEMP/chopmark-ci.tar.gz" -C target/release chopmark
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/chopmark-ci.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Say that the binary is kept
+        id: kept
+        run: echo "binary=true" >> "$GITHUB_OUTPUT"
 
       - name: Install PostgreSQL 16
         # The script comes with Ubuntu's postgresql-common package, as does the
@@ -47,16 +75,240 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y --no-install-recommends postgresql-16
 
+      - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
+        run: tools/ci-earlier-releases.sh
+
       - name: Conformance suite
+        # Ruling P3-7: a suite that hangs is stopped, and the runner says which tests were running.
+        timeout-minutes: 25
         env:
           CHOPMARK_TEST_PG_BIN: /usr/lib/postgresql/16/bin
         run: |
           openssl version
           node --version
           (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          # seal-upgrade.test.ts finds 0.3.0 at its default path; old-record.test.ts needs to be told.
+          export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.2.0"
           node conformance/run.mjs
 
       - name: npm launcher
         run: |
           node tools/npm-pack.mjs "$RUNNER_TEMP/npm" linux-x64=target/release/chopmark
           node tools/npm-test.mjs "$RUNNER_TEMP/npm"
+
+  postgres:
+    # The release binary built once by the job above, against PostgreSQL 14, 15, 17
+    # and 18. It runs once that job has kept the binary, even if the suite failed
+    # there, and each version reports on its own. PostgreSQL 14 and 15 have not
+    # passed yet: this job is the first to run the suite on them. PostgreSQL 13 is
+    # below the minimum (ruling A1) and has its own job below. Ruling P3-7: 25
+    # minutes at most, and a hang names its test (conformance/run.mjs prints each
+    # test as it ends, and every minute what has run longer than a minute).
+    name: Conformance (x86_64 Linux, PostgreSQL ${{ matrix.postgres }})
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "15", "17", "18"]
+    env:
+      PG_VERSION: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL ${{ matrix.postgres }}
+        # From PostgreSQL's own apt repository, as for 16 above.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_VERSION"
+
+      - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
+        run: tools/ci-earlier-releases.sh
+
+      - name: Conformance suite
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_PG_BIN="/usr/lib/postgresql/$PG_VERSION/bin"
+          export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.2.0"
+          openssl version
+          node --version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          node conformance/run.mjs
+
+  postgres-13:
+    # Ruling A1: the minimum is PostgreSQL 14. On 13 only the case that init refuses
+    # a server older than 14 runs (conformance/test/init-minimum-version.test.ts),
+    # with the release binary built by the first job and the same install steps as
+    # the job above. On 14 and later that case is skipped by design, so this job
+    # also checks that it ran here and passed.
+    name: Conformance (x86_64 Linux, PostgreSQL 13, below the minimum)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      PG_VERSION: "13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL 13
+        # From PostgreSQL's own apt repository, as for the other versions.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_VERSION"
+
+      - name: init refuses a server older than 14
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_PG_BIN="/usr/lib/postgresql/$PG_VERSION/bin"
+          node --version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          node conformance/run.mjs init-minimum-version | tee "$RUNNER_TEMP/minimum-version.tap"
+          # The case ran and passed: one test, none skipped.
+          grep -qx '# pass 1' "$RUNNER_TEMP/minimum-version.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/minimum-version.tap"
+
+  mysql:
+    # The MySQL conformance suite (conformance/test/mysql) against the release binary the
+    # first job built with tools/build-release.sh, which has MySQL support (ruling R8):
+    # the binary that ships, on MySQL 26.10, the version docs/NOTES.md says it serves and
+    # the suite runs. Ubuntu 26.04 has MySQL 8.4 only, so 26.10 comes from MySQL's own apt
+    # repository; tools/ci-mysql.sh says how it is put on the runner (the image's MySQL and
+    # its AppArmor profile removed first, no service) and runs the suite as it is run on
+    # the laptop: the four heaviest files each alone, then every other file in one run,
+    # and the totals of all runs in one line at the end. A release build without the cargo
+    # feature, made here, is CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (cases MY-INIT-06 and
+    # MY-R8-04: a build from source without the feature refuses MySQL by name); it takes
+    # about two minutes, and here it holds back no other job. It is only tested, never
+    # published. Release 0.3.0 is CHOPMARK_TEST_EARLIER_COMMAND (MY-INIT-05). The MySQL
+    # runner prints each test as it ends (ruling R10).
+    # PostgreSQL 16 is installed too: no MySQL test starts a cluster, but every file loads
+    # conformance/test/helpers/cluster.ts, which runs postgres --version as it loads.
+    name: MySQL conformance (x86_64 Linux, MySQL 26.10)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Release build without MySQL support
+        run: cargo build --release --locked
+
+      - name: Install PostgreSQL 16
+        # From PostgreSQL's own apt repository, as for the other jobs. Before MySQL: its
+        # packages are not among those tools/ci-mysql.sh purges, and that script's checks
+        # then run on the machine as the suite finds it.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-16
+
+      - name: Install MySQL 26.10
+        run: tools/ci-mysql.sh install
+
+      - name: Releases 0.2.0 and 0.3.0, for the upgrade cases
+        run: tools/ci-earlier-releases.sh
+
+      - name: Conformance suite, MySQL
+        # Ruling P3-7: a suite that hangs is stopped. The local run takes about 20 minutes.
+        timeout-minutes: 60
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/dist/chopmark-ci.tar.gz" -C "$RUNNER_TEMP/bin"
+          export CHOPMARK_TEST_COMMAND="$RUNNER_TEMP/bin/chopmark"
+          export CHOPMARK_TEST_POSTGRES_ONLY_COMMAND="$PWD/target/release/chopmark"
+          export CHOPMARK_TEST_EARLIER_COMMAND="$HOME/.cache/chopmark-test/chopmark-0.3.0"
+          export CHOPMARK_TEST_PG_BIN=/usr/lib/postgresql/16/bin
+          openssl version
+          "$CHOPMARK_TEST_PG_BIN/postgres" --version
+          (cd conformance && npm ci --ignore-scripts --no-audit --no-fund)
+          tools/ci-mysql.sh run
+
+  separate-user:
+    # docs/SEPARATE-USER.md, "Running Chopmark as a separate user": its Linux steps,
+    # from start to end, on a real machine, with the release binary built by the
+    # first job in place of a downloaded release archive. tools/separate-user-linux.sh
+    # takes each command from the guide itself and fails if one changed shape; it
+    # checks each claim of the guide a machine can check, and ends with a table of
+    # them and of the steps it cannot run here. The runner's passwordless sudo is the
+    # administrator; the script makes a user without it to stand for the agent. It
+    # changes the machine (users, a system service, files under /opt, /var/lib, /etc).
+    name: Separate-user guide, Linux steps (x86_64 Linux, PostgreSQL 16)
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.binary == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chopmark-ci-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Install PostgreSQL 16 and jq
+        # From PostgreSQL's own apt repository, as for the other jobs. The guide asks
+        # for a database server that runs as a service of its own user: this one runs
+        # as postgres. jq is for the stand-in agent's MCP client.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-16 jq
+
+      - name: Follow the guide's Linux steps
+        run: tools/separate-user-linux.sh "$RUNNER_TEMP/dist/chopmark-ci.tar.gz"
+
+  listings:
+    name: Listing files name the version in Cargo.toml
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the versions
+        run: node tools/listing-versions.mjs

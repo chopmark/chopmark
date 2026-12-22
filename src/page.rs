@@ -6,7 +6,7 @@
 
 use crate::flags::Side;
 use crate::model::{Action, Status};
-use crate::pg::Cell;
+use crate::model::Cell;
 use crate::util::{LocalTime, local_time, ms_from_iso};
 
 pub fn esc(value: &str) -> String {
@@ -508,8 +508,11 @@ pub fn needs_plain_tokens(text: &str) -> bool {
 /// flagged for, and a space or other white space at either end of the name.
 pub fn name_unseen(name: &str) -> Vec<char> {
     let mut out = unseen_characters(name);
+    // A set beside the list, so that the work is not quadratic in the number of names (the
+    // order, and so the page, is the list's).
+    let mut listed: std::collections::HashSet<char> = out.iter().copied().collect();
     for c in name.chars().take_while(|c| c.is_whitespace()).chain(name.chars().rev().take_while(|c| c.is_whitespace())) {
-        if !out.contains(&c) {
+        if listed.insert(c) {
             out.push(c);
         }
     }
@@ -535,6 +538,28 @@ fn in_table(table: &[(u32, u32)], c: char) -> bool {
             }
         })
         .is_ok()
+}
+
+/// Whether one character is of those `unseen_characters` lists (tab and line feed are not; the
+/// terminal writes them as tokens anyway).
+pub fn is_unseen(c: char) -> bool {
+    c != '\t' && c != '\n' && in_table(crate::unicode_tables::UNSEEN, c)
+}
+
+/// A text for the terminal with each character that does not show (`is_unseen`) written as its
+/// token, `<U+XXXX>`, as the terminal writes a control character (ruling C8 of round P3). Every
+/// other character is kept; `term::visible` still writes the controls as tokens when the line is
+/// written. Applying it twice is the same as once.
+pub fn unseen_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unseen(c) && !crate::term::needs_token(c) {
+            out.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Characters a person cannot see on the page, or would take for others, from
@@ -646,6 +671,15 @@ pub fn day_label(t: &LocalTime, today: &LocalTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_7_a_names_unseen_characters_keep_their_order_and_come_once() {
+        assert_eq!(name_unseen(" a\u{200B}b \u{200B}"), vec!['\u{200B}', ' ']);
+        assert_eq!(name_unseen("\u{2003}x\u{00A0}"), vec!['\u{2003}', '\u{00A0}']);
+        assert_eq!(name_unseen("plain"), Vec::<char>::new());
+        let long: String = std::iter::repeat_n("\u{200B} ", 5000).collect();
+        assert_eq!(name_unseen(&long), vec!['\u{200B}', ' ']);
+    }
 
     #[test]
     fn text_where_no_token_can_be_drawn_writes_text_tokens_as_the_terminal_does() {

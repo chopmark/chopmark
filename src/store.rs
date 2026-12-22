@@ -41,6 +41,20 @@ pub struct ChangeSummary {
     pub dismissed: bool,
     /// It was not applied because its rows were locked by another session.
     pub locked: bool,
+    /// It went stale because it was reviewed on another kind of database (audit R1-13).
+    pub other_engine: bool,
+    /// What the Inbox notes of a MySQL "not applied" that rests on what Chopmark read, in place of
+    /// "nothing was written" (audit M7-12; `engine::words::not_applied_note`).
+    pub read_note: Option<&'static str>,
+    /// An unknown change Chopmark cannot decide from the database: a person must look (ruling U5
+    /// of the page states; `engine::words::cannot_decide`).
+    pub cannot_decide: bool,
+    /// What a person recorded when they closed it (ruling R1 of the owner's decisions): it has left
+    /// the Inbox, and recovery no longer reads it.
+    pub closed: Option<crate::model::Closed>,
+    /// Its record is of a format this build reads (format 1). Another format's is listed and
+    /// shown as unreadable, and never read by recovery or at start-up (audit R1-5, R1-6, R1-9).
+    pub readable: bool,
     /// The agent's name, as the record keeps it.
     pub agent_name: Option<String>,
     /// For a change waiting for review: what the Inbox says of its flags.
@@ -48,6 +62,9 @@ pub struct ChangeSummary {
     /// Absent in a record release 0.2 wrote: an update.
     pub action: Option<Action>,
     pub row_count: usize,
+    /// The engine the change was reviewed on, as the record names it (none: Postgres), so a
+    /// list draws its table's name as that engine shows it.
+    pub engine: Option<String>,
     /// The transaction an applied change was written in, for History's list (craft S16).
     pub transaction_id: Option<String>,
     /// The bytes of the record on disk.
@@ -76,10 +93,16 @@ impl ChangeSummary {
             reject_message: change.reject_message.clone(),
             dismissed: change.dismissed_at.is_some(),
             locked: was_locked(change.status, change.status_reason.as_deref()),
+            other_engine: was_other_engine(change.status, change.status_reason.as_deref()),
+            read_note: crate::engine::words::not_applied_note(change.engine.as_deref(), change.status, change.status_reason.as_deref()),
+            cannot_decide: change.status == Status::Unknown && crate::engine::words::cannot_decide(change.engine.as_deref(), change.status_reason.as_deref()),
+            closed: change.closed.clone(),
+            readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
             action: change.action,
-            row_count: change.rows.len(),
+            engine: change.engine.clone(),
+            row_count: if change.format == 2 { change.documents.as_ref().and_then(serde_json::Value::as_array).map_or(0, Vec::len) } else { change.rows.len() },
             transaction_id: change.execution.as_ref().map(|e| e.transaction_id.clone()),
             bytes,
         }
@@ -113,10 +136,19 @@ struct Record {
     agent_name: Option<String>,
     #[serde(default)]
     action: Option<Action>,
-    #[serde(rename = "rows", deserialize_with = "count_items")]
-    row_count: usize,
+    #[serde(default)]
+    engine: Option<String>,
+    /// Absent only in a format 2 record (documents), whose documents are counted instead.
+    #[serde(rename = "rows", default, deserialize_with = "count_some")]
+    row_count: Option<usize>,
+    #[serde(default)]
+    format: Option<serde_json::Value>,
+    #[serde(rename = "documents", default, deserialize_with = "count_some")]
+    document_count: Option<usize>,
     #[serde(default)]
     execution: Option<ExecutionId>,
+    #[serde(default)]
+    closed: Option<crate::model::Closed>,
 }
 
 /// The one field of a receipt's execution the index keeps.
@@ -129,6 +161,11 @@ struct ExecutionId {
 /// The flags of a change waiting for review, for the Inbox.
 fn flags_of(change: &Change) -> Option<FlagCount> {
     (change.status == Status::Pending).then(|| crate::flags::count(&crate::view::change_view(change, String::new())))
+}
+
+/// Counts the items of a JSON array that is there.
+fn count_some<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    count_items(d).map(Some)
 }
 
 /// Counts the items of a JSON array without keeping them.
@@ -157,11 +194,12 @@ pub enum Listing {
     #[allow(dead_code)]
     All,
     Status(Status),
-    /// As the Inbox's Needs attention: unknown and approved changes, and changes that went
-    /// stale or were not applied in the last 24 hours.
+    /// As the Inbox's Needs a look: unknown changes Chopmark cannot decide and no person has
+    /// closed, and changes that went stale or were not applied in the last 24 hours (rulings R1
+    /// and R6 of the owner's decisions).
     Attention,
-    /// Every change of any of these statuses, most recently updated first (History's filters,
-    /// design section 26.5).
+    /// Every change of any of these statuses (History's filters, design section 26.5), in History's
+    /// order (ruling R46 of the owner's decisions).
     Any(&'static [Status]),
 }
 
@@ -176,6 +214,17 @@ pub fn was_locked(status: Status, reason: Option<&str>) -> bool {
 /// How apply's reason for a change stopped by a row lock begins (apply.rs).
 pub const LOCKED_REASON: &str = "The rows or this change were locked by another session (";
 
+/// How the reason begins for a change that went stale because it was reviewed on another
+/// kind of database than this install's (`AnyEngine::other_engine`, plan 3.1).
+pub const OTHER_ENGINE_REASON: &str = "This change was reviewed on a ";
+
+/// Whether a change went stale because it was reviewed on another kind of database, from the
+/// start of the core's own sentence, as `was_locked` reads apply's (audit R1-13). It is never
+/// written here: the pages use it to say why such a change is not written.
+pub fn was_other_engine(status: Status, reason: Option<&str>) -> bool {
+    status == Status::Stale && reason.is_some_and(|r| r.starts_with(OTHER_ENGINE_REASON))
+}
+
 /// What History lists by default: every change the person has decided.
 pub const DECIDED: &[Status] = &[Status::Approved, Status::Applied, Status::Rejected, Status::Stale, Status::NotApplied, Status::Unknown];
 /// History's "Not applied": a change that went stale and one that was not applied.
@@ -184,13 +233,27 @@ pub const UNWRITTEN: &[Status] = &[Status::Stale, Status::NotApplied];
 /// A key that sorts records by when they were last updated (then by id).
 type Order = (String, String);
 
+/// A key that sorts records by the exact time behind the time History shows on each (when it
+/// took its present status, or for an unknown change when it was approved; else its last update),
+/// to the millisecond, then by id (ruling R46 of the owner's decisions, made exact). Records with
+/// the same time to the millisecond (copies of one record, never two decisions) keep the order of
+/// their last update between them, as Needs a look does (ruling R39), then their id.
+type Shown = (i64, String, String);
+
+/// The time History shows on a change's item (`app::history_pane`), as a key.
+fn shown_key(summary: &ChangeSummary) -> Shown {
+    let at = summary.decided_at.as_deref().unwrap_or(&summary.updated_at);
+    (ms_from_iso(at).unwrap_or(i64::MIN), summary.updated_at.clone(), summary.id.clone())
+}
+
 /// The index: every record's summary, and the same records in order of their last update,
-/// all together and per status.
+/// all together and per status, and per status in the order History shows them.
 #[derive(Default)]
 struct Index {
     entries: HashMap<String, ChangeSummary>,
     all: BTreeSet<Order>,
     by_status: HashMap<Status, BTreeSet<Order>>,
+    shown: HashMap<Status, BTreeSet<Shown>>,
 }
 
 impl Index {
@@ -199,6 +262,7 @@ impl Index {
         let order = (summary.updated_at.clone(), summary.id.clone());
         self.all.insert(order.clone());
         self.by_status.entry(summary.status).or_default().insert(order);
+        self.shown.entry(summary.status).or_default().insert(shown_key(&summary));
         self.entries.insert(summary.id.clone(), summary);
     }
 
@@ -209,7 +273,28 @@ impl Index {
             if let Some(set) = self.by_status.get_mut(&old.status) {
                 set.remove(&order);
             }
+            if let Some(set) = self.shown.get_mut(&old.status) {
+                set.remove(&shown_key(&old));
+            }
         }
+    }
+
+    /// History's listings (ruling R46 of the owner's decisions): one order that does not move
+    /// while recovery saves its rounds, by the exact time behind the time each item shows
+    /// (`Shown`), newest first. The first `take` after `skip` of the changes of any of `statuses`,
+    /// merged from the sorted sets, and how many there are.
+    fn shown_newest(&self, statuses: &[Status], skip: usize, take: usize) -> (usize, Vec<String>) {
+        let wanted = skip.saturating_add(take);
+        let mut candidates: Vec<&Shown> = Vec::new();
+        let mut total = 0;
+        for status in statuses {
+            if let Some(set) = self.shown.get(status) {
+                total += set.len();
+                candidates.extend(set.iter().rev().take(wanted));
+            }
+        }
+        candidates.sort_by(|a, b| b.cmp(a));
+        (total, candidates.into_iter().skip(skip).take(take).map(|o| o.2.clone()).collect())
     }
 
     /// The ids of one status, most recently updated first.
@@ -217,42 +302,38 @@ impl Index {
         self.by_status.get(&status).into_iter().flat_map(|s| s.iter().rev())
     }
 
-    /// What needs attention, most recently updated first, and how many there are: the
-    /// first `take` after `skip`, merged from the sorted sets, so the work is bounded by
-    /// what is asked for and by the changes that need attention (design section 24.12).
+    /// What needs a look, and how many there are: the first `take` after `skip`, from the changes
+    /// that need a look (design section 24.12). Ruling R6 of the owner's decisions: a change
+    /// Chopmark is still settling ("Checking") is not here (`checking`); ruling R1: nor is one a
+    /// person closed. Ruling R39: in one order that does not move while recovery saves its rounds,
+    /// by the time each change was proposed, newest first as "Waiting for you" is, then by its id.
     fn attention(&self, now_ms: i64, skip: usize, take: usize) -> (usize, Vec<String>) {
         let recent = |o: &&Order| ms_from_iso(&o.0).is_some_and(|at| now_ms - at <= 86_400_000);
-        let wanted = skip.saturating_add(take);
         let mut candidates: Vec<&Order> = Vec::new();
-        let mut total = 0;
-        for status in [Status::Unknown, Status::Approved] {
-            total += self.by_status.get(&status).map_or(0, |s| s.len());
-            candidates.extend(self.newest(status).take(wanted));
-        }
+        let open = |o: &&Order| self.entries.get(&o.1).is_some_and(|e| e.cannot_decide && e.closed.is_none());
+        candidates.extend(self.newest(Status::Unknown).filter(open));
         for status in [Status::Stale, Status::NotApplied] {
             // A change the person dismissed has left the Inbox; History keeps it.
             let shown = |o: &&Order| !self.entries.get(&o.1).is_some_and(|e| e.dismissed);
-            let recent_ones: Vec<&Order> = self.newest(status).take_while(recent).filter(shown).collect();
-            total += recent_ones.len();
-            candidates.extend(recent_ones.into_iter().take(wanted));
+            candidates.extend(self.newest(status).take_while(recent).filter(shown));
         }
-        candidates.sort_by(|a, b| b.cmp(a));
+        let total = candidates.len();
+        // Records proposed in the same millisecond (copies of one record, never two proposals) keep
+        // the order of their last update between them, as before, then their id.
+        let proposed = |o: &Order| self.entries.get(&o.1).map(|e| e.created_at.as_str()).unwrap_or("");
+        candidates.sort_by(|a, b| (proposed(b), b.0.as_str(), b.1.as_str()).cmp(&(proposed(a), a.0.as_str(), a.1.as_str())));
         (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
     }
 
-    /// The changes of any of `statuses`, most recently updated first, and how many there are:
-    /// the first `take` after `skip`, merged from the sorted sets, so the work is bounded by
-    /// what is asked for.
-    fn any(&self, statuses: &[Status], skip: usize, take: usize) -> (usize, Vec<String>) {
-        let wanted = skip.saturating_add(take);
-        let mut candidates: Vec<&Order> = Vec::new();
-        let mut total = 0;
-        for status in statuses {
-            total += self.by_status.get(status).map_or(0, |s| s.len());
-            candidates.extend(self.newest(*status).take(wanted));
-        }
-        candidates.sort_by(|a, b| b.cmp(a));
-        (total, candidates.into_iter().skip(skip).take(take).map(|o| o.1.clone()).collect())
+    /// The changes Chopmark is still settling by itself ("Checking", ruling R6 of the owner's
+    /// decisions), most recently updated first: approved ones being written, and unknown ones it
+    /// has not given up on. The Inbox shows them with the changes that wait, as the approved mock
+    /// does.
+    fn checking(&self) -> Vec<String> {
+        let settling = |o: &&Order| self.entries.get(&o.1).is_some_and(|e| e.status == Status::Approved || (!e.cannot_decide && e.closed.is_none()));
+        let mut out: Vec<&Order> = self.newest(Status::Approved).chain(self.newest(Status::Unknown)).filter(settling).collect();
+        out.sort_by(|a, b| b.cmp(a));
+        out.into_iter().map(|o| o.1.clone()).collect()
     }
 
     fn summaries(&self, ids: impl IntoIterator<Item = String>) -> Vec<ChangeSummary> {
@@ -288,8 +369,17 @@ impl ChangeStore {
             if record.id != id {
                 continue;
             }
+            // A rows record without rows is skipped, as release 0.3.0 skipped it. A record of
+            // another format is listed, to be shown as unreadable (a documents record with its
+            // documents counted), and is never read by recovery or at start-up.
+            let (count, readable) = match (record.format.as_ref().and_then(serde_json::Value::as_u64), record.row_count, record.document_count) {
+                (Some(2), _, documents) => (documents.unwrap_or(0), false),
+                (Some(n), rows, _) if n != 1 => (rows.unwrap_or(0), false),
+                (_, Some(rows), _) => (rows, true),
+                (_, None, _) => continue,
+            };
             // Only a change waiting for review is read whole, for its flags.
-            let flags = if record.status == Status::Pending { serde_json::from_str::<Change>(&text).ok().and_then(|c| flags_of(&c)) } else { None };
+            let flags = if record.status == Status::Pending { parse_change(&text).ok().and_then(|c| flags_of(&c)) } else { None };
             index.insert(ChangeSummary {
                 decided_at: decided_at(record.status, &record.history),
                 id: record.id,
@@ -303,10 +393,16 @@ impl ChangeStore {
                 reject_message: record.reject_message,
                 dismissed: record.dismissed_at.is_some(),
                 locked: was_locked(record.status, record.status_reason.as_deref()),
+                other_engine: was_other_engine(record.status, record.status_reason.as_deref()),
+                read_note: crate::engine::words::not_applied_note(record.engine.as_deref(), record.status, record.status_reason.as_deref()),
+                cannot_decide: record.status == Status::Unknown && crate::engine::words::cannot_decide(record.engine.as_deref(), record.status_reason.as_deref()),
+                closed: record.closed,
+                readable,
                 agent_name: record.agent_name,
                 flags,
                 action: record.action,
-                row_count: record.row_count,
+                row_count: count,
+                engine: record.engine,
                 transaction_id: record.execution.map(|e| e.transaction_id),
                 bytes: text.len() as u64,
             });
@@ -319,9 +415,17 @@ impl ChangeStore {
         })
     }
 
-    /// Ids of one status from the index, most recently updated first.
+    /// The data directory.
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Ids of one status from the index, most recently updated first; records of a format this
+    /// build does not read are left out, so recovery and start-up never take one.
     fn ids(&self, status: Status) -> Vec<String> {
-        self.index.lock().expect("index").newest(status).map(|o| o.1.clone()).collect()
+        let index = self.index.lock().expect("index");
+        index.newest(status).filter(|o| index.entries.get(&o.1).is_none_or(|e| e.readable)).map(|o| o.1.clone()).collect()
     }
 
     fn load(&self, ids: Vec<String>) -> Result<Vec<Change>, String> {
@@ -347,7 +451,10 @@ impl ChangeStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
-        serde_json::from_str(&text).map(Some).map_err(|e| format!("{} is not a Chopmark change record: {e}", path.display()))
+        // Unit tests only (ruling P1-1, seam S1): a record that holds this text panics here.
+        #[cfg(test)]
+        assert!(!text.contains(crate::engine::fake::PANICS_WHEN_READ), "a scripted fault in the store");
+        parse_change(&text).map(Some).map_err(|e| format!("{} is not a Chopmark change record: {e}", path.display()))
     }
 
     pub fn save(&self, change: &Change) -> Result<(), String> {
@@ -366,12 +473,14 @@ impl ChangeStore {
 
     /// What the Inbox shows (design sections 24.6 and 24.12): every change waiting for
     /// review, newest first (at most maxPendingChanges); up to ATTENTION_SHOWN changes that
-    /// need attention, most recently updated first; and how many need attention in all.
-    /// From the index alone.
+    /// need a look, most recently updated first, then every change Chopmark is still settling
+    /// (ruling R6 of the owner's decisions: the Inbox shows those with the changes that wait);
+    /// and how many need a look in all. From the index alone.
     pub fn inbox(&self, now_ms: i64) -> Result<(Vec<ChangeSummary>, Vec<ChangeSummary>, usize), String> {
         let index = self.index.lock().expect("index");
         let waiting: Vec<String> = index.newest(Status::Pending).map(|o| o.1.clone()).collect();
-        let (total, attention) = index.attention(now_ms, 0, ATTENTION_SHOWN);
+        let (total, mut attention) = index.attention(now_ms, 0, ATTENTION_SHOWN);
+        attention.extend(index.checking());
         Ok((index.summaries(waiting), index.summaries(attention), total))
     }
 
@@ -392,16 +501,18 @@ impl ChangeStore {
     }
 
 
-    /// One page of History (design sections 24.7 and 24.12), most recently updated first,
-    /// and how many there are in all. From the index alone, without sorting.
+    /// One page of History (design sections 24.7 and 24.12), by the exact time behind the time each
+    /// item shows, newest first, then by id (ruling R46 of the owner's decisions; what needs a look
+    /// keeps the order of ruling R39), and how many there are in all. From the index alone.
     pub fn history(&self, listing: Listing, page: usize, per_page: usize, now_ms: i64) -> Result<(usize, Vec<ChangeSummary>), String> {
         let index = self.index.lock().expect("index");
         let skip = page.saturating_sub(1).saturating_mul(per_page);
         let (total, ids): (usize, Vec<String>) = match listing {
             Listing::All => (index.all.len(), index.all.iter().rev().skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
-            Listing::Status(s) => (index.by_status.get(&s).map_or(0, |set| set.len()), index.newest(s).skip(skip).take(per_page).map(|o| o.1.clone()).collect()),
+            Listing::Status(s) => index.shown_newest(&[s], skip, per_page),
+            // As the Inbox's Needs a look, in its order (ruling R39); ruling R46 is History's own lists.
             Listing::Attention => index.attention(now_ms, skip, per_page),
-            Listing::Any(statuses) => index.any(statuses, skip, per_page),
+            Listing::Any(statuses) => index.shown_newest(statuses, skip, per_page),
         };
         Ok((total, index.summaries(ids)))
     }
@@ -440,11 +551,104 @@ impl ChangeStore {
     }
 }
 
-/// A change's record as it is written to disk.
+/// A change's record as it is written to disk: the change's own JSON, as release 0.3.0 wrote
+/// it. Only rows records (format 1) are written: this build has no document support, and
+/// never writes a record of format 2 or of a format it does not know (audit R1-5, R1-6).
 fn record_text(change: &Change) -> Result<String, String> {
+    if change.format != 1 {
+        return Err(format!("Chopmark does not write a record of format {}: this build writes only records of rows (format 1).", change.format));
+    }
     let mut text = serde_json::to_string_pretty(change).map_err(|e| e.to_string())?;
     text.push('\n');
     Ok(text)
+}
+
+/// Why a record cannot be read: a format this build does not read, or a format, an engine
+/// and a content that do not fit together (audit R1-2, R1-7, R1-9).
+#[derive(Debug)]
+pub enum Unreadable {
+    /// A format above the ones this build knows: a newer version made it.
+    NewerFormat(u64),
+    /// A format below 1, which no version of Chopmark writes.
+    UnknownFormat(u64),
+    /// A record of documents (format 2): this build has no document support.
+    Documents,
+    /// A record of documents that names an engine whose changes are rows.
+    DocumentsOfRowsEngine(String),
+    /// A record of rows that holds documents.
+    RowsWithDocuments,
+    /// A record of rows that names an engine whose changes are documents.
+    RowsOfDocumentsEngine(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let json = crate::refusal::json_string;
+        match self {
+            Unreadable::NewerFormat(n) => write!(f, "it is a record of format {n}, made by a newer version of Chopmark, which this version cannot read"),
+            Unreadable::UnknownFormat(n) => write!(f, "it is a record of format {n}, a format this version of Chopmark does not know"),
+            Unreadable::Documents => write!(f, "it is a record of documents (format 2), which this build of Chopmark cannot read; it is kept as it is"),
+            Unreadable::DocumentsOfRowsEngine(e) => {
+                write!(f, "it is a record of documents (format 2) that names the engine {}, whose changes are rows: its format and its engine do not fit together", json(e))
+            }
+            Unreadable::RowsWithDocuments => write!(f, "it is a record of rows (format 1) that holds documents: its format and its content do not fit together"),
+            Unreadable::RowsOfDocumentsEngine(e) => {
+                write!(f, "it is a record of rows (format 1) that names the engine {}, whose changes are documents: its format and its engine do not fit together", json(e))
+            }
+        }
+    }
+}
+
+/// A record's text as a change (plan 3.1). Format 1 (every rows record): read exactly as
+/// release 0.3.0 read it (rows, columns and primaryKey required), its engine and its content
+/// checked to fit the format, and settled by its engine (`engine::settle_record`). Every other
+/// format is refused here: format 2 (documents) because this build has no document support,
+/// any other number because no version or only a newer one writes it. A refused record stays
+/// on disk as it is; the index lists it, and it is shown as unreadable.
+fn parse_change(text: &str) -> Result<Change, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Peek {
+        #[serde(default)]
+        format: Option<serde_json::Value>,
+        #[serde(default)]
+        engine: Option<serde_json::Value>,
+    }
+    let peek = serde_json::from_str::<Peek>(text).ok();
+    let format = peek.as_ref().and_then(|p| p.format.as_ref()).and_then(serde_json::Value::as_u64);
+    let engine = peek.as_ref().and_then(|p| p.engine.as_ref()).and_then(serde_json::Value::as_str);
+    let refuse = |why: Unreadable| -> Result<Change, serde_json::Error> { Err(serde::de::Error::custom(why)) };
+    match format {
+        Some(2) => {
+            if let Some(e) = engine.filter(|e| crate::engine::documents_family(e) == Some(false)) {
+                return refuse(Unreadable::DocumentsOfRowsEngine(e.to_string()));
+            }
+            return refuse(Unreadable::Documents);
+        }
+        Some(0) => return refuse(Unreadable::UnknownFormat(0)),
+        Some(n) if n != 1 => return refuse(Unreadable::NewerFormat(n)),
+        _ => {}
+    }
+    let mut change: Change = serde_json::from_str(text)?;
+    if change.documents.is_some() {
+        return refuse(Unreadable::RowsWithDocuments);
+    }
+    if crate::engine::documents_family(change.engine_id()) == Some(true) {
+        return refuse(Unreadable::RowsOfDocumentsEngine(change.engine_id().to_string()));
+    }
+    crate::engine::settle_record(&mut change, text)?;
+    Ok(change)
+}
+
+/// Whether a new record reads back as it is written: the store's own reading of it succeeds,
+/// and writing what it read gives the same bytes (audit point 6, item 4). Checked before a
+/// new change is kept, so that a record the store would refuse is never written.
+pub fn reads_back(change: &Change) -> Result<(), String> {
+    let text = record_text(change)?;
+    let read = parse_change(&text).map_err(|e| format!("the store could not read it back ({e})"))?;
+    if record_text(&read)? != text {
+        return Err("the store would write it back with other bytes".into());
+    }
+    Ok(())
 }
 
 /// The bytes a change's record takes on disk.
@@ -456,11 +660,14 @@ pub fn record_bytes(change: &Change) -> Result<u64, String> {
 pub mod tests {
     use super::*;
     use crate::catalog::{DatabaseIdentity, TableShape};
+    use crate::model::Shape;
+    use serde::Serialize;
     use crate::model::{OrderedMap, RowImages};
 
     pub fn sample(id: &str, status: Status, created_at: &str) -> Change {
         Change {
             format: 1,
+            engine: None,
             id: id.into(),
             kind: "change".into(),
             undo_of: None,
@@ -478,7 +685,7 @@ pub mod tests {
             },
             table: TableName { schema: "public".into(), name: "t".into() },
             reason: "r".into(),
-            shape: TableShape {
+            shape: Shape::of(&TableShape {
                 table_oid: "1".into(),
                 columns: vec![],
                 primary_key: vec![],
@@ -492,7 +699,8 @@ pub mod tests {
                 unlogged: false,
                 code_search_stopped: vec![],
                 statistics: None,
-            },
+            })
+            .unwrap(),
             columns: vec![],
             primary_key: vec![],
             action: None,
@@ -504,6 +712,7 @@ pub mod tests {
             earlier_accept_unseen_effects: false,
             operations: vec![],
             rows: vec![],
+            documents: None,
             digest: String::new(),
             status,
             status_reason: None,
@@ -520,6 +729,7 @@ pub mod tests {
             dismissed_at: None,
             table_rows_estimate: None,
             agent_name: None,
+            closed: None,
         }
     }
 
@@ -536,7 +746,7 @@ pub mod tests {
         assert!(!was_locked(Status::NotApplied, Some(quoted)));
         assert!(!was_locked(Status::NotApplied, Some(&format!("x {own}"))));
         assert!(!was_locked(Status::Stale, Some(&own)));
-        assert!(include_str!("apply.rs").contains(&format!("format!(\"{LOCKED_REASON}{{e}}). Nothing was written.\")")), "apply's sentence and this check stay the same");
+        assert!(include_str!("engine/postgres/apply.rs").contains(&format!("format!(\"{LOCKED_REASON}{{e}}). Nothing was written.\")")), "apply's sentence and this check stay the same");
     }
 
     #[test]
@@ -661,4 +871,229 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// A shape with every kind of field filled, as a preview of release 0.3.0 records it.
+    fn full_shape() -> TableShape {
+        serde_json::from_value(serde_json::json!({
+            "tableOid": "16390",
+            "columns": [{ "name": "id", "typeOid": "23", "type": "integer", "generated": false }, { "name": "note \"x\"\n", "typeOid": "25", "type": "text", "generated": true }],
+            "primaryKey": ["id"],
+            "triggers": [],
+            "rowSecurity": false,
+            "rules": [],
+            "foreignKeys": [],
+            "code": [],
+            "inheritance": [],
+            "statistics": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_postgres_record_keeps_release_0_3_0s_bytes_and_digest() {
+        // Plan 3.1, REF-2 and REF-3: the shape is kept as JSON the core never reads, written
+        // exactly as the typed field of release 0.3.0 wrote it, and digested the same.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Typed<'a> {
+            id: &'a str,
+            shape: &'a TableShape,
+            columns: Vec<u8>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw<'a> {
+            id: &'a str,
+            shape: &'a Shape,
+            columns: Vec<u8>,
+        }
+        let typed = full_shape();
+        let raw = Shape::of(&typed).unwrap();
+        let a = serde_json::to_string_pretty(&Typed { id: "x", shape: &typed, columns: vec![] }).unwrap();
+        let b = serde_json::to_string_pretty(&Raw { id: "x", shape: &raw, columns: vec![] }).unwrap();
+        assert_eq!(a, b, "the record's bytes");
+        assert_eq!(serde_json::to_value(&typed).unwrap(), serde_json::to_value(&raw).unwrap(), "what the digest is taken over");
+        // A whole record: loaded, saved again, the same text; its digest is the one the 17
+        // fields of release 0.3.0 give.
+        let mut change = sample("00000000-0000-4000-8000-0000000000c1", Status::Pending, "2026-12-18T00:00:00.000Z");
+        change.shape = raw;
+        change.digest = crate::model::change_digest(&change);
+        let text = record_text(&change).unwrap();
+        let loaded = parse_change(&text).unwrap();
+        assert_eq!(record_text(&loaded).unwrap(), text);
+        const DIGESTED_0_3_0: [&str; 17] =
+            ["format", "id", "kind", "undoOf", "createdAt", "database", "table", "reason", "shape", "columns", "primaryKey", "action", "undoNote", "undoSummary", "utcTimes", "operations", "rows"];
+        let full = serde_json::to_value(&loaded).unwrap();
+        let content: serde_json::Map<String, serde_json::Value> = DIGESTED_0_3_0.iter().filter_map(|k| full.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+        assert_eq!(crate::canonical::digest_of(&serde_json::Value::Object(content)), change.digest);
+        assert!(!text.contains("\"engine\"") && !text.contains("\"documents\""), "a Postgres record names no engine and holds no documents");
+    }
+
+    #[test]
+    fn a_postgres_record_is_read_as_release_0_3_0_read_it() {
+        // Plan 3.1: a shape that release 0.3.0's typed record would not take makes the record
+        // unreadable, with 0.3.0's error; one it would take is written again as 0.3.0 wrote it
+        // (fields it fills in by default included, unknown ones dropped).
+        let change = sample("00000000-0000-4000-8000-0000000000c2", Status::Pending, "2026-12-18T00:00:00.000Z");
+        let mut value = serde_json::to_value(&change).unwrap();
+        value["shape"] = serde_json::json!({ "tableOid": "1", "columns": [], "primaryKey": [], "triggers": [], "rowSecurity": false, "rules": [], "later": 1 });
+        let text = serde_json::to_string(&value).unwrap();
+        let loaded = parse_change(&text).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&record_text(&loaded).unwrap()).unwrap();
+        assert_eq!(saved["shape"], serde_json::to_value(&loaded.shape).unwrap());
+        assert_eq!(saved["shape"]["foreignKeys"], serde_json::json!([]), "filled in as 0.3.0 does");
+        assert!(saved["shape"].get("later").is_none(), "dropped as 0.3.0 does");
+        assert_eq!(record_text(&loaded).unwrap(), record_text(&parse_change(&record_text(&loaded).unwrap()).unwrap()).unwrap());
+        value["shape"] = serde_json::json!({ "columns": [] });
+        let broken = serde_json::to_string_pretty(&value).unwrap();
+        let e = parse_change(&broken).unwrap_err().to_string();
+        assert!(e.starts_with("missing field `tableOid` at line "), "{e}");
+        value["shape"] = serde_json::Value::Null;
+        let e = parse_change(&serde_json::to_string(&value).unwrap()).unwrap_err().to_string();
+        assert!(e.starts_with("invalid type: null, expected struct TableShape"), "{e}");
+    }
+
+    #[test]
+    fn formats_other_than_rows_are_read_by_their_rules() {
+        // Plan 3.1 and REF-8: format 1 needs rows, columns and primaryKey, as before; any other
+        // format is never read by this build: format 2 (documents) because it has no document
+        // support (audit R1-5, R1-6), any other number because a newer version or none wrote it.
+        // Each is listed, and shown as unreadable.
+        let change = sample("00000000-0000-4000-8000-0000000000c3", Status::Pending, "2026-12-18T00:00:00.000Z");
+        let value = serde_json::to_value(&change).unwrap();
+        let without = |field: &str, mut v: serde_json::Value| {
+            v.as_object_mut().unwrap().remove(field);
+            serde_json::to_string(&v).unwrap()
+        };
+        assert!(parse_change(&without("rows", value.clone())).unwrap_err().to_string().starts_with("missing field `rows`"));
+        let mut newer = value.clone();
+        newer["format"] = serde_json::json!(3);
+        assert_eq!(parse_change(&serde_json::to_string(&newer).unwrap()).unwrap_err().to_string(), "it is a record of format 3, made by a newer version of Chopmark, which this version cannot read");
+        let mut documents = value.clone();
+        documents["format"] = serde_json::json!(2);
+        documents["engine"] = serde_json::json!("mongodb");
+        documents["documents"] = serde_json::json!([{ "id": "1" }, { "id": "2" }]);
+        documents["shape"] = serde_json::json!({ "options": {} });
+        let text = without("primaryKey", serde_json::from_str(&without("columns", serde_json::from_str(&without("rows", documents.clone())).unwrap())).unwrap());
+        assert_eq!(
+            parse_change(&text).unwrap_err().to_string(),
+            "it is a record of documents (format 2), which this build of Chopmark cannot read; it is kept as it is"
+        );
+        let mut as_format_2 = change.clone();
+        as_format_2.format = 2;
+        assert!(record_text(&as_format_2).unwrap_err().contains("does not write a record of format 2"), "nor written");
+        // The index counts the documents, and lists both to be shown as unreadable.
+        let dir = temp_dir();
+        std::fs::create_dir_all(changes_dir(&dir)).unwrap();
+        let documents_id = change.id.clone();
+        std::fs::write(changes_dir(&dir).join(format!("{documents_id}.json")), &text).unwrap();
+        let newer_id = "00000000-0000-4000-8000-0000000000c4";
+        newer["id"] = serde_json::json!(newer_id);
+        std::fs::write(changes_dir(&dir).join(format!("{newer_id}.json")), serde_json::to_string(&newer).unwrap()).unwrap();
+        let store = ChangeStore::new(&dir).unwrap();
+        assert_eq!(store.summary(&documents_id).map(|s| (s.row_count, s.readable)), Some((2, false)));
+        assert!(store.get(&documents_id).unwrap_err().contains("cannot read"), "unreadable");
+        assert_eq!(store.summary(newer_id).map(|s| s.readable), Some(false), "listed");
+        assert!(store.get(newer_id).unwrap_err().contains("made by a newer version of Chopmark"), "and unreadable");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record's JSON with some fields set (`Value::Null` removes one).
+    fn record_with(change: &Change, fields: &[(&str, serde_json::Value)]) -> String {
+        let mut v = serde_json::to_value(change).unwrap();
+        for (k, x) in fields {
+            if x.is_null() {
+                v.as_object_mut().unwrap().remove(*k);
+            } else {
+                v[*k] = x.clone();
+            }
+        }
+        serde_json::to_string_pretty(&v).unwrap()
+    }
+
+    #[test]
+    fn r1_2_a_record_whose_format_engine_and_content_do_not_fit_is_unreadable() {
+        // Audit R1-2: format 2 is the documents family's; a record of a rows engine in that
+        // format, or a rows record holding documents or naming a documents engine, is refused
+        // when read, never handed to an engine as a change of no rows.
+        let change = sample("00000000-0000-4000-8000-0000000000d1", Status::Pending, "2026-12-18T00:00:00.000Z");
+        let documents = serde_json::json!([{ "id": "1" }, { "id": "2" }, { "id": "3" }]);
+        let null = serde_json::Value::Null;
+        for engine in ["postgresql", "mysql"] {
+            let text = record_with(&change, &[("format", 2.into()), ("engine", engine.into()), ("documents", documents.clone()), ("rows", null.clone()), ("columns", null.clone()), ("primaryKey", null.clone())]);
+            let e = parse_change(&text).err().map(|e| e.to_string());
+            assert!(e.as_deref().is_some_and(|e| e.contains("format 2") && e.contains(engine)), "format 2 naming {engine}: {e:?}");
+        }
+        let e = parse_change(&record_with(&change, &[("documents", documents.clone())])).err().map(|e| e.to_string());
+        assert!(e.as_deref().is_some_and(|e| e.contains("documents")), "a rows record holding documents: {e:?}");
+        let e = parse_change(&record_with(&change, &[("engine", "mongodb".into())])).err().map(|e| e.to_string());
+        assert!(e.as_deref().is_some_and(|e| e.contains("mongodb")), "a rows record naming a documents engine: {e:?}");
+        // A rows record of a rows engine still loads.
+        assert!(parse_change(&record_with(&change, &[("engine", "mysql".into())])).is_ok());
+    }
+
+    #[test]
+    fn r1_5_r1_6_a_document_record_is_listed_unread_and_never_written_again() {
+        // Audit R1-5 and R1-6: this build has no document support, so a format 2 record is
+        // listed with the reason it cannot be read, is never taken by recovery or at start-up,
+        // and its file keeps its bytes.
+        let change = sample("00000000-0000-4000-8000-0000000000d2", Status::Unknown, "2026-12-18T00:00:00.000Z");
+        let null = serde_json::Value::Null;
+        let text = record_with(
+            &change,
+            &[
+                ("format", 2.into()),
+                ("engine", "mongodb".into()),
+                ("documents", serde_json::json!([{ "id": "1", "after": "AAAA" }])),
+                ("shape", serde_json::json!({ "z": 1, "a": 2 })),
+                ("rows", null.clone()),
+                ("columns", null.clone()),
+                ("primaryKey", null),
+            ],
+        );
+        let dir = temp_dir();
+        std::fs::create_dir_all(changes_dir(&dir)).unwrap();
+        let path = changes_dir(&dir).join(format!("{}.json", change.id));
+        std::fs::write(&path, &text).unwrap();
+        let store = ChangeStore::new(&dir).unwrap();
+        assert!(store.summary(&change.id).is_some(), "listed");
+        let e = store.get(&change.id).err().unwrap_or_default();
+        assert!(e.contains("documents") && e.contains("cannot read"), "with its reason: {e}");
+        assert!(store.with_status(Status::Unknown).unwrap().is_empty(), "not taken by recovery");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "its bytes");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_7_format_0_is_not_called_newer() {
+        // Audit R1-7: a format below 1 is one this version does not know, not a newer one's.
+        let change = sample("00000000-0000-4000-8000-0000000000d3", Status::Pending, "2026-12-18T00:00:00.000Z");
+        let e = parse_change(&record_with(&change, &[("format", 0.into())])).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains("newer"), "{e}");
+        assert!(e.contains("format 0") && e.contains("does not know"), "{e}");
+    }
+
+    #[test]
+    fn r1_9_a_newer_record_without_rows_is_listed_as_unreadable() {
+        // Audit R1-9 and plan 3.1: a record of a format this version does not read is listed
+        // and shown as unreadable, rows or no rows; a format 1 record without rows is still
+        // skipped, as release 0.3.0 skipped it.
+        let change = sample("00000000-0000-4000-8000-0000000000d4", Status::Pending, "2026-12-18T00:00:00.000Z");
+        let dir = temp_dir();
+        std::fs::create_dir_all(changes_dir(&dir)).unwrap();
+        let newer = record_with(&change, &[("format", 3.into()), ("rows", serde_json::Value::Null)]);
+        std::fs::write(changes_dir(&dir).join(format!("{}.json", change.id)), &newer).unwrap();
+        let old_id = "00000000-0000-4000-8000-0000000000d5";
+        let mut old = change.clone();
+        old.id = old_id.into();
+        std::fs::write(changes_dir(&dir).join(format!("{old_id}.json")), record_with(&old, &[("rows", serde_json::Value::Null)])).unwrap();
+        let store = ChangeStore::new(&dir).unwrap();
+        assert!(store.summary(&change.id).is_some(), "the newer record is listed");
+        assert!(store.get(&change.id).unwrap_err().contains("newer version"), "and unreadable");
+        assert!(store.summary(old_id).is_none(), "a format 1 record without rows is skipped, as before");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

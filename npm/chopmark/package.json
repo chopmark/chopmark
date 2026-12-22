@@ -1,8 +1,9 @@
 {
   "name": "chopmark",
-  "description": "Review and approve an agent's exact Postgres row changes, with stale checks and an honest outcome.",
+  "description": "Review and approve an agent's exact Postgres row changes (MySQL in preview), with stale checks and an honest outcome.",
   "license": "Apache-2.0",
   "homepage": "https://chopmark.dev",
+  "mcpName": "io.github.chopmark/chopmark",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chopmark/chopmark.git"

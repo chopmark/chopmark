@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="612" viewBox="0 0 1200 612" role="img" aria-labelledby="title desc">
+<title id="title">How Chopmark sits between a coding agent and a database</title>
+<desc id="desc">The coding agent's MCP client holds a bearer token and five tools: describe, read, propose, status and propose_undo. There is no write tool. A dashed line separates the agent from Chopmark: across it the agent's tools only read and propose. A separate OS user for Chopmark raises the bar for code the agent runs; another machine is the real boundary. Chopmark, a local server, keeps proposals and the roles' passwords in .chopmark/ and serves the review page, where you approve with a passphrase the agent is not given. It reaches the database, Postgres 14 or later or the MySQL preview, through a reading role for the agent's reads of chosen tables and a writing role that runs previews it rolls back and writes after approval.</desc>
+<rect width="1200" height="612" rx="12" fill="#0d1117"/>
+<g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" fill="#ededef">
+<rect x="24" y="24" width="216" height="364" rx="14" fill="none" stroke="#62626a" stroke-width="1.5"/>
+<text x="40" y="66" font-size="28" font-weight="500">Coding agent</text>
+<text x="40" y="96" fill="#ababb4">an MCP client</text>
+<text x="40" y="168" fill="#8c8c96">Claude Code</text>
+<text x="40" y="198" fill="#8c8c96">Cursor</text>
+<text x="40" y="228" fill="#8c8c96">VS Code</text>
+<text x="40" y="258" fill="#8c8c96">Codex</text>
+<rect x="284" y="24" width="224" height="364" rx="14" fill="none" stroke="#62626a" stroke-width="1.5"/>
+<text x="300" y="66" font-size="28" font-weight="500">MCP</text>
+<text x="300" y="96" fill="#ababb4">bearer token</text>
+<rect x="300" y="144" width="192" height="32" rx="8" fill="rgba(255,255,255,0.025)" stroke="#3a3a43" stroke-width="1.5"/>
+<text x="312" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">describe</text>
+<rect x="300" y="184" width="192" height="32" rx="8" fill="rgba(255,255,255,0.025)" stroke="#3a3a43" stroke-width="1.5"/>
+<text x="312" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">read</text>
+<rect x="300" y="224" width="192" height="32" rx="8" fill="rgba(255,255,255,0.025)" stroke="#3a3a43" stroke-width="1.5"/>
+<text x="312" y="248" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">propose</text>
+<rect x="300" y="264" width="192" height="32" rx="8" fill="rgba(255,255,255,0.025)" stroke="#3a3a43" stroke-width="1.5"/>
+<text x="312" y="288" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">status</text>
+<rect x="300" y="304" width="192" height="32" rx="8" fill="rgba(255,255,255,0.025)" stroke="#3a3a43" stroke-width="1.5"/>
+<text x="312" y="328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">propose_undo</text>
+<circle cx="309" cy="358" r="9" fill="none" stroke="#8c8c96" stroke-width="2"/>
+<line x1="302.6" y1="364.4" x2="315.4" y2="351.6" stroke="#8c8c96" stroke-width="2"/>
+<text x="328" y="366" fill="#8c8c96">no write tool</text>
+<rect x="584" y="24" width="240" height="364" rx="14" fill="none" stroke="#62626a" stroke-width="1.5"/>
+<text x="600" y="66" font-size="28" font-weight="500">Chopmark</text>
+<text x="600" y="96" fill="#ababb4">local server</text>
+<rect x="600" y="144" width="208" height="108" rx="8" fill="rgba(255,255,255,0.045)"/>
+<text x="616" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="500">.chopmark/</text>
+<text x="616" y="206" fill="#ababb4">proposals</text>
+<text x="616" y="236" fill="#ababb4">role passwords</text>
+<rect x="600" y="264" width="208" height="108" rx="8" fill="rgba(255,255,255,0.045)"/>
+<text x="616" y="296" font-weight="500">review page</text>
+<text x="616" y="326" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#ababb4">localhost</text>
+<rect x="868" y="24" width="308" height="364" rx="14" fill="none" stroke="#62626a" stroke-width="1.5"/>
+<text x="884" y="66" font-size="28" font-weight="500">Database</text>
+<text x="884" y="96" fill="#ababb4">Postgres 14+</text>
+<text x="884" y="126" fill="#ababb4">MySQL preview</text>
+<rect x="884" y="144" width="276" height="108" rx="8" fill="rgba(255,255,255,0.045)"/>
+<text x="900" y="176" font-weight="500">reading role</text>
+<text x="900" y="206" fill="#ababb4">the agent's reads</text>
+<text x="900" y="236" fill="#ababb4">of chosen tables</text>
+<rect x="884" y="264" width="276" height="108" rx="8" fill="rgba(255,255,255,0.045)"/>
+<text x="900" y="296" font-weight="500">writing role</text>
+<text x="900" y="326" fill="#ababb4">previews, rolled back</text>
+<text x="900" y="356" fill="#ababb4">writes after approval</text>
+<line x1="240" y1="198" x2="272" y2="198" stroke="#8c8c96" stroke-width="2"/>
+<polygon points="284,198 271.4,190.8 271.4,205.2" fill="#8c8c96"/>
+<line x1="508" y1="198" x2="572" y2="198" stroke="#8c8c96" stroke-width="2"/>
+<polygon points="584,198 571.4,190.8 571.4,205.2" fill="#8c8c96"/>
+<line x1="824" y1="198" x2="856" y2="198" stroke="#8c8c96" stroke-width="2"/>
+<polygon points="868,198 855.4,190.8 855.4,205.2" fill="#8c8c96"/>
+<line x1="824" y1="318" x2="856" y2="318" stroke="#8c8c96" stroke-width="2"/>
+<polygon points="868,318 855.4,310.8 855.4,325.2" fill="#8c8c96"/>
+<line x1="546" y1="16" x2="546" y2="596" stroke="#ededef" stroke-width="2" stroke-dasharray="10 8"/>
+<circle cx="704" cy="470" r="12" fill="none" stroke="#ec6a8f" stroke-width="2.5"/>
+<path d="M 682 508 C 682 490, 726 490, 726 508" fill="none" stroke="#ec6a8f" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="704" y1="450" x2="704" y2="400" stroke="#ec6a8f" stroke-width="2.5"/>
+<polygon points="704,388 696.8,400.6 711.2,400.6" fill="#ec6a8f"/>
+<text x="744" y="468" font-weight="500" fill="#ec6a8f">You approve</text>
+<text x="744" y="498" fill="#ababb4">with a passphrase the</text>
+<text x="744" y="528" fill="#ababb4">agent is not given.</text>
+<line x1="24" y1="460" x2="52" y2="460" stroke="#ededef" stroke-width="2" stroke-dasharray="10 8"/>
+<text x="68" y="468">Across this line, the agent's tools</text>
+<text x="68" y="498">only read and propose.</text>
+<text x="68" y="528" fill="#ababb4">A separate OS user for Chopmark raises</text>
+<text x="68" y="558" fill="#ababb4">the bar for code the agent runs.</text>
+<text x="68" y="588" fill="#ababb4">Another machine is the real boundary.</text>
+</g>
+</svg>
