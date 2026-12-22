@@ -85,7 +85,7 @@ The files below list Chopmark in MCP directories, as a server that an agent's cl
 
 ### The listing files
 
-Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `listings` job) checks that they do. Today they name 0.4.0, the version in `Cargo.toml` and the first with `chopmark mcp`; until 0.4.0 is public on npm, the command they give does not work yet. Release step 1 sets the new version in each:
+Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `listings` job) checks that they do. 0.4.0 was the first version with `chopmark mcp`. The command they give works only once the version they name is public on npm, so it does not work between release step 1 and the publish. Release step 1 sets the new version in each:
 
 - `server.json`: `version` and `packages[0].version`. The registry never takes the same version twice: a fix to metadata alone needs a new version, such as `0.4.0-1`.
 - `gemini-extension.json`: `version`, and `chopmark@<version>` in `args`.
@@ -94,7 +94,7 @@ Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `
 
 `npm/chopmark/package.json` holds `mcpName`, `io.github.chopmark/chopmark`, the registry name in `server.json`; `tools/npm-pack.mjs` copies it into the published launcher, and the registry checks it there. The registry name is permanent. Publishing under `io.github.chopmark` needs an owner of the `chopmark` GitHub organisation.
 
-At 0.4.0 also: in the README's "Connect an agent over stdio", remove the sentence that begins "Until 0.4.0 is on npm"; and bring the status lines in the README and `docs/NOTES.md` in line with the PostgreSQL versions CI has passed on.
+At 0.4.0 the sentence that began "Until 0.4.0 is on npm" was removed from the README's "Connect an agent over stdio", and the status lines in the README and `docs/NOTES.md` were brought in line with the PostgreSQL versions CI has passed on.
 
 ### After the npm packages are approved
 
