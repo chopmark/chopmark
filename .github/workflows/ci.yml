@@ -312,3 +312,27 @@ jobs:
 
       - name: Check the versions
         run: node tools/listing-versions.mjs
+
+  directory-container:
+    name: Directory container start script (Debian bookworm, as root)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The container an MCP directory builds: Debian with Node, root, the repository as the
+      # working folder. Between a version commit and its npm publish, the version server.json
+      # names is not on npm yet; the job then says so and checks nothing.
+      - name: Build and start as a directory does, and ask for the tools
+        run: |
+          version=$(node -p 'require("./server.json").version')
+          if ! npm view "chopmark@${version}" version > /dev/null 2>&1; then
+            echo "chopmark@${version} is not on npm yet. Nothing checked."
+            exit 0
+          fi
+          docker run --rm -v "$PWD:/app:ro" -w /app node:22-bookworm-slim \
+            bash -c 'bash tools/glama/build.sh > /tmp/build.log 2>&1 || { cat /tmp/build.log; exit 1; }; node tools/glama/check.mjs'
