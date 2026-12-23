@@ -1,0 +1,8 @@
+{
+  "name": "chopmark-claude-plugin",
+  "private": true,
+  "description": "Names the npm package this plugin starts with npx, and locks what it installs. The plugin itself installs nothing from this file.",
+  "dependencies": {
+    "chopmark": "0.4.0"
+  }
+}
