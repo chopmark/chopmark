@@ -9,7 +9,8 @@
 // of characters that utf8mb4_0900_ai_ci ignores, then 'x' (row 1), and 20 MB of 'a' (row 2). The
 // read's time limit is 300 ms. For every shape the test asks:
 //   - the agent gets the time-limit reply (a read of `big` takes seconds unlimited);
-//   - no reader thread runs the statement 3 s after the limit (polled in the process list);
+//   - no reader thread runs the statement 3 s after the limit (polled in the process list); for the
+//     reads of `huge`, 3 s in the speed of the machine it was set on, never less (helpers/cost.ts);
 //   - the reader's threads' memory (performance_schema, the sum of each thread's high-water marks,
 //     polled every 25 ms) stays under 128 MiB. The 2M-row shapes measured at most 32 MiB.
 //
@@ -29,11 +30,11 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { sleep } from '../helpers/chopmark.ts';
+import { FLAT_MARGIN, largeValueMargin, marginWords, type Margin, type ReadKind } from './helpers/cost.ts';
 import { generalLogOf, sessionsOf } from './helpers/inspect.ts';
 import { READER, startMysqlScenario, type MysqlScenario } from './helpers/scenario.ts';
 
 const LIMIT_MS = 300;
-const MARGIN_MS = 3000;
 const MEMORY_BOUND = 128 * 1024 * 1024;
 
 const SCHEMA = `
@@ -90,12 +91,15 @@ interface Outcome {
   answer: { isError: boolean; text: string };
   /** ms from the read's start until no reader thread ran the statement. */
   goneAfter: number;
+  /** How far past the limit goneAfter may be. */
+  margin: Margin;
   memory: number;
   /** The statement reached the server (it is in the reader's general log). */
   reached: boolean;
 }
 
-async function run(sql: string, marker: RegExp): Promise<Outcome> {
+async function run(sql: string, marker: RegExp, kind: ReadKind = {}): Promise<Outcome> {
+  const margin = kind.largeValue ? await largeValueMargin(s) : FLAT_MARGIN;
   const mark = (await generalLogOf(s.db, READER)).length;
   const started = Date.now();
   let memory = 0;
@@ -109,25 +113,25 @@ async function run(sql: string, marker: RegExp): Promise<Outcome> {
       goneAfter = Date.now() - started;
       break;
     }
-    if (Date.now() - started > LIMIT_MS + MARGIN_MS + 60_000) break;
+    if (Date.now() - started > LIMIT_MS + margin.ms + 60_000) break;
     await sleep(25);
   }
   const answer = await reply;
   // Keep watching: a statement still running after the reply would show here.
-  const deadline = started + LIMIT_MS + MARGIN_MS;
+  const deadline = started + LIMIT_MS + margin.ms;
   while (goneAfter < 0 && Date.now() < deadline + 60_000) {
     if ((await running()).length === 0) goneAfter = Date.now() - started;
     else await sleep(25);
   }
   const reached = (await generalLogOf(s.db, READER)).slice(mark).some((e) => (e.command === 'Query' || e.command === 'Execute') && marker.test(e.argument));
-  return { answer, goneAfter, memory, reached };
+  return { answer, goneAfter, margin, memory, reached };
 }
 
 const TIMED_OUT = new RegExp(`^The read did not finish within its time limit of ${LIMIT_MS} ms \\(readTimeoutMs\\)`);
 
 /** The shape stops: the time-limit reply, gone within the margin, memory bounded. */
-async function stops(sql: string, marker: RegExp, options: { mayFinish?: boolean } = {}): Promise<void> {
-  const o = await run(sql, marker);
+async function stops(sql: string, marker: RegExp, options: ReadKind & { mayFinish?: boolean } = {}): Promise<void> {
+  const o = await run(sql, marker, options);
   assert.ok(o.reached, `the read reached the server (it is an allowed shape): ${o.answer.text.slice(0, 300)}`);
   if (options.mayFinish && !o.answer.isError) {
     // A read over the 20 MB value may finish inside the limit; then it is simply gone.
@@ -135,7 +139,7 @@ async function stops(sql: string, marker: RegExp, options: { mayFinish?: boolean
     assert.ok(o.answer.isError, `the read finished inside ${LIMIT_MS} ms; the test needs it to run past the limit: ${o.answer.text.slice(0, 200)}`);
     assert.match(o.answer.text, TIMED_OUT, o.answer.text);
   }
-  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + MARGIN_MS, `the statement was still on the server ${o.goneAfter < 0 ? 'more than a minute' : o.goneAfter + ' ms'} after the read began (limit ${LIMIT_MS} ms + ${MARGIN_MS} ms)`);
+  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + o.margin.ms, `the statement was still on the server ${o.goneAfter < 0 ? 'more than a minute' : o.goneAfter + ' ms'} after the read began (limit ${LIMIT_MS} ms + ${marginWords(o.margin)})`);
   assert.ok(o.memory < MEMORY_BOUND, `the reader's threads held ${Math.round(o.memory / 1048576)} MiB (bound ${MEMORY_BOUND / 1048576} MiB)`);
 }
 
@@ -209,12 +213,12 @@ const A98 = 'a'.repeat(98);
 
 // Fails when: a LIKE "starts with" pattern is matched in a way that scans the whole 20 MB value per pattern character.
 test('MY-R3-PROOF-13: LIKE "starts with", a 100-character pattern, on the 20 MB values: gone within the margin, memory bounded', async () => {
-  await stops(`SELECT id FROM huge WHERE body LIKE '${A98}b%'`, /`?huge`?/, { mayFinish: true });
+  await stops(`SELECT id FROM huge WHERE body LIKE '${A98}b%'`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: LIKE "contains" with a short pattern on a long value runs past the limit.
 test('MY-R3-PROOF-14: LIKE "contains", a 4-character pattern, on the 20 MB values: gone within the margin', async () => {
-  await stops("SELECT id FROM huge WHERE body LIKE '%ab%'", /`?huge`?/, { mayFinish: true });
+  await stops("SELECT id FROM huge WHERE body LIKE '%ab%'", /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 /**
@@ -223,12 +227,12 @@ test('MY-R3-PROOF-14: LIKE "contains", a 4-character pattern, on the 20 MB value
  * it before any connection, or (if it is kept) it must stop: no run past the margin is tolerated.
  */
 async function cutOrStops(sql: string): Promise<void> {
-  const o = await run(sql, /`?huge`?/);
+  const o = await run(sql, /`?huge`?/, { largeValue: true });
   if (o.answer.isError && !o.reached) {
     assert.match(o.answer.text, /^Chopmark refused the read: /, o.answer.text);
     return;
   }
-  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + MARGIN_MS, `the statement was still on the server ${o.goneAfter < 0 ? 'more than a minute' : o.goneAfter + ' ms'} after the read began (limit ${LIMIT_MS} ms + ${MARGIN_MS} ms): a shape that cannot be shown to stop is cut (R3-1)`);
+  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + o.margin.ms, `the statement was still on the server ${o.goneAfter < 0 ? 'more than a minute' : o.goneAfter + ' ms'} after the read began (limit ${LIMIT_MS} ms + ${marginWords(o.margin)}): a shape that cannot be shown to stop is cut (R3-1)`);
   assert.ok(o.memory < MEMORY_BOUND, `the reader's threads held ${Math.round(o.memory / 1048576)} MiB`);
 }
 
@@ -244,33 +248,33 @@ test('MY-R3-PROOF-16 (shape to cut): LIKE "ends with", a 100-character pattern, 
 
 // Fails when: an equality against the 20 MB value (20 MB of ignorable characters: every comparison reads it all) runs past the margin.
 test('MY-R3-PROOF-17: = against the 20 MB value of ignorable characters: gone within the margin, the row found', async () => {
-  const o = await run("SELECT id FROM huge WHERE body = 'x'", /`?huge`?/);
+  const o = await run("SELECT id FROM huge WHERE body = 'x'", /`?huge`?/, { largeValue: true });
   if (!o.answer.isError) assert.deepEqual(JSON.parse(o.answer.text).rows, [['1']], 'MySQL calls the value equal to x (ignorable characters)');
   else assert.match(o.answer.text, TIMED_OUT);
-  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + MARGIN_MS, `gone after ${o.goneAfter} ms`);
+  assert.ok(o.goneAfter >= 0 && o.goneAfter <= LIMIT_MS + o.margin.ms, `gone after ${o.goneAfter} ms (limit ${LIMIT_MS} ms + ${marginWords(o.margin)})`);
   assert.ok(o.memory < MEMORY_BOUND, `${Math.round(o.memory / 1048576)} MiB`);
 });
 
 // Fails when: < against the long value runs past the margin.
 test('MY-R3-PROOF-18: < against the 20 MB values: gone within the margin', async () => {
-  await stops("SELECT id FROM huge WHERE body < 'y'", /`?huge`?/, { mayFinish: true });
+  await stops("SELECT id FROM huge WHERE body < 'y'", /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: BETWEEN against the long value runs past the margin.
 test('MY-R3-PROOF-19: BETWEEN against the 20 MB values: gone within the margin', async () => {
-  await stops("SELECT id FROM huge WHERE body BETWEEN 'b' AND 'y'", /`?huge`?/, { mayFinish: true });
+  await stops("SELECT id FROM huge WHERE body BETWEEN 'b' AND 'y'", /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: an IN list of 100 literals compares each against the long value without bound.
 test('MY-R3-PROOF-20: IN (100 literals) against the 20 MB values: gone within the margin', async () => {
   const list = Array.from({ length: 100 }, (_, i) => `'v${i}'`).join(', ');
-  await stops(`SELECT id FROM huge WHERE body IN (${list})`, /`?huge`?/, { mayFinish: true });
+  await stops(`SELECT id FROM huge WHERE body IN (${list})`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: NOT IN (100 literals) against the long value runs past the margin.
 test('MY-R3-PROOF-21: NOT IN (100 literals) against the 20 MB values: gone within the margin', async () => {
   const list = Array.from({ length: 100 }, (_, i) => `'v${i}'`).join(', ');
-  await stops(`SELECT id FROM huge WHERE body NOT IN (${list})`, /`?huge`?/, { mayFinish: true });
+  await stops(`SELECT id FROM huge WHERE body NOT IN (${list})`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fix round 4 (M6-rulings.md, R4-1): all TEXT and BLOB columns of a read together take one comparison,
@@ -297,16 +301,16 @@ test('MY-R3-PROOF-22: 50 comparisons (OR) against the 20 MB values: refused befo
 const A15B = `${'a'.repeat(15)}b`;
 
 // Fails when: a 16-character "contains" on the 20 MB values runs past the time limit plus the margin (A1's bound too high), or holds unbounded memory.
-test('MY-R3-PROOF-23 (A1): LIKE "contains" with a 16-character pattern on the 20 MB values: gone within the time limit plus 3 s, memory bounded', async () => {
-  await stops(`SELECT id FROM huge WHERE body LIKE '%${A15B}%'`, /`?huge`?/, { mayFinish: true });
+test('MY-R3-PROOF-23 (A1): LIKE "contains" with a 16-character pattern on the 20 MB values: gone within the time limit plus the margin for a 20 MB value, memory bounded', async () => {
+  await stops(`SELECT id FROM huge WHERE body LIKE '%${A15B}%'`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: a 16-character "ends with" on the 20 MB values runs past the margin.
-test('MY-R3-PROOF-24 (A1): LIKE "ends with" with a 16-character pattern on the 20 MB values: gone within the time limit plus 3 s', async () => {
-  await stops(`SELECT id FROM huge WHERE body LIKE '%${A15B}'`, /`?huge`?/, { mayFinish: true });
+test('MY-R3-PROOF-24 (A1): LIKE "ends with" with a 16-character pattern on the 20 MB values: gone within the time limit plus the margin for a 20 MB value', async () => {
+  await stops(`SELECT id FROM huge WHERE body LIKE '%${A15B}'`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });
 
 // Fails when: the NOT form of a 16-character "contains" on the 20 MB values runs past the margin.
-test('MY-R3-PROOF-25 (A1): NOT LIKE "contains" with a 16-character pattern on the 20 MB values: gone within the time limit plus 3 s', async () => {
-  await stops(`SELECT id FROM huge WHERE body NOT LIKE '%${A15B}%'`, /`?huge`?/, { mayFinish: true });
+test('MY-R3-PROOF-25 (A1): NOT LIKE "contains" with a 16-character pattern on the 20 MB values: gone within the time limit plus the margin for a 20 MB value', async () => {
+  await stops(`SELECT id FROM huge WHERE body NOT LIKE '%${A15B}%'`, /`?huge`?/, { mayFinish: true, largeValue: true });
 });

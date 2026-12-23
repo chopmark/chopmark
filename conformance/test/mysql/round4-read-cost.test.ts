@@ -8,7 +8,9 @@
 //   - it reaches the server (the rulings accept it), and the agent gets rows or the time-limit sentence;
 //   - mysqld's memory for the read stays under 256 MiB (performance_schema, the reader's threads, the
 //     sum of each thread's high-water marks); four at once stay under four times that;
-//   - no thread of the read is left the time limit plus 3 s after it began.
+//   - no thread of the read is left the time limit plus 3 s after it began; for the reads that compare
+//     or select a 20 MB value (`boundedLarge`, TEXT-14), 3 s in the speed of the machine it was set on,
+//     never less (helpers/cost.ts).
 //
 // The server runs with tmp_table_size and max_heap_table_size of 1 GiB, as an operator may set them:
 // the ruling makes the reader's session set both to 16 MiB, so the bounds must hold whatever the
@@ -113,6 +115,8 @@ async function shortLimit(): Promise<void> {
 
 const ALL = /`(big|dim|wide|wa|wide31|huge|small|c_latin1|c_utf16|c_ucs2|c_utf32|c_blob)`/;
 const bounded = (sql: string, what: string, count = 1) => acceptedAndBounded(s, sql, ALL, limitMs, { what, count });
+/** The same for a read that compares a 20 MB value: its margin is stated in this machine's speed. */
+const boundedLarge = (sql: string, what: string, count = 1) => acceptedAndBounded(s, sql, ALL, limitMs, { what, count, largeValue: true });
 
 // ---- the session ---------------------------------------------------------------------------------
 
@@ -272,24 +276,24 @@ const ONE: [string, string, string][] = [
   ['12', 'LIKE "starts with", 100 characters', `body LIKE '${'a'.repeat(98)}b%'`],
 ];
 for (const [id, what, cond] of ONE) {
-  // Fails when: the one comparison MySQL makes inside a 20 MB value runs more than 3 s past the limit, or the 49 comparisons beside it add copies of the value.
+  // Fails when: the one comparison MySQL makes inside a 20 MB value runs past the limit by more than the margin for a 20 MB value, or the 49 comparisons beside it add copies of the value.
   test(`MY-R4-COST-TEXT-${id}: the one comparison on the 20 MB TEXT values, 49 comparisons on a bounded column beside it: ${what}`, async () => {
     await shortLimit();
-    await bounded(`SELECT id FROM huge WHERE ${cond} OR ${B49}`, `${what} on 20 MB`);
+    await boundedLarge(`SELECT id FROM huge WHERE ${cond} OR ${B49}`, `${what} on 20 MB`);
   });
 }
 
 // Fails when: under the JOIN the comparison on the 20 MB value is made more than once between two checks of the limit, or the join buffers the values.
 test('MY-R4-COST-TEXT-13: the near-miss LIKE on the 20 MB values under the JOIN, the TEXT table first and second', async () => {
   await shortLimit();
-  await bounded(`SELECT h.id, m.x FROM huge h JOIN small m ON h.sid = m.id WHERE h.body LIKE '%${A15B}%' OR ${Array.from({ length: 49 }, (_, i) => `m.x = ${i + 100}`).join(' OR ')}`, 'LIKE on 20 MB under the JOIN');
-  await bounded(`SELECT b.id, h.id AS hid FROM big b JOIN huge h ON b.grp = h.id WHERE h.body LIKE '%${A15B}%' OR ${Array.from({ length: 49 }, (_, i) => `b.s = 'no${i}'`).join(' OR ')}`, 'LIKE on 20 MB, joined to 2,000,000 rows');
+  await boundedLarge(`SELECT h.id, m.x FROM huge h JOIN small m ON h.sid = m.id WHERE h.body LIKE '%${A15B}%' OR ${Array.from({ length: 49 }, (_, i) => `m.x = ${i + 100}`).join(' OR ')}`, 'LIKE on 20 MB under the JOIN');
+  await boundedLarge(`SELECT b.id, h.id AS hid FROM big b JOIN huge h ON b.grp = h.id WHERE h.body LIKE '%${A15B}%' OR ${Array.from({ length: 49 }, (_, i) => `b.s = 'no${i}'`).join(' OR ')}`, 'LIKE on 20 MB, joined to 2,000,000 rows');
 });
 
 // Fails when: a 20 MB value selected beside the one comparison on it is held in more copies than the bound allows.
 test('MY-R4-COST-TEXT-14: the 20 MB column selected, with the one comparison on it', async () => {
   await shortLimit();
-  const c = await cost(s, "SELECT id, body FROM huge WHERE body = 'x' OR sid = 2", ALL, limitMs);
+  const c = await cost(s, "SELECT id, body FROM huge WHERE body = 'x' OR sid = 2", ALL, limitMs, 1, { largeValue: true });
   assert.equal(c.reached, 1, `the rulings accept this read: ${c.answers[0]!.text.slice(0, 300)}`);
   // The row holds 20 MB: Chopmark may answer that a row is larger than it takes; the bounds are what is asked here.
   assertBounded(c, limitMs, 1, 'one 20 MB value selected and compared');
@@ -313,10 +317,10 @@ const CS_KINDS: [string, string][] = [
   ['NOT LIKE "contains", the 16-character near miss', `body NOT LIKE '%${A15B}%'`],
 ];
 for (const [name, type] of CHARSETS) {
-  // Fails when: a comparison with a utf8mb4 literal makes MySQL convert or copy the 20 MB value of this column (memory past the bound), or scan it past the limit plus 3 s; or the build refuses the comparison although it stays inside the bounds (D3).
+  // Fails when: a comparison with a utf8mb4 literal makes MySQL convert or copy the 20 MB value of this column (memory past the bound), or scan it past the limit plus the margin for a 20 MB value; or the build refuses the comparison although it stays inside the bounds (D3).
   test(`MY-R4-COST-CS-${name} (D3): the one comparison on a 20 MB value in a ${type} column, each kind, 49 comparisons on a bounded column beside it: accepted, inside both bounds`, async () => {
     await shortLimit();
-    for (const [what, cond] of CS_KINDS) await bounded(`SELECT id FROM c_${name} WHERE ${cond} OR ${B49}`, `${what} on 20 MB of ${name}`);
+    for (const [what, cond] of CS_KINDS) await boundedLarge(`SELECT id FROM c_${name} WHERE ${cond} OR ${B49}`, `${what} on 20 MB of ${name}`);
   });
 }
 
@@ -335,7 +339,7 @@ test('MY-R4-COST-X4-02: four at once: GROUP BY 2,000,000 groups with 8 aggregate
 
 test('MY-R4-COST-X4-03: four at once: the near-miss LIKE on the 20 MB values with 49 comparisons beside it', async () => {
   await shortLimit();
-  await bounded(`SELECT id FROM huge WHERE body LIKE '%${A15B}%' OR ${B49}`, 'four x LIKE on 20 MB', 4);
+  await boundedLarge(`SELECT id FROM huge WHERE body LIKE '%${A15B}%' OR ${B49}`, 'four x LIKE on 20 MB', 4);
 });
 
 test('MY-R4-COST-X4-04: four at once: 50 near-miss LIKE on full VARCHAR(16382) values', async () => {

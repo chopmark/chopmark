@@ -306,6 +306,8 @@ Ids: MY-* are the plan's cases (8.2, 8.6), K-<file>-<n> the tests of a twin of a
 | H-07 | the fake server records a TLS login: the scramble, and the password in clear after "perform full authentication" | helper-layer.test.ts | passes by design |
 | H-08 | data locks, other connections' statements (performance_schema) and an account's general log are read right | helper-layer.test.ts | passes by design |
 | H-09 | stopping a server ends its process and removes its directory | helper-layer.test.ts | passes by design |
+| H-11 | the margin for a read over a 20 MB value: 3 s at the reference time (1,100 ms) or faster, in proportion when slower; a time that is none is refused | helper-layer.test.ts | passes by design (no server) |
+| H-12 | the time bound uses the margin of the read, flat or measured, and a failure names it | helper-layer.test.ts | passes by design (no server) |
 | FACT-01 | MY-VIS-02 fact: a foreign key declared on a table an account has no privilege on is invisible to it; INNODB_FOREIGN needs PROCESS; restrict_fk_on_non_standard_key is ON | engine-facts.test.ts | passes by design (engine only) |
 | FACT-02 | MY-VIS-03 fact: triggers are visible only with TRIGGER on the table, with their definer | engine-facts.test.ts | passes by design |
 | FACT-03 | MY-REC-03 fact: a FOR SHARE read waits on another transaction's uncommitted insert of the same marker key; a plain read sees nothing at once; after a rollback no row and no wait | engine-facts.test.ts | passes by design |
@@ -670,7 +672,7 @@ makes it fail.
 | Ruling | File | Cases |
 |---|---|---|
 | R3-1 the shape | round3-read-shape.test.ts | MY-R3-READ-A01..A55 (55 accepted reads, exact rows), R001..R129 (129 refused before any connection, each with a positive anchor in the reader's general log), CANON-01..04 (Chopmark's own statement), WORDS-01, 01b, 02 (the refusal's sentence) |
-| R3-1 the proof duty | round3-read-proof.test.ts | MY-R3-PROOF-01..22 (2,000,000-row table and a 20 MB value; time-limit reply, thread gone within limit + 3 s, reader memory under 128 MiB) |
+| R3-1 the proof duty | round3-read-proof.test.ts | MY-R3-PROOF-01..22 (2,000,000-row table and a 20 MB value; time-limit reply, thread gone within limit + 3 s (for the 20 MB value: plus the margin for a 20 MB value, `helpers/cost.ts`), reader memory under 128 MiB) |
 | R3-1 around the statement | round3-read-slots.test.ts | MY-R3-SLOT-01..05 |
 | R3-1 accounts, R3-5 administrators | round3-accounts.test.ts | MY-R3-ACC-01..07 |
 | R3-2 | round3-copies.test.ts | MY-R3-COPY-01..03 |
@@ -819,7 +821,8 @@ Assumptions added in this round:
 
 - `round3-read-proof.test.ts`, MY-R3-PROOF-23..25 (Addendum A1, live): "contains", "ends with" and
   NOT "contains" with a 16-character pattern (15 `a` then `b`, the worst form) on the two 20 MB
-  values, gone within the time limit plus 3 s, reader memory under 128 MiB.
+  values, gone within the time limit plus the margin for a 20 MB value (3 s on the machine it was set
+  on, in proportion on a slower one: `helpers/cost.ts`), reader memory under 128 MiB.
 - `round6-read-parser.test.ts` (87 cases; written by a helper of T6, reviewed by T6):
   MY-R6-A1-01..12 (A1: 16 accepted, 17 refused naming 16, for "contains", "ends with" and both NOT
   forms; "starts with" 100 accepted, 101 refused naming 100; 16 emoji accepted, 17 refused, so
@@ -917,7 +920,8 @@ performance_schema's (per thread: the sum of the high-water marks; globally: the
 TRUNCATE). Scripts: `engines/T7/probe/` (`probe.mjs`, `gen.mjs`); results: `engines/T7/ev/*.out`.
 
 Four kinds of read that R4-1 accepts break its bounds (256 MiB of mysqld memory per read; no thread
-left the time limit plus 3 s after the read began):
+left the time limit plus 3 s after the read began; for reads over a 20 MB value the suite now states
+the 3 s in the machine's own speed, `helpers/cost.ts`):
 
 | Id | The read | Measured | The smallest rule that closes it |
 |---|---|---|---|
@@ -1112,7 +1116,7 @@ SERIALIZABLE), OPEN-N4-04, -05 (95 MiB and less). The two cost files after the c
 |---|---|---|
 | D1 | round4-read-cost.test.ts | MY-R4-COST-SET-03: `read_buffer_size` 131072, `range_optimizer_max_mem_size` 8388608, `max_sort_length` 1024 on the reader's session while a read waits; the server runs with 8 MiB, 0 and 8192 |
 | D2 | round4-read-kinds.test.ts; round4-read-cost.test.ts | MY-R4-FOUR-03: 8 aggregate items accepted (COUNT(*) and COUNT(DISTINCT) among them; with 4 key columns), 9 refused naming 8. MY-R4-COST-ITEM-10: the widest grouped read still accepted (4 VARCHAR(528) key columns, MIN and MAX of four more), one and four at once, inside both bounds |
-| D3 | round4-read-cost.test.ts | MY-R4-COST-CS-latin1, -utf16, -ucs2, -utf32, -blob: the one comparison on a 20 MB value in each, in =, IN (100 texts), BETWEEN and the four LIKE forms, 49 comparisons on a bounded column beside it: accepted, inside both bounds |
+| D3 | round4-read-cost.test.ts | MY-R4-COST-CS-latin1, -utf16, -ucs2, -utf32, -blob: the one comparison on a 20 MB value in each, in =, IN (100 texts), BETWEEN and the four LIKE forms, 49 comparisons on a bounded column beside it: accepted, inside both bounds (time: the margin for a 20 MB value) |
 
 **D3, measured** (`engines/T7/ev/d3.out`, `d3b.out`; a plain client, Chopmark's statement with
 utf8mb4 hex literals, the full reader session of C1 and D1; 20,000,000 bytes of `a` per value: 20 M
