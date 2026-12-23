@@ -6,7 +6,8 @@
 // read that the grammar accepts and that breaks these bounds is a product defect; the grammar is cut
 // until none exists." So each read is either refused before any connection, or it reaches the
 // server and stays inside both bounds (256 MiB of mysqld memory per read; no thread left the time
-// limit plus 3 s after it began). A build that only does what M6-rulings.md says in words cannot
+// limit plus 3 s after it began; for the reads over the 20 MB values, 3 s in the speed of the machine
+// it was set on, never less: helpers/cost.ts). A build that only does what M6-rulings.md says in words cannot
 // make them green; no case tolerates a run past a bound.
 //
 //   N1  GROUP BY whose groups lie in runs, with a VARCHAR in the group's row (the key, or MIN/MAX of
@@ -97,6 +98,8 @@ async function limit(ms: number): Promise<void> {
 
 const ALL = /`(runs|huge|multi)`/;
 const open = (sql: string, what: string, count = 1) => cutOrBounded(s, sql, ALL, limitMs, { what, count });
+/** The same for a read over the 20 MB values: its margin is stated in this machine's speed. */
+const openLarge = (sql: string, what: string) => cutOrBounded(s, sql, ALL, limitMs, { what, largeValue: true });
 
 // ---- N1 ----------------------------------------------------------------------------------------------
 
@@ -111,19 +114,19 @@ test('MY-R4-OPEN-N1-01: GROUP BY a VARCHAR column whose 32 groups lie in runs, w
 // Fails when: every 20 MB column of a row is selected at once: MySQL holds each value more than twice (330 MiB for six, 439 MiB for eight, measured).
 test('MY-R4-OPEN-N4-01: SELECT * of a row with six 20 MB TEXT values', async () => {
   await limit(LONG_MS);
-  await open('SELECT * FROM multi', 'six 20 MB columns selected');
+  await openLarge('SELECT * FROM multi', 'six 20 MB columns selected');
 });
 
 // Fails when: COUNT(col) is taken on many columns of unbounded type: MySQL holds about 95 MiB per 20 MB value (382 MiB for four, 763 MiB for eight, measured).
 test('MY-R4-OPEN-N4-02: COUNT of each of six 20 MB TEXT columns', async () => {
   await limit(LONG_MS);
-  await open(`SELECT ${B6.map((c, i) => `COUNT(${c}) AS n${i + 1}`).join(', ')} FROM multi`, 'COUNT of six 20 MB columns');
+  await openLarge(`SELECT ${B6.map((c, i) => `COUNT(${c}) AS n${i + 1}`).join(', ')} FROM multi`, 'COUNT of six 20 MB columns');
 });
 
 // Fails when: the same through both sides of a self-join (1,984 MiB measured for 8 + 8).
 test('MY-R4-OPEN-N4-03: COUNT of six 20 MB TEXT columns on both sides of a self-join (12 items)', async () => {
   await limit(LONG_MS);
-  await open(`SELECT ${B6.map((c, i) => `COUNT(x.${c}) AS n${i + 1}, COUNT(y.${c}) AS m${i + 1}`).join(', ')} FROM multi x JOIN multi y ON x.id = y.id`, 'COUNT of 6 + 6 columns of 20 MB');
+  await openLarge(`SELECT ${B6.map((c, i) => `COUNT(x.${c}) AS n${i + 1}, COUNT(y.${c}) AS m${i + 1}`).join(', ')} FROM multi x JOIN multi y ON x.id = y.id`, 'COUNT of 6 + 6 columns of 20 MB');
 });
 
 // Addendum 2, C3: the worst JSON document (269 MiB for one 20 MB value of control characters) is a stated
@@ -131,7 +134,7 @@ test('MY-R4-OPEN-N4-03: COUNT of six 20 MB TEXT columns on both sides of a self-
 // Fails when: two 20 MB TEXT values selected in one read (the most C3 allows) cost more than the bound (95 MiB measured), or the read is refused.
 test('MY-R4-OPEN-N4-04 (C3): two ordinary 20 MB TEXT values selected in one read: accepted, and inside both bounds', async () => {
   await limit(LONG_MS);
-  const c = await cost(s, 'SELECT b1, b2 FROM multi', ALL, limitMs);
+  const c = await cost(s, 'SELECT b1, b2 FROM multi', ALL, limitMs, 1, { largeValue: true });
   assert.equal(c.reached, 1, `C3 accepts two columns of unbounded type: ${c.answers[0]!.text.slice(0, 300)}`);
   // The row holds 40 MB: Chopmark may answer that a row is larger than it takes; the bounds are what is asked.
   assertBounded(c, limitMs, 1, 'two 20 MB values selected');
@@ -140,7 +143,7 @@ test('MY-R4-OPEN-N4-04 (C3): two ordinary 20 MB TEXT values selected in one read
 // Fails when: the same two values through both sides of a self-join (two items, two mentions: C3) cost more than the bound.
 test('MY-R4-OPEN-N4-05 (C3): one 20 MB TEXT column through both sides of a self-join: accepted, and inside both bounds', async () => {
   await limit(LONG_MS);
-  const c = await cost(s, 'SELECT x.b1, y.b1 AS other FROM multi x JOIN multi y ON x.id = y.id', ALL, limitMs);
+  const c = await cost(s, 'SELECT x.b1, y.b1 AS other FROM multi x JOIN multi y ON x.id = y.id', ALL, limitMs, 1, { largeValue: true });
   assert.equal(c.reached, 1, `C3 counts x.b1 and y.b1 as two mentions, which it accepts: ${c.answers[0]!.text.slice(0, 300)}`);
   assertBounded(c, limitMs, 1, 'one 20 MB column, both sides of a self-join');
 });
@@ -150,10 +153,10 @@ test('MY-R4-OPEN-N4-05 (C3): one 20 MB TEXT column through both sides of a self-
 // Fails when: an IN list with one number among 99 texts is sent as it is: MySQL cannot search it as a sorted list and compares the 20 MB value of ignored characters with every text inside one row (3.2 to 3.4 s past the limit, 1.2 s past KILL, measured).
 test('MY-R4-OPEN-N3-01: IN (one number and 99 texts) on the 20 MB TEXT value of characters the collation ignores', async () => {
   await limit(SHORT_MS);
-  await open(`SELECT id FROM huge WHERE body IN (${Array.from({ length: 100 }, (_, j) => (j === 0 ? '1' : `'w${j}'`)).join(', ')})`, 'IN (1, 99 texts) on 20 MB');
+  await openLarge(`SELECT id FROM huge WHERE body IN (${Array.from({ length: 100 }, (_, j) => (j === 0 ? '1' : `'w${j}'`)).join(', ')})`, 'IN (1, 99 texts) on 20 MB');
 });
 
 test('MY-R4-OPEN-N3-02: NOT IN (99 texts and TRUE) on the same value', async () => {
   await limit(SHORT_MS);
-  await open(`SELECT id FROM huge WHERE body NOT IN (${Array.from({ length: 100 }, (_, j) => (j === 99 ? 'TRUE' : `'w${j}'`)).join(', ')})`, 'NOT IN (99 texts, TRUE) on 20 MB');
+  await openLarge(`SELECT id FROM huge WHERE body NOT IN (${Array.from({ length: 100 }, (_, j) => (j === 99 ? 'TRUE' : `'w${j}'`)).join(', ')})`, 'NOT IN (99 texts, TRUE) on 20 MB');
 });

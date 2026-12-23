@@ -616,7 +616,8 @@ the DISPUTES file and is ruled on; it is never bent to pass.
   `performance_schema.memory_summary_by_thread_by_event_name`, polled every 25 ms, under 128 MiB.
   A read of the 20 MB value may finish inside the limit; it must then simply be gone. For the two
   shapes reported to cut (MY-R3-PROOF-15, -16), the ruling's own rule is tested: refused before
-  any connection, or gone within the margin.
+  any connection, or gone within the margin. The margin is 3 s; for the reads of the 20 MB values it
+  is 3 s on the machine it was set on, in proportion on a slower one (A-R7-10).
 - **A-R3-8. Permits and connections.** The read permits are `maxConcurrentDatabaseWork`; init runs
   with the default (4) and gives the reader `MAX_USER_CONNECTIONS` 6. The review page's health
   check is `GET <prefix>/health`, answering `{"reachable": ...}`, at most once every 5 s. A read is
@@ -713,7 +714,11 @@ ruling goes to the DISPUTES file and is ruled on; it is never bent to pass. The 
   its marks with it, the server-wide rise of every memory event to its high-water mark after a
   TRUNCATE (performance_schema's own tables left out) is read too, and the larger number counts.
   "Gone" is: no thread of the reader runs a statement
-  that names the proof's tables. Time is counted from the moment the test sent the read.
+  that names the proof's tables. Time is counted from the moment the test sent the read. The bound
+  is the time limit plus 3 s. For a read that compares or selects a 20 MB value, the 3 s holds on
+  the machine it was set on, whose MySQL makes the reference comparison in 1.1 s; the test file
+  measures this machine's time for it and scales the 3 s by the two times' ratio, never below 3 s
+  (helpers/cost.ts).
 - **A-R7-11. The maximum of a dimension is what the 4,000-character text can hold.** "IN lists of
   100 literals of 1,000 characters, 50 times" cannot be written: the text holds about 3,900
   characters of literals in all. The cases use the largest forms that fit (three 1,000-character
@@ -1002,7 +1007,8 @@ Generated columns (F1, and G1 of Addendum 7: a virtual generated column is never
   20 MB LONGTEXT values; the eight `u` columns read the same one (the audit used eight values; the
   buffers are per column either way).
 - **A-R9-G8. The proof bounds.** R4-1's two (helpers/cost.ts: peak under 256 MiB per read, four times
-  that for four; no thread of the read left at the time limit plus 3 s), and "back to where it was":
+  that for four; no thread of the read left at the time limit plus 3 s; these reads touch no
+  20 MB value, so the 3 s is flat), and "back to where it was":
   from a flushed table cache, after the reads (one or four at once, then twenty one by one, each on a
   new connection of Chopmark's), mysqld's memory events hold at most 16 MiB more than after the same
   reads of plain columns of the same declared types (`vplain`: the table cache keeps each table's own

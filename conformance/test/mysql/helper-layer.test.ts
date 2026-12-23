@@ -11,6 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { makeCertificates } from '../helpers/certs.ts';
+import { assertBounded, FLAT_MARGIN, marginFor, type Cost } from './helpers/cost.ts';
 import { FakeMysql } from './helpers/fake-mysql.ts';
 import { checksum, dataLocks, generalLogOf, historyMark, metadataLocks, openTransactions, rowsAsText, snapshot, statementsSince } from './helpers/inspect.ts';
 import { scratchDir, startMysql, textConnection, FIRST_PORT, LAST_PORT, type MysqlServer, type TextConnection } from './helpers/mysql-server.ts';
@@ -323,6 +324,25 @@ test('H-09 stopping a server ends its process and removes its directory', async 
   await other.stop();
   assert.equal(existsSync(dir), false);
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
+});
+
+// Fails when: the margin for reads over a 20 MB value is not 3 s times this machine's time over the reference's 1,100 ms, or falls below 3 s, or a measurement that is no time is taken.
+test('H-11 the margin for a read over a 20 MB value: 3 s at the reference time or faster, in proportion when slower; a time that is none is refused', () => {
+  assert.equal(marginFor(1100), 3000);
+  assert.equal(marginFor(550), 3000);
+  assert.equal(marginFor(2200), 6000);
+  for (const none of [0, -1, NaN, Infinity, -Infinity]) assert.throws(() => marginFor(none), /must be a positive number/, String(none));
+});
+
+// Fails when: the bound does not use the margin the read was measured under, or a failure does not say which margin it was and the measurement behind it.
+test('H-12 the time bound uses the margin of the read, flat or measured, and a failure names it', () => {
+  const read = (goneAfter: number, margin: Cost['margin']): Cost => ({ answers: [], goneAfter, memory: 0, margin, reached: 1 });
+  const slow = { ms: marginFor(2200), measuredMs: 2200 };
+  assertBounded(read(3300, FLAT_MARGIN), 300, 1, 'flat');
+  assert.throws(() => assertBounded(read(3301, FLAT_MARGIN), 300, 1, 'flat'), /3301 ms after it began \(time limit 300 ms \+ 3000 ms\)/);
+  assertBounded(read(6300, slow), 300, 1, 'slow');
+  assert.throws(() => assertBounded(read(6301, slow), 300, 1, 'slow'), /6301 ms after it began \(time limit 300 ms \+ 6000 ms, .*in 2200 ms/);
+  assert.throws(() => assertBounded(read(-1, slow), 300, 1, 'slow'), /more than a minute/);
 });
 
 async function waitUntil(check: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
