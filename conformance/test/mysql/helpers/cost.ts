@@ -15,8 +15,9 @@
 // is stated in this machine's speed: 3 s times R / 1.1 s, never less than 3 s, where R is this
 // machine's own time for the reference comparison, measured on the test's own server before the
 // first such read starts. Every other read keeps the flat 3 s. Nothing outside the measurement
-// changes the margin. R is taken while other test files run, so it holds the load of that moment too:
-// a machine that measures 1.1 s when idle measured 1.3 to 1.9 s in a run beside other work.
+// changes the margin. R is the fastest of three runs, so that other work on the machine at that moment
+// widens the margin as little as it can; it is still taken while other test files run, and a machine
+// that measures 1.1 s when idle can measure more in a run beside other work.
 
 import assert from 'node:assert/strict';
 import { sleep } from '../../helpers/chopmark.ts';
@@ -56,9 +57,10 @@ const REFERENCE_SCHEMA = 'margin_reference';
 
 /**
  * This machine's time (ms) for the reference comparison: a 16-character "contains" that nearly
- * matches everywhere, on one value of 20,000,000 characters; the median of three runs after one
- * that is not timed. It runs as root in a schema of its own, which Chopmark's accounts are not
- * granted, on a connection of its own. The schema and the connection's thread are gone when it
+ * matches everywhere, on one value of 20,000,000 characters; the fastest of three runs after one
+ * that is not timed. The fastest, because other work on the machine can only make a run slower: the
+ * fastest run is the nearest to the machine's own speed, and gives the tightest margin. It runs as
+ * root in a schema of its own, which Chopmark's accounts are not granted, on a connection of its own. The schema and the connection's thread are gone when it
  * returns, so nothing of it is in what a read is measured by afterwards.
  */
 async function referenceTime(mysql: MysqlServer, watcher: MysqlScenario['db']): Promise<number> {
@@ -76,7 +78,7 @@ async function referenceTime(mysql: MysqlServer, watcher: MysqlScenario['db']): 
         if (run > 0) times.push(performance.now() - started);
         assert.equal(found, '0', 'the reference comparison matches nothing');
       }
-      return times.sort((a, b) => a - b)[1]!;
+      return Math.min(...times);
     } finally {
       await root.exec(`DROP DATABASE ${REFERENCE_SCHEMA}`);
     }
