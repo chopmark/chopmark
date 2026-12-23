@@ -3,6 +3,11 @@
 //
 //   node tools/listing-versions.mjs
 //
+// It also checks the lock file beside the Claude plugin (plugins/claude/package-lock.json): it
+// must agree with plugins/claude/package.json and lock every platform package at one version.
+// That version can only be locked once it is public on npm, so a lock that still names the
+// version before is said, not failed.
+//
 // It reads files only. docs/RELEASING.md says when to change these files.
 
 import { readFileSync } from 'node:fs';
@@ -38,8 +43,34 @@ const wrong = found.filter(([, v]) => v !== version).map(([where, v]) => `${wher
 const mcpName = json('npm/chopmark/package.json').mcpName;
 if (mcpName !== server.name) wrong.push(`npm/chopmark/package.json, mcpName is ${JSON.stringify(mcpName)}, and server.json names ${JSON.stringify(server.name)}`);
 
+// The lock beside the Claude plugin: what `npx -y chopmark@<version>` installs, by integrity.
+const lockNotes = [];
+{
+  const wanted = json('plugins/claude/package.json').dependencies?.chopmark;
+  const packages = json('plugins/claude/package-lock.json').packages ?? {};
+  const locked = packages['node_modules/chopmark'];
+  const at = 'plugins/claude/package-lock.json';
+  if (!locked) wrong.push(`${at} does not lock the package chopmark`);
+  else {
+    if (locked.version !== wanted) wrong.push(`${at} locks chopmark ${JSON.stringify(locked.version)}, and plugins/claude/package.json asks for ${JSON.stringify(wanted)}`);
+    for (const [name, range] of Object.entries(locked.optionalDependencies ?? {})) {
+      const one = packages[`node_modules/${name}`];
+      if (range !== locked.version) wrong.push(`${at}: chopmark ${locked.version} asks for ${name} ${JSON.stringify(range)}, not exactly its own version`);
+      if (!one) wrong.push(`${at} does not lock ${name}`);
+      else if (one.version !== locked.version) wrong.push(`${at} locks ${name} ${JSON.stringify(one.version)}, and chopmark ${JSON.stringify(locked.version)}`);
+      else if (!one.integrity) wrong.push(`${at} locks ${name} without an integrity value`);
+    }
+    if (!locked.integrity) wrong.push(`${at} locks chopmark without an integrity value`);
+    const others = Object.keys(packages).filter((k) => k !== '' && k !== 'node_modules/chopmark' && !(k.slice('node_modules/'.length) in (locked.optionalDependencies ?? {})));
+    if (others.length > 0) wrong.push(`${at} locks packages chopmark does not ask for: ${others.join(', ')}`);
+    if (locked.version === wanted && wanted !== version) lockNotes.push(`${at} still locks chopmark ${wanted}. Once ${version} is public on npm, lock it (docs/RELEASING.md, "After the npm packages are approved").`);
+  }
+}
+
 if (wrong.length > 0) {
   console.error(`tools/listing-versions.mjs: Cargo.toml says ${version}, but:\n  ${wrong.join('\n  ')}`);
   process.exit(1);
 }
 console.log(`The listing files name ${version}, and mcpName is ${mcpName}.`);
+for (const note of lockNotes) console.log(`Note: ${note}`);
+if (lockNotes.length === 0) console.log(`plugins/claude/package-lock.json locks chopmark ${version} and its platform packages.`);

@@ -24,6 +24,7 @@ When you enable the plugin, it asks for the agent token (stored in Claude Code's
 ## What this plugin runs, sends and fetches
 
 - It runs `npx -y chopmark@<version> mcp`, with the exact version written in this plugin's `.mcp.json`. npx downloads the `chopmark` npm package at that version and the one platform package for your computer (`@chopmark/darwin-arm64`, `@chopmark/darwin-x64`, `@chopmark/linux-x64` or `@chopmark/linux-arm64`). No package runs an install script.
+- `package-lock.json` in this folder records those packages at this plugin's version, each with its integrity value, so a reader or a scanner can check what `npx` installs. The plugin installs nothing from it.
 - `chopmark mcp` is a bridge. It reads MCP messages from Claude, sends each to the `chopmark serve` already running on this machine, with the agent token in the `Authorization` header, and passes serve's answers back. It talks only to `http` on `localhost`, `127.0.0.1` or `[::1]`, and refuses any other address.
 - It never starts serve, never reads Chopmark's data directory, and sends nothing anywhere else. Chopmark has no telemetry.
 - The agent gets five tools from serve: `describe`, `read`, `propose`, `status` and `propose_undo`. None of them writes to the database.

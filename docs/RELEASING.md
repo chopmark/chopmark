@@ -92,6 +92,8 @@ Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `
 - `plugins/claude/.claude-plugin/plugin.json`: `version`. `plugins/claude/.mcp.json`: `chopmark@<version>` in `args`.
 - `plugins/cursor/.cursor-plugin/plugin.json`: `version`. `plugins/cursor/mcp.json`: `chopmark@<version>` in `args`.
 
+`plugins/claude/package.json` and `plugins/claude/package-lock.json` are not set in step 1. They lock what `npx -y chopmark@<version>` installs (the launcher and the four platform packages, each with its integrity value), so the Claude directory's scan can check it. A version can be locked only once it is public on npm, so they change after the publish (below). Until then they name the version before, and `tools/listing-versions.mjs` says so without failing.
+
 `npm/chopmark/package.json` holds `mcpName`, `io.github.chopmark/chopmark`, the registry name in `server.json`; `tools/npm-pack.mjs` copies it into the published launcher, and the registry checks it there. The registry name is permanent. Publishing under `io.github.chopmark` needs an owner of the `chopmark` GitHub organisation.
 
 At 0.4.0 the sentence that began "Until 0.4.0 is on npm" was removed from the README's "Connect an agent over stdio", and the status lines in the README and `docs/NOTES.md` were brought in line with the PostgreSQL versions CI has passed on.
@@ -101,6 +103,15 @@ At 0.4.0 the sentence that began "Until 0.4.0 is on npm" was removed from the RE
 ```sh
 npm view chopmark@<version> mcpName              # io.github.chopmark/chopmark
 npx -y chopmark@<version> mcp </dev/null; echo $?   # 0: the bridge starts, and exits when its input ends
+```
+
+Then lock the new version beside the Claude plugin, and commit both files:
+
+```sh
+cd plugins/claude
+npm pkg set dependencies.chopmark=<version>
+npm install --package-lock-only --ignore-scripts   # writes package-lock.json; installs nothing
+cd ../.. && node tools/listing-versions.mjs
 ```
 
 ### The official MCP Registry
@@ -129,7 +140,7 @@ The interactive `mcp-publisher login github` grants only a personal namespace. I
 - **mcpservers.org.** First time: the form at mcpservers.org/submit, with the registry name.
 - **GitHub MCP Registry** (github.com/mcp). Look a few days after publishing to the official registry; if Chopmark is not there, write to GitHub as its blog of October 2025 says.
 
-The README gives no install buttons. A VS Code link by registry name (`vscode:mcp/by-name/io.github.chopmark/chopmark`) and a Cursor install link were drafted but not tested; add one only after it works from the README on a real machine.
+The README has two install links, in "Connect an agent over stdio": one for VS Code and one for Cursor. Both give `npx -y chopmark mcp` with no version, so they need no change at a release. The VS Code link was followed to its `vscode:` address; the Cursor link was not tried inside Cursor. A VS Code link by registry name (`vscode:mcp/by-name/io.github.chopmark/chopmark`) was drafted and not tested; it is not in the README.
 
 ## Provenance while the repository is private
 
