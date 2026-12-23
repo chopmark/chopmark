@@ -268,10 +268,13 @@ async function holdOpen(rowId: string, t: { diagnostic(message: string): void })
   assert.deepEqual(killsIn(window), [], 'no KILL reached MySQL');
   // Recovery's rounds went for the lock the apply holds, and read nothing of the change without it (A-R7-W2).
   const locks = window.filter((e) => e.command === 'Query' && /GET_LOCK/i.test(e.argument));
-  const applyLock = lockCall(locks[0]?.argument ?? '')?.name;
+  // The apply's lock is the one its own session took. Not the first lock call in the log: a last
+  // recovery round for the change of the test before this one can come after this proposal.
+  const applyLock = lockCall(locks.find((e) => e.thread === open[0]!.id)?.argument ?? '')?.name;
   assert.ok(applyLock, 'the apply took its named lock');
-  const tries = locks.slice(1).filter((e) => lockCall(e.argument)?.name === applyLock);
-  assert.ok(tries.length >= 3, `recovery tried the change's lock in each round: ${tries.length} tries`);
+  const tries = locks.filter((e) => e.thread !== open[0]!.id && lockCall(e.argument)?.name === applyLock);
+  const seen = locks.map((e) => `${e.thread}:${lockCall(e.argument)?.name.slice(-24)}/${lockCall(e.argument)?.timeout}`).join(' ');
+  assert.ok(tries.length >= 3, `recovery tried the change's lock in each round: ${tries.length} tries. The apply's session is ${open[0]!.id}; the lock calls in the writer's log since the proposal, as thread:name/timeout: ${seen}`);
   assert.ok(tries.every((e) => lockCall(e.argument)!.timeout === '0'), 'recovery does not wait for the lock');
   const without = new Set(tries.map((e) => e.thread));
   const reads = window.filter((e) => without.has(e.thread) && isMarkerRead(e.argument, id));
