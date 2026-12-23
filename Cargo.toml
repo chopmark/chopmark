@@ -10,7 +10,7 @@ publish = false
 # Every version is pinned exactly; Cargo.lock pins the rest of the tree.
 [dependencies]
 # Async runtime: sockets, timers, signals.
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync"] }
+tokio = { version = "=1.54.2", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync"] }
 # HTTP/1.1 server for the review page and the MCP endpoint.
 hyper = { version = "=1.13.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
@@ -59,4 +59,4 @@ strip = true
 
 # Tests only: a paused clock for the timing of retries.
 [dev-dependencies]
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "macros", "test-util"] }
+tokio = { version = "=1.54.2", default-features = false, features = ["rt", "macros", "test-util"] }
