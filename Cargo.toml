@@ -34,7 +34,7 @@ hmac = { version = "=0.13.0", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 getrandom = { version = "=0.4.4", default-features = false }
 # Terminal settings for hidden input (already in the tree through tokio).
-libc = { version = "=0.2.191", default-features = false }
+libc = { version = "=0.2.192", default-features = false }
 # Encrypted connections to Postgres: TLS (rustls) with its default cryptography
 # provider, aws-lc-rs (design section 16.1), and its async adapter. aws-lc is C
 # and assembly, so building needs a C compiler; it runs on any processor.
