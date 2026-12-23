@@ -13,6 +13,12 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # 0.3 removes the iterator methods that postgres-protocol 0.6 calls, so the build fails.
+      # Take it when postgres-protocol asks for it.
+      - dependency-name: fallible-iterator
+        update-types:
+          - version-update:semver-major
 
   - package-ecosystem: github-actions
     directory: /

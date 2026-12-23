@@ -2,7 +2,7 @@
 
 For a reader new to Chopmark. The contract is [INTERFACE.md](INTERFACE.md); the reasons are in [DESIGN.md](DESIGN.md). This page says where things are.
 
-The code is a neutral core and one adapter per database engine (design section 27). Postgres is the only engine; its files are in `src/engine/postgres/`. The core reaches them only through `src/engine/mod.rs`. Elsewhere on this page a Postgres file is named without its folder (`catalog.rs` is `src/engine/postgres/catalog.rs`).
+The code is a neutral core and one adapter per database engine (design section 27). Postgres is the engine every build has; its files are in `src/engine/postgres/`. MySQL is a preview behind the cargo feature `mysql`, which the released program is built with; its files are in `src/engine/mysql/` and are listed under [The MySQL engine](#the-mysql-engine). The core reaches an engine only through `src/engine/mod.rs`. Elsewhere on this page a Postgres file is named without its folder (`catalog.rs` is `src/engine/postgres/catalog.rs`).
 
 ## The files
 
@@ -54,6 +54,32 @@ The code is a neutral core and one adapter per database engine (design section 2
 | `src/canonical.rs` | Canonical JSON, the text every digest is taken over. |
 | `src/util.rs` | Small helpers: random bytes, ids, hashes, times (and local times, from the system's zone rules), shell quoting. |
 | `assets/fonts/` | The two typefaces the pages use (Hanken Grotesk, Commit Mono; Latin), embedded in the binary, and their licence texts (SIL Open Font License 1.1). |
+
+## The MySQL engine
+
+A preview (`docs/NOTES.md` says what that means). The adapter adds no crate: the client is Chopmark's own.
+
+| File | What it owns |
+|---|---|
+| `src/engine/mysql/mod.rs`, `engine.rs` | The MySQL engine behind the boundary. Built once at serve start from the configuration; it connects to nothing until asked. |
+| `src/engine/mysql/url.rs` | Which MySQL addresses are accepted, and why every other form is refused before any connection is made. |
+| `src/engine/mysql/auth.rs` | The login: the handshake, the request for encryption, and `caching_sha2_password` as a strict state machine. |
+| `src/engine/mysql/wire.rs` | Chopmark's MySQL client: the wire protocol, only the part Chopmark needs, and a refusal for everything else. |
+| `src/engine/mysql/tls.rs` | Encryption for MySQL connections: the client builds its own configuration and takes none from elsewhere. |
+| `src/engine/mysql/conn.rs` | Opening a connection as one of Chopmark's accounts. Every connection the adapter uses is new and goes through `open`. |
+| `src/engine/mysql/settings.rs` | The session settings Chopmark fixes on every connection, and reads back. |
+| `src/engine/mysql/sql.rs` | How Chopmark writes MySQL SQL: names come only from the catalog or the configuration. |
+| `src/engine/mysql/catalog.rs` | What Chopmark reads of a table from `information_schema`, as the writer, and what it decides from it. |
+| `src/engine/mysql/describe.rs` | `describe` on MySQL: what the agent is told about each chosen table. |
+| `src/engine/mysql/narrow.rs` | The narrow read: which SELECT the `read` tool takes, and the rules that bound what one read may cost. |
+| `src/engine/mysql/read.rs` | The `read` tool: one narrow read as the reader, with its time and size limits. |
+| `src/engine/mysql/preview.rs` | Propose: the preview, on a new writer connection with the settings fixed and checked. |
+| `src/engine/mysql/apply.rs` | Apply and recovery: the write of an approved change, and what is decided after a lost reply. |
+| `src/engine/mysql/marker.rs` | The marker tables: whether a change was applied is read from `chopmark.applied`. |
+| `src/engine/mysql/grants.rs` | What Chopmark's two accounts may reach. Neither can read the other's grants, so each checks itself. |
+| `src/engine/mysql/init.rs` | `chopmark init` on MySQL. MySQL commits each account, grant and table at once and none can be rolled back, so every check that can refuse comes before the first statement that changes anything. |
+
+`src/engine/documents/` and `src/engine/mongodb/` hold parts written ahead for a MongoDB engine: the change model, the value forms and the login's arithmetic, with their tests. No module names them, so no build compiles them, and no release has them.
 
 ## The path of a change
 
