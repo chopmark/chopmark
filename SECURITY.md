@@ -8,7 +8,7 @@ Please do not open a public issue or discussion for a vulnerability.
 
 Chopmark has one maintainer. They will acknowledge your report as soon as they can. There is no promised number of days.
 
-Please include the version (`chopmark version`), the Postgres version, what you did and what you saw. Steps that reproduce it help most.
+Please include the version (`chopmark version`), the database and its version (Postgres or MySQL), what you did and what you saw. Steps that reproduce it help most.
 
 ## How disclosure works
 
