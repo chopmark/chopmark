@@ -11,8 +11,8 @@
     "test": "node run.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "2.4.0",
-    "mysql2": "3.25.0",
+    "@modelcontextprotocol/client": "2.6.0",
+    "mysql2": "3.27.0",
     "pg": "8.23.1"
   }
 }
