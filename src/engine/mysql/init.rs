@@ -33,7 +33,7 @@ use crate::init_common::*;
 use crate::model::Action;
 use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::prompt::Io;
-use crate::term::{Line, Printer, Refusal, columns, wrap};
+use crate::term::{Line, Printer, Refusal, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word, uuid_v4};
 use serde::Serialize;
 use std::path::Path;
@@ -958,26 +958,14 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         marker_sealed: false,
         marker_lost_at: None,
     };
+    let renewed = crate::config::renew_own_gitignore(&options.dir)?;
     match &plan {
         Some(plan) => crate::replace::finish(&options.dir, plan, &database.label, config_text(&config)?.as_bytes())?,
         None => save(&options.dir, &config)?,
     }
     let cwd = &options.cwd;
-    let mut written = vec![(shown_path(&config_path(&options.dir), cwd), "the accounts' passwords; keep it private and out of git".to_string())];
-    let mut after: Vec<Line> = Vec::new();
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let client_path = options.client.as_deref().filter(|c| *c == "claude").map(|_| options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json")));
-    if let Some(path) = &client_path {
-        write_client_config(path, &mcp_url, &token)?;
-        written.push((shown_path(path, cwd), "settings with the agent token; keep it out of git".into()));
-        let git = ignore_in_git(path)?;
-        let (value, lines) = git_lines(&git, path, cwd);
-        written.push((shown_path(&git.file, cwd), value));
-        after = lines;
-    }
-    let mut lines = vec![Line::blank(), Line::heading("Files")];
-    lines.extend(columns(2, &written, 32));
-    lines.extend(after);
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token)?;
     if let Some(plan) = &plan {
         let (records, from, from_database, _why, folder) = plan.moved();
         let what = if !from_database.is_empty() && from_database != database.database { format!("database {from_database}, not {}", database.database) } else { format!("{from}, not {}", database.label) };
@@ -993,7 +981,9 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         ));
         lines.push(Line::plain(format!("    {}", shown_path(folder, cwd))));
     }
-    if client_path.is_none() {
+    if let Some(entry) = by_hand {
+        lines.extend(entry);
+    } else if client.is_none() {
         lines.extend([
             Line::blank(),
             Line::heading("Agent"),

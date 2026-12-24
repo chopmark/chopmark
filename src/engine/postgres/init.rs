@@ -16,14 +16,14 @@
 use crate::catalog::{
     Compatibility, TableInfo, TableSettings, compatibility, list_tables, read_identity, read_installation_id, read_table, table_label,
 };
-use crate::config::{Config, Limits, Roles, config_path, process_env, save_config};
+use crate::config::{Config, Limits, Roles, config_path, process_env, renew_own_gitignore, save_config};
 use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::pg::{Conn, ConnInfo, Login, PgError, role_url};
 use crate::privileges::{problem_parts, public_lines};
 use crate::prompt::Io;
 use crate::sql::{Ident, qualified_visible, quote_literal, quote_own_name, quote_visible};
 use crate::init_common::*;
-use crate::term::{Line, Printer, Refusal, and_list, columns, wrap};
+use crate::term::{Line, Printer, Refusal, and_list, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1151,6 +1151,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     };
     // The last two steps on the data directory: the records of another database are
     // moved aside and the new configuration saved, together (replace.rs).
+    let renewed = renew_own_gitignore(&options.dir)?;
     match &plan {
         Some(plan) => {
             let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
@@ -1160,23 +1161,10 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         None => save_config(&options.dir, &config)?,
     }
     let cwd = &options.cwd;
-    let mut written = vec![(shown_path(&config_path(&options.dir), cwd), "the roles' passwords; keep it private and out of git".to_string())];
-    let mut after: Vec<Line> = Vec::new();
 
     // 9. The MCP client configuration, kept out of git.
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let client_path = options.client.as_deref().filter(|c| *c == "claude").map(|_| options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json")));
-    if let Some(path) = &client_path {
-        write_client_config(path, &mcp_url, &token)?;
-        written.push((shown_path(path, cwd), "settings with the agent token; keep it out of git".into()));
-        let git = ignore_in_git(path)?;
-        let (value, lines) = git_lines(&git, path, cwd);
-        written.push((shown_path(&git.file, cwd), value));
-        after = lines;
-    }
-    let mut lines = vec![Line::blank(), Line::heading("Files")];
-    lines.extend(columns(2, &written, 32));
-    lines.extend(after);
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "roles", renewed, &mcp_url, &token)?;
     if let Some(plan) = &plan {
         let (records, from, from_database, why, folder) = plan.moved();
         // Which database they were for, as briefly as tells the two apart.
@@ -1199,7 +1187,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         ));
         lines.push(Line::plain(format!("    {}", shown_path(folder, cwd))));
     }
-    if client_path.is_none() {
+    if let Some(entry) = by_hand {
+        lines.extend(entry);
+    } else if client.is_none() {
         // Two values to paste, each alone on its line; the agent token only inside the header.
         lines.extend([
             Line::blank(),
@@ -1216,7 +1206,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
 
     // 10. What to do next, as commands that work as printed; then where the passwords are
     // kept, and the fix (ruling P1-3).
-    lines.extend(next_steps(options, &entries, client_path.as_deref()));
+    lines.extend(next_steps(options, &entries, client.as_deref()));
     lines.extend(separate_user_lines());
     out.lines(&lines);
     Ok(0)
