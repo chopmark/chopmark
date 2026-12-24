@@ -3071,3 +3071,6 @@ true there. The unit tests in `src/replace.rs` cover those steps.
   passwords, which were changed.
 - DD-L6-67 to -72 and -74 fail: init exits 1 and names only the file it could not use.
 - The controls DD-L6-57 and -66 pass, and so do all cases of the first two rounds in these files.
+
+Runs after the fix, on the same machine: DD-L6-50 to -75 and MY-MSG-08 to -10 pass, with the cases of the first two
+rounds in these files. The cases of `socket-first-contact.test.ts` that need a listener of another user skip here.
