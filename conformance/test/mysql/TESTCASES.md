@@ -2833,3 +2833,63 @@ Runs before the build, on Postgres 16, 17 and 18: PG-L4-13 to -15 fail (the func
 owner, in the preview and in the apply), PG-L4-16 fails (it ran as `chopmark_writer`, and the proposal was
 then refused for want of the row), PG-L4-17 fails (it ran as the tables' owner in the apply), and PG-L4-18
 passes and must keep passing.
+
+## The third audit's leads 4 and 6 (written before the fix)
+
+Lead 6: init in a cloned repository followed a link named `.chopmark/serve.lock` and wrote its process
+id over the file the link points to. Lead 4: MySQL init, given a socket and no `socket-peer-uid`, took
+the expected user from whoever listens there and then sent that listener the owner's login. (PG-L4 above is
+another lead, of the fixes' own review.) The wanted behaviour is the owner's. DD-L6-01 to -18 are in
+`../data-dir-links.test.ts` (Postgres), DD-L6-19 to -21 in `data-dir-links.test.ts` and MY-L4 in
+`socket-first-contact.test.ts`. New helpers: `../helpers/links.ts` and `helpers/other-user.ts`.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| DD-L6-01 | ../data-dir-links.test.ts | init in a git clone whose `.chopmark/serve.lock` is a link, with nothing listening at the address: refused, naming `serve.lock` as a link; the target keeps its content, mode and modification time | 6 |
+| DD-L6-02 | ../data-dir-links.test.ts | The same with a database that answers: nothing is made in the directory or the database | 6 |
+| DD-L6-03 | ../data-dir-links.test.ts | A link to a file that does not exist: refused, and the file is not made | 6 |
+| DD-L6-04 | ../data-dir-links.test.ts | A `serve.lock` with a second hard link: refused, and the file keeps its content | 6 |
+| DD-L6-05, -06 | ../data-dir-links.test.ts | A `serve.lock` that is a folder, or a named pipe: refused as not a plain file | 6 |
+| DD-L6-07 | ../data-dir-links.test.ts | `init --replace` with a linked `serve.lock`: refused; the directory and the roles' passwords stay | 6 |
+| DD-L6-08 | ../data-dir-links.test.ts | serve with a linked `serve.lock`: refused | 6 |
+| DD-L6-09 | ../data-dir-links.test.ts | `config.json.next` as a link, when `init --replace` moves records aside: refused, naming it; nothing is written through it, and the directory and the roles' passwords stay | 6 |
+| DD-L6-10, -11 | ../data-dir-links.test.ts | The same for a folder, and for a named pipe | 6 |
+| DD-L6-12 | ../data-dir-links.test.ts | `moving-aside.json` as a link to a file that does not exist: the same, and the file is not made | 6 |
+| DD-L6-13 | ../data-dir-links.test.ts | `moving-aside.json` as a named pipe: refused, naming it, with no wait on it | 6 |
+| DD-L6-14 | ../data-dir-links.test.ts | A plain `config.json.next` left by an interrupted run: `init --replace` goes on, and the left file is replaced, not written into | 6 |
+| DD-L6-15 | ../data-dir-links.test.ts | Control: a plain `moving-aside.json` left by an interrupted run still stops `init --replace` | 6 |
+| DD-L6-16 | ../data-dir-links.test.ts | No `--dir` and no `CHOPMARK_DIR`, and `.chopmark` is a link (to a folder; to nothing): refused, saying to pass `--dir`; nothing is written | 6 |
+| DD-L6-17 | ../data-dir-links.test.ts | Control: `--dir` or `CHOPMARK_DIR` that names a link to a folder works | 6 |
+| DD-L6-18 | ../data-dir-links.test.ts | Control: a first init, an init after a failed one that left a plain `serve.lock`, `init --replace` and serve | 6 |
+| DD-L6-19 | data-dir-links.test.ts | DD-L6-01 for the MySQL init over a socket; no login is sent | 6 |
+| DD-L6-20 | data-dir-links.test.ts | The same over TLS to a port where nothing listens | 6 |
+| DD-L6-21 | data-dir-links.test.ts | The same for a socket that does not exist and no `socket-peer-uid`: the link is what init names | 6 |
+| MY-L4-01 | socket-first-contact.test.ts | A socket served by init's own user, no `socket-peer-uid`: init goes on to the login and names the user and the uid | 4 |
+| MY-L4-02 | socket-first-contact.test.ts | The same with a real server: set up, the uid recorded, the user named | 4 |
+| MY-L4-03 | socket-first-contact.test.ts | A socket served by another user and no terminal (also with "yes" waiting in a pipe): no login bytes, not 0, and `socket-peer-uid=<uid>` named | 4 |
+| MY-L4-04 | socket-first-contact.test.ts | The same in a terminal: init asks before it sends anything, showing the socket, the user and the uid; "no" or an empty answer sends nothing | 4 |
+| MY-L4-05 | socket-first-contact.test.ts | The same, confirmed: init goes on to the login | 4 |
+| MY-L4-06 | socket-first-contact.test.ts | `init --replace`, no `socket-peer-uid`, another uid recorded: refused, naming the recorded uid; no login bytes; config.json stays | 4 |
+| MY-L4-07 | socket-first-contact.test.ts | Control: the same with an explicit `socket-peer-uid`: goes on | 4 |
+| MY-L4-08 | socket-first-contact.test.ts | Control: `init --replace` where the recorded uid is the socket's user | 4 |
+| MY-L4-09, -10 | socket-first-contact.test.ts | Controls: the right `socket-peer-uid` sets Chopmark up; a wrong one is refused with no login bytes | 4 |
+
+MY-L4-03 to -05 run the listener as `nobody` through `sudo -n`, and skip where that does not work.
+
+### Runs (leads 4 and 6, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-01, -02, -04, -07, -08, -19 and -20 fail: the file outside held only a process id. DD-L6-03 fails:
+  the link's target was made.
+- DD-L6-05 and -06 fail on the message alone: init refused already, with the system's error ("Is a
+  directory", "Operation not supported"). DD-L6-21 fails on the message alone: init names the socket, as it
+  looks at the socket before it takes the lock, and the file outside is not touched.
+- DD-L6-09 fails: the new configuration, with both roles' passwords, was in the file outside. DD-L6-10
+  fails: init ran its SQL, gave the roles new passwords, and only then failed, without naming the entry.
+  DD-L6-11 fails: after its SQL, init waited on the pipe until the test ended it. DD-L6-12 fails: the
+  link's target was made. DD-L6-13 fails: init waited on the pipe. DD-L6-14 fails: init wrote into the left
+  file. DD-L6-16 fails: init ended with 0 and set Chopmark up through the link.
+- MY-L4-01 and -02 fail: init went on and named no user. MY-L4-06 fails: the listener got the password.
+- MY-L4-03 to -05 skip on this machine, so they were not observed with a real second user. In a simulation
+  outside the repository (init was told that the listener is `nobody`), all three fail: the listener got the
+  password, and nothing was asked. Against a stand-in that asks as wanted, they pass.
+- The controls pass: DD-L6-15, -17 and -18, MY-L4-07 to -10.

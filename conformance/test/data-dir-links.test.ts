@@ -1,0 +1,340 @@
+// Links and other odd entries in the data directory. The default data directory is .chopmark in
+// the current folder, so in a cloned repository its entries can be what the repository's author
+// chose. init used to open serve.lock through a link, empty the file the link points to, and
+// write its process id there, before it connected. It wrote config.json.next and
+// moving-aside.json through a link in the same way.
+//
+// Wanted: taking the lock never follows a link, and refuses before anything is written; nothing
+// is written through an entry at the two other names; init without --dir refuses a .chopmark that
+// is itself a link. The cases, DD-L6-01 to DD-L6-18, are listed in mysql/TESTCASES.md ("The third
+// audit's leads 4 and 6"); DD-L6-19 and later are in mysql/data-dir-links.test.ts.
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { runCli, startServer, type CliResult } from './helpers/chopmark.ts';
+import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
+import { A_LINK, canary, refusedEntry, tree } from './helpers/links.ts';
+import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
+
+const SCHEMA = 'CREATE TABLE t (id integer PRIMARY KEY, v text);';
+
+let cluster: Cluster;
+
+before(async () => {
+  cluster = await startCluster();
+});
+
+after(() => cluster?.stop());
+
+interface Ground {
+  /** The case's own folder, which holds the project folder and the files outside it. */
+  root: string;
+  project: string;
+  /** <project>/.chopmark; not made. */
+  dir: string;
+  /** This case's --role-prefix: the roles belong to the whole cluster. */
+  prefix: string;
+}
+
+function ground(name: string): Ground {
+  const root = join(cluster.dir, name);
+  const project = join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  return { root, project, dir: join(project, '.chopmark'), prefix: `p_${name}` };
+}
+
+/** A database of the case's own. */
+const database = (name: string) => createAppDatabase(cluster, name, SCHEMA);
+
+/** An address where nothing listens (the port is reserved for this test process). */
+async function deadUrl(): Promise<string> {
+  return `postgres://nobody:dummy-password@127.0.0.1:${await freePort()}/x`;
+}
+
+function init(g: Ground, url: string, options: { args?: string[]; dir?: string | null; env?: Record<string, string>; cwd?: string; timeoutMs?: number } = {}): Promise<CliResult> {
+  const dir = options.dir === null ? [] : ['--dir', options.dir ?? g.dir];
+  return runCli(['init', ...dir, '--tables', 'public.t', '--role-prefix', g.prefix, '--apply', ...(options.args ?? [])], {
+    cwd: options.cwd ?? g.project,
+    env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE, ...(options.env ?? {}) },
+    timeoutMs: options.timeoutMs ?? 30_000,
+  });
+}
+
+async function initialised(g: Ground, url: string): Promise<void> {
+  const result = await init(g, url);
+  assert.equal(result.code, 0, `the first init failed:\n${result.stdout}\n${result.stderr}`);
+}
+
+/** The case's roles and their password verifiers. */
+async function roles(g: Ground): Promise<string[]> {
+  const db = await cluster.connect();
+  try {
+    const found = await db.query('SELECT rolname, rolpassword FROM pg_authid WHERE starts_with(rolname, $1) ORDER BY rolname', [`${g.prefix}_`]);
+    return found.rows.map((r: { rolname: string; rolpassword: string }) => `${r.rolname} ${r.rolpassword}`);
+  } finally {
+    await db.end();
+  }
+}
+
+const config = (dir: string) => readFileSync(join(dir, 'config.json'), 'utf8');
+const mkfifo = (path: string) => execFileSync('mkfifo', [path]);
+
+// ---- serve.lock ---------------------------------------------------------------------------
+
+test('DD-L6-01: init in a clone whose .chopmark/serve.lock is a link refuses and leaves the file it points to alone, though the connection would fail', async () => {
+  const g = ground('clone');
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=tests', '-c', 'user.email=tests', '-c', 'core.symlinks=true', ...args], {
+      cwd,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      stdio: 'pipe',
+    });
+  const outside = canary(join(g.root, 'canary.txt'));
+  mkdirSync(g.dir);
+  symlinkSync('../../canary.txt', join(g.dir, 'serve.lock'));
+  git(g.project, 'init', '--quiet');
+  git(g.project, 'add', '.chopmark/serve.lock');
+  git(g.project, 'commit', '--quiet', '-m', 'A repository with a data directory');
+  git(g.root, 'clone', '--quiet', 'project', 'cloned');
+  const clone = join(g.root, 'cloned');
+  assert.equal(readlinkSync(join(clone, '.chopmark', 'serve.lock')), '../../canary.txt', 'the clone holds the link');
+  const was = tree(join(clone, '.chopmark'));
+
+  const result = await init(g, await deadUrl(), { dir: null, cwd: clone });
+  outside.unchanged('init in the clone');
+  refusedEntry(result, 'serve.lock', A_LINK, 'init in the clone');
+  assert.deepEqual(tree(join(clone, '.chopmark')), was);
+});
+
+test('DD-L6-02: a first init with a database that answers refuses such a link too, and nothing is made in the database', async () => {
+  const g = ground('live');
+  const url = await database('live');
+  mkdirSync(g.dir);
+  const outside = canary(join(g.root, 'canary.txt'), 'private\n', 0o600);
+  symlinkSync(outside.path, join(g.dir, 'serve.lock'));
+  const was = tree(g.project);
+  const result = await init(g, url);
+  outside.unchanged('init');
+  refusedEntry(result, 'serve.lock', A_LINK, 'init');
+  assert.deepEqual(tree(g.project), was);
+  assert.deepEqual(await roles(g), []);
+});
+
+test('DD-L6-03: a serve.lock that is a link to a file that does not exist is refused, and the file is not made', async () => {
+  const g = ground('dangling');
+  mkdirSync(g.dir);
+  const target = join(g.root, 'not-there.txt');
+  symlinkSync(target, join(g.dir, 'serve.lock'));
+  const result = await init(g, await deadUrl());
+  assert.ok(!existsSync(target), 'init made the file the link points to');
+  refusedEntry(result, 'serve.lock', A_LINK, 'init');
+});
+
+test('DD-L6-04: a serve.lock with a second hard link is refused, and the file keeps its content', async () => {
+  const g = ground('hard');
+  mkdirSync(g.dir);
+  const outside = canary(join(g.root, 'canary.txt'));
+  linkSync(outside.path, join(g.dir, 'serve.lock'));
+  const result = await init(g, await deadUrl());
+  outside.unchanged('init');
+  refusedEntry(result, 'serve.lock', A_LINK, 'init');
+});
+
+for (const [id, kind, make] of [
+  ['DD-L6-05', 'folder', (path: string) => mkdirSync(path)],
+  ['DD-L6-06', 'named pipe', mkfifo],
+] as const) {
+  test(`${id}: a serve.lock that is a ${kind} is refused, and the message says it is not a plain file`, async () => {
+    const g = ground(kind === 'folder' ? 'lockfolder' : 'lockpipe');
+    mkdirSync(g.dir);
+    make(join(g.dir, 'serve.lock'));
+    const was = tree(g.project);
+    const result = await init(g, await deadUrl());
+    refusedEntry(result, 'serve.lock', A_LINK, 'init');
+    assert.deepEqual(tree(g.project), was);
+  });
+}
+
+test('DD-L6-07: init --replace refuses a serve.lock that became a link; the configuration and the roles stay as they were', async () => {
+  const g = ground('replaced');
+  const url = await database('replaced');
+  await initialised(g, url);
+  const outside = canary(join(g.root, 'canary.txt'));
+  rmSync(join(g.dir, 'serve.lock'), { force: true });
+  symlinkSync(outside.path, join(g.dir, 'serve.lock'));
+  const was = tree(g.project);
+  const before = await roles(g);
+  assert.equal(before.length, 2);
+  const result = await init(g, url, { args: ['--replace'] });
+  outside.unchanged('init --replace');
+  refusedEntry(result, 'serve.lock', A_LINK, 'init --replace');
+  assert.deepEqual(tree(g.project), was);
+  assert.deepEqual(await roles(g), before);
+});
+
+test('DD-L6-08: serve refuses a serve.lock that is a link', async () => {
+  const g = ground('served');
+  await initialised(g, await database('served'));
+  const outside = canary(join(g.root, 'canary.txt'));
+  rmSync(join(g.dir, 'serve.lock'), { force: true });
+  symlinkSync(outside.path, join(g.dir, 'serve.lock'));
+  const was = tree(g.project);
+  const port = await freePort();
+  // A serve that starts would keep running: it is ended, and what it said is in the error.
+  const result = await runCli(['serve', '--dir', g.dir, '--port', String(port)], { cwd: g.project, timeoutMs: 10_000 }).catch((error: Error) => error);
+  outside.unchanged('serve');
+  assert.ok(!(result instanceof Error), `serve kept running: ${String(result)}`);
+  refusedEntry(result, 'serve.lock', A_LINK, 'serve');
+  assert.deepEqual(tree(g.project), was);
+});
+
+// ---- config.json.next and moving-aside.json -----------------------------------------------
+
+/** A directory set up for one database, with one record, and the address of another: init --replace must move the record aside. */
+async function readyToMove(name: string): Promise<{ g: Ground; url: string }> {
+  const g = ground(name);
+  await initialised(g, await database(`${name}_a`));
+  mkdirSync(join(g.dir, 'changes'), { recursive: true });
+  writeFileSync(join(g.dir, 'changes', '0.json'), '{}\n', { mode: 0o600 });
+  return { g, url: await database(`${name}_b`) };
+}
+
+/** init --replace refused, and the directory and the roles' passwords are as they were, so the old configuration still works. */
+async function replaceRefuses(g: Ground, url: string, name: string, what: RegExp, outside: () => void): Promise<void> {
+  const was = tree(g.dir).filter((line) => !line.startsWith('serve.lock '));
+  const before = await roles(g);
+  // An init that opens a named pipe waits for ever; it is ended, and that is a failure too.
+  const result = await init(g, url, { args: ['--replace'] }).catch((error: Error) => error);
+  outside();
+  assert.ok(!(result instanceof Error), `init --replace did not end: ${String(result)}`);
+  refusedEntry(result, name, what, 'init --replace');
+  assert.deepEqual(tree(g.dir).filter((line) => !line.startsWith('serve.lock ')), was, 'the data directory changed');
+  assert.deepEqual(await roles(g), before, 'the roles\' passwords changed, so the configuration in place no longer works');
+}
+
+test('DD-L6-09: config.json.next as a link: init --replace refuses, and the new configuration with its passwords is not written through it', async () => {
+  const { g, url } = await readyToMove('next');
+  const outside = canary(join(g.root, 'outside.txt'));
+  symlinkSync(outside.path, join(g.dir, 'config.json.next'));
+  await replaceRefuses(g, url, 'config.json.next', A_LINK, () => {
+    outside.unchanged('init --replace');
+    assert.ok(lstatSync(join(g.dir, 'config.json')).isFile(), 'config.json became the link');
+  });
+});
+
+for (const [id, kind, make] of [
+  ['DD-L6-10', 'folder', (path: string) => mkdirSync(path)],
+  ['DD-L6-11', 'named pipe', mkfifo],
+] as const) {
+  test(`${id}: config.json.next as a ${kind}: init --replace refuses, naming it`, async () => {
+    const { g, url } = await readyToMove(kind === 'folder' ? 'nextfolder' : 'nextpipe');
+    make(join(g.dir, 'config.json.next'));
+    await replaceRefuses(g, url, 'config.json.next', A_LINK, () => {});
+  });
+}
+
+test('DD-L6-12: moving-aside.json as a link to a file that does not exist: init --replace refuses, and the file is not made', async () => {
+  const { g, url } = await readyToMove('marker');
+  const target = join(g.root, 'not-there.txt');
+  symlinkSync(target, join(g.dir, 'moving-aside.json'));
+  // init removes its marker at the end, so what it wrote through the link is looked for outside.
+  await replaceRefuses(g, url, 'moving-aside.json', A_LINK, () => assert.ok(!existsSync(target), 'init made the file the link points to'));
+});
+
+test('DD-L6-13: moving-aside.json as a named pipe: init --replace refuses, naming it, and does not wait on it', async () => {
+  const { g, url } = await readyToMove('markerpipe');
+  mkfifo(join(g.dir, 'moving-aside.json'));
+  await replaceRefuses(g, url, 'moving-aside.json', A_LINK, () => {});
+});
+
+test('DD-L6-14: a plain config.json.next left by an interrupted run is replaced, not written into, and init --replace goes on', async () => {
+  const { g, url } = await readyToMove('leftover');
+  // A second name for the left file shows whether it was written into.
+  const left = canary(join(g.dir, 'config.json.next'), '{"left": "by an interrupted run"}\n');
+  const witness = join(g.root, 'witness.json');
+  linkSync(left.path, witness);
+  const old = config(g.dir);
+  const result = await init(g, url, { args: ['--replace'] });
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  assert.notEqual(config(g.dir), old, 'the new configuration is in place');
+  assert.ok(!existsSync(join(g.dir, 'config.json.next')) && !existsSync(join(g.dir, 'moving-aside.json')));
+  assert.equal(readFileSync(witness, 'utf8'), '{"left": "by an interrupted run"}\n', 'init wrote into the left file');
+  assert.equal(statSync(join(g.dir, 'config.json')).mode & 0o7777, 0o600, 'the configuration has the left file\'s mode');
+});
+
+test('DD-L6-15 (control): a plain moving-aside.json left by an interrupted run still stops init --replace, and is left as it was', async () => {
+  const { g, url } = await readyToMove('markerleft');
+  const left = canary(join(g.dir, 'moving-aside.json'), 'not json\n', 0o600);
+  const before = await roles(g);
+  const result = await init(g, url, { args: ['--replace'] });
+  assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+  assert.match(unwrapped(result.stderr), /moving-aside\.json is there, which means init --replace stopped/);
+  left.unchanged('init --replace');
+  assert.deepEqual(await roles(g), before);
+});
+
+// ---- .chopmark itself ---------------------------------------------------------------------
+
+test('DD-L6-16: without --dir and CHOPMARK_DIR, init refuses a .chopmark that is itself a link, and says to pass --dir', async () => {
+  for (const there of [true, false]) {
+    const name = there ? 'dirlink' : 'dirlinkdangling';
+    const g = ground(name);
+    const url = await database(name);
+    const real = join(g.root, 'elsewhere');
+    if (there) mkdirSync(real);
+    symlinkSync('../elsewhere', g.dir);
+    const result = await init(g, url, { dir: null });
+    const label = there ? 'a link to a folder' : 'a link to nothing';
+    const all = `${label}:\n${result.stdout}\n${result.stderr}`;
+    assert.notEqual(result.code, 0, `init did not refuse ${all}`);
+    const said = unwrapped(result.stderr);
+    assert.match(said, /--dir\b/, `the message does not say to pass --dir. ${all}`);
+    assert.match(said.replace(/\S*\/\S*/g, ' '), /\blink/i, `the message does not say it is a link. ${all}`);
+    assert.deepEqual(existsSync(real) ? readdirSync(real) : null, there ? [] : null, `init wrote through the link. ${all}`);
+    assert.deepEqual(await roles(g), [], `init changed the database. ${all}`);
+  }
+});
+
+test('DD-L6-17 (control): --dir or CHOPMARK_DIR that names a link to a folder works as before', async () => {
+  for (const how of ['option', 'variable']) {
+    const g = ground(`named${how}`);
+    const real = join(g.root, 'elsewhere');
+    mkdirSync(real);
+    symlinkSync(real, g.dir);
+    const url = await database(`named${how}`);
+    const result = await init(g, url, how === 'option' ? {} : { dir: null, env: { CHOPMARK_DIR: g.dir } });
+    assert.equal(result.code, 0, `${how}:\n${result.stdout}\n${result.stderr}`);
+    assert.ok(existsSync(join(real, 'config.json')), how);
+    assert.ok(lstatSync(g.dir).isSymbolicLink(), how);
+  }
+});
+
+// ---- ordinary directories -----------------------------------------------------------------
+
+test('DD-L6-18 (control): a first init, an init after a failed one that left a plain serve.lock, init --replace and serve all work', async () => {
+  const fresh = ground('fresh');
+  await initialised(fresh, await database('fresh'));
+
+  const g = ground('ordinary');
+  const url = await database('ordinary');
+  mkdirSync(g.dir);
+  const failed = await init(g, await deadUrl(), { dir: null });
+  assert.equal(failed.code, 1, `${failed.stdout}\n${failed.stderr}`);
+  assert.match(unwrapped(failed.stderr), /Nothing was changed\./);
+  const lock = join(g.dir, 'serve.lock');
+  assert.match(readFileSync(lock, 'utf8'), /^\d+\n$/, 'the failed init left its lock file');
+  assert.deepEqual(readdirSync(g.dir), ['serve.lock']);
+
+  const first = await init(g, url, { dir: null });
+  assert.equal(first.code, 0, `${first.stdout}\n${first.stderr}`);
+  const old = config(g.dir);
+  const again = await init(g, url, { args: ['--replace'] });
+  assert.equal(again.code, 0, `${again.stdout}\n${again.stderr}`);
+  assert.notEqual(config(g.dir), old);
+  assert.ok(lstatSync(lock).isFile());
+  const server = await startServer({ cwd: g.project, dir: g.dir });
+  await server.stop();
+});
