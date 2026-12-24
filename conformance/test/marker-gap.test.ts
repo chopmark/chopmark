@@ -6,7 +6,7 @@
 // or on a marker table.
 //
 // The trigger function only calls nextval on a witness sequence (nextval survives a rollback) and
-// writes one line to the server's log. The cases, PG-L1-01 to PG-L1-09, are listed in
+// writes one line to the server's log. The cases, PG-L1-01 to PG-L1-10, are listed in
 // mysql/TESTCASES.md ("The third audit's leads").
 
 import assert from 'node:assert/strict';
@@ -269,5 +269,24 @@ test("PG-L1-09: a first init refuses, naming the grant, when the operator's defa
     assert.equal(result.code, 1, `init accepted the grant; planter holds TRIGGER on chopmark.installation: ${held}`);
     assert.ok(namesGrant(said, 'TRIGGER', /chopmark"?\."?(installation|applied)/), said);
     assert.equal(held, 'false', 'the SQL was rolled back');
+  });
+});
+
+test("PG-L1-10: the refusal of a read-only right from the operator's default privileges says that the REVOKE it offers also changes other tables", async (t) => {
+  await onFreshGround(async (g) => {
+    await g.operator.query('ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO planter');
+    const result = await runCli(initArgs(g, '--apply'), initOptions(g));
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    const said = result.stderr.replace(/\s+/g, ' ');
+    t.diagnostic(said);
+    assert.ok(namesGrant(said, 'SELECT', /chopmark"?\."?(installation|applied)/), said);
+    const offered = /ALTER DEFAULT PRIVILEGES [^;]*;/g;
+    assert.match(said, offered, 'the refusal offers the statement');
+    // The wording is open: one sentence, outside the SQL, on other tables or on tables made later.
+    const warned = said
+      .replace(offered, '. ')
+      .split(/[.:]\s/)
+      .some((part) => /\b(other|future|later|new|every|all|any)\b[^.]*\btables?\b|\btables?\b[^.]*\b(later|from now on|in (the )?future|elsewhere)\b/i.test(part) && !/holds a right/.test(part));
+    assert.ok(warned, `nothing says that the REVOKE also takes the default away for other tables: ${said}`);
   });
 });
