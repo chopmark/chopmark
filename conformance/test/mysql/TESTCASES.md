@@ -2689,3 +2689,38 @@ recovery look is held at the fault proxy); PG-R52-01 and PG-R52-02 in `../page-d
 `../setup-pages.test.ts`; PG-R52-06 in `../app-script.test.ts` (the script holds "Still not
 reachable."); review-pages' "every change page …" and PG-R42-01 changed as MY-R6-01 and MY-R42-01.
 R51 on Postgres: PG-R44-01 (the Postgres Database page never says "preview") already holds it.
+
+## The third audit's leads (Postgres only; written before the fix)
+
+A source-only audit left three leads about code of another database role that runs with Chopmark's
+authority on Postgres. These cases settle them by observation and stay as regression tests. The
+wanted behaviour is the owner's: init refuses, naming the object or the grant, and a planted trigger
+never runs; a table whose CHECK reaches a user's function is not supported, and the function never
+runs as the writer. The files are in `..`: `marker-gap.test.ts`, `json-code.test.ts` and
+`json-operator-class.test.ts`. New helpers: `startCli` in `../helpers/chopmark.ts` (a command whose
+standard input stays open) and `../helpers/unseen-update.ts`.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-01, -02 | marker-gap.test.ts | Another role makes the schema `chopmark`, `installation` and a BEFORE INSERT trigger while init waits at "Type apply to run" (init run by the database owner; by a superuser): the trigger never runs, and init refuses, naming the schema's owner | 1 |
+| PG-L1-03 | marker-gap.test.ts | A role holds USAGE on the schema and TRIGGER on `installation` before `init --replace`: init refuses, naming the grant of TRIGGER; a trigger the role adds at the prompt never runs | 1 |
+| PG-L1-04 | marker-gap.test.ts | The grants and the trigger both arrive at the prompt: refused, naming the trigger, which never runs | 1 |
+| PG-L1-05 | marker-gap.test.ts | A trigger uncommitted when init's SQL starts, committed while init waits for the table: it never runs (a check without a lock before it is not enough) | 1 |
+| PG-L1-06 | marker-gap.test.ts | Control: a trigger there before `init --replace` starts is refused by name | 1 |
+| PG-L1-07 | marker-gap.test.ts | USAGE or CREATE on the schema, SELECT or INSERT on `applied`, TRIGGER on `installation`, each held by another role: `init --replace` refuses, naming it, and leaves config.json as it was; with none left, init runs | 1 |
+| PG-L1-08 | marker-gap.test.ts | The same for a grant on one column of a marker table | 1 |
+| PG-L1-09 | marker-gap.test.ts | The operator's default privileges give another role TRIGGER on new tables: a first init refuses, naming the grant, and rolls back | 1 |
+| PG-L2-01, -02 | json-code.test.ts | A CHECK with JSON_OBJECT, or JSON_ARRAY, over an enum with a user's cast to json (Postgres 16 and later): not supported, and the cast function does not run | 2 |
+| PG-L2-03, -04 | json-code.test.ts | A CHECK with JSON_VALUE, or JSON_QUERY, returning a user domain whose CHECK calls a user's function (Postgres 17 and later): the same | 2 |
+| PG-L2-05 | json-code.test.ts | Control: to_json over the same enum is refused | 2 |
+| PG-L3-01 | json-operator-class.test.ts | Control: array_position over json[] fails without a default operator class for json, and runs the class's function with one | 3 |
+| PG-L3-02 | json-operator-class.test.ts | A CHECK that compares json through such a class: not supported, and the class's function does not run | 3 |
+| PG-L3-03 | json-operator-class.test.ts | An insert that leaves out a column whose default compares json through such a class is refused, and the function does not run | 3 |
+
+### Runs (the third audit's leads, before the fix, on release 0.4.0)
+
+- Postgres 16: PG-L1-01 to -05 fail: the trigger ran as the role running init, and init then rolled
+  back. PG-L1-07 to -09 fail: init ended with 0 and named no grant. PG-L2-01, PG-L2-02, PG-L3-02 and
+  PG-L3-03 fail: the function ran as `chopmark_writer`, in the preview and, for the CHECKs, again in
+  the apply that committed. PG-L2-03 and -04 skip. The controls pass.
+- Postgres 17 and 18 (leads 2 and 3 only): the same, and PG-L2-03 and -04 fail in the same way.
