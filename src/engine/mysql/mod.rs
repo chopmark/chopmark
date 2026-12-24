@@ -26,6 +26,7 @@ pub mod grants;
 pub mod init;
 pub mod marker;
 pub mod narrow;
+pub mod peer;
 pub mod preview;
 pub mod read;
 pub mod settings;

@@ -1124,7 +1124,7 @@ impl Io {
 }
 
 /// The user id of the process serving a Unix socket, read without sending or reading
-/// anything, for init to record (and show) before the first login.
+/// anything, for init to judge and show before the first login (peer.rs), and to record.
 #[cfg(unix)]
 pub async fn socket_peer_uid(path: &str, timeout: Duration) -> Result<u32, WireError> {
     let stream = match tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await {

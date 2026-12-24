@@ -21,13 +21,13 @@
 // After the SQL: the marker tables and the mark as made, the accounts as made, both accounts
 // log in over the same channel and pass their own checks of reach, and the configuration is
 // written (version 2, engine "mysql"), with the user id of the socket's peer when init
-// connected over a socket (it is learned here, the first time, and checked on every
+// connected over a socket (agreed on before the first login, in peer.rs, and checked on every
 // connection after).
 
 use super::catalog::{self, TableShape, read_table, support};
 use super::conn::{self, Account, rows};
 use super::sql::{qualified, table_label, text};
-use super::url::{MySqlUrl, Place};
+use super::url::MySqlUrl;
 use crate::config::{Config, Limits, Roles, TableSettings, config_path, process_env};
 use crate::init_common::*;
 use crate::model::Action;
@@ -273,7 +273,7 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     let url_text = options.database_url.clone().unwrap_or_default();
     // The address is read, and any form plan 6.4 does not allow refused, before anything
     // connects or is printed.
-    let mut url = MySqlUrl::parse(url_text.trim()).map_err(|e| Refusal(crate::term::error_text(&e)))?;
+    let url = MySqlUrl::parse(url_text.trim()).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let out = Printer::out();
     out.line(Line::heading(format!("Chopmark {} setup", env!("CARGO_PKG_VERSION"))));
     STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -284,12 +284,9 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     if let Some(why) = crate::replace::before_init(&options.dir) {
         return Err(Refusal(crate::term::error_with_lines(&why)));
     }
-    // Over a socket, the user id of the process serving it, learned now and checked on every
-    // connection after (A10).
-    if let Place::Socket { path, peer_uid: None } = &url.place {
-        let uid = super::wire::socket_peer_uid(path, Duration::from_secs(10)).await.map_err(|e| Refusal(crate::term::error(&format!("Could not reach the socket {path}."), &format!("{e} Nothing was changed."))))?;
-        url = url.with_peer_uid(uid);
-    }
+    // Over a socket, the user who serves it, agreed on now and checked on every connection
+    // after (A10).
+    let url = super::peer::agree(url, &options.dir, io).await?;
     let owner = Account::from_url(url.clone(), None).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let mut admin = conn::open(&owner, limits.lock_timeout_ms, Duration::from_secs(600)).await.map_err(|e| could_not_connect(&url, &e))?;
     admin.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));
