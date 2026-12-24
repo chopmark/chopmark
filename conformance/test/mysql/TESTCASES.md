@@ -2758,3 +2758,21 @@ second installation under another `--role-prefix` is held by PG-P13-03 and -04 i
 Runs before that build, on Postgres 16, 17 and 18: PG-L2-08 to -10 fail in every form, as every SQL/JSON
 expression is refused ("holds a SQL/JSON expression"). PG-L2-11 to -14 pass, and must keep passing:
 each first shows that the function runs when the table's owner updates the row.
+
+### Fourth round (after a second review of the fixes; written before their next build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-11 | marker-gap.test.ts | Default privileges on schemas and, in the schema chopmark, on tables: beside the two statements it offers, the refusal says what each also changes | 1 |
+| PG-L1-12 | marker-gap.test.ts | A right held with grant option and granted on: beside `REVOKE ... CASCADE`, the refusal says that it also takes away what that role granted to others | 1 |
+| PG-L2-15 | operator-class-reach.test.ts | satisfies_hash_partition through VARIADIC, on a table named at run time, in a domain's CHECK, in a stored generated column, in an index predicate: each not supported | 2 |
+| PG-L2-16 | json-code.test.ts | IS JSON on a bytea column stays not supported | 2 |
+| PG-L2-17 | json-code.test.ts | An insert that leaves out a column whose default is IS JSON over a constant is previewed and applied | 2 |
+| PG-L3-07 | operator-class-reach.test.ts | A CHECK that compares rows through a user's class that is not a default one: not supported, and its function does not run | 3 |
+| PG-L3-08 | operator-class-reach.test.ts | The same for IN over ten constants in a virtual generated column, through a hash class that is not a default one (Postgres 18) | 3 |
+| PG-L3-09 | operator-class-reach.test.ts | An insert that leaves out a column whose default compares rows of pg_namespace, whose aclitem column has a user's default class: refused, and its function does not run | 3 |
+| PG-L3-10 | operator-class-reach.test.ts | A CHECK that compares rows of integers stays supported, and an update is applied | 3 |
+
+Runs before that build: PG-L3-07 and PG-L3-09 fail on Postgres 16, 17 and 18 and PG-L3-08 on 18 (it
+skips before): the function ran as `chopmark_writer`. PG-L1-11 and -12 fail on 16, the one version they
+ran on: the sentence is missing. PG-L2-15 to -17 and PG-L3-10 pass on 16, 17 and 18, and must keep passing.
