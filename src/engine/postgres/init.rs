@@ -23,7 +23,7 @@ use crate::privileges::{problem_parts, public_lines};
 use crate::prompt::Io;
 use crate::sql::{Ident, qualified_visible, quote_literal, quote_own_name, quote_visible};
 use crate::init_common::*;
-use crate::term::{Line, Printer, Refusal, and_list, wrap};
+use crate::term::{Line, Printer, Refusal, and_list, label, value, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1163,9 +1163,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let (records, from, from_database, why, folder) = plan.moved();
         // Which database they were for, as briefly as tells the two apart.
         let what = if !from_database.is_empty() && from_database != database.database {
-            format!("database {from_database}, not {}", database.database)
+            format!("database {}, not {}", value(from_database), value(&database.database))
         } else if from != database.label {
-            format!("{from}, not {}", database.label)
+            format!("{}, not {}", label(from), label(&database.label))
         } else {
             format!("another database named like this one ({why})")
         };

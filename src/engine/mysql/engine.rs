@@ -10,6 +10,7 @@ use crate::config::{Config, Limits, Roles, TableSettings};
 use crate::engine::{ApplyOutcome, Described, Engine, Family, ListedObject, PreviewOptions, Promise, ProposalInput, ReadAnswer, RecoveryOutcome, StartReport, Work};
 use crate::model::{Action, Attempt, Cell, Change, DatabaseIdentity, Operation, OrderedMap, TableName, key_text};
 use crate::refusal::Refusal;
+use crate::term::value;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -180,7 +181,7 @@ impl MySqlEngine {
         let limits = &self.limits;
         let reply = super::preview::reply_deadline(limits.statement_timeout_ms.max(limits.lock_timeout_ms));
         // The reader: who it is, and what it can reach and see (audit M4).
-        let mut reader = conn::open(&self.reader, limits.lock_timeout_ms, reply).await.map_err(|e| crate::term::Refusal::from(format!("Could not connect as {}: {e}.", self.roles.reader)))?;
+        let mut reader = conn::open(&self.reader, limits.lock_timeout_ms, reply).await.map_err(|e| crate::term::Refusal::from(format!("Could not connect as {}: {e}.", value(&self.roles.reader))))?;
         reader.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));
         // Ruling R-7: a chosen table that is now a view (or anything but a base table) stops
         // serve, read from the catalog as the reader, before any statement opens it.
@@ -201,17 +202,17 @@ impl MySqlEngine {
                 Err(e) => return Err(crate::term::Refusal::from(format!("Could not read what kind of object each table given to Chopmark is: {}.", conn::catalog_said(&e, limits.catalog_max_bytes)))),
             }
         }
-        let problems = reach.map_err(|e| crate::term::Refusal::from(format!("Could not read what {} can reach: {}.", self.roles.reader, conn::catalog_said(&e, limits.catalog_max_bytes))))?;
+        let problems = reach.map_err(|e| crate::term::Refusal::from(format!("Could not read what {} can reach: {}.", value(&self.roles.reader), conn::catalog_said(&e, limits.catalog_max_bytes))))?;
         if !problems.is_empty() {
             return Err(reach_refusal(&self.roles.reader, &problems));
         }
-        let reader_limit = reader_limit.map_err(|e| crate::term::Refusal::from(format!("Could not read the connection limit of {}: {e}.", self.roles.reader)))?;
+        let reader_limit = reader_limit.map_err(|e| crate::term::Refusal::from(format!("Could not read the connection limit of {}: {e}.", value(&self.roles.reader))))?;
         let reader_limit = reader_limit.first().and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok());
         if let Some((first, read, fix)) = reader_limit_refusal(&self.roles.reader, reader_limit, limits.max_concurrent_database_work) {
             return Err(crate::term::Refusal(crate::term::listed_error(&first, &[read], &fix, "", &[])));
         }
         // The writer: the server, the marker tables, its reach, then the tables.
-        let mut writer = conn::open(&self.writer, limits.lock_timeout_ms, reply).await.map_err(|e| crate::term::Refusal::from(format!("Could not connect as {}: {e}.", self.roles.writer)))?;
+        let mut writer = conn::open(&self.writer, limits.lock_timeout_ms, reply).await.map_err(|e| crate::term::Refusal::from(format!("Could not connect as {}: {e}.", value(&self.roles.writer))))?;
         writer.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));
         let checked: Result<Result<StartReport, crate::term::Refusal>, super::wire::WireError> = async {
             let identity = catalog::read_identity(&mut writer).await?;
@@ -282,7 +283,7 @@ impl MySqlEngine {
             }
             let mut now = self.identity_now(&identity);
             now.installation_id = catalog::read_installation_id(&mut writer).await?;
-            if let Some(difference) = catalog::identity_difference(&config.database, &now) {
+            if let Some(difference) = config.database.shown_difference(&now, catalog::identity_difference) {
                 return Ok(Err(format!("This is not the database Chopmark was set up for: {difference}.").into()));
             }
             let mut objects = Vec::new();
@@ -486,6 +487,7 @@ fn cannot_decide(reason: &str) -> String {
 /// for no limit; None when it could not be read. The first line, what was read, and what to do.
 pub fn reader_limit_refusal(reader: &str, limit: Option<u64>, permits: u64) -> Option<(String, String, String)> {
     let needed = permits.saturating_add(2);
+    let reader = value(reader);
     let limit = match limit {
         None => {
             return Some((
@@ -513,7 +515,7 @@ fn reach_refusal(account: &str, problems: &[grants::Problem]) -> crate::term::Re
     let texts: Vec<String> = problems.iter().map(|p| format!("{}.", p.text)).collect();
     let fixes: Vec<String> = problems.iter().filter_map(|p| p.fix.clone()).collect();
     crate::term::Refusal(crate::term::listed_error(
-        &format!("Chopmark's account {account} can reach more or less than init grants it, so Chopmark will not start."),
+        &format!("Chopmark's account {} can reach more or less than init grants it, so Chopmark will not start.", value(account)),
         &texts,
         "",
         if fixes.is_empty() { "" } else { "An administrator can remove that:" },

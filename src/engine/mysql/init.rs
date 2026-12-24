@@ -971,7 +971,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token);
     if let Some(plan) = &plan {
         let (records, from, from_database, _why, folder) = plan.moved();
-        let what = if !from_database.is_empty() && from_database != database.database { format!("database {from_database}, not {}", database.database) } else { format!("{from}, not {}", database.label) };
+        let what = if !from_database.is_empty() && from_database != database.database { format!("database {}, not {}", crate::term::value(from_database), crate::term::value(&database.database)) } else { format!("{}, not {}", crate::term::label(from), crate::term::label(&database.label)) };
         lines.extend([Line::blank(), Line::heading("Earlier records")]);
         lines.extend(wrap(
             &if records == 1 {

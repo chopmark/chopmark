@@ -28,6 +28,7 @@
 // server's own proof, verified, before anything else is sent, and a server
 // that changes the login method midway is left without the password.
 
+use crate::term::value;
 use bytes::{Buf, BytesMut};
 use fallible_iterator::FallibleIterator;
 use postgres_protocol::authentication::{md5_hash, sasl};
@@ -117,6 +118,7 @@ pub enum Method {
 /// (and send the password, for a password method); Err is the sentence that
 /// ends the connection, with nothing sent.
 pub fn login_allowed(login: Login, method: Method, has_password: bool, local: bool, verified: bool, user: &str, host: &str) -> Result<(), String> {
+    let user = value(user);
     let asked = |m: Method| if m == Method::Md5 { "an MD5 password" } else { "a cleartext password" };
     match (login, method) {
         (_, Method::Scram) => Ok(()),
@@ -715,6 +717,7 @@ impl ConnInfo {
         // Another machine: only full verification (design section 21.3). Refused here,
         // before any connection is made; the rule for this machine is the one above.
         if !is_loopback(&host) && ssl_mode != SslMode::VerifyFull {
+            let host = value(&host);
             let why = match ssl_mode {
                 SslMode::Disable => "with it the passwords and every value would cross the network unencrypted".to_string(),
                 SslMode::Prefer => format!("it checks no certificate and lets anyone between Chopmark and {host} turn encryption off unseen"),
@@ -1246,7 +1249,7 @@ impl Conn {
     async fn open_within(info: &ConnInfo, application_name: &str, timeout: Duration) -> Result<Conn, PgError> {
         match tokio::time::timeout(timeout, Self::open(info, application_name)).await {
             Ok(result) => result,
-            Err(_) => Err(PgError::Lost(format!("Timed out connecting to {}:{} after {} seconds.", info.host, info.port, timeout.as_secs()))),
+            Err(_) => Err(PgError::Lost(format!("Timed out connecting to {}:{} after {} seconds.", value(&info.host), info.port, timeout.as_secs()))),
         }
     }
 
@@ -1260,7 +1263,7 @@ impl Conn {
             if let Some(address) = fixed.filter(|_| info.host.eq_ignore_ascii_case("localhost")) {
                 return PgError::Lost(format!(
                     "Could not connect to {}:{}: nothing answers at {address}:{} ({}). Chopmark takes localhost to mean {address} and nothing else. If Postgres listens only on ::1, write [::1] as the host.",
-                    info.host,
+                    value(&info.host),
                     info.port,
                     info.port,
                     match e.kind() {
@@ -1275,7 +1278,7 @@ impl Conn {
                 std::io::ErrorKind::TimedOut => "the connection timed out".to_string(),
                 _ => e.to_string(),
             };
-            PgError::Lost(format!("Could not connect to {}:{}: {why}", info.host, info.port))
+            PgError::Lost(format!("Could not connect to {}:{}: {why}", value(&info.host), info.port))
         };
         let addresses: Vec<std::net::SocketAddr> = match fixed {
             Some(ip) => vec![std::net::SocketAddr::new(ip, info.port)],
@@ -1307,7 +1310,7 @@ impl Conn {
             {
                 let path = format!("{}/.s.PGSQL.{}", info.host.trim_end_matches('/'), info.port);
                 (
-                    Stream::Unix(tokio::net::UnixStream::connect(&path).await.map_err(|e| PgError::Lost(format!("Could not connect to the socket {path}: {e}")))?),
+                    Stream::Unix(tokio::net::UnixStream::connect(&path).await.map_err(|e| PgError::Lost(format!("Could not connect to the socket {}: {e}", value(&path))))?),
                     false,
                 )
             }
@@ -1409,13 +1412,14 @@ impl Conn {
             b'N' if info.ssl_mode == SslMode::Prefer => Ok(false),
             b'N' => Err(PgError::Refused(format!(
                 "The server at {}:{} does not accept encrypted connections, and sslmode={} needs one. Chopmark did not log in.",
-                info.host,
+                value(&info.host),
                 info.port,
                 info.ssl_mode.as_str()
             ))),
             _ => Err(PgError::Refused(format!(
                 "The server at {}:{} answered the request for encryption with something other than yes or no. Chopmark did not log in.",
-                info.host, info.port
+                value(&info.host),
+                info.port
             ))),
         }
     }
@@ -1426,7 +1430,7 @@ impl Conn {
     /// section 16.1, "Login"); a request it does not allow ends the connection
     /// with nothing sent.
     async fn authenticate(&mut self, info: &ConnInfo, verified: bool) -> Result<(), PgError> {
-        let host = format!("{}:{}", info.host, info.port);
+        let host = format!("{}:{}", value(&info.host), info.port);
         let allowed = |method: Method| login_allowed(info.login, method, info.password.is_some(), is_loopback(&info.host), verified, &info.user, &host);
         enum Stage {
             Start,

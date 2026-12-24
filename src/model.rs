@@ -29,6 +29,26 @@ pub struct DatabaseIdentity {
     pub installation_id: Option<String>,
 }
 
+impl DatabaseIdentity {
+    /// How this identity, from a configuration, differs from `now`, in the words of the engine's
+    /// `difference` and for the terminal: each value as `term::value` shows it (ruling R6-17).
+    pub fn shown_difference(&self, now: &DatabaseIdentity, difference: fn(&DatabaseIdentity, &DatabaseIdentity) -> Option<String>) -> Option<String> {
+        let found = difference(self, now)?;
+        let shown = |of: &DatabaseIdentity| {
+            let value = |v: &String| crate::term::value(v);
+            DatabaseIdentity {
+                database: value(&of.database),
+                database_oid: value(&of.database_oid),
+                system_identifier: of.system_identifier.as_ref().map(value),
+                installation_id: of.installation_id.as_ref().map(value),
+                ..of.clone()
+            }
+        };
+        // Two values that show alike are still two.
+        Some(difference(&shown(self), &shown(now)).unwrap_or(found))
+    }
+}
+
 /// The table's (or collection's) shape as the engine that previewed the change recorded it:
 /// JSON the core never looks inside. Each engine reads its own (Postgres: `catalog::TableShape`).
 /// Kept as the record's own bytes, so saving a record again never re-serialises it here.

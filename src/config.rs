@@ -279,12 +279,12 @@ fn earlier_settings(raw: &serde_json::Value) -> Vec<String> {
             table.get("name").and_then(|v| v.as_str()).unwrap_or("?")
         );
         let names = |field: &str| -> Vec<String> {
-            table.get(field).and_then(|v| v.as_array()).into_iter().flatten().map(|n| format!("{label}.{}", n.as_str().unwrap_or("?"))).collect()
+            table.get(field).and_then(|v| v.as_array()).into_iter().flatten().map(|n| crate::term::value(&format!("{label}.{}", n.as_str().unwrap_or("?")))).collect()
         };
         automatic.extend(names("automaticColumns"));
         acknowledged.extend(names("acknowledgedTriggers"));
         if table.get("acceptUnseenEffects").and_then(|v| v.as_bool()) == Some(true) {
-            accepted.push(label);
+            accepted.push(crate::term::value(&label));
         }
     }
     if !acknowledged.is_empty() {

@@ -222,7 +222,7 @@ async fn fix(conn: &mut Conn, account: &Account, lock_timeout_ms: u64) -> Result
     if account.host.is_some() {
         let me = identity(conn).await?;
         if let Some(why) = me.surprise(&account.user) {
-            return Err(OpenError::Refused(format!("MySQL logged Chopmark in as {}, but {why}. Chopmark refuses to work through it", account.user)));
+            return Err(OpenError::Refused(format!("MySQL logged Chopmark in as {}, but {why}. Chopmark refuses to work through it", crate::term::value(&account.user))));
         }
     }
     if let Some(database) = &account.database {
@@ -237,6 +237,7 @@ async fn fix(conn: &mut Conn, account: &Account, lock_timeout_ms: u64) -> Result
 /// Said when MySQL matched the login to another account than Chopmark's.
 pub fn current_user_refusal(user: &str, expected: &str, current: &str) -> String {
     let shown = |s: &str| crate::refusal::json_string(s);
+    let user = crate::term::value(user);
     format!(
         "MySQL logged Chopmark in as {user}, but CURRENT_USER() is {} where it must be {}: MySQL matched the login to another account (an anonymous account such as ''@'localhost' is matched before one at '%'), or mapped it to another account through a proxy (a PROXY grant, with check_proxy_users on), or the server runs without its privilege tables (--skip-grant-tables), which lets any password in. Chopmark refuses to work through it",
         shown(current),

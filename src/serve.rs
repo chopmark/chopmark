@@ -38,13 +38,14 @@ fn ready_lines(
     let (port, init_port) = ports;
     let mut out = vec![Line::heading(format!("Chopmark {}", env!("CARGO_PKG_VERSION"))), Line::blank()];
     out.extend(note);
-    out.extend([Line::heading("Database"), Line::plain(format!("  {label}, {server}")), Line::blank(), Line::heading("Tables for the agent")]);
+    out.extend([Line::heading("Database"), Line::plain(format!("  {}, {server}", crate::term::label(label))), Line::blank(), Line::heading("Tables for the agent")]);
     if tables.is_empty() {
         out.push(Line::plain("  none"));
     }
-    let labels: Vec<String> = tables.iter().map(|t| t.label.clone()).collect();
+    // Names from the configuration: shown whole on their line, a character that does not show as its token.
+    let labels: Vec<String> = tables.iter().map(|t| crate::term::visible(&t.label)).collect();
     let left = crate::term::column_width(&labels, crate::init_common::TABLE_COLUMN_CAP);
-    for t in tables {
+    for (t, label) in tables.iter().zip(&labels) {
         let value = if !t.can.is_empty() {
             t.can.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
         } else if t.found {
@@ -52,7 +53,7 @@ fn ready_lines(
         } else {
             "nothing".to_string()
         };
-        out.extend(crate::term::row(2, &t.label, &value, left));
+        out.extend(crate::term::row(2, label, &value, left));
         for (actions, reason) in &t.why {
             out.extend(crate::init_common::note(&format!("{}: {reason}", crate::init_common::stopped(actions)), left));
         }

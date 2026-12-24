@@ -381,7 +381,7 @@ impl<'a> Login<'a> {
 
     /// The next step, given the server's next packet.
     pub fn next(&mut self, p: &[u8]) -> Result<Step, LoginError> {
-        let user = self.user;
+        let user = crate::term::value(self.user);
         let Some(&first) = p.first() else {
             return self.refuse("The server sent an empty packet during the login. Chopmark closed the connection.".into());
         };
@@ -456,7 +456,7 @@ impl<'a> Login<'a> {
 
     /// Protocol::AuthSwitchRequest: 0xFE, the plugin's name and a NUL, its data.
     fn switch(&mut self, p: &[u8], switched: bool) -> Result<Step, LoginError> {
-        let user = self.user;
+        let user = crate::term::value(self.user);
         let mut r = Reader::new(&p[1..]);
         let Ok(plugin) = r.nul_terminated() else {
             return self

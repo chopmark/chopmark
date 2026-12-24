@@ -103,7 +103,7 @@ pub fn plan(dir: &Path, now: &DatabaseIdentity) -> Result<Option<Plan>, String> 
     }
     let old: Option<Config> = fs::read_to_string(&config_file).ok().and_then(|t| serde_json::from_str(&t).ok());
     let (from, from_database, why) = match &old {
-        Some(old) => match identity_difference(&old.database, now) {
+        Some(old) => match old.database.shown_difference(now, identity_difference) {
             Some(difference) => (old.database.label.clone(), old.database.database.clone(), difference),
             None => return Ok(None),
         },
@@ -251,6 +251,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
     let marker = dir.join(MARKER);
     let staged = dir.join(STAGED);
     let changes = changes_dir(dir);
+    let shown_to = crate::term::label(to);
     let moved = plan.folder.join("changes");
     // Only what this run made is removed again.
     let (mut marker_made, mut staged_made, mut folder_made) = (false, false, false);
@@ -295,7 +296,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
         let Err(error) = result else { continue };
         if step == Step::RemoveMarker {
             return Err(format!(
-                "This data directory is now set up for {to}, and the old records are in {}, but Chopmark could not remove {} ({error}). Remove that file; until then serve will not start.",
+                "This data directory is now set up for {shown_to}, and the old records are in {}, but Chopmark could not remove {} ({error}). Remove that file; until then serve will not start.",
                 plan.folder.display(),
                 marker.display()
             ));
@@ -305,7 +306,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
             // them beside a configuration for another database, and the archived old
             // configuration and the marker are what say how to finish or undo the move.
             return Err(format!(
-                "This data directory is now set up for {to}, and the old records and configuration are in {}, but Chopmark could not flush {} after saving the configuration ({error}), so a crash could still undo that save. The marker {} stays: serve will not start until it is settled, and says how.",
+                "This data directory is now set up for {shown_to}, and the old records and configuration are in {}, but Chopmark could not flush {} after saving the configuration ({error}), so a crash could still undo that save. The marker {} stays: serve will not start until it is settled, and says how.",
                 plan.folder.display(),
                 dir.display(),
                 marker.display()
@@ -331,7 +332,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
         return Err(format!(
             "Chopmark could not move the old records aside and save the new configuration ({error}). The data directory {} is as it was, still set up for {}.",
             dir.display(),
-            plan.from
+            crate::term::label(&plan.from)
         ));
     }
     Ok(())
@@ -393,9 +394,9 @@ pub fn pending(dir: &Path) -> Option<Vec<String>> {
     // where the move would have left it.
     let archived = folder.join("config.json");
     let known = |name: &str, places: &[&Path]| places.iter().any(|p| label_in(p).as_deref() == Some(name));
-    let from = if known(&marker.from, &[&archived, &config]) { marker.from.as_str() } else { "the earlier database" };
+    let from = if known(&marker.from, &[&archived, &config]) { crate::term::label(&marker.from) } else { "the earlier database".to_string() };
     let saved = !staged.exists() && archived.exists();
-    let to = if known(&marker.to, &[&staged]) || (saved && known(&marker.to, &[&config])) { marker.to.as_str() } else { "the new database" };
+    let to = if known(&marker.to, &[&staged]) || (saved && known(&marker.to, &[&config])) { crate::term::label(&marker.to) } else { "the new database".to_string() };
     let mut out = vec![format!(
         "init --replace stopped before it finished setting this data directory up for {} (it was set up for {}). Chopmark will not start until that is settled. What is there:",
         to, from

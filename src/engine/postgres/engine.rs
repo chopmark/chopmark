@@ -169,7 +169,7 @@ impl Engine for PostgresEngine {
         // likely) is said with the statements that list and remove the role's settings.
         let database = self.reader.database.as_str();
         let connect_failed = |e: crate::pg::PgError, role: &str| -> crate::term::Refusal {
-            if crate::privileges::cancelled(&e) { start_cancelled(&e, role, database) } else { format!("Could not connect as {role}: {e}").into() }
+            if crate::privileges::cancelled(&e) { start_cancelled(&e, role, database) } else { format!("Could not connect as {}: {e}", crate::term::value(role)).into() }
         };
         let mut reader = Conn::connect(&self.reader, "serve check", Duration::from_secs(10)).await.map_err(|e| connect_failed(e, &config.roles.reader))?;
         reader.set_catalog_budget(limits.catalog_max_bytes);
@@ -202,7 +202,7 @@ impl Engine for PostgresEngine {
             if standby {
                 return Ok(Err(crate::term::Refusal::from(format!(
                     "Chopmark will not start: {}. Connect it to the primary.",
-                    crate::catalog::standby_sentence(&identity.label)
+                    crate::catalog::standby_sentence(&crate::term::label(&identity.label))
                 ))));
             }
             // Ruling C2 of round P3: the version is never guessed. Both logins and
@@ -238,7 +238,7 @@ impl Engine for PostgresEngine {
         if !fit {
             identity.installation_id = config.database.installation_id.clone();
         }
-        if let Some(difference) = identity_difference(&config.database, &identity) {
+        if let Some(difference) = config.database.shown_difference(&identity, identity_difference) {
             return Err(format!("This is not the database Chopmark was set up for: {difference}.").into());
         }
         // Recovery reads outcomes from the marker table (design section 18, finding 2).

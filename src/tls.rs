@@ -343,6 +343,7 @@ fn config_for(mode: impl Into<TlsMode>, root: Option<&str>, sni: bool) -> Result
 
 /// A plain sentence for a failed handshake.
 pub fn handshake_error(host: &str, port: u16, error: &std::io::Error, words: &TlsWords) -> String {
+    let host = crate::term::value(host);
     let inner = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
     match inner {
         Some(Error::InvalidCertificate(CertificateError::UnknownIssuer)) => format!(
