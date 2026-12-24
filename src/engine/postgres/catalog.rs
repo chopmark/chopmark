@@ -219,7 +219,8 @@ pub struct ShapeCode {
     pub extension: String,
     /// For a built-in function that counts: its mark, "v" (VOLATILE) or "s" (STABLE),
     /// or "i" (IMMUTABLE) for `satisfies_hash_partition`, which counts whatever its mark.
-    /// For a SQL/JSON expression, which is no function: `SQL_JSON`.
+    /// For a SQL/JSON expression, which is no function: `SQL_JSON`. For the function of a key's
+    /// cast that takes a value of any type: `CAST_OF_ANY_TYPE`.
     /// Empty otherwise, and in records made before design section 22.3.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub volatility: String,
@@ -227,6 +228,9 @@ pub struct ShapeCode {
 
 /// The mark of a SQL/JSON expression in `ShapeCode::volatility`, as CODE_QUERY writes it.
 const SQL_JSON: &str = "j";
+
+/// `ShapeCode.volatility` of a function a key's cast calls that takes a value of any type.
+const CAST_OF_ANY_TYPE: &str = "c";
 
 impl ShapeCode {
     /// "check constraint c runs public.f(), which is not built into Postgres".
@@ -237,6 +241,8 @@ impl ShapeCode {
             "which is not built into Postgres".to_string()
         } else if self.volatility == SQL_JSON {
             return format!("{}{via} holds {}, which can run a cast, a function or a domain's check that Postgres does not record for it", self.origin, self.function);
+        } else if self.volatility == CAST_OF_ANY_TYPE {
+            format!("{kind} that takes a value of any type and can find another cast of that type when it runs, which can be a user's")
         } else if self.volatility == "i" {
             "a built-in function that runs the hash functions of the table it is given, which can be a user's".to_string()
         } else if self.volatility == "s" {
@@ -1234,7 +1240,7 @@ node(kind, obj, origin, via, depth, events) AS (
      UNION ALL
      -- A foreign key between columns of two types converts one in its checks, with the cast's
      -- function, or with the types' output and input functions (design section 31.8).
-     SELECT CASE WHEN f.f <> 0 THEN 'proc' ELSE 'type' END, CASE WHEN f.f <> 0 THEN f.f ELSE ty.t END,
+     SELECT CASE WHEN f.f <> 0 THEN 'cast function' ELSE 'type' END, CASE WHEN f.f <> 0 THEN f.f ELSE ty.t END,
             'cast from ' || pg_catalog.format_type(k.src, NULL) || ' to ' || pg_catalog.format_type(k.dst, NULL)
        FROM key_cast k CROSS JOIN LATERAL (VALUES (k.func)) AS f(f) CROSS JOIN LATERAL (VALUES (k.src), (k.dst)) AS ty(t)
       WHERE n.kind = 'constraint' AND k.con = n.obj AND k.method <> 'b'
@@ -1243,7 +1249,7 @@ node(kind, obj, origin, via, depth, events) AS (
      -- equality of its own in pg_catalog (an enum has the one for every enum), Postgres may take
      -- the equality of a type the key casts to implicitly, text above all, and run the cast. A
      -- varchar has only text's equality, which it takes with no function.
-     SELECT CASE WHEN k.castfunc <> 0 THEN 'proc' ELSE 'type' END, CASE WHEN k.castfunc <> 0 THEN k.castfunc ELSE ty.t END,
+     SELECT CASE WHEN k.castfunc <> 0 THEN 'cast function' ELSE 'type' END, CASE WHEN k.castfunc <> 0 THEN k.castfunc ELSE ty.t END,
             'cast from ' || pg_catalog.format_type(k.castsource, NULL) || ' to ' || pg_catalog.format_type(k.casttarget, NULL)
        FROM pg_catalog.pg_index i
        JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::pg_catalog.int2[])
@@ -1314,10 +1320,16 @@ tree(origin, via, body, events) AS (
   UNION ALL
   SELECT n.origin, n.via, COALESCE(pt.partexprs::pg_catalog.text, ''), n.events FROM node n JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = n.obj WHERE n.kind = 'partkey' AND n.depth < 13
 ),
-found(origin, via, proc, called, events) AS (
-  SELECT n.origin, n.via, n.obj, n.kind = 'call', n.events FROM node n WHERE n.kind IN ('call', 'proc') AND n.depth < 13
+-- A key's cast calls its function, as an expression would. A function that takes a pseudo-type
+-- (quote_literal, to_jsonb) can find another cast of the value's type when it runs, one made
+-- after the review too, so none is accepted there (design section 31.9).
+found(origin, via, proc, called, events, any_type) AS (
+  SELECT n.origin, n.via, n.obj, n.kind IN ('call', 'cast function'), n.events,
+         n.kind = 'cast function' AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc cp JOIN pg_catalog.pg_type ty ON ty.oid = ANY (cp.proargtypes)
+                                               WHERE cp.oid = n.obj AND ty.typtype = 'p')
+    FROM node n WHERE n.kind IN ('call', 'proc', 'cast function') AND n.depth < 13
   UNION ALL
-  SELECT t.origin, t.via, m.m[1]::pg_catalog.oid, true, t.events
+  SELECT t.origin, t.via, m.m[1]::pg_catalog.oid, true, t.events, false
     FROM tree t CROSS JOIN LATERAL pg_catalog.regexp_matches(t.body, ':(?:funcid|opfuncid|hashfuncid|negfuncid) ([0-9]+)', 'g') AS m(m)
 ),
 -- The types a STABLE built-in function called directly may take and return (design
@@ -1336,7 +1348,7 @@ SELECT origin, via, function, not_built_in, digest, extension, counts, volatilit
     r#" AS digest,
          COALESCE(a.extension, '') AS extension,
          j.counts,
-         CASE WHEN j.counts AND k.built_in THEN p.provolatile::pg_catalog.text ELSE '' END AS volatility
+         CASE WHEN j.counts AND k.built_in THEN CASE WHEN f.any_type THEN 'c' ELSE p.provolatile::pg_catalog.text END ELSE '' END AS volatility
     FROM found f JOIN pg_catalog.pg_proc p ON p.oid = f.proc
     JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
    CROSS JOIN LATERAL (
@@ -1367,6 +1379,7 @@ SELECT origin, via, function, not_built_in, digest, extension, counts, volatilit
             -- Immutable, but it runs the hash functions of the partition key of the table it is
             -- given, which a value can name when it runs (design section 31.5).
             OR (p.proname = 'satisfies_hash_partition' AND pn.nspname = 'pg_catalog')
+            OR f.any_type
             OR (f.called AND NOT (p.provolatile = 'i'
                                   OR (p.provolatile = 's'
                                       AND p.prorettype = ANY (pl.types)
@@ -2554,6 +2567,10 @@ mod tests {
             // The cast in a foreign key's checks, and in a search by primary key.
             "n.kind = 'constraint' AND k.con = n.obj AND k.method <> 'b'",
             "n.kind = 'index' AND n.depth = 0 AND i.indexrelid = n.obj AND i.indisprimary",
+            // Its function is called, and may not take a pseudo-type.
+            "n.kind IN ('call', 'cast function')",
+            "OR f.any_type\n",
+            "CASE WHEN f.any_type THEN 'c'",
             "oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')",
         ] {
             assert!(CODE_QUERY.contains(part), "{part}");
@@ -2577,6 +2594,24 @@ mod tests {
             assert!(FUNCTION_DIGEST_SQL.contains(part), "{part}");
         }
         assert!(CODE_QUERY.contains(FUNCTION_DIGEST_SQL));
+    }
+
+    #[test]
+    fn a_keys_cast_by_a_function_of_any_type_is_said_as_what_it_is() {
+        let code = ShapeCode {
+            origin: "foreign key k".into(),
+            via: "cast from ts.mood to character".into(),
+            function: "pg_catalog.quote_literal(anyelement)".into(),
+            not_built_in: false,
+            digest: String::new(),
+            extension: String::new(),
+            volatility: CAST_OF_ANY_TYPE.into(),
+        };
+        assert!(CODE_QUERY.contains(&format!("WHEN f.any_type THEN '{CAST_OF_ANY_TYPE}'")));
+        assert_eq!(
+            code.sentence(),
+            "foreign key k (cast from ts.mood to character) runs pg_catalog.quote_literal(anyelement), a built-in function that takes a value of any type and can find another cast of that type when it runs, which can be a user's"
+        );
     }
 
     #[test]
