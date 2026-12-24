@@ -2742,3 +2742,19 @@ so does PG-L2-07 (the function ran in the preview). PG-L3-04 and PG-L3-06 pass: 
 them, and they stay as regression tests. PG-L1-10 fails on Postgres 16, the one version it ran on. A
 second installation under another `--role-prefix` is held by PG-P13-03 and -04 in
 `../init-closing.test.ts`, which pass with the new check of grants.
+
+### Third round (`IS JSON` is allowed, by the owner's decision; written before that build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L2-08 | json-code.test.ts | `CHECK (doc IS JSON)` on a text column (Postgres 16 and later, as all of this round): supported with no reason, and an update of another column is applied as reviewed | 2 |
+| PG-L2-09 | json-code.test.ts | The same for IS JSON OBJECT, ARRAY, SCALAR, WITH UNIQUE KEYS, and IS NOT JSON | 2 |
+| PG-L2-10 | json-code.test.ts | The same for IS JSON OBJECT on a json and on a jsonb column | 2 |
+| PG-L2-11 | json-code.test.ts | IS JSON over a call of another role's function: not supported, and the function does not run as the writer | 2 |
+| PG-L2-12 | json-code.test.ts | IS JSON over a cast to a user domain whose CHECK calls a user's function: the same | 2 |
+| PG-L2-13 | json-code.test.ts | IS JSON over JSON_OBJECT of an enum with a user's cast to json: the same | 2 |
+| PG-L2-14 | json-code.test.ts | IS JSON in one constraint, that JSON_OBJECT in a second: not supported, naming the second | 2 |
+
+Runs before that build, on Postgres 16, 17 and 18: PG-L2-08 to -10 fail in every form, as every SQL/JSON
+expression is refused ("holds a SQL/JSON expression"). PG-L2-11 to -14 pass, and must keep passing:
+each first shows that the function runs when the table's owner updates the row.
