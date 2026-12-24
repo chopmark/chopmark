@@ -173,6 +173,11 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
             Ok(0)
         }
         "init" => {
+            if parsed.single("dir")?.is_none()
+                && let Some(why) = config::default_dir_is_a_link(&dir)
+            {
+                return Err(Failure::Error(why.into()));
+            }
             let client = parsed.single("client")?;
             if client.as_deref().is_some_and(|c| c != "claude") {
                 return Err(UsageError("--client supports only \"claude\" in this version.".into()).into());

@@ -25,7 +25,7 @@
 // changes nothing in the database either.
 
 use crate::catalog::{DatabaseIdentity, identity_difference};
-use crate::config::{Config, changes_dir, config_path, sync_dir, write_new_private};
+use crate::config::{Config, changes_dir, config_path, not_a_plain_file, sync_dir, write_new_private};
 use crate::util::{now_iso, shell_word};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -118,6 +118,33 @@ pub fn probe(plan: &Plan) -> Result<(), String> {
     fs::remove_dir(&plan.folder).map_err(|e| format!("Could not remove the folder {} made as a test: {e}.", plan.folder.display()))
 }
 
+/// Why the entry `name` in the data directory stops Chopmark: it is there and is not a plain
+/// file. Chopmark made no such entry, and never writes through one.
+fn odd_entry(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(name);
+    let what = not_a_plain_file(fs::symlink_metadata(&path).ok()?.file_type())?;
+    Some(format!(
+        "{} is {what}. init --replace keeps a plain file of its own under that name for a moment, and Chopmark does not write into anything else. Look at what is there, and remove it if you did not put it there. Nothing was changed.",
+        path.display()
+    ))
+}
+
+/// What init checks in the data directory once it holds the lock, before it connects to the
+/// database: no link or other odd entry has one of the two fixed names it writes, and no move
+/// was left half-finished.
+pub fn before_init(dir: &Path) -> Option<Vec<String>> {
+    odd_entry(dir, STAGED).map(|why| vec![why]).or_else(|| pending(dir))
+}
+
+/// The new configuration beside the old one. A plain file an interrupted run left is removed
+/// and made anew, never written into; anything else of that name is an error.
+fn write_staged(path: &Path, content: &[u8]) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        fs::remove_file(path)?;
+    }
+    write_new_private(path, content)
+}
+
 fn parent(path: &Path) -> &Path {
     crate::config::parent_of(path)
 }
@@ -169,7 +196,8 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
     let staged = dir.join(STAGED);
     let changes = changes_dir(dir);
     let moved = plan.folder.join("changes");
-    let mut folder_made = false;
+    // Only what this run made is removed again.
+    let (mut marker_made, mut staged_made, mut folder_made) = (false, false, false);
     // Set once config.json has been replaced: from then on nothing may be put back
     // (design section 18, finding 5).
     let mut replaced = false;
@@ -187,8 +215,14 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
                 })
                 .map_err(io::Error::other)
                 .and_then(|text| write_new_private(&marker, format!("{text}\n").as_bytes()))
-                .and_then(|_| sync_dir(dir)),
-                Step::WriteStaged => write_new_private(&staged, config_text).and_then(|_| sync_dir(dir)),
+                .and_then(|_| {
+                    marker_made = true;
+                    sync_dir(dir)
+                }),
+                Step::WriteStaged => write_staged(&staged, config_text).and_then(|_| {
+                    staged_made = true;
+                    sync_dir(dir)
+                }),
                 Step::MakeFolder => make_private_dir(&plan.folder).and_then(|_| {
                     folder_made = true;
                     let old = fs::read(config_path(dir))?;
@@ -231,8 +265,12 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
             let _ = fs::remove_file(plan.folder.join("config.json"));
             let _ = fs::remove_dir(&plan.folder);
         }
-        let _ = fs::remove_file(&staged);
-        let _ = fs::remove_file(&marker);
+        if staged_made {
+            let _ = fs::remove_file(&staged);
+        }
+        if marker_made {
+            let _ = fs::remove_file(&marker);
+        }
         let _ = sync_dir(dir);
         return Err(format!(
             "Chopmark could not move the old records aside and save the new configuration ({error}). The data directory {} is as it was, still set up for {}.",
@@ -247,6 +285,9 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
 /// aside, the sentence that explains it and the commands that finish or undo it, as
 /// lines. serve and init refuse to start while this is Some.
 pub fn pending(dir: &Path) -> Option<Vec<String>> {
+    if let Some(why) = odd_entry(dir, MARKER) {
+        return Some(vec![why]);
+    }
     let marker_path = dir.join(MARKER);
     if !marker_path.exists() {
         return None;
@@ -507,6 +548,28 @@ mod tests {
         let said = pending_text(&dir).unwrap();
         assert!(said.contains("only removing the marker was left"), "{said}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_an_entry_at_the_two_fixed_names() {
+        for name in [MARKER, STAGED] {
+            let dir = directory();
+            let outside = dir.join("outside.txt");
+            fs::write(&outside, "canary").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join(name)).unwrap();
+            let said = before_init(&dir).unwrap().join("\n");
+            assert!(said.starts_with(&format!("{} is a link.", dir.join(name).display())), "{said}");
+            // serve looks at the marker alone.
+            assert_eq!(pending(&dir).is_some(), name == MARKER);
+            // A link that appears only after init looked is not written through either, and stays.
+            let before = snapshot(&dir);
+            finish(&dir, &the_plan(&dir), "new", b"NEW").unwrap_err();
+            assert_eq!(snapshot(&dir), before);
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "canary");
+            assert!(fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

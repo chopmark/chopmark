@@ -424,8 +424,9 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     // init --replace must not change what a running serve uses (design section 16.1):
     // it takes the same lock, for as long as it runs.
     let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
-    // A move of another database's records left half-finished is settled first (design section 17).
-    if let Some(why) = crate::replace::pending(&options.dir) {
+    // A move of another database's records left half-finished is settled first (design section 17),
+    // and a link at one of the names init writes stops it here, before it connects (section 32).
+    if let Some(why) = crate::replace::before_init(&options.dir) {
         return Err(Refusal(crate::term::error_with_lines(&why)));
     }
     // Said from the parsed fields that are not secret; the connection string itself is

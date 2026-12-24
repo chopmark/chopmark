@@ -277,16 +277,18 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     let out = Printer::out();
     out.line(Line::heading(format!("Chopmark {} setup", env!("CARGO_PKG_VERSION"))));
     STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let limits = Limits::default().with_environment(&process_env)?;
+    // The data directory first, before the socket is touched: its lock, and nothing odd at the
+    // names init writes there (design section 32).
+    let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
+    if let Some(why) = crate::replace::before_init(&options.dir) {
+        return Err(Refusal(crate::term::error_with_lines(&why)));
+    }
     // Over a socket, the user id of the process serving it, learned now and checked on every
     // connection after (A10).
     if let Place::Socket { path, peer_uid: None } = &url.place {
         let uid = super::wire::socket_peer_uid(path, Duration::from_secs(10)).await.map_err(|e| Refusal(crate::term::error(&format!("Could not reach the socket {path}."), &format!("{e} Nothing was changed."))))?;
         url = url.with_peer_uid(uid);
-    }
-    let limits = Limits::default().with_environment(&process_env)?;
-    let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
-    if let Some(why) = crate::replace::pending(&options.dir) {
-        return Err(Refusal(crate::term::error_with_lines(&why)));
     }
     let owner = Account::from_url(url.clone(), None).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let mut admin = conn::open(&owner, limits.lock_timeout_ms, Duration::from_secs(600)).await.map_err(|e| could_not_connect(&url, &e))?;

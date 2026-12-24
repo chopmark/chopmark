@@ -309,6 +309,20 @@ pub fn default_dir() -> PathBuf {
     }
 }
 
+/// Why init does not use the default data directory: `.chopmark` in the current folder is itself
+/// a link, which a cloned repository can hold. A directory the person names, with --dir or
+/// CHOPMARK_DIR, may be a link.
+pub fn default_dir_is_a_link(dir: &Path) -> Option<String> {
+    let named = std::env::var("CHOPMARK_DIR").is_ok_and(|d| !d.is_empty());
+    let link = fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+    (!named && link).then(|| {
+        format!(
+            "{} is a link, so init will not use it as the data directory. It can come with a cloned repository, and Chopmark would keep its passwords in the folder it points to. If you made the link, run init again with --dir and the real path of that folder. If not, remove the link. Nothing was changed.",
+            dir.display()
+        )
+    })
+}
+
 pub fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) }
 }
@@ -344,7 +358,8 @@ pub fn ensure_data_dir(dir: &Path) -> std::io::Result<()> {
         set_mode(&changes, 0o700)?;
     }
     let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
+    // Any entry of that name is left alone, a link to nothing included.
+    if fs::symlink_metadata(&ignore).is_err() {
         write_new_private(&ignore, b"# Chopmark data: connection strings and row images. Never commit.\n*\n")?;
     }
     sync_dir(parent_of(dir))?;
@@ -361,19 +376,32 @@ pub fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Creates (or truncates) a file readable only by its owner.
+/// Creates a file readable only by its owner. The file is always a new one: an entry that has
+/// the name already, a link included, is an error, and nothing is written through it. A file
+/// that could not be written whole is removed again.
 pub fn write_new_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    Ok(())
+    file.write_all(content).and_then(|_| file.sync_all()).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// What an entry that is not a plain file is, for a sentence; None for a plain file.
+pub fn not_a_plain_file(kind: fs::FileType) -> Option<&'static str> {
+    if kind.is_symlink() {
+        return Some("a link");
+    }
+    if kind.is_file() {
+        return None;
+    }
+    Some(if kind.is_dir() { "a folder, not a plain file" } else { "not a plain file" })
 }
 
 /// The file-system steps a durable write is made of, so that their order can

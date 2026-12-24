@@ -285,7 +285,8 @@ pub(crate) fn write_client_config(path: &Path, mcp_url: &str, token: &str) -> Re
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
-    let written = if path.exists() { write_atomic(path, text.as_bytes()) } else { write_new_private(path, text.as_bytes()) };
+    // Any entry of that name is replaced, never written through: a link to nothing included.
+    let written = if path.symlink_metadata().is_ok() { write_atomic(path, text.as_bytes()) } else { write_new_private(path, text.as_bytes()) };
     written.map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
@@ -389,4 +390,25 @@ pub(crate) fn add_to_gitignore(path: &Path) -> Result<(PathBuf, Did), String> {
     text.push('\n');
     std::fs::write(&ignore, text).map_err(|e| format!("Could not write {}: {e}", ignore.display()))?;
     Ok((ignore, if existing.is_some() { Did::Added } else { Did::Created }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_link_to_nothing_is_not_written_through_as_client_file_or_as_gitignore() {
+        let root = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        let (outside, dir) = (root.join("outside"), root.join("data"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = root.join(".mcp.json");
+        symlink(&outside, &client).unwrap();
+        write_client_config(&client, "http://localhost:1/mcp", "token").unwrap();
+        assert!(!outside.exists() && client.symlink_metadata().unwrap().is_file());
+        symlink(&outside, dir.join(".gitignore")).unwrap();
+        crate::config::ensure_data_dir(&dir).unwrap();
+        assert!(!outside.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
