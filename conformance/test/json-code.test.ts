@@ -8,7 +8,7 @@
 // (the owner's decision after the audit). Its argument is judged as any other expression.
 //
 // The functions only call nextval on a witness sequence and write one line to the server's log.
-// The cases, PG-L2-01 to PG-L2-05 and PG-L2-08 to PG-L2-14, are listed in mysql/TESTCASES.md ("The third audit's leads").
+// The cases, PG-L2-01 to PG-L2-05, PG-L2-08 to PG-L2-14, PG-L2-16 and PG-L2-17, are listed in mysql/TESTCASES.md ("The third audit's leads").
 
 import assert from 'node:assert/strict';
 import { after, before, test, type TestContext } from 'node:test';
@@ -70,6 +70,10 @@ INSERT INTO ${table} VALUES (1, '${doc}', 'before');`,
 CREATE TABLE ${table} (id integer PRIMARY KEY, m mood, doc text, note text, ${rules.map((rule, i) => `CONSTRAINT ${table}_rule${i + 1} CHECK (${rule})`).join(', ')});
 INSERT INTO ${table} VALUES (1, 'a', '{"a": 1}', 'before');`,
       ),
+      `
+CREATE TABLE doc_bytes (id integer PRIMARY KEY, doc bytea, note text, CONSTRAINT doc_bytes_rule CHECK (doc IS JSON));
+INSERT INTO doc_bytes VALUES (1, '{"a": 1}', 'before');
+CREATE TABLE doc_default (id integer PRIMARY KEY, note text, fits boolean DEFAULT ('{"a": 1}' IS JSON));`,
     ].join('');
 
 const SCHEMA = `
@@ -102,7 +106,7 @@ before(async () => {
   s = await startScenario({
     schema: SCHEMA,
     superuserSchema: SUPERUSER,
-    tables: [...PRESENT, ...(NO_IS_JSON ? [] : [...PREDICATES, ...REACHING])].map(({ table }) => `public.${table}`),
+    tables: [...PRESENT, ...(NO_IS_JSON ? [] : [...PREDICATES, ...REACHING, { table: 'doc_bytes' }, { table: 'doc_default' }])].map(({ table }) => `public.${table}`),
   });
 });
 
@@ -164,3 +168,17 @@ for (const { id, table, what, code, names } of REACHING) {
     await tryUnseenUpdate(t, s, { table, sequence: 'public.witness', names });
   });
 }
+
+test('PG-L2-16: a table whose CHECK is IS JSON on a bytea column stays unsupported', { skip: NO_IS_JSON }, async (t) => {
+  await tryUnseenUpdate(t, s, { table: 'doc_bytes', sequence: 'public.witness', names: /doc_bytes_rule/ });
+});
+
+test('PG-L2-17: an insert that leaves out a column whose default is IS JSON over a constant is previewed and applied', { skip: NO_IS_JSON }, async (t) => {
+  const { isError, text } = await s.agent.raw('propose', { table: 'public.doc_default', reason: 'Add.', operations: [{ insert: { id: '1', note: 'n' } }] });
+  t.diagnostic(`propose ${isError ? 'refused' : 'accepted'}: ${text.slice(0, 500)}`);
+  assert.ok(!isError, `the insert was refused: ${text}`);
+  const { change_id: id } = JSON.parse(text);
+  assert.equal((await s.browser.decide(id, 'approve', PASSPHRASE)).status, 303);
+  assert.equal((await s.agent.call('status', { change_id: id })).status, 'applied');
+  assert.deepEqual({ ...(await rowsAsText(s.db, 'doc_default'))[0] }, { id: '1', note: 'n', fits: 't' });
+});
