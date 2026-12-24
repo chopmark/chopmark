@@ -44,6 +44,12 @@ impl Style {
         *OUT.get_or_init(|| for_stream(std::io::stdout().is_terminal(), 1))
     }
 
+    /// The style of an open terminal that is neither.
+    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+    pub fn of_terminal(fd: i32) -> Style {
+        for_stream(true, fd)
+    }
+
     /// The style of standard error, decided once, apart from standard output.
     pub fn err() -> Style {
         static ERR: OnceLock<Style> = OnceLock::new();

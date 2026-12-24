@@ -286,7 +286,7 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     }
     // Over a socket, the user who serves it, agreed on now and checked on every connection
     // after (A10).
-    let url = super::peer::agree(url, &options.dir, io).await?;
+    let url = super::peer::agree(url, &options.dir).await?;
     let owner = Account::from_url(url.clone(), None).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let mut admin = conn::open(&owner, limits.lock_timeout_ms, Duration::from_secs(600)).await.map_err(|e| could_not_connect(&url, &e))?;
     admin.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));

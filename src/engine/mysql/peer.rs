@@ -4,16 +4,21 @@
 // Any user of this machine who can write to a socket's folder can listen at its path while MySQL
 // is stopped or uses another one, and a full login sends the password to whoever listens. So
 // before init logs in it reads which user serves the socket, from the operating system. It goes
-// on alone only when that is init's own user, or the one an earlier init recorded; for another
-// user a person must confirm, and a user other than the recorded one is refused. The user agreed
-// on here is then demanded of every connection, the login's included (wire.rs).
+// on alone only when that is init's own user. For another user a person must confirm, also when
+// it is the one the configuration in place records: a configuration can come with a repository.
+// A user other than the recorded one is refused. The question is put to the person on the
+// controlling terminal itself, and what was typed before it is thrown away. The user agreed on
+// here is then demanded of every connection, the login's included (wire.rs).
 
 use super::url::{MySqlUrl, Place};
 use super::wire;
 use crate::config::config_path;
 use crate::init_common::DATABASE_HEADING;
-use crate::prompt::Io;
-use crate::term::{Line, Printer, Refusal, error, wrap};
+use crate::term::{Line, Printer, Refusal, Style, error, render, wrap};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -32,15 +37,47 @@ enum Decision {
 
 /// `own`: init's user id. `peer`: that of the process at the socket. `recorded`: the one in the
 /// configuration init replaces. `explicit`: the address's own socket-peer-uid, the operator's
-/// statement, which the connection itself then holds the socket to.
+/// statement, which the connection itself then holds the socket to. A recorded id can only
+/// refuse: it never takes the place of the question.
 fn decide(own: u32, peer: u32, recorded: Option<u32>, explicit: Option<u32>, terminal: bool) -> Decision {
     match (explicit, recorded) {
         (Some(uid), _) => Decision::GoOn(uid),
         (None, Some(uid)) if uid != peer => Decision::RefuseRecorded(uid),
-        (None, Some(_)) => Decision::GoOn(peer),
-        (None, None) if peer == own => Decision::GoOn(peer),
-        (None, None) if terminal => Decision::Ask,
-        (None, None) => Decision::RefuseUnasked,
+        _ if peer == own => Decision::GoOn(peer),
+        _ if terminal => Decision::Ask,
+        _ => Decision::RefuseUnasked,
+    }
+}
+
+/// The controlling terminal of this process, whatever its standard streams are.
+struct Terminal(File);
+
+impl Terminal {
+    /// None when there is none, as in a script that no person started.
+    fn open() -> Option<Terminal> {
+        File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/tty").ok().map(Terminal)
+    }
+
+    /// Shows the text and the question, and reads the line typed after them. What was typed
+    /// before is thrown away: it cannot be an answer to a question nobody had seen.
+    fn ask(&mut self, text: &[Line], question: &str) -> io::Result<String> {
+        let fd = self.0.as_raw_fd();
+        // SAFETY: tcflush only drops the input that waits on a descriptor this struct owns.
+        if unsafe { libc::tcflush(fd, libc::TCIFLUSH) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        write!(self.0, "{}{question}", render(text, Style::of_terminal(fd)))?;
+        let mut line = Vec::new();
+        let mut one = [0u8; 1];
+        loop {
+            match self.0.read(&mut one) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) if one[0] == b'\n' => return Ok(String::from_utf8_lossy(&line).trim().to_string()),
+                Ok(_) => line.push(one[0]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -81,7 +118,7 @@ fn user_name(uid: u32) -> Option<String> {
 /// id without sending anything, says who it is, and asks where a person must decide. Every
 /// refusal comes before any byte of a login. An address without a socket, or one that says the
 /// user id itself, is returned as it is.
-pub async fn agree(url: MySqlUrl, dir: &Path, io: &Io) -> Result<MySqlUrl, Refusal> {
+pub async fn agree(url: MySqlUrl, dir: &Path) -> Result<MySqlUrl, Refusal> {
     let Place::Socket { path, peer_uid } = &url.place else { return Ok(url) };
     let path = path.clone();
     let explicit = *peer_uid;
@@ -96,28 +133,40 @@ pub async fn agree(url: MySqlUrl, dir: &Path, io: &Io) -> Result<MySqlUrl, Refus
     let recorded = recorded_uid(dir);
     let user = shown_user(peer);
     let way_on = format!("If that is the user MySQL runs as, add socket-peer-uid={peer} to the connection string and run init again. No login was sent, and nothing was changed.");
-    let say = |text: &str| {
-        let out = Printer::out();
+    let heading = || {
         if !DATABASE_HEADING.swap(true, Ordering::SeqCst) {
-            out.lines(&[Line::blank(), Line::heading("Database")]);
+            Printer::out().lines(&[Line::blank(), Line::heading("Database")]);
         }
-        out.lines(&wrap(text, 2, 2));
     };
-    let uid = match decide(own, peer, recorded, explicit, io.interactive) {
+    // Said when the user is the recorded one, so that it does not pass for a proof.
+    let known = if recorded == Some(peer) {
+        " That user id is the one recorded in this data directory's configuration. That does not prove it is MySQL's: a configuration can come with a repository."
+    } else {
+        ""
+    };
+    let mut terminal = Terminal::open();
+    let uid = match decide(own, peer, recorded, explicit, terminal.is_some()) {
         Decision::GoOn(uid) => {
             if explicit.is_none() {
-                let who = if uid == own { "the user init runs as" } else { "the user recorded when Chopmark was set up" };
-                say(&format!("The socket {path} is served by {user}, {who}."));
+                heading();
+                Printer::out().lines(&wrap(&format!("The socket {path} is served by {user}, the user init runs as."), 2, 2));
             }
             uid
         }
         Decision::Ask => {
-            say(&format!(
-                "The socket {path} is served by {user}, not by the user init runs as, {}. init is about to log in there, and that can give your database password to the program that listens. Go on only if MySQL runs as that user.",
+            // On the terminal, and not in a file that standard output goes to.
+            if io::stdout().is_terminal() {
+                heading();
+            }
+            let text = format!(
+                "The socket {path} is served by {user}, not by the user init runs as, {}.{known} init is about to log in there, and that can give your database password to the program that listens. Go on only if MySQL runs as that user.",
                 shown_user(own)
-            ));
+            );
             let declined = |first: &str| Refusal(error(first, &way_on));
-            let answer = io.ask("  Type yes to log in there, anything else to stop: ").map_err(|_| declined("init stopped: no answer was typed."))?;
+            let answer = terminal
+                .as_mut()
+                .and_then(|t| t.ask(&wrap(&text, 2, 2), "  Type yes to log in there, anything else to stop: ").ok())
+                .ok_or_else(|| declined("init stopped: no answer was typed."))?;
             if answer != "yes" {
                 return Err(declined("init stopped before it logged in."));
             }
@@ -126,7 +175,7 @@ pub async fn agree(url: MySqlUrl, dir: &Path, io: &Io) -> Result<MySqlUrl, Refus
         Decision::RefuseUnasked => {
             return Err(Refusal(error(
                 &format!("The socket {path} is served by {user}, not by the user init runs as, {}.", shown_user(own)),
-                &format!("A login there can give your database password to the program that listens, and there is no terminal to ask you in. {way_on}"),
+                &format!("{}{}A login there can give your database password to the program that listens, and there is no terminal to ask you in. {way_on}", known.trim_start(), if known.is_empty() { "" } else { " " }),
             )));
         }
         Decision::RefuseRecorded(before) => {
