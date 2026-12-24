@@ -2776,3 +2776,24 @@ each first shows that the function runs when the table's owner updates the row.
 Runs before that build: PG-L3-07 and PG-L3-09 fail on Postgres 16, 17 and 18 and PG-L3-08 on 18 (it
 skips before): the function ran as `chopmark_writer`. PG-L1-11 and -12 fail on 16, the one version they
 ran on: the sentence is missing. PG-L2-15 to -17 and PG-L3-10 pass on 16, 17 and 18, and must keep passing.
+
+### Fifth round (a foreign key's implicit cast, after a third review; written before the build)
+
+Lead 4 is this round's own: a role that is not a superuser owns an enum, a function and an implicit cast
+from the enum. On Postgres 16 and 17 the cast is to text. Postgres 18 refuses that key ("key columns
+are not both collatable"), so there the cast is to an integer. The reverse, a text column that
+references an enum key, has no case: Postgres 16, 17 and 18 refuse to make such a key.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-01 | foreign-key-cast.test.ts | A table whose foreign key needs a user's implicit cast: not supported, and the cast's function does not run for an update of another column | 4 |
+| PG-L4-02 | foreign-key-cast.test.ts | The same where the column is of a domain over the enum | 4 |
+| PG-L4-03 | foreign-key-cast.test.ts | An insert into that table is refused, and the function does not run, as any role | 4 |
+| PG-L4-04 | foreign-key-cast.test.ts | A delete from the referenced table is refused, and the function does not run, as any role | 4 |
+| PG-L4-05 | foreign-key-cast.test.ts | A key from an integer to a bigint column stays supported: an update, an insert and a delete from the referenced table apply | 4 |
+| PG-L4-06 | foreign-key-cast.test.ts | A column of that enum in no foreign key stays supported, and the function does not run | 4 |
+| PG-L4-07 | foreign-key-cast.test.ts | A key between two columns of one enum type, whose cast to text is for assignment only, stays supported, and the function does not run | 4 |
+
+Runs before the build, on Postgres 16, 17 and 18: PG-L4-01 and -02 fail (the function ran as
+`chopmark_writer`, in the preview and in the apply), PG-L4-03 and -04 fail (it ran as the tables' owner, in
+both), and PG-L4-05 to -07 pass and must keep passing.
