@@ -457,18 +457,25 @@ fn computed_over_own_type(column: &ColumnInfo, tree: &Node) -> Option<String> {
     }
     let mut named = Vec::new();
     inner.type_oids(&mut named);
-    // A built-in type too, when a default operator class was added for it (json ships with none).
-    if let Some(t) = column.default.types.iter().find(|t| !t.class.is_empty()) {
-        return Some(format!(
-            "its default computes a value of the type {}, which Postgres compares with the default operator class {}, which is not built into Postgres; a function over it can run that class's code",
-            t.name, t.class
-        ));
-    }
     let not_built_in = |oid: &String| oid.parse::<u32>().map_or(true, |o| o >= 16384);
     let oid = named.iter().find(|o| not_built_in(o))?;
     let name = column.default.types.iter().find(|t| t.oid == *oid).map_or_else(|| format!("with OID {oid}"), |t| t.name.clone());
     Some(format!(
         "its default computes a value of the type {name}, which is not built into Postgres; only a constant of such a type runs in a preview (a function over it can reach that type's own code)"
+    ))
+}
+
+/// Why a default that computes over a type an added operator family can serve may not run, or
+/// None (design section 31.7). A single constant and the listed time and uuid functions compare
+/// nothing, and are let through before this.
+fn served_by_added_family(column: &ColumnInfo, tree: &Node) -> Option<String> {
+    if unwrap(column, tree).name() == Some("CONST") {
+        return None;
+    }
+    let t = column.default.types.iter().find(|t| !t.class.is_empty())?;
+    Some(format!(
+        "its default computes a value of the type {}, which Postgres can compare, itself or a part of it, with the operator family {}, which is not built into Postgres or has a member that is not; a function over it can run that family's code",
+        t.name, t.class
     ))
 }
 
@@ -569,6 +576,10 @@ pub fn judge(column: &ColumnInfo) -> Judged {
     }
     if let Some(filled) = listed(column, &tree) {
         out.when_left_out = Ok(filled);
+        return out;
+    }
+    if let Some(why) = served_by_added_family(column, &tree) {
+        out.when_left_out = Err(why);
         return out;
     }
     out.when_left_out = immutable_throughout(column, &tree).map(|()| Filled::Constant);
@@ -782,11 +793,13 @@ mod tests {
         let mut own = column("16500", "column", constant, vec![], vec![]);
         own.default.types = vec![ty("16500", "public.mood", false, false, true)];
         assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
-        // A built-in type with a default operator class that is not built in: the same.
+        // A built-in type that an added operator family can serve: the same.
         let json = TypeInTree { class: "public.json_ops".into(), ..ty("114", "json", true, false, true) };
-        c.default.types[1] = json.clone();
+        let over_json = tree.replace("16500", "114");
+        let mut c = column("16", "column", &over_json, vec![f("3855", "range_eq", 2, "i")], vec![]);
+        c.default.types = vec![ty("16", "boolean", true, false, true), json.clone()];
         let why = judge(&c).when_left_out.unwrap_err();
-        assert!(why.starts_with("its default computes a value of the type json,") && why.contains("default operator class public.json_ops, which is not built into Postgres"), "{why}");
+        assert!(why.starts_with("its default computes a value of the type json,") && why.contains("with the operator family public.json_ops, which is not built into Postgres"), "{why}");
         own.default.types = vec![json];
         assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
         // Immutable and built in, and still refused (design section 31.5).

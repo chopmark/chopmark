@@ -89,8 +89,8 @@ pub struct TypeInTree {
     /// The column's type, or a type it is built from (a domain's base, an array's element):
     /// judged with the table already.
     pub own: bool,
-    /// The default operator class, btree or hash, that is not built in and that Postgres would
-    /// compare values of this type (or of an array's elements) with; empty when there is none.
+    /// An operator family, btree or hash, that is not built in or has a member that is not, and
+    /// that can serve this type or one it is made of; empty when there is none.
     pub class: String,
 }
 
@@ -731,6 +731,24 @@ SELECT DISTINCT c.conname::pg_catalog.text, onsp.nspname::pg_catalog.text, oc.re
  WHERE c.contype = 'f' AND (c.conrelid = $1::pg_catalog.oid OR c.confrelid = $1::pg_catalog.oid) AND ty.oid >= '16384'::pg_catalog.oid
  ORDER BY 1, 2, 3, 4";
 
+/// A table of a WITH list, `added`: every member (support function or operator) of a btree or
+/// hash operator family that is not built in, or whose family is not (OID 16384 or above), with
+/// the two types it is for. The method is known by its handler, so that one made again under
+/// another name counts (design section 31.7). Empty in most databases.
+macro_rules! added_members_sql {
+    () => {
+        r#"added(family, family_name, kind, member, l, r) AS (
+  SELECT fa.oid, pg_catalog.quote_ident(fn.nspname) || '.' || pg_catalog.quote_ident(fa.opfname), x.kind, x.member, x.l, x.r
+    FROM pg_catalog.pg_opfamily fa JOIN pg_catalog.pg_namespace fn ON fn.oid = fa.opfnamespace
+    JOIN pg_catalog.pg_am am ON am.oid = fa.opfmethod JOIN pg_catalog.pg_proc h ON h.oid = am.amhandler
+    JOIN (SELECT ap.amprocfamily AS family, 'proc' AS kind, ap.amproc::pg_catalog.oid AS member, ap.amproclefttype AS l, ap.amprocrighttype AS r FROM pg_catalog.pg_amproc ap
+          UNION ALL
+          SELECT ao.amopfamily, 'operator', ao.amopopr, ao.amoplefttype, ao.amoprighttype FROM pg_catalog.pg_amop ao) x ON x.family = fa.oid
+   WHERE h.prosrc IN ('bthandler', 'hashhandler') AND (fa.oid >= '16384'::pg_catalog.oid OR x.member >= '16384'::pg_catalog.oid)
+)"#
+    };
+}
+
 /// Each column's effective default (design section 23, A1), resolved as Postgres's
 /// build_column_default resolves it: a generated column has none; an identity column
 /// takes its identity sequence; else the column's own default; else its type's default
@@ -739,8 +757,12 @@ SELECT DISTINCT c.conname::pg_catalog.text, onsp.nspname::pg_catalog.text, oc.re
 /// dependency of the pg_attrdef or pg_type row) and the functions its stored tree calls.
 /// One query; rows are told apart by their first cell. Its booleans are written 't' and
 /// 'f' by hand: a boolean cast to text is 'true' or 'false', not its output text.
-const DEFAULTS_QUERY: &str = r#"
-WITH RECURSIVE defs AS (
+const DEFAULTS_QUERY: &str = concat!(
+    "
+WITH RECURSIVE ",
+    added_members_sql!(),
+    r#",
+defs AS (
   SELECT a.attnum, a.attname::pg_catalog.text AS col,
          CASE WHEN a.attgenerated <> '' THEN ''
               WHEN a.attidentity <> '' THEN 'identity'
@@ -791,6 +813,23 @@ seqs AS (
     FROM defs f JOIN pg_catalog.pg_depend dp
       ON f.source = 'domain' AND dp.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND dp.objid = f.type_oid
      AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+),
+-- The types each default's tree names, and what each is made of: an array's element, a domain's
+-- base, a range's subtype, a row's fields (design section 31.7).
+named(t) AS (
+  SELECT DISTINCT m.m[2]::pg_catalog.oid
+    FROM defs f CROSS JOIN LATERAL pg_catalog.regexp_matches(f.tree, ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
+   WHERE m.m[1] !~ 'typmod'
+),
+reach(root, t) AS (
+  SELECT n.t, n.t FROM named n
+  UNION
+  SELECT r.root, p.t FROM reach r JOIN pg_catalog.pg_type ty ON ty.oid = r.t
+   CROSS JOIN LATERAL (
+     SELECT ty.typelem AS t UNION ALL SELECT ty.typbasetype
+     UNION ALL SELECT rg.rngsubtype FROM pg_catalog.pg_range rg WHERE ty.oid IN (rg.rngtypid, rg.rngmultitypid)
+     UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE ty.typrelid <> 0 AND a.attrelid = ty.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+   ) p WHERE p.t <> 0
 )
 SELECT 'column', f.col, f.source, f.tree, CASE WHEN f.text_only THEN 't' ELSE 'f' END,
        f.versions || COALESCE(' types ' || (SELECT pg_catalog.string_agg(ty.oid::pg_catalog.text || ':' || ty.xmin::pg_catalog.text, ',' ORDER BY c.depth)
@@ -817,11 +856,10 @@ UNION ALL
 SELECT DISTINCT 'type', f.col, ty.oid::pg_catalog.text, pg_catalog.format_type(ty.oid, NULL),
        CASE WHEN ty.oid < 16384 THEN 't' ELSE 'f' END, CASE WHEN ty.typtype = 'p' THEN 't' ELSE 'f' END,
        CASE WHEN EXISTS (SELECT 1 FROM own o WHERE o.col = f.col AND o.t = ty.oid) THEN 't' ELSE 'f' END,
-       (SELECT pg_catalog.min(pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname))
-          FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
-         WHERE oc.opcdefault AND oc.oid >= 16384 AND am.amname IN ('btree', 'hash')
-           AND (oc.opcintype IN (ty.oid, ty.typelem) OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid = oc.opcintype AND ps.typtype = 'p')
-                OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource IN (ty.oid, ty.typelem) AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))),
+       (SELECT pg_catalog.min(m.family_name) FROM reach r JOIN added m ON (m.l = r.t OR m.r = r.t
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid IN (m.l, m.r) AND ps.typtype = 'p')
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = r.t AND k.casttarget IN (m.l, m.r) AND k.castmethod = 'b' AND k.castcontext = 'i'))
+         WHERE r.root = ty.oid),
        NULL, NULL
   FROM defs f
  CROSS JOIN LATERAL pg_catalog.regexp_matches(f.tree, ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
@@ -841,7 +879,8 @@ SELECT 'call', f.col, p.oid::pg_catalog.text,
  ) x
   JOIN pg_catalog.pg_proc p ON p.oid = x.fid
   JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
-ORDER BY 1, 2, 3"#;
+ORDER BY 1, 2, 3"#
+);
 
 /// Reads every column's effective default into `columns` (DEFAULTS_QUERY).
 async fn read_defaults(conn: &mut Conn, table_oid: &str, columns: &mut [ColumnInfo]) -> Result<(), PgError> {
@@ -930,8 +969,11 @@ SELECT n.nspname || '.' || c.relname
 ///     and it is in pg_catalog; a built-in function counts too when an expression
 ///     calls it and it is marked volatile.
 pub const CODE_QUERY: &str = concat!(
-    r#"
-WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
+    "
+WITH RECURSIVE ",
+    added_members_sql!(),
+    r#",
+node(kind, obj, origin, via, depth, events) AS (
   SELECT 'check', c.oid, 'check constraint ' || pg_catalog.quote_ident(c.conname), ''::pg_catalog.text, 0, 28
     FROM pg_catalog.pg_constraint c WHERE c.conrelid = $1::pg_catalog.oid AND c.contype = 'c'
   UNION ALL
@@ -967,8 +1009,10 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
     FROM node n
    CROSS JOIN LATERAL (
      SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'
-                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END AS kind,
-            d.refobjid AS obj, ''::pg_catalog.text AS step
+                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator'
+                              WHEN 'pg_catalog.pg_opfamily'::pg_catalog.regclass THEN 'opfamily' ELSE 'etype' END AS kind,
+            d.refobjid AS obj, CASE WHEN d.refclassid = 'pg_catalog.pg_opfamily'::pg_catalog.regclass THEN (SELECT 'operator family ' || pg_catalog.quote_ident(fn.nspname) || '.' || pg_catalog.quote_ident(fa.opfname)
+              FROM pg_catalog.pg_opfamily fa JOIN pg_catalog.pg_namespace fn ON fn.oid = fa.opfnamespace WHERE fa.oid = d.refobjid) ELSE '' END AS step
        FROM pg_catalog.pg_depend d
       WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats') AND d.deptype = 'n' AND d.objid = n.obj
         AND d.classid = CASE n.kind WHEN 'check' THEN 'pg_catalog.pg_constraint'::pg_catalog.regclass
@@ -976,7 +1020,7 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
                                     WHEN 'when' THEN 'pg_catalog.pg_trigger'::pg_catalog.regclass
                                     WHEN 'stats' THEN 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass
                                     ELSE 'pg_catalog.pg_class'::pg_catalog.regclass END
-        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)
+        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass, 'pg_catalog.pg_opfamily'::pg_catalog.regclass)
         -- A trigger also depends on its own function, which is not part of its condition.
         AND NOT (n.kind = 'when' AND d.refobjid = (SELECT tg.tgfoid FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj))
      UNION ALL
@@ -984,40 +1028,41 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      -- (pg_class, with the column's number), as automatic dependencies, not on its pg_attrdef
      -- row (ruling P3-A2). A column's own type is a normal dependency, and is not taken here.
      SELECT CASE d.refclassid WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'call'
-                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator' ELSE 'type' END,
-            d.refobjid, ''::pg_catalog.text
+                              WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'call operator'
+                              WHEN 'pg_catalog.pg_opfamily'::pg_catalog.regclass THEN 'opfamily' ELSE 'etype' END,
+            d.refobjid, CASE WHEN d.refclassid = 'pg_catalog.pg_opfamily'::pg_catalog.regclass THEN (SELECT 'operator family ' || pg_catalog.quote_ident(fn.nspname) || '.' || pg_catalog.quote_ident(fa.opfname)
+              FROM pg_catalog.pg_opfamily fa JOIN pg_catalog.pg_namespace fn ON fn.oid = fa.opfnamespace WHERE fa.oid = d.refobjid) ELSE '' END
        FROM pg_catalog.pg_attrdef ad
        JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = ad.adrelid AND d.objsubid = ad.adnum
       WHERE n.kind = 'generated' AND ad.oid = n.obj AND d.deptype = 'a'
-        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass)
+        AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_operator'::pg_catalog.regclass, 'pg_catalog.pg_type'::pg_catalog.regclass, 'pg_catalog.pg_opfamily'::pg_catalog.regclass)
      UNION ALL
      -- Every type a stored expression names that is not built in, wherever it appears (a
      -- column's type in an index or statistics expression, a built-in function's result):
      -- pg_depend records only some of them (design section 23.17, T2).
-     -- A type that is built in counts only where a default class was added that can serve one (below).
-     SELECT DISTINCT 'type', m.m[2]::pg_catalog.oid, ''
+     -- A type that is built in counts only where a class or family member was added that can serve one (below).
+     SELECT DISTINCT 'etype', m.m[2]::pg_catalog.oid, ''
        FROM pg_catalog.regexp_matches(
               CASE n.kind WHEN 'check' THEN (SELECT c.conbin::pg_catalog.text FROM pg_catalog.pg_constraint c WHERE c.oid = n.obj)
                           WHEN 'generated' THEN (SELECT d.adbin::pg_catalog.text FROM pg_catalog.pg_attrdef d WHERE d.oid = n.obj)
                           WHEN 'when' THEN (SELECT tg.tgqual::pg_catalog.text FROM pg_catalog.pg_trigger tg WHERE tg.oid = n.obj)
                           WHEN 'stats' THEN (SELECT st.stxexprs::pg_catalog.text FROM pg_catalog.pg_statistic_ext st WHERE st.oid = n.obj)
                           WHEN 'index' THEN (SELECT COALESCE(i.indexprs::pg_catalog.text, '') || ' ' || COALESCE(i.indpred::pg_catalog.text, '') FROM pg_catalog.pg_index i WHERE i.indexrelid = n.obj)
+                          WHEN 'partkey' THEN (SELECT pt.partexprs::pg_catalog.text FROM pg_catalog.pg_partitioned_table pt WHERE pt.partrelid = n.obj)
                           ELSE NULL END,
               ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
-      WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid <> 0
+      WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats', 'partkey') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid <> 0
         AND (m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
-             OR EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
-                         WHERE oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
-                           AND (oc.opcintype < '16384'::pg_catalog.oid
-                                OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource < '16384'::pg_catalog.oid AND k.casttarget = oc.opcintype
-                                              AND k.castmethod = 'b' AND k.castcontext = 'i'))))
+             OR EXISTS (SELECT 1 FROM added m WHERE m.l < '16384'::pg_catalog.oid OR m.r < '16384'::pg_catalog.oid
+                           OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource < '16384'::pg_catalog.oid AND k.casttarget IN (m.l, m.r)
+                                         AND k.castmethod = 'b' AND k.castcontext = 'i')))
      UNION ALL
      -- Postgres's type cache finds a type's equality, ordering and hashing in its default
      -- operator classes: a built-in function over a value of the type, an ORDER BY, or a
      -- comparison of arrays or rows of it runs them (design section 23.17, T1).
      SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
-      WHERE n.kind = 'type' AND n.obj >= '16384'::pg_catalog.oid AND oc.opcintype = n.obj AND oc.opcdefault
+      WHERE n.kind IN ('type', 'etype') AND n.obj >= '16384'::pg_catalog.oid AND oc.opcintype = n.obj AND oc.opcdefault
      UNION ALL
      -- A built-in type can ship without a default class (json does), and a superuser can add
      -- one. The type cache takes a btree or hash class for the type itself, or for a type a
@@ -1026,10 +1071,23 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      -- followed: Postgres's own run nothing else.
      SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
-      WHERE n.kind = 'type' AND oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
+      WHERE n.kind IN ('type', 'etype') AND oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
         AND ((oc.opcintype = n.obj AND n.obj < '16384'::pg_catalog.oid)
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid = oc.opcintype AND ps.typtype = 'p')
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = n.obj AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))
+     UNION ALL
+     -- An expression can use a class that is not a default one (design section 31.7): a row
+     -- comparison takes its functions from the family that holds its operators, and a long IN
+     -- from any hash family that holds the equality. So for each type an expression reaches,
+     -- every added btree or hash member that can serve it is followed. A default class of the
+     -- type is followed above, with all of its family.
+     SELECT m.kind, m.member, 'operator family ' || m.family_name
+       FROM added m
+      WHERE n.kind = 'etype' AND (m.l = n.obj OR m.r = n.obj
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid IN (m.l, m.r) AND ps.typtype = 'p')
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = n.obj AND k.casttarget IN (m.l, m.r) AND k.castmethod = 'b' AND k.castcontext = 'i'))
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc WHERE oc.opcfamily = m.family AND oc.opcdefault AND oc.opcintype = n.obj
+                           AND (n.obj >= '16384'::pg_catalog.oid OR oc.oid >= '16384'::pg_catalog.oid))
      UNION ALL
      SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(opc)
@@ -1038,6 +1096,10 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      UNION ALL
      SELECT 'am', ic.relam, 'access method ' || pg_catalog.quote_ident(am.amname)
        FROM pg_catalog.pg_class ic JOIN pg_catalog.pg_am am ON am.oid = ic.relam WHERE n.kind = 'index' AND ic.oid = n.obj
+     UNION ALL
+     SELECT 'proc', ap.amproc::pg_catalog.oid, '' FROM pg_catalog.pg_amproc ap WHERE n.kind = 'opfamily' AND ap.amprocfamily = n.obj
+     UNION ALL
+     SELECT 'operator', ao.amopopr, '' FROM pg_catalog.pg_amop ao WHERE n.kind = 'opfamily' AND ao.amopfamily = n.obj
      UNION ALL
      SELECT 'proc', ap.amproc::pg_catalog.oid, '' FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_amproc ap ON ap.amprocfamily = oc.opcfamily
       WHERE n.kind = 'opclass' AND oc.oid = n.obj
@@ -1058,42 +1120,42 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
       WHERE n.kind IN ('operator', 'call operator') AND o.oid = n.obj AND f.f <> 0
      UNION ALL
      SELECT 'proc', f.f, '' FROM pg_catalog.pg_type t CROSS JOIN LATERAL (VALUES (t.typinput::pg_catalog.oid), (t.typoutput::pg_catalog.oid)@subscript) AS f(f)
-      WHERE n.kind = 'type' AND t.oid = n.obj AND f.f <> 0
+      WHERE n.kind IN ('type', 'etype') AND t.oid = n.obj AND f.f <> 0
      UNION ALL
      SELECT 'check', c.oid, 'domain ' || pg_catalog.format_type(t.oid, NULL) || ', check constraint ' || pg_catalog.quote_ident(c.conname)
        FROM pg_catalog.pg_type t JOIN pg_catalog.pg_constraint c ON c.contypid = t.oid AND c.contype = 'c'
-      WHERE n.kind = 'type' AND t.oid = n.obj AND t.typtype = 'd'
+      WHERE n.kind IN ('type', 'etype') AND t.oid = n.obj AND t.typtype = 'd'
      UNION ALL
-     SELECT 'type', t.typbasetype, '' FROM pg_catalog.pg_type t WHERE n.kind = 'type' AND t.oid = n.obj AND t.typtype = 'd'
+     SELECT n.kind, t.typbasetype, '' FROM pg_catalog.pg_type t WHERE n.kind IN ('type', 'etype') AND t.oid = n.obj AND t.typtype = 'd'
      UNION ALL
-     SELECT 'type', t.typelem, '' FROM pg_catalog.pg_type t WHERE n.kind = 'type' AND t.oid = n.obj AND t.typelem <> 0
+     SELECT n.kind, t.typelem, '' FROM pg_catalog.pg_type t WHERE n.kind IN ('type', 'etype') AND t.oid = n.obj AND t.typelem <> 0
      UNION ALL
      -- The fields of every row type, a table's or a view's too: a cast to it runs record
      -- input, and so the input and checks of each field's type (design section 22.11).
-     SELECT 'type', a.atttypid, '' FROM pg_catalog.pg_type t
+     SELECT n.kind, a.atttypid, '' FROM pg_catalog.pg_type t
        JOIN pg_catalog.pg_attribute a ON a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
-      WHERE n.kind = 'type' AND t.oid = n.obj AND t.typrelid <> 0
+      WHERE n.kind IN ('type', 'etype') AND t.oid = n.obj AND t.typrelid <> 0
      UNION ALL
-     SELECT 'type', r.rngsubtype, '' FROM pg_catalog.pg_range r WHERE n.kind = 'type' AND r.rngtypid = n.obj
+     SELECT n.kind, r.rngsubtype, '' FROM pg_catalog.pg_range r WHERE n.kind IN ('type', 'etype') AND r.rngtypid = n.obj
      UNION ALL
      -- A multirange type runs its range type's functions.
-     SELECT 'type', r.rngtypid, '' FROM pg_catalog.pg_range r WHERE n.kind = 'type' AND r.rngmultitypid = n.obj
+     SELECT n.kind, r.rngtypid, '' FROM pg_catalog.pg_range r WHERE n.kind IN ('type', 'etype') AND r.rngmultitypid = n.obj
      UNION ALL
      -- What a function an expression calls returns: a range constructor's range type runs
      -- its canonical function (design section 19).
-     SELECT 'type', p.prorettype, '' FROM pg_catalog.pg_proc p WHERE n.kind = 'call' AND p.oid = n.obj
+     SELECT 'etype', p.prorettype, '' FROM pg_catalog.pg_proc p WHERE n.kind = 'call' AND p.oid = n.obj
      UNION ALL
      -- The types of an index's own columns, which an expression index computes: a GiST
      -- index on a range runs the range type's subtype_diff function (design section 19).
      SELECT 'type', a.atttypid, '' FROM pg_catalog.pg_attribute a WHERE n.kind = 'index' AND a.attrelid = n.obj AND a.attnum > 0
      UNION ALL
      SELECT 'proc', f.f, '' FROM pg_catalog.pg_range r CROSS JOIN LATERAL (VALUES (r.rngcanonical::pg_catalog.oid), (r.rngsubdiff::pg_catalog.oid)) AS f(f)
-      WHERE n.kind = 'type' AND r.rngtypid = n.obj AND f.f <> 0
+      WHERE n.kind IN ('type', 'etype') AND r.rngtypid = n.obj AND f.f <> 0
      UNION ALL
      -- A range compares its bounds with its subtype's operator class (design section 22.11).
      SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_range r JOIN pg_catalog.pg_opclass oc ON oc.oid = r.rngsubopc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
-      WHERE n.kind = 'type' AND r.rngtypid = n.obj
+      WHERE n.kind IN ('type', 'etype') AND r.rngtypid = n.obj
      UNION ALL
      SELECT 'operator', op.o, '' FROM pg_catalog.pg_constraint c
       CROSS JOIN LATERAL pg_catalog.unnest(COALESCE(c.conpfeqop, '{}') || COALESCE(c.conppeqop, '{}') || COALESCE(c.conffeqop, '{}') || COALESCE(c.conexclop, '{}')) AS op(o)
@@ -2392,7 +2454,10 @@ mod tests {
             "'[{]JSON(?!ISPREDICATE :)[A-Z]+ :'",
             "OR (p.proname = 'satisfies_hash_partition' AND pn.nspname = 'pg_catalog')",
             "ps.oid = oc.opcintype AND ps.typtype = 'p'",
-            "k.casttarget = oc.opcintype\n                                              AND k.castmethod = 'b' AND k.castcontext = 'i'",
+            "h.prosrc IN ('bthandler', 'hashhandler') AND (fa.oid >= '16384'::pg_catalog.oid OR x.member >= '16384'::pg_catalog.oid)",
+            "FROM added m\n      WHERE n.kind = 'etype' AND (m.l = n.obj OR m.r = n.obj",
+            "n.kind = 'opfamily' AND ap.amprocfamily = n.obj",
+            "n.kind = 'opfamily' AND ao.amopfamily = n.obj",
             "oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')",
         ] {
             assert!(CODE_QUERY.contains(part), "{part}");
