@@ -3096,7 +3096,7 @@ entry's) and R6-17 (a value from `config.json` is shown as a value, and a comman
 | DD-L6-82 | ../data-dir-links.test.ts | serve's error for an engine it does not know: the planted name is in double quotes, with U+2800 as a token | R6-17 |
 | DD-L6-83 | ../data-dir-links.test.ts | serve's error for settings of an earlier version: the same for trigger, column and table names | R6-17 |
 | DD-L6-84 | ../data-dir-links.test.ts | "Earlier records" of `init --replace`: the same for the old database name, label and server identifier | R6-17 |
-| DD-L6-85 | ../data-dir-links.test.ts | "it was set up for ..." after a move that stopped, from init and serve: the label is in double quotes each time, an ordinary one too | R6-17 |
+| DD-L6-85 | ../data-dir-links.test.ts | "it was set up for ..." after a move that stopped, from init and serve: a planted label is in double quotes, a blank character as its token; an ordinary label reads as before | R6-17 |
 | DD-L6-86 | ../data-dir-links.test.ts | serve that starts writes U+2800 in the label as a token. Whether the label there is in double quotes is not pinned | R6-17 |
 | DD-L6-87 | ../project-files.test.ts | A cloned subfolder looks like a bare repository and names a pager program: init says what it saw (`HEAD`, `objects`, `refs`), that git there would use the folder's own configuration, and what to do first; no command | R6-14 |
 | DD-L6-88 | ../project-files.test.ts | As DD-L6-76 for `.mcp.json` with `.MCP.JSON`, and with a name that has a long s | R6-15 |
@@ -3138,6 +3138,6 @@ a label without double quotes.
 
 Runs after the fix, on the same machine: DD-L6-63, -65, -76 to -79, -81 to -84, -86 to -89 and -91 to -97 pass, with the
 cases of the rounds before. DD-L6-80 and -90 skip here. DD-L6-50 and -51 were changed as said above: git still tracks the
-other name, and the disk now holds the exact one. DD-L6-85 passes for its planted sentence and fails for its ordinary
-name `plain_name`: it wants double quotes there, and R6-17 as ruled prints an ordinary value without them, as
-`init-replace-order.test.ts` also expects. The older tests named above therefore did not have to change.
+other name, and the disk now holds the exact one. DD-L6-85 was written before R6-17 was narrowed to
+leave ordinary values as they were; its ordinary half was then changed to expect the label unquoted, as
+`init-replace-order.test.ts` also expects, and it passes. The older tests named above therefore did not have to change.

@@ -1064,8 +1064,8 @@ test('DD-L6-84: "Earlier records" of init --replace shows the database name, the
   );
 });
 
-test('DD-L6-85: the label of config.json in "it was set up for ...", after a move that stopped, is in double quotes each time, a blank character as its token', () =>
-  each([{ planted: 'plain_name', shown: 'plain_name' }, SENTENCES[1]], async ({ planted, shown }) => {
+test('DD-L6-85: the label of config.json in "it was set up for ...", after a move that stopped: a planted one is in double quotes, a blank character as its token; an ordinary one reads as before', () =>
+  each([{ planted: 'plain_name', shown: 'plain_name', ordinary: true }, { ...SENTENCES[1], ordinary: false }], async ({ planted, shown, ordinary }) => {
     let place = '';
     let label = '';
     const g = await withConfig(`setupfor${shown.length}`, (c) => {
@@ -1075,7 +1075,14 @@ test('DD-L6-85: the label of config.json in "it was set up for ...", after a mov
     });
     for (const { said } of await bothRefuse(g, JSON.stringify({ ...genuine(g), from: label }), shown)) {
       assert.match(said, /it was set up for/, said);
-      saysAsValue(said, shown + place);
+      // An ordinary label, the form Chopmark writes ("name on host:port"), is
+      // shown as it always was; init-replace-order pins that too. Only a label
+      // that holds anything else is shown as a quoted value.
+      if (ordinary) {
+        assert.ok(unwrapped(said).includes(`it was set up for ${shown + place}`), said);
+      } else {
+        saysAsValue(said, shown + place);
+      }
     }
   }));
 
