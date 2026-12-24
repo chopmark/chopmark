@@ -6,7 +6,7 @@
 // or on a marker table.
 //
 // The trigger function only calls nextval on a witness sequence (nextval survives a rollback) and
-// writes one line to the server's log. The cases, PG-L1-01 to PG-L1-10, are listed in
+// writes one line to the server's log. The cases, PG-L1-01 to PG-L1-12, are listed in
 // mysql/TESTCASES.md ("The third audit's leads").
 
 import assert from 'node:assert/strict';
@@ -288,5 +288,44 @@ test("PG-L1-10: the refusal of a read-only right from the operator's default pri
       .split(/[.:]\s/)
       .some((part) => /\b(other|future|later|new|every|all|any)\b[^.]*\btables?\b|\btables?\b[^.]*\b(later|from now on|in (the )?future|elsewhere)\b/i.test(part) && !/holds a right/.test(part));
     assert.ok(warned, `nothing says that the REVOKE also takes the default away for other tables: ${said}`);
+  });
+});
+
+/** The sentences of a refusal, without the SQL it offers. */
+function sentencesOf(said: string): string[] {
+  return said.replace(/\b(ALTER DEFAULT PRIVILEGES|REVOKE [A-Z, ]+ ON) [^;]*;/g, '. ').split(/[.:]\s/);
+}
+
+test('PG-L1-11: when the REVOKEs offered change a default on schemas and a default on tables, the refusal says what each also changes', async (t) => {
+  await onFreshGround(async (g) => {
+    await g.operator.query('ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO planter; CREATE SCHEMA chopmark; ALTER DEFAULT PRIVILEGES IN SCHEMA chopmark GRANT SELECT ON TABLES TO planter');
+    const result = await runCli(initArgs(g, '--apply'), initOptions(g));
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    const said = result.stderr.replace(/\s+/g, ' ');
+    t.diagnostic(said);
+    assert.match(said, /ALTER DEFAULT PRIVILEGES [^;]* ON SCHEMAS FROM/);
+    assert.match(said, /ALTER DEFAULT PRIVILEGES [^;]* ON TABLES FROM/);
+    // The wording is open: outside the SQL, on other or later schemas, and on other or later tables.
+    const warns = (noun: string) =>
+      sentencesOf(said).some((part) => new RegExp(`\\b${noun}\\b`, 'i').test(part) && /\b(other|future|later|new|every|from now on)\b/i.test(part) && !/holds a right/.test(part));
+    assert.ok(warns('schemas?'), `nothing says what the REVOKE of the default on schemas also changes: ${said}`);
+    assert.ok(warns('tables?'), `nothing says what the REVOKE of the default on tables also changes: ${said}`);
+  });
+});
+
+test('PG-L1-12: when the REVOKE offered has CASCADE, the refusal says that it also takes away what that role granted to others', async (t) => {
+  await onFreshGround(async (g) => {
+    await firstInit(g);
+    // A role named as another installation's writer may read chopmark.applied, so init accepts its right.
+    await g.db.query('CREATE ROLE other_writer');
+    await g.operator.query('GRANT USAGE ON SCHEMA chopmark TO planter; GRANT SELECT ON chopmark.applied TO planter WITH GRANT OPTION');
+    await g.planter.query('GRANT SELECT ON chopmark.applied TO other_writer');
+    const result = await runCli(initArgs(g, '--replace', '--apply'), initOptions(g));
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    const said = result.stderr.replace(/\s+/g, ' ');
+    t.diagnostic(said);
+    assert.match(said, /REVOKE [^;]* FROM "?planter"? CASCADE;/, 'the refusal offers the statement');
+    const warned = sentencesOf(said).some((part) => /\b(others?|passed|granted|gave|given)\b/i.test(part) && /\b(tak(e|es|en|ing)|remov\w+|revok\w+|los(e|es|t))\b/i.test(part));
+    assert.ok(warned, `nothing says that the CASCADE also takes away what planter granted to others: ${said}`);
   });
 });
