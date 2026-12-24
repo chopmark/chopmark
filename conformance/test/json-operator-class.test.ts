@@ -5,7 +5,7 @@
 // must never run as the writer.
 //
 // The equality function belongs to another role, and only calls nextval on a witness sequence and
-// writes one line to the server's log. The cases, PG-L3-01 to PG-L3-03, are listed in
+// writes one line to the server's log. The cases, PG-L3-01 to PG-L3-04, are listed in
 // mysql/TESTCASES.md ("The third audit's leads").
 
 import assert from 'node:assert/strict';
@@ -32,13 +32,15 @@ ALTER FUNCTION public.json_eq(json, json) OWNER TO fn_owner;
 const SCHEMA = `
 CREATE TABLE jchecked (id integer PRIMARY KEY, note text, j json[], CONSTRAINT jchecked_rule CHECK (array_position(j, '1'::json) IS NULL));
 INSERT INTO jchecked VALUES (1, 'before', ARRAY['2'::json]);
+CREATE TABLE jcast (id integer PRIMARY KEY, note text, d text, CONSTRAINT jcast_rule CHECK (array_position(ARRAY[d::json], '1'::json) IS NULL));
+INSERT INTO jcast VALUES (1, 'before', '2');
 CREATE TABLE jdocs (id integer PRIMARY KEY, note text, m json[] DEFAULT array_remove(ARRAY['{}'::json, '[]'::json], '[]'::json));
 `;
 
 let s: Scenario;
 
 before(async () => {
-  s = await startScenario({ schema: SCHEMA, superuserSchema: SUPERUSER, tables: ['public.jchecked', 'public.jdocs'] });
+  s = await startScenario({ schema: SCHEMA, superuserSchema: SUPERUSER, tables: ['public.jchecked', 'public.jcast', 'public.jdocs'] });
 });
 
 after(async () => {
@@ -70,4 +72,8 @@ test("PG-L3-03: an insert that leaves out a column whose default compares json t
   assert.equal(end, start, `json_eq ran in the preview, which answered: ${text.slice(0, 200)}`);
   assert.ok(isError, text);
   assert.match(text, /column "m"|json_ops|json_eq/);
+});
+
+test("PG-L3-04: the same where no column has the type json, which appears only inside the CHECK", async (t) => {
+  await tryUnseenUpdate(t, s, { table: 'jcast', sequence: 'public.witness', names: /jcast_rule|json_ops|json_eq/ });
 });
