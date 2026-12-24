@@ -401,7 +401,23 @@ pub struct OtherGrants {
     /// They let a role read the marker tables, and nothing else (SELECT, with or without USAGE).
     read_only: bool,
     /// What else the offered change of the operator's default privileges reaches, or empty.
-    also: &'static str,
+    also: String,
+    /// A REVOKE offered has CASCADE.
+    cascade: bool,
+}
+
+impl OtherGrants {
+    /// What the SQL offered takes away besides the rights listed, in sentences, or empty.
+    pub fn besides(&self) -> String {
+        let mut out = String::new();
+        if !self.also.is_empty() {
+            out.push_str(&format!(" A right above comes from a default of the role running init. Revoking that default, as below, also takes it away for {}.", self.also));
+        }
+        if self.cascade {
+            out.push_str(" Where a statement below ends in CASCADE, it also takes away what that role granted to others.");
+        }
+        out
+    }
 }
 
 /// The grants on the chopmark schema and the marker tables that init refuses (design section
@@ -484,14 +500,17 @@ fn refused_grants(rows: &[Vec<Cell>], operator: &str, own: (&str, &str), present
     let held = |privilege: &str| groups.iter().flat_map(|(_, rows)| rows).any(|r| cell(r, 5) == privilege);
     let read_only = held("SELECT") && groups.iter().flat_map(|(_, rows)| rows).all(|r| ["SELECT", "USAGE"].contains(&cell(r, 5).as_str()));
     let default = |i: usize, kind: &str| groups.iter().any(|(k, rows)| k[0] == kind && rows.iter().any(|r| yes(r, i)));
-    let also = match (default(7, "table"), default(7, "schema"), default(8, "table")) {
-        (true, true, _) => "every other table and schema the role running init makes later",
-        (true, false, _) => "every other table the role running init makes later",
-        (false, true, _) => "every other schema the role running init makes later",
-        (false, false, true) => "any other table the role running init makes later in the schema chopmark",
-        _ => "",
-    };
-    OtherGrants { differences: out, read_only, also }
+    let mut also = Vec::new();
+    if default(7, "schema") {
+        also.push("every other schema the role running init makes later");
+    }
+    if default(7, "table") {
+        also.push("every other table the role running init makes later");
+    } else if default(8, "table") {
+        also.push("any other table the role running init makes later in the schema chopmark");
+    }
+    let cascade = out.iter().any(|d| d.fix.as_ref().is_some_and(|f| f.contains(" CASCADE;")));
+    OtherGrants { differences: out, read_only, also: also.join(", and for "), cascade }
 }
 
 /// What init says, after rolling its SQL back, when another role holds a right on the marker
@@ -506,9 +525,7 @@ pub fn grants_refusal(grants: &OtherGrants) -> Vec<Line> {
     }
     .to_string();
     after.push_str(" Nothing was changed: the SQL was rolled back.");
-    if !grants.also.is_empty() {
-        after.push_str(&format!(" A right above comes from a default of the role running init. Revoking that default, as below, also takes it away for {}.", grants.also));
-    }
+    after.push_str(&grants.besides());
     crate::term::listed_error(
         "Another role holds a right on the schema \"chopmark\" or on a table in it.",
         &texts,
@@ -546,12 +563,13 @@ pub fn sentence(differences: &[Difference]) -> String {
 }
 
 /// What init says, after rolling its SQL back, when the marker tables differ.
-pub fn init_refusal(differences: &[Difference]) -> Vec<Line> {
+/// `besides`: what the SQL offered for the grants among them also takes away.
+pub fn init_refusal(differences: &[Difference], besides: &str) -> Vec<Line> {
     let (texts, fixes) = parts(differences);
     crate::term::listed_error(
         "chopmark.applied and chopmark.installation are not as init makes them.",
         &texts,
-        "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back.",
+        &format!("{}{besides}", "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back."),
         if fixes.is_empty() { "" } else { "An administrator can put them right:" },
         &fixes,
     )
@@ -619,14 +637,20 @@ mod tests {
         // the default privileges is said to reach other tables.
         let refusal = |rows: &[Vec<Cell>]| {
             let grants = refused_grants(rows, "op", ("chopmark_reader", "chopmark_writer"), &there, true);
-            (grants.read_only, grants.also)
+            (grants.read_only, grants.also.clone())
         };
         let usage = || grant("schema", "chopmark", "", "planter", "USAGE", no);
-        assert_eq!(refusal(&[usage(), grant("table", "applied", "", "planter", "SELECT", no)]), (true, ""));
+        assert_eq!(refusal(&[usage(), grant("table", "applied", "", "planter", "SELECT", no)]), (true, String::new()));
         assert!(!refusal(&[usage()]).0);
         assert!(!refusal(&[grant("table", "applied", "", "planter", "SELECT", no), grant("table", "applied", "", "planter", "INSERT", no)]).0);
-        assert_eq!(refusal(&by_default), (false, "every other table the role running init makes later"));
+        assert_eq!(refusal(&by_default), (false, "every other table the role running init makes later".to_string()));
         assert_eq!(refusal(&[grant("table", "applied", "", "planter", "SELECT", ["f", "f", "t"])]).1, "any other table the role running init makes later in the schema chopmark");
+        let both = [grant("schema", "chopmark", "", "planter", "USAGE", ["f", "t", "f"]), grant("table", "applied", "", "planter", "SELECT", ["t", "f", "t"])];
+        let grants = refused_grants(&both, "op", ("chopmark_reader", "chopmark_writer"), &there, true);
+        assert_eq!(
+            grants.besides(),
+            " A right above comes from a default of the role running init. Revoking that default, as below, also takes it away for every other schema the role running init makes later, and for any other table the role running init makes later in the schema chopmark. Where a statement below ends in CASCADE, it also takes away what that role granted to others."
+        );
         let everyone = [grant("table", "applied", "", "PUBLIC", "SELECT", no)];
         assert_eq!(judge(&everyone, &there, true), said("PUBLIC (every role) holds SELECT on chopmark.applied", "REVOKE SELECT ON TABLE chopmark.applied FROM PUBLIC;"));
         assert!(judge(&everyone, &there, false).is_empty());

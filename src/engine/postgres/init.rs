@@ -980,8 +980,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             if marker.is_empty() {
                 return Err(Refusal(crate::marker::grants_refusal(&grants)));
             }
+            let besides = grants.besides();
             marker.extend(grants.differences);
-            return Err(Refusal(crate::marker::init_refusal(&marker)));
+            return Err(Refusal(crate::marker::init_refusal(&marker, &besides)));
         }
         let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
         if !access.problems.is_empty() {
