@@ -479,7 +479,10 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
             default: DefaultInfo::default(),
         });
     }
-    read_defaults(conn, &oid, &mut columns).await?;
+    let parts = conn.catalog_query(PARTS_QUERY, &[Some(&oid)]).await?.rows;
+    let needs = |i: usize| parts.first().is_none_or(|r| t(&r[i]));
+    let parts = Parts { added: needs(0), key: needs(1), lookup: needs(2) };
+    read_defaults(conn, &oid, parts, &mut columns).await?;
 
     // Only the key columns: indkey lists the INCLUDE columns after the first
     // indnkeyatts, and those are not part of the key (design section 18, finding 7).
@@ -548,10 +551,7 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         )
         .await?;
     let fk_rows = conn
-        .catalog_query(
-            FOREIGN_KEYS_QUERY,
-            &[Some(&oid)],
-        )
+        .catalog_query(&parts.of(FOREIGN_KEYS_QUERY), &[Some(&oid)])
         .await?;
     let foreign_keys =
         fk_rows.rows.iter().map(|r| ShapeForeignKey { direction: s(&r[0]), table: s(&r[1]), constraint: s(&r[2]), definition: s(&r[3]) }).collect();
@@ -624,7 +624,7 @@ pub async fn read_table(conn: &mut Conn, schema: &str, name: &str) -> Result<Opt
         }
     }
 
-    let code_rows = conn.catalog_query(&code_query(conn.server_major()), &[Some(&oid)]).await?;
+    let code_rows = conn.catalog_query(&parts.of(&code_query(conn.server_major())), &[Some(&oid)]).await?;
     let (mut code, mut extension_code, mut code_search_stopped) = (Vec::new(), Vec::new(), Vec::new());
     let (mut code_events, mut code_search_stopped_events) = (Vec::new(), Vec::new());
     for r in &code_rows.rows {
@@ -736,10 +736,11 @@ SELECT DISTINCT c.conname::pg_catalog.text, onsp.nspname::pg_catalog.text, oc.re
 /// takes, both through domains to the base type, and for two arrays from element to element
 /// (design section 31.8). There is one pg_cast row for a pair of types, and the checks' own
 /// queries write the cast out, so a cast that is no longer implicit is read too. With no row
-/// (method 'none') only the types' own input and output could convert.
+/// (method 'none') only the types' own input and output could convert. MATERIALIZED: worked out
+/// once, not at each step of the search.
 macro_rules! key_casts_sql {
     () => {
-        r#"key_cast(con, src, dst, method, func) AS (
+        r#"key_cast(con, src, dst, method, func) AS MATERIALIZED (
   SELECT DISTINCT c.oid, b.src, b.dst, COALESCE(k.castmethod::pg_catalog.text, 'none'), COALESCE(k.castfunc, 0::pg_catalog.oid)
     FROM pg_catalog.pg_constraint c
    CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(c.conkey), pg_catalog.unnest(c.confkey), pg_catalog.unnest(c.conpfeqop), pg_catalog.unnest(c.conppeqop), pg_catalog.unnest(c.conffeqop)) AS u(fk, pk, pf, pp, ff)
@@ -748,40 +749,103 @@ macro_rules! key_casts_sql {
    CROSS JOIN LATERAL (VALUES (u.pf, pa.atttypid, fa.atttypid), (u.pp, pa.atttypid, pa.atttypid), (u.ff, fa.atttypid, fa.atttypid)) AS e(op, l, r)
     JOIN pg_catalog.pg_operator o ON o.oid = e.op
    CROSS JOIN LATERAL (VALUES (e.l, o.oprleft), (e.r, o.oprright)) AS v(col, takes)
-   CROSS JOIN LATERAL (SELECT (WITH RECURSIVE d(t) AS (SELECT v.col UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
-           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd') AS src,
-          (WITH RECURSIVE d(t) AS (SELECT v.takes UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
-           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd') AS dst) w
+   CROSS JOIN LATERAL (SELECT COALESCE((SELECT z.oid FROM pg_catalog.pg_type z WHERE z.oid = v.col AND z.typtype <> 'd'),
+           (WITH RECURSIVE d(t) AS (SELECT v.col UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
+           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd')) AS src,
+          COALESCE((SELECT z.oid FROM pg_catalog.pg_type z WHERE z.oid = v.takes AND z.typtype <> 'd'),
+           (WITH RECURSIVE d(t) AS (SELECT v.takes UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
+           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd')) AS dst) w
     JOIN pg_catalog.pg_type st ON st.oid = w.src JOIN pg_catalog.pg_type dt ON dt.oid = w.dst
    CROSS JOIN LATERAL (
      SELECT w.src, w.dst WHERE dt.typtype <> 'p' AND NOT (st.typelem <> 0 AND dt.typelem <> 0)
      UNION ALL
      SELECT w.src, w.dst WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_cast x WHERE x.castsource = w.src AND x.casttarget = w.dst)
      UNION ALL
-     SELECT (WITH RECURSIVE d(t) AS (SELECT st.typelem UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
-           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd'),
-          (WITH RECURSIVE d(t) AS (SELECT dt.typelem UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
-           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd') WHERE st.typelem <> 0 AND dt.typelem <> 0) b
+     SELECT COALESCE((SELECT z.oid FROM pg_catalog.pg_type z WHERE z.oid = st.typelem AND z.typtype <> 'd'),
+           (WITH RECURSIVE d(t) AS (SELECT st.typelem UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
+           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd')),
+          COALESCE((SELECT z.oid FROM pg_catalog.pg_type z WHERE z.oid = dt.typelem AND z.typtype <> 'd'),
+           (WITH RECURSIVE d(t) AS (SELECT dt.typelem UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
+           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd')) WHERE st.typelem <> 0 AND dt.typelem <> 0) b
     LEFT JOIN pg_catalog.pg_cast k ON k.castsource = b.src AND k.casttarget = b.dst
    WHERE c.contype = 'f' AND (c.conrelid = $1::pg_catalog.oid OR c.confrelid = $1::pg_catalog.oid) AND b.src <> b.dst
 )"#
     };
 }
 
+/// Which parts of the queries below this table and database need (design section 31.10). In most
+/// databases the answer is none. Each part adds rows only where the answer is true, so leaving
+/// it out changes nothing but the time the query takes.
+#[derive(Clone, Copy, Debug)]
+pub struct Parts {
+    /// The database holds a btree or hash operator class, family or member somebody added.
+    added: bool,
+    /// A foreign key of the table compares a column with an operator for another type.
+    key: bool,
+    /// A primary key column is of a domain, or of a type a lookup could cast.
+    lookup: bool,
+}
+
+impl Parts {
+    /// The query with only the parts needed: each stands between `/*+name*/` and `/*-name*/`.
+    fn of(self, query: &str) -> String {
+        let mut out = query.to_string();
+        for (name, needed) in [("added", self.added), ("key", self.key), ("lookup", self.lookup)] {
+            let (from, to) = (format!("/*+{name}*/"), format!("/*-{name}*/"));
+            while let Some(start) = out.find(&from) {
+                let end = start + out[start..].find(&to).expect("each part has its end");
+                let part = if needed { out[start + from.len()..end].to_string() } else { String::new() };
+                out.replace_range(start..end + to.len(), &part);
+            }
+        }
+        out
+    }
+}
+
+/// Reads `Parts`. Each answer may be true where the part then finds nothing, never the other way.
+/// Every row somebody added to these catalogs has an OID of 16384 or above, and an index on it.
+const PARTS_QUERY: &str = "
+SELECT EXISTS (
+         SELECT 1 FROM (SELECT oc.opcmethod AS method FROM pg_catalog.pg_opclass oc WHERE oc.oid >= '16384'::pg_catalog.oid
+                        UNION ALL SELECT fa.opfmethod FROM pg_catalog.pg_opfamily fa WHERE fa.oid >= '16384'::pg_catalog.oid
+                        UNION ALL SELECT ao.amopmethod FROM pg_catalog.pg_amop ao WHERE ao.oid >= '16384'::pg_catalog.oid
+                        UNION ALL SELECT fa.opfmethod FROM pg_catalog.pg_amproc ap JOIN pg_catalog.pg_opfamily fa ON fa.oid = ap.amprocfamily WHERE ap.oid >= '16384'::pg_catalog.oid) x
+           JOIN pg_catalog.pg_am am ON am.oid = x.method JOIN pg_catalog.pg_proc h ON h.oid = am.amhandler
+          WHERE h.prosrc IN ('bthandler', 'hashhandler') OR am.amname IN ('btree', 'hash')),
+       EXISTS (
+         SELECT 1 FROM pg_catalog.pg_constraint c
+          CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(c.conkey), pg_catalog.unnest(c.confkey), pg_catalog.unnest(c.conpfeqop), pg_catalog.unnest(c.conppeqop), pg_catalog.unnest(c.conffeqop)) AS u(fk, pk, pf, pp, ff)
+           JOIN pg_catalog.pg_attribute fa ON fa.attrelid = c.conrelid AND fa.attnum = u.fk
+           JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = u.pk
+          CROSS JOIN LATERAL (VALUES (u.pf, pa.atttypid, fa.atttypid), (u.pp, pa.atttypid, pa.atttypid), (u.ff, fa.atttypid, fa.atttypid)) AS e(op, l, r)
+           JOIN pg_catalog.pg_operator o ON o.oid = e.op
+          CROSS JOIN LATERAL (VALUES (e.l, o.oprleft), (e.r, o.oprright)) AS v(col, takes)
+           JOIN pg_catalog.pg_type dt ON dt.oid = v.takes
+          WHERE c.contype = 'f' AND (c.conrelid = $1::pg_catalog.oid OR c.confrelid = $1::pg_catalog.oid) AND v.col <> v.takes AND dt.typtype <> 'p'),
+       EXISTS (
+         SELECT 1 FROM pg_catalog.pg_index i
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::pg_catalog.int2[])
+           JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
+          WHERE i.indrelid = $1::pg_catalog.oid AND i.indisprimary
+            AND (ty.typtype = 'd' OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = ty.oid AND k.castcontext = 'i' AND k.castmethod <> 'b'
+                                                AND (ty.oid >= '16384'::pg_catalog.oid OR ty.typelem <> 0
+                                                     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprname = '=' AND o.oprnamespace = 'pg_catalog'::pg_catalog.regnamespace
+                                                                       AND o.oprleft = ty.oid AND o.oprright = ty.oid)))))";
+
 /// The table's foreign keys, either way. A cast in a key's checks that somebody made is written
 /// after its definition, so that the stored shape holds which cast it was (design section 31.8).
 const FOREIGN_KEYS_QUERY: &str = concat!(
-    "WITH ",
+    "/*+key*/WITH ",
     key_casts_sql!(),
     r#"
-SELECT CASE WHEN con.confrelid = $1::pg_catalog.oid THEN 'incoming' ELSE 'outgoing' END,
+/*-key*/SELECT CASE WHEN con.confrelid = $1::pg_catalog.oid THEN 'incoming' ELSE 'outgoing' END,
        on_.nspname || '.' || oc.relname, con.conname,
-       pg_catalog.pg_get_constraintdef(con.oid) || COALESCE((
+       pg_catalog.pg_get_constraintdef(con.oid)/*+key*/ || COALESCE((
          SELECT pg_catalog.string_agg(', with the cast from ' || pg_catalog.format_type(k.src, NULL) || ' to ' || pg_catalog.format_type(k.dst, NULL)
                   || CASE WHEN k.func <> 0 THEN ' by ' || k.func::pg_catalog.regprocedure::pg_catalog.text
                           WHEN k.method = 'b' THEN ' without a function' WHEN k.method = 'i' THEN ' by output and input' ELSE ', which does not exist' END,
                 '' ORDER BY k.src, k.dst)
-           FROM key_cast k WHERE k.con = con.oid AND (k.src >= '16384'::pg_catalog.oid OR k.dst >= '16384'::pg_catalog.oid OR k.func >= '16384'::pg_catalog.oid)), '')
+           FROM key_cast k WHERE k.con = con.oid AND (k.src >= '16384'::pg_catalog.oid OR k.dst >= '16384'::pg_catalog.oid OR k.func >= '16384'::pg_catalog.oid)), '')/*-key*/
   FROM pg_catalog.pg_constraint con
   JOIN pg_catalog.pg_class oc ON oc.oid = CASE WHEN con.confrelid = $1::pg_catalog.oid THEN con.conrelid ELSE con.confrelid END
   JOIN pg_catalog.pg_namespace on_ ON on_.oid = oc.relnamespace
@@ -817,10 +881,10 @@ macro_rules! added_members_sql {
 /// 'f' by hand: a boolean cast to text is 'true' or 'false', not its output text.
 const DEFAULTS_QUERY: &str = concat!(
     "
-WITH RECURSIVE ",
+WITH RECURSIVE /*+added*/",
     added_members_sql!(),
     r#",
-defs AS (
+/*-added*/defs AS (
   SELECT a.attnum, a.attname::pg_catalog.text AS col,
          CASE WHEN a.attgenerated <> '' THEN ''
               WHEN a.attidentity <> '' THEN 'identity'
@@ -871,7 +935,7 @@ seqs AS (
     FROM defs f JOIN pg_catalog.pg_depend dp
       ON f.source = 'domain' AND dp.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND dp.objid = f.type_oid
      AND dp.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-),
+)/*+added*/,
 -- The types each default's tree names, and what each is made of: an array's element, a domain's
 -- base, a range's subtype, a row's fields (design section 31.7).
 named(t) AS (
@@ -888,7 +952,7 @@ reach(root, t) AS (
      UNION ALL SELECT rg.rngsubtype FROM pg_catalog.pg_range rg WHERE ty.oid IN (rg.rngtypid, rg.rngmultitypid)
      UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE ty.typrelid <> 0 AND a.attrelid = ty.typrelid AND a.attnum > 0 AND NOT a.attisdropped
    ) p WHERE p.t <> 0
-)
+)/*-added*/
 SELECT 'column', f.col, f.source, f.tree, CASE WHEN f.text_only THEN 't' ELSE 'f' END,
        f.versions || COALESCE(' types ' || (SELECT pg_catalog.string_agg(ty.oid::pg_catalog.text || ':' || ty.xmin::pg_catalog.text, ',' ORDER BY c.depth)
                                              FROM chain c JOIN pg_catalog.pg_type ty ON ty.oid = c.t WHERE c.col = f.col AND ty.typtype = 'd'), ''),
@@ -914,10 +978,10 @@ UNION ALL
 SELECT DISTINCT 'type', f.col, ty.oid::pg_catalog.text, pg_catalog.format_type(ty.oid, NULL),
        CASE WHEN ty.oid < 16384 THEN 't' ELSE 'f' END, CASE WHEN ty.typtype = 'p' THEN 't' ELSE 'f' END,
        CASE WHEN EXISTS (SELECT 1 FROM own o WHERE o.col = f.col AND o.t = ty.oid) THEN 't' ELSE 'f' END,
-       (SELECT pg_catalog.min(m.family_name) FROM reach r JOIN added m ON (m.l = r.t OR m.r = r.t
+       COALESCE(NULL/*+added*/, (SELECT pg_catalog.min(m.family_name) FROM reach r JOIN added m ON (m.l = r.t OR m.r = r.t
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid IN (m.l, m.r) AND ps.typtype = 'p')
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = r.t AND k.casttarget IN (m.l, m.r) AND k.castmethod = 'b' AND k.castcontext = 'i'))
-         WHERE r.root = ty.oid),
+         WHERE r.root = ty.oid)/*-added*/, ''),
        NULL, NULL
   FROM defs f
  CROSS JOIN LATERAL pg_catalog.regexp_matches(f.tree, ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
@@ -941,8 +1005,8 @@ ORDER BY 1, 2, 3"#
 );
 
 /// Reads every column's effective default into `columns` (DEFAULTS_QUERY).
-async fn read_defaults(conn: &mut Conn, table_oid: &str, columns: &mut [ColumnInfo]) -> Result<(), PgError> {
-    let rows = conn.catalog_query(DEFAULTS_QUERY, &[Some(table_oid)]).await?.rows;
+async fn read_defaults(conn: &mut Conn, table_oid: &str, parts: Parts, columns: &mut [ColumnInfo]) -> Result<(), PgError> {
+    let rows = conn.catalog_query(&parts.of(DEFAULTS_QUERY), &[Some(table_oid)]).await?.rows;
     for r in &rows {
         let name = s(&r[1]);
         let Some(column) = columns.iter_mut().find(|c| c.name.as_str() == name) else { continue };
@@ -1028,13 +1092,30 @@ SELECT n.nspname || '.' || c.relname
 ///     calls it and it is marked volatile.
 pub const CODE_QUERY: &str = concat!(
     "
-WITH RECURSIVE ",
+WITH RECURSIVE /*+added*/",
     added_members_sql!(),
     ",
-",
+/*-added*//*+key*/",
     key_casts_sql!(),
     r#",
-node(kind, obj, origin, via, depth, events) AS (
+/*-key*//*+lookup*/-- Chopmark finds rows by primary key = a parameter with no type. For a key type that has no
+-- equality of its own in pg_catalog (an enum has the one for every enum), Postgres may take the
+-- equality of a type the key casts to implicitly, text above all, and run the cast. A varchar has
+-- only text's equality, which it takes with no function.
+lookup_cast(index, src, dst, func) AS MATERIALIZED (
+  SELECT i.indexrelid, k.castsource, k.casttarget, k.castfunc
+  FROM pg_catalog.pg_index i
+   JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::pg_catalog.int2[])
+  CROSS JOIN LATERAL (SELECT COALESCE((SELECT z.oid FROM pg_catalog.pg_type z WHERE z.oid = a.atttypid AND z.typtype <> 'd'),
+       (WITH RECURSIVE d(t) AS (SELECT a.atttypid UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
+       SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd')) AS t) b
+   JOIN pg_catalog.pg_cast k ON k.castsource = b.t AND k.castcontext = 'i' AND k.castmethod <> 'b'
+  WHERE i.indrelid = $1::pg_catalog.oid AND i.indisprimary
+    AND k.castsource <> 'pg_catalog.varchar'::pg_catalog.regtype AND k.casttarget < '16384'::pg_catalog.oid
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprname = '=' AND o.oprnamespace = 'pg_catalog'::pg_catalog.regnamespace
+                       AND o.oprleft = b.t AND o.oprright = b.t)
+),
+/*-lookup*/node(kind, obj, origin, via, depth, events) AS (
   SELECT 'check', c.oid, 'check constraint ' || pg_catalog.quote_ident(c.conname), ''::pg_catalog.text, 0, 28
     FROM pg_catalog.pg_constraint c WHERE c.conrelid = $1::pg_catalog.oid AND c.contype = 'c'
   UNION ALL
@@ -1114,7 +1195,7 @@ node(kind, obj, origin, via, depth, events) AS (
               ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
       WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats', 'partkey') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid <> 0
         AND (m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
-             OR EXISTS (SELECT 1 FROM added m WHERE m.l < '16384'::pg_catalog.oid OR m.r < '16384'::pg_catalog.oid
+             /*+added*/OR EXISTS (SELECT 1 FROM added m WHERE m.l < '16384'::pg_catalog.oid OR m.r < '16384'::pg_catalog.oid
                            OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource < '16384'::pg_catalog.oid AND k.casttarget IN (m.l, m.r)
                                          AND k.castmethod = 'b' AND k.castcontext = 'i'))
                 AND NOT EXISTS (
@@ -1129,7 +1210,7 @@ node(kind, obj, origin, via, depth, events) AS (
                      AND NOT EXISTS (SELECT 1 FROM pg_catalog.regexp_matches(d.adbin::pg_catalog.text, 'funcid ([0-9]+)', 'g') AS u(u)
                                        JOIN pg_catalog.pg_proc p ON p.oid = u.u[1]::pg_catalog.oid
                                        JOIN pg_catalog.pg_type ty ON ty.oid = ANY (p.proargtypes)
-                                      WHERE ty.typtype = 'p')))
+                                      WHERE ty.typtype = 'p'))/*-added*/)
      UNION ALL
      -- Postgres's type cache finds a type's equality, ordering and hashing in its default
      -- operator classes: a built-in function over a value of the type, an ORDER BY, or a
@@ -1137,7 +1218,7 @@ node(kind, obj, origin, via, depth, events) AS (
      SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
       WHERE n.kind IN ('type', 'etype') AND n.obj >= '16384'::pg_catalog.oid AND oc.opcintype = n.obj AND oc.opcdefault
-     UNION ALL
+     /*+added*/UNION ALL
      -- A built-in type can ship without a default class (json does), and a superuser can add
      -- one. The type cache takes a btree or hash class for the type itself, or for a type a
      -- value of it is taken as without a conversion: the target of an implicit binary cast, or a
@@ -1162,7 +1243,7 @@ node(kind, obj, origin, via, depth, events) AS (
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = n.obj AND k.casttarget IN (m.l, m.r) AND k.castmethod = 'b' AND k.castcontext = 'i'))
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc WHERE oc.opcfamily = m.family AND oc.opcdefault AND oc.opcintype = n.obj
                            AND (n.obj >= '16384'::pg_catalog.oid OR oc.oid >= '16384'::pg_catalog.oid))
-     UNION ALL
+     /*-added*/UNION ALL
      SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(opc)
        JOIN pg_catalog.pg_opclass oc ON oc.oid = u.opc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
@@ -1237,31 +1318,20 @@ node(kind, obj, origin, via, depth, events) AS (
      UNION ALL
      SELECT 'index', c.conindid, 'index ' || pg_catalog.quote_ident(ic.relname) FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class ic ON ic.oid = c.conindid
       WHERE n.kind = 'constraint' AND c.oid = n.obj
-     UNION ALL
+     /*+key*/UNION ALL
      -- A foreign key between columns of two types converts one in its checks, with the cast's
      -- function, or with the types' output and input functions (design section 31.8).
      SELECT CASE WHEN f.f <> 0 THEN 'cast function' ELSE 'type' END, CASE WHEN f.f <> 0 THEN f.f ELSE ty.t END,
             'cast from ' || pg_catalog.format_type(k.src, NULL) || ' to ' || pg_catalog.format_type(k.dst, NULL)
        FROM key_cast k CROSS JOIN LATERAL (VALUES (k.func)) AS f(f) CROSS JOIN LATERAL (VALUES (k.src), (k.dst)) AS ty(t)
       WHERE n.kind = 'constraint' AND k.con = n.obj AND k.method <> 'b'
-     UNION ALL
-     -- Chopmark finds rows by primary key = a parameter with no type. For a key type that has no
-     -- equality of its own in pg_catalog (an enum has the one for every enum), Postgres may take
-     -- the equality of a type the key casts to implicitly, text above all, and run the cast. A
-     -- varchar has only text's equality, which it takes with no function.
-     SELECT CASE WHEN k.castfunc <> 0 THEN 'cast function' ELSE 'type' END, CASE WHEN k.castfunc <> 0 THEN k.castfunc ELSE ty.t END,
-            'cast from ' || pg_catalog.format_type(k.castsource, NULL) || ' to ' || pg_catalog.format_type(k.casttarget, NULL)
-       FROM pg_catalog.pg_index i
-       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::pg_catalog.int2[])
-      CROSS JOIN LATERAL (SELECT (WITH RECURSIVE d(t) AS (SELECT a.atttypid UNION ALL SELECT ty.typbasetype FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype = 'd')
-           SELECT d.t FROM d JOIN pg_catalog.pg_type ty ON ty.oid = d.t WHERE ty.typtype <> 'd') AS t) b
-       JOIN pg_catalog.pg_cast k ON k.castsource = b.t AND k.castcontext = 'i' AND k.castmethod <> 'b'
-      CROSS JOIN LATERAL (VALUES (k.castsource), (k.casttarget)) AS ty(t)
-      WHERE n.kind = 'index' AND n.depth = 0 AND i.indexrelid = n.obj AND i.indisprimary
-        AND k.castsource <> 'pg_catalog.varchar'::pg_catalog.regtype AND k.casttarget < '16384'::pg_catalog.oid
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprname = '=' AND o.oprnamespace = 'pg_catalog'::pg_catalog.regnamespace
-                           AND o.oprleft = b.t AND o.oprright = b.t)
-     UNION ALL
+     /*-key*//*+lookup*/UNION ALL
+     -- The cast a lookup by primary key could make (lookup_cast, above).
+     SELECT CASE WHEN k.func <> 0 THEN 'cast function' ELSE 'type' END, CASE WHEN k.func <> 0 THEN k.func ELSE ty.t END,
+            'cast from ' || pg_catalog.format_type(k.src, NULL) || ' to ' || pg_catalog.format_type(k.dst, NULL)
+       FROM lookup_cast k CROSS JOIN LATERAL (VALUES (k.src), (k.dst)) AS ty(t)
+      WHERE n.kind = 'index' AND n.depth = 0 AND k.index = n.obj
+     /*-lookup*/UNION ALL
      -- A foreign key's checks query the other table, through any of its indexes.
      SELECT 'index', i.indexrelid, 'index ' || pg_catalog.quote_ident(ic.relname) || ' of ' || pg_catalog.quote_ident(onsp.nspname) || '.' || pg_catalog.quote_ident(oc.relname)
        FROM pg_catalog.pg_constraint c
@@ -2566,7 +2636,8 @@ mod tests {
             "n.kind = 'opfamily' AND ao.amopfamily = n.obj",
             // The cast in a foreign key's checks, and in a search by primary key.
             "n.kind = 'constraint' AND k.con = n.obj AND k.method <> 'b'",
-            "n.kind = 'index' AND n.depth = 0 AND i.indexrelid = n.obj AND i.indisprimary",
+            "n.kind = 'index' AND n.depth = 0 AND k.index = n.obj",
+            "i.indrelid = $1::pg_catalog.oid AND i.indisprimary",
             // Its function is called, and may not take a pseudo-type.
             "n.kind IN ('call', 'cast function')",
             "OR f.any_type\n",
@@ -2594,6 +2665,25 @@ mod tests {
             assert!(FUNCTION_DIGEST_SQL.contains(part), "{part}");
         }
         assert!(CODE_QUERY.contains(FUNCTION_DIGEST_SQL));
+    }
+
+    #[test]
+    fn the_parts_a_table_does_not_need_are_left_out_whole() {
+        let none = Parts { added: false, key: false, lookup: false };
+        for query in [CODE_QUERY, DEFAULTS_QUERY, FOREIGN_KEYS_QUERY] {
+            let short = none.of(query);
+            for left in ["/*", "added(", "added m", "key_cast", "lookup_cast", "FROM reach", "'cast function' ELSE"] {
+                assert!(!short.contains(left), "{left}");
+            }
+            let whole = Parts { added: true, key: true, lookup: true }.of(query);
+            assert!(!whole.contains("/*"));
+            // Nothing is dropped but the marks.
+            let marks: usize = ["added", "key", "lookup"].iter().map(|n| query.matches(&format!("/*+{n}*/")).count() * (n.len() + 5) * 2).sum();
+            assert_eq!(whole.len() + marks, query.len());
+        }
+        assert!(Parts { added: true, key: false, lookup: false }.of(CODE_QUERY).contains("FROM added m"));
+        assert!(Parts { added: false, key: true, lookup: false }.of(CODE_QUERY).contains("FROM key_cast k"));
+        assert!(Parts { added: false, key: false, lookup: true }.of(CODE_QUERY).contains("FROM lookup_cast k"));
     }
 
     #[test]
