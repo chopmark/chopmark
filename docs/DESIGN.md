@@ -1261,9 +1261,9 @@ Three ways another database role could make its code run with Chopmark's authori
 
 Tests: `marker-gap.test.ts` (PG-L1), `json-code.test.ts` (PG-L2), `json-operator-class.test.ts` (PG-L3), `operator-class-reach.test.ts` (PG-L2-06, PG-L2-07, PG-L2-15, PG-L3-05 to PG-L3-10), `foreign-key-cast.test.ts`, `primary-key-cast.test.ts` and `cast-through-built-in.test.ts` (PG-L4); unit tests in `marker.rs`, `catalog.rs` and `defaults.rs`.
 
-## 32. The third audit's leads 4 and 6: the data directory's links, and the first login over a MySQL socket (2026-12-24)
+## 32. The third audit's leads 4, 5 and 6: the data directory's links, the first login over a MySQL socket, and where the plugins start npx (2026-12-24)
 
-Both were observed on the code before the fix: a file outside the data directory was overwritten, and a program that was not MySQL received the owner's password. The tests were written first.
+The first two were observed on the code before the fix: a file outside the data directory was overwritten, and a program that was not MySQL received the owner's password. The tests were written first.
 
 - **32.1 Links in the data directory.** The default data directory is `.chopmark` in the current folder, and git can carry a `.chopmark` that holds a link named `serve.lock`. init opened that name, followed the link, and wrote its process id over the file it points to, before it connected. `config.json.next` and `moving-aside.json` were written the same way.
   - `serve::open_lock_file` opens with `O_NOFOLLOW` (and `O_NONBLOCK`, so that a named pipe is not waited on), and makes a missing file with `O_EXCL`. Then it checks the opened file, not the path: a regular file, one hard link, owned by the user Chopmark runs as. A check of the path before the open could be out of date when the open runs. After a refused open the path is looked at once more, only to choose the words.
@@ -1278,5 +1278,10 @@ Both were observed on the code before the fix: a file outside the data directory
   - Where a user id is recorded, init's own user is refused as well when it differs: MySQL does not change its user by itself, and any program of the operator's could be the one that listens.
   - A piped answer does not count, unlike `apply`. A script knows its server, and can say so in the address with `socket-peer-uid`.
   - The lock is now taken before the socket is touched, so a refusal of the data directory comes first.
+- **32.3 Where the plugins start npx (lead 5).** The Claude plugin, the Cursor plugin and the Gemini extension started the server with `npx -y chopmark@<version> mcp`, in the folder the host chose. When that is the open project, the project's files choose what runs. This was observed by running the launch lines inside a prepared project: a planted `node_modules/chopmark`, a file in `node_modules/.bin` named `chopmark@<version>`, `sh` or `node`, and `script-shell` or `node-options` in `.npmrc` each ran the project's program. A `registry` in `.npmrc` sent npm to the project's registry.
+  - Claude: `/bin/sh` changes to the plugin's own folder, then starts npx. The slash after `$CLAUDE_PLUGIN_ROOT` makes the folder `/` when the variable is not set; without it, `cd ""` could stay in the project. A `cwd` in `.mcp.json` was seen to be ignored, so the shell does it.
+  - Cursor: `/bin/sh` changes to `/`, then starts npx. The fields its MCP documentation lists for a server do not include `cwd`. An example in its plugin documentation has one, with a variable for the plugin's folder. Neither was tried in Cursor, so the launch line depends on neither.
+  - Gemini: the command is as before, with `cwd` set to `${extensionPath}`, the extension's own folder.
+  - Not covered: the user's own `~/.npmrc`, `PATH` and npm environment; a bad copy already in the npx cache; commands typed inside a project, and client entries written by hand with npx (docs/NOTES.md says so). What Cursor and Gemini do with these files was taken from their documentation, not observed by running them.
 
-Tests: `data-dir-links.test.ts` (DD-L6-01 to DD-L6-18), `mysql/data-dir-links.test.ts` (DD-L6-19 to DD-L6-21), `mysql/socket-first-contact.test.ts` (MY-L4); unit tests in `serve.rs`, `replace.rs` and `engine/mysql/peer.rs`.
+Tests: `data-dir-links.test.ts` (DD-L6-01 to DD-L6-18), `mysql/data-dir-links.test.ts` (DD-L6-19 to DD-L6-21), `mysql/socket-first-contact.test.ts` (MY-L4); `tools/plugin-launch.test.mjs` (PL-L5-01 to PL-L5-18); unit tests in `serve.rs`, `replace.rs` and `engine/mysql/peer.rs`.

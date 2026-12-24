@@ -49,3 +49,5 @@ For the third audit's leads 4 and 6 (design section 32; cases DD-L6 and MY-L4 at
 ```sh
 CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs data-dir-links socket-first-contact
 ```
+
+For lead 5 (design section 32.3; cases PL-L5), `node --test tools/plugin-launch.test.mjs` starts the launch lines of the Claude plugin, the Cursor plugin and the Gemini extension from inside a hostile project. It needs no build and no database. It downloads the published npm package; CI's `listings` job runs it with `CHOPMARK_TEST_NPM=reachable`.

@@ -2938,3 +2938,5 @@ also finds the version inside a command line given to a shell.
   ran too. PL-L5-14 fails for all three: npm asked the project's registry, where nothing listens, and ended with 1.
 - The controls pass: PL-L5-05, -10 and -11.
 - On a copy with the launch lines and sentences as wanted, all pass.
+
+Runs after the fix (same machine, with `CHOPMARK_TEST_NPM=reachable`): 34 checks, 34 pass, none skipped, in 22 to 27 s (two runs).
