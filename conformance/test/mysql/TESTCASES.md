@@ -3009,3 +3009,7 @@ recorded user that is not init's own said "go on" in round one, and now says "as
   -17 passes. Against a stand-in that asks as wanted, all seven pass, and so do MY-L4-03 to -05.
 - The other controls pass: DD-L6-28, -32, -34, -36, -45 and -49, and MY-MSG-07. So do all cases of round one
   that ran.
+
+Runs after the fix, on the same machine: DD-L6-22 to -49 and MY-MSG-01 to -07 pass, with round one's cases. MY-L4-03
+to -05 and -11 to -17 skip here, and pass in the simulation. The simulation first failed -16: its wrapper ran
+`/bin/sh`, which takes the terminal it is given as its controlling one. With a wrapper that does not, -16 passes.
