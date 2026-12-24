@@ -271,8 +271,22 @@ async fn read_in(
     if let Some(why) = conn.settings_changed().await.map_err(failed)? {
         return Err(Refusal(format!("Chopmark refused the read: {why}.")));
     }
-    conn.execute("ROLLBACK").await.map_err(failed)?;
+    // Which tables with row-level security the statement used (design section 33). It comes
+    // after the closing checks: the rows are good by now, whatever becomes of this question.
+    let hidden = crate::engine::postgres::row_security::read_note(conn, limits.lock_timeout_ms, ends).await;
+    if conn.is_open() && conn.transaction_status() != b'I' {
+        conn.execute("ROLLBACK").await.map_err(failed)?;
+    }
     let row_count = rows.len();
+    let mut note = if truncated {
+        format!("Only the first {row_count} rows are shown (limits: {} rows, {} bytes). Narrow the query.", limits.read_max_rows, limits.read_max_bytes)
+    } else {
+        "Cells are Postgres text; null is a missing value, distinct from empty text.".to_string()
+    };
+    if let Some(hidden) = hidden {
+        note.push(' ');
+        note.push_str(&hidden);
+    }
     let result = ReadResult {
         columns: fields
             .iter()
@@ -281,11 +295,7 @@ async fn read_in(
         rows,
         row_count,
         truncated,
-        note: if truncated {
-            format!("Only the first {row_count} rows are shown (limits: {} rows, {} bytes). Narrow the query.", limits.read_max_rows, limits.read_max_bytes)
-        } else {
-            "Cells are Postgres text; null is a missing value, distinct from empty text.".into()
-        },
+        note,
     };
     Ok((result, access))
 }

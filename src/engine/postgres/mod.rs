@@ -23,6 +23,7 @@ pub mod preview;
 pub mod privileges;
 #[cfg(feature = "postgres")]
 pub mod read;
+pub mod row_security;
 #[cfg(feature = "postgres")]
 pub mod rows;
 pub mod sql;
