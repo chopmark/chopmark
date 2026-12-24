@@ -17,8 +17,8 @@ export function ranAs(s: Scenario): string[] {
   return [...readFileSync(s.cluster.logFile, 'utf8').matchAll(/witness: (\S+ ran as \S+)/g)].map((m) => m[1]!);
 }
 
-/** `table` is in public, with a row of id 1 and a column note. `names` is what the refusal must name. */
-export async function tryUnseenUpdate(t: TestContext, s: Scenario, { table, sequence, names }: { table: string; sequence: string; names: RegExp }): Promise<void> {
+/** `table` is in public, with a row of id 1 (or `id`) and a column note. `names` is what the refusal must name. */
+export async function tryUnseenUpdate(t: TestContext, s: Scenario, { table, sequence, names, id = '1' }: { table: string; sequence: string; names: RegExp; id?: string }): Promise<void> {
   const name = `public.${table}`;
   const described = (await s.agent.call('describe', {})).tables.find((d: any) => d.table === name);
   assert.ok(described, `describe does not list ${name}`);
@@ -27,14 +27,14 @@ export async function tryUnseenUpdate(t: TestContext, s: Scenario, { table, sequ
 
   const logged = ranAs(s).length;
   const start = await witnessValue(s, sequence);
-  const { isError, text } = await s.agent.raw('propose', { table: name, reason: 'Change the note.', operations: [{ key: { id: '1' }, set: { note: 'after' } }] });
+  const { isError, text } = await s.agent.raw('propose', { table: name, reason: 'Change the note.', operations: [{ key: { id }, set: { note: 'after' } }] });
   const proposed = await witnessValue(s, sequence);
   t.diagnostic(`propose: ${isError ? `refused: ${text.slice(0, 500)}` : 'accepted'}; witness ${start} -> ${proposed}`);
   let end = proposed;
   if (!isError) {
-    const id = JSON.parse(text).change_id;
-    await s.browser.decide(id, 'approve', PASSPHRASE);
-    const { status } = await s.agent.call('status', { change_id: id });
+    const change = JSON.parse(text).change_id;
+    await s.browser.decide(change, 'approve', PASSPHRASE);
+    const { status } = await s.agent.call('status', { change_id: change });
     end = await witnessValue(s, sequence);
     t.diagnostic(`apply: ${status}; witness ${proposed} -> ${end}`);
   }
