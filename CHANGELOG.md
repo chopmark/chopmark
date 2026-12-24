@@ -2,6 +2,13 @@
 
 Each release is one version, the one in `Cargo.toml`. Security fixes are named as such, under their own heading.
 
+### Unreleased: security fixes
+
+- **On Postgres, another database role could make its code run as the role running `init`.** `init` checked an existing `chopmark` schema once, before its questions, and not again. A role that could create a schema in the database, or that held TRIGGER on `chopmark.installation`, could add a trigger while `init` waited at "Type apply to run", and the trigger's function then ran as the role running `init`, a superuser included. `init` now checks the schema and the marker tables again inside its transaction, under locks that keep such a change out until it ends, before the first statement that can run their code.
+- **On Postgres, `init` accepted rights of other roles on the `chopmark` schema and its tables.** It now refuses, names each right (`planter holds TRIGGER on chopmark.installation`), and prints the SQL that takes it away. Rights that came from the operator's default privileges are refused too. The rights `init` gives the writer of another installation in the same database are accepted, for a role named `<prefix>_writer`. If you gave another role a right there, for a report or a monitor, the next `init --replace` stops until it is taken away.
+- **On Postgres 16 and later, a SQL/JSON expression in a CHECK could run a user's function as Chopmark's writer, unseen.** `JSON_OBJECT` and `JSON_ARRAY` use a user's cast to json, and `JSON_VALUE` and `JSON_QUERY` run the checks of a domain they return; Postgres records neither, so the table was reported as supported. A table with a SQL/JSON expression where a write or its planning runs it (a CHECK, a domain's CHECK, a generated column, an index, a statistics object) is now not supported. This includes `IS JSON`, which runs no such code: a wrong refusal is the safe direction.
+- **On Postgres, a default operator class a superuser added for a built-in type was not judged.** `json` has none of its own. With one added, `array_position` in a CHECK and `array_remove` in a default ran the class's function as the writer, unseen. Such a class is now judged for every type.
+
 ## 0.4.0 (22 December 2026)
 
 ### Security fixes
