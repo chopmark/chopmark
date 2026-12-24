@@ -7,11 +7,16 @@
 //
 // MY-MSG-01 to MY-MSG-07 are listed in TESTCASES.md, "The third audit's leads 4 and 6, second
 // round". The fault proxy cuts init's connection at a chosen statement.
+//
+// MY-MSG-08 to MY-MSG-10 (third round): a step on the data directory fails after the SQL. init must
+// say that the accounts' passwords were already changed, that the data directory does not hold
+// them, and to run init --replace again. The Postgres cases are DD-L6-58 to DD-L6-60.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { saysPasswordsChanged } from '../helpers/links.ts';
 import { startMysql, type MysqlServer, type TextConnection } from './helpers/mysql-server.ts';
 import { MysqlProxy } from './helpers/proxy.ts';
 import { createAppDatabase, freePort, ownerUrl, runInit, unwrapped } from './helpers/scenario.ts';
@@ -37,10 +42,10 @@ after(async () => {
 /** The last statement of init's SQL. */
 const LAST = /^GRANT SELECT, TRIGGER ON `chopmark`\.`installation` TO/;
 
-function start(prefix: string) {
+function start(prefix: string, ...args: string[]) {
   const project = join(my.dir, prefix);
   mkdirSync(project, { recursive: true });
-  return async () => runInit(project, { tables: ['app.t'], port: await freePort(), url: ownerUrl(my, { socketPath: proxy.path }), args: ['--role-prefix', prefix], clientConfig: null });
+  return async () => runInit(project, { tables: ['app.t'], port: await freePort(), url: ownerUrl(my, { socketPath: proxy.path }), args: ['--role-prefix', prefix, ...args], clientConfig: null });
 }
 
 /** The accounts of the case that exist now, by name. */
@@ -95,3 +100,45 @@ test('MY-MSG-07 (control): init\'s connection is lost at a read before its SQL: 
   assert.match(unwrapped(result.stderr), /Nothing was changed\./);
   assert.deepEqual(await accounts(prefix), []);
 });
+
+/** The password verifiers of the case's two accounts. */
+async function verifiers(prefix: string): Promise<string[]> {
+  const found = await root.rows(`SELECT HEX(authentication_string) AS v FROM mysql.user WHERE user IN ('${prefix}_reader', '${prefix}_writer') ORDER BY user`);
+  return found.map((r) => String(Object.values(r)[0]));
+}
+
+for (const [id, what, records, blocked] of [
+  ['MY-MSG-08', 'the configuration cannot be saved', false, 'config.json'],
+  ['MY-MSG-09', 'the data directory\'s .gitignore cannot be written', false, '.gitignore'],
+  ['MY-MSG-10', 'the records of another database cannot be moved aside', true, 'config.json.next'],
+] as const) {
+  test(`${id}: ${what} after init's SQL: init says that the accounts' passwords were already changed and that the data directory does not hold them`, async () => {
+    const prefix = id.toLowerCase().replaceAll('-', '');
+    const dir = join(my.dir, prefix, '.chopmark');
+    const first = await start(prefix)();
+    assert.equal(first.code, 0, first.stdout + first.stderr);
+    // A configuration that cannot be read counts as another database's, so its records are moved aside.
+    if (records) {
+      writeFileSync(join(dir, 'config.json'), '{}\n');
+      writeFileSync(join(dir, 'changes', '0.json'), '{}\n');
+    }
+    const before = await verifiers(prefix);
+    const paused = proxy.arm(LAST, 'pause');
+    const running = start(prefix, '--replace')();
+    const reached = await Promise.race([paused.then(() => true), running.then(() => false)]);
+    if (!reached) proxy.disarm();
+    assert.ok(reached, 'init ended before its last grant');
+    // A folder at the place of a file: no rename puts a file over it.
+    rmSync(join(dir, blocked), { force: true });
+    mkdirSync(join(dir, blocked));
+    writeFileSync(join(dir, blocked, 'keep'), '');
+    proxy.release('forward');
+    const result = await running;
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /Both accounts can log in/, 'init failed before the step this case is about');
+    const now = await verifiers(prefix);
+    assert.equal(now.length, 2);
+    now.forEach((v, i) => assert.notEqual(v, before[i], 'the SQL had changed the passwords'));
+    saysPasswordsChanged(result.stderr);
+  });
+}

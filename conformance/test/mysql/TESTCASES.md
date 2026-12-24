@@ -3013,3 +3013,61 @@ recorded user that is not init's own said "go on" in round one, and now says "as
 Runs after the fix, on the same machine: DD-L6-22 to -49 and MY-MSG-01 to -07 pass, with round one's cases. MY-L4-03
 to -05 and -11 to -17 skip here, and pass in the simulation. The simulation first failed -16: its wrapper ran
 `/bin/sh`, which takes the terminal it is given as its controlling one. With a wrapper that does not, -16 passes.
+
+## The third audit's leads 4 and 6, third round (after a second independent review; written before the build)
+
+The second review found that the protections of the writes and of the login hold. But the warning that git could
+record a secret could be avoided, text of a planted `moving-aside.json` reached the terminal, and a failure after
+init's SQL did not say that the passwords were changed. The rulings are the owner's: R6-10 (init warns unless git
+clearly says that the file is ignored and not tracked), R6-11 (a project file init cannot use does not hide the
+outcome), R6-12 (the data directory always has Chopmark's own `.gitignore`), R6-13 (nothing of a
+`moving-aside.json` is printed unchecked) and R-MSG-2 (a failure after the SQL says what was changed).
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| DD-L6-50, -51 | ../data-dir-links.test.ts | git tracks `.chopmark/CONFIG.JSON`, or `.Chopmark/config.json`, on a disk that does not tell letter case apart: `init --replace` warns, and the command it gives works when pasted | R6-10 |
+| DD-L6-52 | ../data-dir-links.test.ts | init in a subfolder that looks like a bare repository, where the outer repository tracks the configuration: init warns, does not say "no git repository", and git runs no program the folder names | R6-10 |
+| DD-L6-53 | ../data-dir-links.test.ts | Records are moved aside and the data directory had no `.gitignore`: it has Chopmark's own afterwards, and `git add --all` stages nothing of the directory | R6-12 |
+| DD-L6-54 | ../data-dir-links.test.ts | A `moving-aside.json` that does not parse, in six ways: init and serve each give one fixed message that names the file, with no text of it and no parse error | R6-13 |
+| DD-L6-55 | ../data-dir-links.test.ts | `from` and `to` hold sentences, or names of the usual form that are not this directory's: neither init nor serve prints them | R6-13 |
+| DD-L6-56 | ../data-dir-links.test.ts | Format 2, a `startedAt` that is no time, or a field more: no commands, and nothing of the file is printed | R6-13 |
+| DD-L6-57 | ../data-dir-links.test.ts | Control: a move that truly stopped half-way gets the commands that finish and undo it, from init and serve | R6-13 |
+| DD-L6-58, -59, -60 | ../data-dir-links.test.ts | After init's COMMIT the configuration cannot be saved, the directory's `.gitignore` cannot be written, or the records cannot be moved: init says that the roles' passwords were already changed, that the data directory does not hold them, and to run `init --replace` again | R-MSG-2 |
+| DD-L6-61 | ../project-files.test.ts | git tracks `.MCP.JSON` on a disk that does not tell letter case apart: as DD-L6-50 | R6-10 |
+| DD-L6-62 | ../project-files.test.ts | As DD-L6-52, for `.mcp.json` | R6-10 |
+| DD-L6-63 | ../project-files.test.ts | The same folder with no repository around it: not "no git repository"; the cautious warning for both files, with what each holds and how to check | R6-10 |
+| DD-L6-64 | ../project-files.test.ts | The repository's `.gitignore` is a link, and the one in the subfolder lists `.mcp.json` and undoes that: init warns | R6-10 |
+| DD-L6-65 | ../project-files.test.ts | git cannot be run in a repository, or `.git` leads nowhere: the cautious warning for both files | R6-10 |
+| DD-L6-66 | ../project-files.test.ts | Control: init and `init --replace` in a fresh repository, in a folder of one, and outside any: no warning; "no git repository" only outside | R6-10 |
+| DD-L6-67 | ../project-files.test.ts | git tracks the configuration and `.mcp.json` holds `[]`: the file stays, init gives the entry, its closing lines and the warning, and exits 0 | R6-11 |
+| DD-L6-68 | ../project-files.test.ts | `.mcp.json` is not JSON, not UTF-8, has an `mcpServers` that is no object, or cannot be read: the same, and its content is not shown | R6-11 |
+| DD-L6-69 | ../project-files.test.ts | A Latin-1 `.gitignore` in an ordinary repository: it stays, init gives the line, warns about `.mcp.json` with the token, and exits 0 | R6-11 |
+| DD-L6-70 | ../project-files.test.ts | The same where git tracks the configuration: both warnings | R6-11 |
+| DD-L6-71 | ../project-files.test.ts | A `.gitignore` that cannot be read: as DD-L6-69 | R6-11 |
+| DD-L6-72 | ../project-files.test.ts | The project folder cannot be written: neither file is made, init gives both by hand and exits 0 | R6-11 |
+| DD-L6-73 | data-dir-links.test.ts | DD-L6-52 and -62 together for MySQL init | R6-10 |
+| DD-L6-74 | data-dir-links.test.ts | DD-L6-67 and -70 together for MySQL init | R6-11 |
+| DD-L6-75 | data-dir-links.test.ts | DD-L6-53 for MySQL init | R6-12 |
+| MY-MSG-08, -09, -10 | init-after-sql.test.ts | DD-L6-58 to -60 for MySQL init: the accounts' passwords | R-MSG-2 |
+
+DD-L6-50, -51 and -61 skip where the temporary folder tells letter case apart, as on Linux. DD-L6-71, -72 and one
+part of -68 need a user other than root. The cautious warning is looked for in the ruling's words, "could not
+confirm that `<file>` is kept out of git". Where a case accepts either form, a clear answer that git tracks the
+file, or does not ignore it, is as good.
+
+No case reaches two failures of a move that come after the new configuration is in place: the flush of the folder,
+and removing the marker. The data directory does hold the new passwords then, so the words of R-MSG-2 would not be
+true there. The unit tests in `src/replace.rs` cover those steps.
+
+### Runs (third round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-50 and -61 fail: no warning. DD-L6-51 fails: "pathspec '.chopmark/config.json' did not match any files".
+- DD-L6-52 fails: no warning about the configuration. DD-L6-62, -63 and -73 fail: "no git repository". DD-L6-64 and
+  -65 fail: no warning.
+- DD-L6-53 and -75 fail: no `.gitignore` in the data directory.
+- DD-L6-54 fails: the planted sentence is in the parse error. DD-L6-55 fails: the sentences in `from` and `to` are
+  printed. DD-L6-56 fails: the file is taken for Chopmark's own, and commands are given.
+- DD-L6-58 to -60 and MY-MSG-08 to -10 fail: the error names the file or the folder, and says nothing of the
+  passwords, which were changed.
+- DD-L6-67 to -72 and -74 fail: init exits 1 and names only the file it could not use.
+- The controls DD-L6-57 and -66 pass, and so do all cases of the first two rounds in these files.

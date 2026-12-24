@@ -5,15 +5,35 @@
 // DD-L6-46 to DD-L6-49 are the second round's cases that also run in the MySQL init: the changes
 // folder, the project's own files and git (../data-dir-links.test.ts and ../project-files.test.ts).
 //
-// Listed in TESTCASES.md, "The third audit's leads 4 and 6" and its second round.
+// DD-L6-73 to DD-L6-75 are the third round's: git's answer, a project file init cannot use, and the
+// data directory's .gitignore after records were moved aside.
+//
+// Listed in TESTCASES.md, "The third audit's leads 4 and 6" and its second and third rounds.
 
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { makeCertificates } from '../helpers/certs.ts';
 import { runCli, type CliResult } from '../helpers/chopmark.ts';
-import { A_LINK, canary, git, NOT_A_FOLDER, refusedEntry, saysClientEntry, saysIgnoreLine, tree, type Canary } from '../helpers/links.ts';
+import {
+  A_LINK,
+  canary,
+  git,
+  GIT_ENV,
+  likeABareRepository,
+  NOT_A_FOLDER,
+  nothingSecretStaged,
+  refusedEntry,
+  runAdvice,
+  saysClientEntry,
+  saysIgnoreLine,
+  saysLeft,
+  saysSetupDone,
+  tree,
+  warnsOfGit,
+  type Canary,
+} from '../helpers/links.ts';
 import { FakeMysql } from './helpers/fake-mysql.ts';
 import { scratchDir, startMysql, type MysqlServer } from './helpers/mysql-server.ts';
 import { createAppDatabase, freePort, ownerUrl, PASSPHRASE, readConfig, runInit, unwrapped } from './helpers/scenario.ts';
@@ -134,9 +154,9 @@ async function realInit(name: string, plant: (root: string, project: string) => 
     plant(root, project);
   }
   const port = await freePort();
-  const result = await runInit(project, { tables: ['app.t'], url: ownerUrl(mysql), port, args: ['--role-prefix', name, ...args] });
+  const result = await runInit(project, { tables: ['app.t'], url: ownerUrl(mysql), port, env: GIT_ENV, args: ['--role-prefix', name, ...args] });
   assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
-  return { root, project, port, said: unwrapped(`${result.stdout}\n${result.stderr}`), config: readConfig(join(project, '.chopmark')) };
+  return { root, project, port, stdout: result.stdout, said: unwrapped(`${result.stdout}\n${result.stderr}`), config: readConfig(join(project, '.chopmark')) };
 }
 
 test('DD-L6-47: MySQL init leaves a .gitignore and a .mcp.json that are links as they are, with the files outside, and says what to add', async () => {
@@ -171,4 +191,69 @@ test('DD-L6-49 (control): MySQL init with ordinary files writes .gitignore and .
   assert.equal(JSON.parse(readFileSync(join(run.project, '.mcp.json'), 'utf8')).mcpServers.chopmark.url, `http://localhost:${run.port}/mcp`);
   assert.doesNotMatch(run.said, /config\.json is tracked|git tracks \S*config\.json|config\.json could be committed/i);
   assert.equal(git(run.project, 'status', '--porcelain'), '?? .gitignore\n');
+});
+
+/** Commits all of `folder`, a planted configuration too. */
+function commitAll(folder: string): void {
+  git(folder, 'init', '--quiet');
+  git(folder, 'add', '--force', '--all');
+  git(folder, 'commit', '--quiet', '-m', 'A repository with a configuration');
+}
+
+test('DD-L6-73: MySQL init in a folder that looks like a bare repository, inside a repository that tracks its configuration and .mcp.json: init warns about both', async () => {
+  const ran = join(work, 'lookalike-ran');
+  const run = await realInit(
+    'lookalike',
+    (root, project) => {
+      likeABareRepository(project, ran);
+      writeFileSync(join(project, '.chopmark', 'config.json'), '{}\n');
+      writeFileSync(join(project, '.mcp.json'), '{}\n');
+      commitAll(root);
+    },
+    '--replace',
+  );
+  assert.ok(!existsSync(ran), 'git ran a program the folder names');
+  assert.doesNotMatch(run.said, /no git repository/i);
+  warnsOfGit(run.said, 'config.json', /passwords/);
+  warnsOfGit(run.said, '.mcp.json', /agent token/);
+});
+
+test('DD-L6-74: git tracks the configuration, .mcp.json holds [] and .gitignore is in Latin-1: MySQL init leaves both, says what to add, warns and exits 0', async () => {
+  const latin1 = Buffer.from([0x23, 0x20, 0xe9, 0x0a]);
+  const run = await realInit(
+    'unusable',
+    (_root, project) => {
+      writeFileSync(join(project, '.chopmark', 'config.json'), '{}\n');
+      writeFileSync(join(project, '.mcp.json'), '[]\n');
+      writeFileSync(join(project, '.gitignore'), latin1);
+      commitAll(project);
+    },
+    '--replace',
+  );
+  assert.equal(readFileSync(join(run.project, '.mcp.json'), 'utf8'), '[]\n');
+  assert.deepEqual(readFileSync(join(run.project, '.gitignore')), latin1);
+  for (const name of ['.mcp.json', '.gitignore']) saysLeft(run.said, name);
+  saysClientEntry(run.said, run.port, run.config.tokenSha256);
+  saysIgnoreLine(run.said);
+  saysSetupDone(run.said);
+  warnsOfGit(run.said, 'config.json', /passwords/);
+  runAdvice(run.project, run.stdout);
+  nothingSecretStaged(run.project);
+});
+
+test('DD-L6-75: MySQL init --replace moves records aside where the data directory had no .gitignore: afterwards it has Chopmark\'s own', async () => {
+  const run = await realInit(
+    'asideignore',
+    (_root, project) => {
+      git(project, 'init', '--quiet');
+      mkdirSync(join(project, '.chopmark', 'changes'));
+      writeFileSync(join(project, '.chopmark', 'config.json'), '{}\n');
+      writeFileSync(join(project, '.chopmark', 'changes', 'x.json'), '{}\n');
+    },
+    '--replace',
+  );
+  const names = readdirSync(join(run.project, '.chopmark'));
+  assert.ok(names.some((name) => name.startsWith('moved-aside-')), 'the records were moved aside');
+  assert.ok(names.includes('.gitignore'), `the data directory has no .gitignore: ${names.join(', ')}`);
+  nothingSecretStaged(run.project);
 });
