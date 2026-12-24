@@ -3135,3 +3135,9 @@ a label without double quotes.
   have not run yet, and need a disk that tells the names apart.
 - One of the two whole runs of `data-dir-links.test.ts` was ended by the runner's limit of 180 seconds, after the last
   case. The other took 65 seconds.
+
+Runs after the fix, on the same machine: DD-L6-63, -65, -76 to -79, -81 to -84, -86 to -89 and -91 to -97 pass, with the
+cases of the rounds before. DD-L6-80 and -90 skip here. DD-L6-50 and -51 were changed as said above: git still tracks the
+other name, and the disk now holds the exact one. DD-L6-85 passes for its planted sentence and fails for its ordinary
+name `plain_name`: it wants double quotes there, and R6-17 as ruled prints an ordinary value without them, as
+`init-replace-order.test.ts` also expects. The older tests named above therefore did not have to change.
