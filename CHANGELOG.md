@@ -25,6 +25,10 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 - **A project's files could choose what the Claude plugin, the Cursor plugin and the Gemini extension ran.** They started npx in the folder the client chose. When that was the open project, its `node_modules` or `.npmrc` could put another program in Chopmark's place. Now they start npx outside the project. Your own npm settings still apply. `npx chopmark init` or `npx chopmark serve`, typed inside a project, still reads that project's `.npmrc` and `node_modules`: run them only in a project you trust.
 - On Postgres, every connection now turns `jit` off. Chopmark's questions about a table's catalogs are long and return little, and compiling them could take longer than running them. A long `read` by the agent runs without it too.
 
+### Unreleased: other changes
+
+- **On Postgres, `describe` and `read` now say when row-level security may hide rows.** Chopmark's reader sees only the rows a table's policies show, which can be none, and nothing said so. An agent could take that for an empty table, or report a count of the rows shown as the count of the table. `describe` has a new `note` on such a table. `read` adds to its `note` the names of such tables the statement used. Such tables still cannot be changed through Chopmark, and all other reads answer as before.
+
 ## 0.4.0 (22 December 2026)
 
 ### Security fixes

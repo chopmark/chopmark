@@ -1313,3 +1313,22 @@ The first two were observed on the code before the fix: a file outside the data 
   - A command for a tracked path is given only when every character of the path shows.
 
 Tests: `data-dir-links.test.ts` (DD-L6-01 to DD-L6-18, DD-L6-22 to DD-L6-36, DD-L6-50 to DD-L6-60, and DD-L6-76 to DD-L6-86), `project-files.test.ts` (DD-L6-37 to DD-L6-45, DD-L6-61 to DD-L6-72, and DD-L6-87 to DD-L6-93), `mysql/data-dir-links.test.ts` (DD-L6-19 to DD-L6-21, DD-L6-46 to DD-L6-49, DD-L6-73 to DD-L6-75, and DD-L6-94 to DD-L6-97), `mysql/socket-first-contact.test.ts` (MY-L4), `mysql/init-after-sql.test.ts` (MY-MSG); `tools/plugin-launch.test.mjs` (PL-L5-01 to PL-L5-18); unit tests in `serve.rs`, `config.rs`, `replace.rs`, `init_common.rs`, `engine/mysql/init.rs` and `engine/mysql/peer.rs`.
+
+## 33. Reads of tables with row-level security say so (2026-12-25)
+
+Chopmark's reader does not bypass row-level security. A chosen table that has it cannot be changed, but the agent can read it, and gets only the rows the policies show: none, when no policy is for the reader. Nothing said so. An agent could take "no rows" for "the table is empty", or give a count of the shown rows as the count of the table. The tests were written first.
+
+- **33.1 What is said, and where.** `describe` has a `note` on such a table. `read` adds to the `note` it has, and names the tables. It is not one of the table's `reasons`: those say why a change is refused, and refusals and init repeat them. The exact words are in docs/INTERFACE.md, section 3.
+- **33.2 How the tables are found.** Not from the statement's text, which cannot show what is under a view or in a function. Postgres locks every table a statement names, also one the plan leaves out, and keeps the lock until the transaction ends. So after the last `FETCH` Chopmark asks `pg_locks` for the tables its own backend holds, and keeps those for which `row_security_active` is true. Asked before the `FETCH`, it would miss what a function reads.
+  - `row_security_active` reads what holds now. `pg_class.relrowsecurity` is read with the transaction's snapshot, and would miss a table secured after the snapshot and before the statement reached it.
+  - The question comes after Chopmark's closing check of the settings, as the last one of the transaction. So its failure cannot stop that check, and no savepoint is needed.
+  - It is one question, and one statement that sets its time limit. On the machine it was built on, it adds about 0.35 ms to a read of about 4.5 ms.
+- **33.3 When it fails.** The rows are returned with a broader note, which says that Chopmark could not tell and names every table with row-level security that the reader may select from. That takes a second question, in a transaction of its own, with at most 1 second. Chopmark's own clock stops waiting for both 2.5 seconds after the read's time limit, before the read itself is given up.
+- **33.4 Names.** A table the reader may not select from directly is never named, since the agent was not given it. The note says only that there is one.
+- **33.5 Not covered.**
+  - The note says "may". It cannot tell whether rows were hidden, or how many. A view owned by another role is filtered by the policies for its owner, who can be shown every row.
+  - A policy can change between two reads. Two counts can differ though no row changed.
+  - A function that reads a table inside a block that then fails and is caught (`BEGIN ... EXCEPTION`) gives the lock back when the block is rolled back. If nothing else in the statement uses the table, the note does not appear.
+  - Views and functions can hide rows in other ways, such as a `WHERE` of their own. Chopmark does not look for that.
+
+Tests: `rls-reads.test.ts` (PG-RLS-01 to PG-RLS-26); unit tests in `engine/postgres/row_security.rs`.

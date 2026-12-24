@@ -56,3 +56,5 @@ CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs data-dir-links socket-first-
 ```
 
 For lead 5 (design section 32.3; cases PL-L5), `node --test tools/plugin-launch.test.mjs` starts the launch lines of the Claude plugin, the Cursor plugin and the Gemini extension from inside a hostile project. It needs no build and no database. It downloads the published npm package; CI's `listings` job runs it with `CHOPMARK_TEST_NPM=reachable`.
+
+For reads of tables with row-level security (design section 33), `rls-reads.test.ts` was written before the change (cases PG-RLS-01 to PG-RLS-26, listed at the end of `conformance/test/mysql/TESTCASES.md`). It checks the note of `read` through joins, views, functions and cut results, the note of `describe`, that other reads answer as before, how many questions a read asks, and what is said when `pg_locks` cannot be read. `node conformance/run.mjs rls-reads` runs it; it was run on Postgres 15, 17 and 18. Unit tests in `src/engine/postgres/row_security.rs` pin the sentences.

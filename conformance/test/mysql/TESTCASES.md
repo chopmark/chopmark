@@ -3186,3 +3186,6 @@ could not tell which the statement used.
 - The controls PG-RLS-19 to -25 pass.
 - The three versions gave the same results. `compatibility.test.ts` passes on 17 and was not changed: it compares the
   rows of the read, not its note.
+
+Runs after the fix, on the same machine: all 26 cases pass on Postgres 15, 17 and 18. PG-RLS-15 names the table. PG-RLS-26
+gives the broader note. In PG-RLS-25 a read asks three questions after its statement, one more than before.
