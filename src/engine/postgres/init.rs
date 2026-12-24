@@ -29,9 +29,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-/// The two statements around which init checks the marker schema and tables under locks.
+/// The two statements after which init checks the marker schema and tables again. The lock
+/// keeps a trigger, a rule, statistics, a column's change or a new owner out until the
+/// transaction ends.
 const CREATE_SCHEMA: &str = "CREATE SCHEMA IF NOT EXISTS chopmark";
-const INSERT_INSTALLATION: &str = "INSERT INTO chopmark.installation";
+const LOCK_MARKERS: &str = "LOCK TABLE chopmark.applied, chopmark.installation IN SHARE ROW EXCLUSIVE MODE";
 
 struct Statement {
     show: String,
@@ -951,19 +953,20 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let sql = |e: PgError| Refusal(crate::term::error("The SQL failed and was rolled back.", &e.to_string()));
         // Read committed whatever the role's default is: a check after a lock must see what was
         // committed while init waited for the lock.
-        admin.execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.map_err(sql)?;
+        admin.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED").await.map_err(sql)?;
+        admin.execute("BEGIN").await.map_err(sql)?;
         // What of the marker schema and tables was there before this SQL made anything.
         let mut present = Vec::new();
         for s in &statements {
-            // The check of before the questions, again, under locks that keep a trigger, a rule
-            // or a new owner out until the end (design section 22.11): once the schema is there,
-            // and before the INSERT, the first statement that can run a marker table's code.
-            if s.run.starts_with(INSERT_INSTALLATION) {
-                crate::marker::lock_and_check_in_init(admin, &me_name, (&roles.reader, &roles.writer)).await.map_err(sql)?.refuse()?;
-            }
             admin.execute(&s.run).await.map_err(sql)?;
-            if s.run == CREATE_SCHEMA {
-                present = crate::marker::lock_and_check_in_init(admin, &me_name, (&roles.reader, &roles.writer)).await.map_err(sql)?.refuse()?;
+            // The check of before the questions, again (design section 31.1): once the schema is
+            // there, so that someone else's is refused by name; and once the marker tables are
+            // locked, before the INSERT, the first statement that can run a marker table's code.
+            if s.run == CREATE_SCHEMA || s.run == LOCK_MARKERS {
+                let found = crate::marker::check_in_init(admin, &me_name, (&roles.reader, &roles.writer)).await.map_err(sql)?.refuse()?;
+                if s.run == CREATE_SCHEMA {
+                    present = found;
+                }
             }
         }
         // The marker tables, which CREATE TABLE IF NOT EXISTS keeps as they were when
@@ -1696,7 +1699,8 @@ async fn build_statements(
         &mut out,
         "CREATE TABLE IF NOT EXISTS chopmark.installation (\n      only_row   pg_catalog.bool PRIMARY KEY DEFAULT true CHECK (only_row),\n      id         pg_catalog.text NOT NULL,\n      created_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now()\n  )".into(),
     );
-    plain(&mut out, format!("{INSERT_INSTALLATION} (id) VALUES (pg_catalog.gen_random_uuid()::pg_catalog.text) ON CONFLICT (only_row) DO NOTHING"));
+    plain(&mut out, LOCK_MARKERS.into());
+    plain(&mut out, "INSERT INTO chopmark.installation (id) VALUES (pg_catalog.gen_random_uuid()::pg_catalog.text) ON CONFLICT (only_row) DO NOTHING".into());
     plain(
         &mut out,
         "COMMENT ON TABLE chopmark.installation IS 'A random id for this database, so that Chopmark never applies a change reviewed on another database.'"

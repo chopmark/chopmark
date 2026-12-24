@@ -354,24 +354,10 @@ pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Before
     Ok(BeforeInit { differences: out, applied_without_seal: applied_without_seal(&rows), present })
 }
 
-/// `check_before_init` inside init's transaction (design section 22.11): from the catalogs
-/// first, so that nothing another role owns is locked; then the marker tables that exist are
-/// locked, and all of it is read again. What another session had not committed when init asked
-/// for a lock is committed, or gone, once init has it, and until init's transaction ends no
-/// other session can add a trigger, a rule or statistics, or change a column or the owner.
-/// chopmark.applied is locked first, as apply does, and in the mode of the ALTER TABLE init
-/// runs on it, so that init never has to raise its lock. When something differs, the grants of
-/// other roles are named with it.
-pub async fn lock_and_check_in_init(conn: &mut Conn, operator: &str, own: (&str, &str)) -> Result<BeforeInit, PgError> {
+/// `check_before_init` inside init's transaction (design section 31.1). When something
+/// differs, the grants of other roles are named with it.
+pub async fn check_in_init(conn: &mut Conn, operator: &str, own: (&str, &str)) -> Result<BeforeInit, PgError> {
     let mut found = check_before_init(conn, operator).await?;
-    if found.differences.is_empty() {
-        for (table, mode) in [("applied", "ACCESS EXCLUSIVE"), ("installation", "SHARE ROW EXCLUSIVE")] {
-            if found.present.iter().any(|p| p == table) {
-                conn.execute(&format!("LOCK TABLE chopmark.{table} IN {mode} MODE")).await?;
-            }
-        }
-        found = check_before_init(conn, operator).await?;
-    }
     if !found.differences.is_empty() {
         // PUBLIC's grants are left out: init's SQL has not taken them away yet.
         let grants = other_grants(conn, operator, own, &found.present, false).await?;
