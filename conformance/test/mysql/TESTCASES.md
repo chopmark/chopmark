@@ -2811,3 +2811,25 @@ both), and PG-L4-05 to -07 pass and must keep passing.
 Runs on Postgres 16, 17 and 18: on the build before the fix (78e33f7) PG-L4-08 to -10 fail (the function ran
 as `chopmark_writer`, in the preview and in the apply that committed) and PG-L4-11 and -12 pass; on the
 fixed build all pass.
+
+### Seventh round (a key's cast by a built-in polymorphic function, after a fourth review; written before the build)
+
+The key's implicit cast is made with quote_literal(anyelement) or to_jsonb(anyelement), which finds the
+type's cast to text or to json, a user's function, when it runs. Postgres 18 refuses a key between a
+column with a collation and one without, so there PG-L4-14 and PG-L4-17 use a jsonb key and PG-L4-13
+skips. An enum key whose cast to text is by a built-in IMMUTABLE function has no case: Postgres 16, 17
+and 18 have no such function that takes an enum and returns text.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-13 | cast-through-built-in.test.ts | An insert into a table whose foreign key casts by quote_literal: refused, the table not supported, and the user's cast to text does not run | 4 |
+| PG-L4-14 | cast-through-built-in.test.ts | A delete of an unused row from the table such a key references: refused, and the user's cast does not run | 4 |
+| PG-L4-15 | cast-through-built-in.test.ts | PG-L4-13 for a key that casts by to_jsonb, which finds the cast to json | 4 |
+| PG-L4-16 | cast-through-built-in.test.ts | A primary key with an implicit cast by quote_literal: not supported, and the user's cast does not run in the lookup | 4 |
+| PG-L4-17 | cast-through-built-in.test.ts | The type's owner adds the cast that the built-in function finds after the proposal: it does not run at apply | 4 |
+| PG-L4-18 | cast-through-built-in.test.ts | Keys that need only a built-in cast (integer to numeric, varchar to text) stay supported: an insert and a delete from the referenced table apply | 4 |
+
+Runs before the build, on Postgres 16, 17 and 18: PG-L4-13 to -15 fail (the function ran as the tables'
+owner, in the preview and in the apply), PG-L4-16 fails (it ran as `chopmark_writer`, and the proposal was
+then refused for want of the row), PG-L4-17 fails (it ran as the tables' owner in the apply), and PG-L4-18
+passes and must keep passing.
