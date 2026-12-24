@@ -7,16 +7,20 @@
 // Wanted: taking the lock never follows a link, and refuses before anything is written; nothing
 // is written through an entry at the two other names; init without --dir refuses a .chopmark that
 // is itself a link. The cases, DD-L6-01 to DD-L6-18, are listed in mysql/TESTCASES.md ("The third
-// audit's leads 4 and 6"); DD-L6-19 and later are in mysql/data-dir-links.test.ts.
+// audit's leads 4 and 6"); DD-L6-19 to DD-L6-21 are in mysql/data-dir-links.test.ts.
+//
+// The second round, DD-L6-22 to DD-L6-36, adds what an independent review found: the changes
+// folder, the directory's own .gitignore, a moving-aside.json that names a folder elsewhere, and
+// serve with a .chopmark that is a link. The project's own two files are in project-files.test.ts.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { runCli, startServer, type CliResult } from './helpers/chopmark.ts';
+import { runCli, startCli, startServer, type CliResult } from './helpers/chopmark.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { A_LINK, canary, refusedEntry, tree } from './helpers/links.ts';
+import { A_LINK, canary, git, NOT_A_FOLDER, refusedEntry, tree } from './helpers/links.ts';
 import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
 const SCHEMA = 'CREATE TABLE t (id integer PRIMARY KEY, v text);';
@@ -86,12 +90,6 @@ const mkfifo = (path: string) => execFileSync('mkfifo', [path]);
 
 test('DD-L6-01: init in a clone whose .chopmark/serve.lock is a link refuses and leaves the file it points to alone, though the connection would fail', async () => {
   const g = ground('clone');
-  const git = (cwd: string, ...args: string[]) =>
-    execFileSync('git', ['-c', 'user.name=tests', '-c', 'user.email=tests', '-c', 'core.symlinks=true', ...args], {
-      cwd,
-      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
-      stdio: 'pipe',
-    });
   const outside = canary(join(g.root, 'canary.txt'));
   mkdirSync(g.dir);
   symlinkSync('../../canary.txt', join(g.dir, 'serve.lock'));
@@ -337,4 +335,288 @@ test('DD-L6-18 (control): a first init, an init after a failed one that left a p
   assert.ok(lstatSync(lock).isFile());
   const server = await startServer({ cwd: g.project, dir: g.dir });
   await server.stop();
+});
+
+// ---- second round: the changes folder -----------------------------------------------------
+
+const OLD_RECORD = '00000000-0000-4000-8000-000000000001';
+
+/** A folder outside the project that holds a rejected record, long past its retention, and a file of someone else's. */
+function outsideFolder(g: Ground): { path: string; unchanged(label: string): void } {
+  const path = join(g.root, 'outside');
+  mkdirSync(path);
+  const at = '2020-01-01T00:00:00.000Z';
+  const record = { id: OLD_RECORD, format: 1, kind: 'update', table: { schema: 'public', name: 't' }, reason: 'r', status: 'rejected', createdAt: at, updatedAt: at, history: [], rows: [] };
+  canary(join(path, `${OLD_RECORD}.json`), JSON.stringify(record));
+  canary(join(path, 'other.txt'));
+  const was = tree(path);
+  return { path, unchanged: (label) => assert.deepEqual(tree(path), was, `${label}: the folder outside changed`) };
+}
+
+for (const [id, what, plant] of [
+  [
+    'DD-L6-22',
+    'a link to a folder outside',
+    (g: Ground) => {
+      const outside = outsideFolder(g);
+      symlinkSync('../../outside', join(g.dir, 'changes'));
+      return () => outside.unchanged('init');
+    },
+  ],
+  [
+    'DD-L6-23',
+    'a link to nothing',
+    (g: Ground) => {
+      symlinkSync('../../not-there', join(g.dir, 'changes'));
+      return () => assert.ok(!existsSync(join(g.root, 'not-there')), 'init made the folder the link points to');
+    },
+  ],
+  [
+    'DD-L6-24',
+    'a link to a file',
+    (g: Ground) => {
+      const outside = canary(join(g.root, 'canary.txt'));
+      symlinkSync('../../canary.txt', join(g.dir, 'changes'));
+      return () => outside.unchanged('init');
+    },
+  ],
+  [
+    'DD-L6-25',
+    'a plain file',
+    (g: Ground) => {
+      const file = canary(join(g.dir, 'changes'));
+      return () => file.unchanged('init');
+    },
+  ],
+] as const) {
+  test(`${id}: a first init refuses a .chopmark/changes that is ${what}, naming it, before any SQL`, async () => {
+    const name = id.toLowerCase().replaceAll('-', '');
+    const g = ground(name);
+    const url = await database(name);
+    mkdirSync(g.dir);
+    const untouched = plant(g);
+    const result = await init(g, url, { dir: null });
+    untouched();
+    assert.deepEqual(await roles(g), [], `init made roles:\n${result.stdout}\n${result.stderr}`);
+    refusedEntry(result, 'changes', NOT_A_FOLDER, 'init');
+    assert.ok(!existsSync(join(g.dir, 'config.json')));
+  });
+}
+
+test('DD-L6-26: init --replace refuses a changes folder that became a link; the configuration and the roles stay as they were', async () => {
+  const g = ground('changesreplaced');
+  const url = await database('changesreplaced');
+  await initialised(g, url);
+  const outside = outsideFolder(g);
+  rmSync(join(g.dir, 'changes'), { recursive: true });
+  symlinkSync(outside.path, join(g.dir, 'changes'));
+  const old = config(g.dir);
+  const before = await roles(g);
+  const result = await init(g, url, { args: ['--replace'] });
+  outside.unchanged('init --replace');
+  assert.deepEqual(await roles(g), before, 'the roles\' passwords changed');
+  refusedEntry(result, 'changes', NOT_A_FOLDER, 'init --replace');
+  assert.equal(config(g.dir), old);
+});
+
+test('DD-L6-27: serve refuses a changes folder that is a link (to a folder, to nothing) or a plain file, and removes no record through it', async () => {
+  const g = ground('changesserved');
+  await initialised(g, await database('changesserved'));
+  const outside = outsideFolder(g);
+  const changes = join(g.dir, 'changes');
+  for (const [label, plant] of [
+    ['a link to a folder', () => symlinkSync(outside.path, changes)],
+    ['a link to nothing', () => symlinkSync(join(g.root, 'not-there'), changes)],
+    ['a plain file', () => writeFileSync(changes, '')],
+  ] as const) {
+    rmSync(changes, { recursive: true, force: true });
+    plant();
+    const result = await runCli(['serve', '--dir', g.dir, '--port', String(await freePort())], { cwd: g.project, timeoutMs: 10_000 }).catch((error: Error) => error);
+    outside.unchanged(`serve, ${label}`);
+    assert.ok(!(result instanceof Error), `${label}: serve kept running: ${String(result)}`);
+    refusedEntry(result, 'changes', NOT_A_FOLDER, `serve, ${label}`);
+    assert.ok(!existsSync(join(g.root, 'not-there')), label);
+  }
+});
+
+test('DD-L6-28 (control): an ordinary changes folder that is there already is used by init, init --replace and serve', async () => {
+  const g = ground('changesplain');
+  const url = await database('changesplain');
+  mkdirSync(join(g.dir, 'changes'), { recursive: true });
+  await initialised(g, url);
+  const again = await init(g, url, { args: ['--replace'] });
+  assert.equal(again.code, 0, `${again.stdout}\n${again.stderr}`);
+  const server = await startServer({ cwd: g.project, dir: g.dir });
+  await server.stop();
+  assert.ok(lstatSync(join(g.dir, 'changes')).isDirectory());
+});
+
+// ---- second round: the data directory's own .gitignore ------------------------------------
+
+const OWN_IGNORE = /^\*$/m;
+/** Says that Chopmark's own .gitignore was written anew. */
+const REPLACED_IGNORE = /\.chopmark\/\.gitignore[^.]*\breplaced\b|\breplaced\b[^.]{0,60}\.chopmark\/\.gitignore/i;
+/** A warning that names config.json as something git could record. */
+const CONFIG_IN_GIT = /config\.json is tracked|git tracks \S*config\.json|config\.json (is )?not ignored|config\.json could be committed/i;
+
+test('DD-L6-29: a planted .chopmark/.gitignore that ignores nothing is replaced, init says so, and git add -A does not stage the configuration', async () => {
+  const g = ground('ignoreplanted');
+  const url = await database('ignoreplanted');
+  git(g.project, 'init', '--quiet');
+  mkdirSync(g.dir);
+  writeFileSync(join(g.dir, '.gitignore'), '!*\n');
+  git(g.project, 'add', '--force', '.chopmark/.gitignore');
+  git(g.project, 'commit', '--quiet', '-m', 'A repository with a data directory');
+  const witness = join(g.root, 'witness');
+  linkSync(join(g.dir, '.gitignore'), witness);
+  const result = await init(g, url, { dir: null });
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  git(g.project, 'add', '--all');
+  const staged = git(g.project, 'diff', '--cached', '--name-only').split('\n');
+  assert.ok(!staged.some((f) => f.endsWith('config.json') || f.endsWith('serve.lock')), `git add -A stages ${staged.join(', ')}`);
+  assert.match(readFileSync(join(g.dir, '.gitignore'), 'utf8'), OWN_IGNORE);
+  assert.doesNotMatch(readFileSync(join(g.dir, '.gitignore'), 'utf8'), /!/);
+  assert.equal(readFileSync(witness, 'utf8'), '!*\n', 'init wrote into the planted file instead of replacing it');
+  assert.match(unwrapped(result.stdout + result.stderr), REPLACED_IGNORE, 'init does not say that it replaced the file');
+});
+
+test('DD-L6-30: init and init --replace refuse a .chopmark/.gitignore that is a link (to a file, to nothing) or a folder, before any SQL', async () => {
+  const fresh = ground('ignorelink');
+  const freshUrl = await database('ignorelink');
+  const set = ground('ignorelinkset');
+  const setUrl = await database('ignorelinkset');
+  await initialised(set, setUrl);
+  mkdirSync(fresh.dir);
+  for (const [g, url, args] of [
+    [fresh, freshUrl, []],
+    [set, setUrl, ['--replace']],
+  ] as const) {
+    const ignore = join(g.dir, '.gitignore');
+    const outside = canary(join(g.root, 'outside.txt'), '!*\n');
+    const before = await roles(g);
+    for (const [kind, plant] of [
+      ['a link to a file', () => symlinkSync('../../outside.txt', ignore)],
+      ['a link to nothing', () => symlinkSync('../../not-there', ignore)],
+      ['a folder', () => mkdirSync(ignore)],
+    ] as const) {
+      const label = `${['init', ...args].join(' ')}, ${kind}`;
+      rmSync(ignore, { recursive: true, force: true });
+      plant();
+      const result = await init(g, url, { args: [...args] });
+      outside.unchanged(label);
+      assert.ok(!existsSync(join(g.root, 'not-there')), `${label}: init made the file the link points to`);
+      refusedEntry(result, '.gitignore', A_LINK, label);
+      assert.deepEqual(await roles(g), before, `${label}: init changed the roles`);
+    }
+  }
+});
+
+test('DD-L6-31: init --replace warns when git tracks .chopmark/config.json, and says that it holds the roles\' passwords', async () => {
+  const g = ground('configtracked');
+  const url = await database('configtracked');
+  git(g.project, 'init', '--quiet');
+  await initialised(g, url);
+  git(g.project, 'add', '--force', '.chopmark/config.json');
+  const result = await init(g, url, { dir: null, args: ['--replace'] });
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  const said = unwrapped(result.stdout + result.stderr);
+  assert.match(said, CONFIG_IN_GIT, `no warning:\n${said}`);
+  const warning = said.slice(said.search(CONFIG_IN_GIT));
+  assert.match(warning, /passwords/, `the warning does not say what the file holds:\n${said}`);
+});
+
+test('DD-L6-32 (control): in a repository where git ignores the configuration, init gives no such warning and leaves its own .gitignore alone', async () => {
+  const g = ground('configignored');
+  const url = await database('configignored');
+  git(g.project, 'init', '--quiet');
+  for (const args of [[], ['--replace']]) {
+    const was = existsSync(join(g.dir, '.gitignore')) ? readFileSync(join(g.dir, '.gitignore'), 'utf8') : null;
+    const result = await init(g, url, { dir: null, args });
+    assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+    const said = unwrapped(result.stdout + result.stderr);
+    assert.doesNotMatch(said, CONFIG_IN_GIT);
+    assert.doesNotMatch(said, REPLACED_IGNORE);
+    const now = readFileSync(join(g.dir, '.gitignore'), 'utf8');
+    assert.match(now, OWN_IGNORE);
+    if (was !== null) assert.equal(now, was);
+  }
+  assert.equal(git(g.project, 'status', '--porcelain'), '');
+});
+
+// ---- second round: a moving-aside.json that Chopmark did not write -------------------------
+
+const marker = (folder: string) => JSON.stringify({ format: 1, startedAt: '2026-01-01T00:00:00.000Z', folder, from: 'A', to: 'B' }) + '\n';
+const ASIDE = 'moved-aside-2026-01-01T00-00-00Z';
+
+test('DD-L6-33: init refuses a moving-aside.json whose folder is not one Chopmark makes, says so, and prints no command for it', async () => {
+  const g = ground('markerplanted');
+  const victim = join(g.root, 'victim');
+  mkdirSync(victim);
+  const kept = canary(join(victim, 'config.json'), 'keep\n');
+  mkdirSync(join(g.dir, 'changes', 'victim'), { recursive: true });
+  mkdirSync(join(g.dir, 'victim'));
+  const url = await deadUrl();
+  for (const folder of ['../victim', '../../victim', victim, join(g.dir, ASIDE, '..', '..', '..', 'victim'), `${ASIDE}/../../../victim`, 'changes/victim', 'victim', '..', '']) {
+    const label = `folder ${JSON.stringify(folder)}`;
+    const planted = marker(folder);
+    writeFileSync(join(g.dir, 'moving-aside.json'), planted);
+    const result = await init(g, url, { dir: null });
+    const all = `${label}:\n${result.stdout}\n${result.stderr}`;
+    assert.notEqual(result.code, 0, all);
+    const said = unwrapped(result.stdout + result.stderr);
+    // No advice that acts on the folder: every command Chopmark gives for a move starts so.
+    assert.doesNotMatch(said, /\b(rmdir|mv) |\brm \S*(victim|config\.json)/, `init prints a command. ${all}`);
+    assert.match(said, /moving-aside\.json/, all);
+    assert.match(said, /\bnot (one|a file|a marker)( that)? Chopmark (wrote|writes|made|makes)|Chopmark did not (write|make)/i, `the message does not say that Chopmark did not write it. ${all}`);
+    assert.equal(readFileSync(join(g.dir, 'moving-aside.json'), 'utf8'), planted, label);
+    kept.unchanged(label);
+  }
+});
+
+test('DD-L6-34 (control): a moving-aside.json as Chopmark writes it, with the whole path of its folder in the data directory, still gives the commands', async () => {
+  const g = ground('markerown');
+  mkdirSync(join(g.dir, ASIDE), { recursive: true });
+  mkdirSync(join(g.dir, 'changes'));
+  for (const folder of [ASIDE, `${ASIDE}-2`]) {
+    mkdirSync(join(g.dir, folder), { recursive: true });
+    writeFileSync(join(g.dir, 'moving-aside.json'), marker(join(g.dir, folder)));
+    const result = await init(g, await deadUrl());
+    assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+    const said = unwrapped(result.stderr);
+    assert.match(said, /init --replace stopped before it finished/);
+    assert.ok(said.includes(`rmdir ${join(g.dir, folder)}`), said);
+  }
+});
+
+// ---- second round: .chopmark itself, for serve ---------------------------------------------
+
+test('DD-L6-35: without --dir and CHOPMARK_DIR, serve refuses a .chopmark that is itself a link, and says to pass --dir', async () => {
+  const g = ground('servedirlink');
+  const real = join(g.root, 'elsewhere');
+  const made = await init(g, await database('servedirlink'), { dir: real });
+  assert.equal(made.code, 0, `${made.stdout}\n${made.stderr}`);
+  symlinkSync('../elsewhere', g.dir);
+  const was = tree(real);
+  const result = await runCli(['serve', '--port', String(await freePort())], { cwd: g.project, timeoutMs: 10_000 }).catch((error: Error) => error);
+  assert.ok(!(result instanceof Error), `serve kept running: ${String(result)}`);
+  const all = `${result.stdout}\n${result.stderr}`;
+  assert.notEqual(result.code, 0, all);
+  const said = unwrapped(result.stderr);
+  assert.match(said, /--dir\b/, `the message does not say to pass --dir: ${all}`);
+  assert.match(said.replace(/\S*\/\S*/g, ' '), /\blink/i, `the message does not say it is a link: ${all}`);
+  assert.deepEqual(tree(real), was, 'serve wrote through the link');
+});
+
+test('DD-L6-36 (control): serve with --dir or CHOPMARK_DIR that names a link to a folder works as before', async () => {
+  const g = ground('servenamed');
+  const real = join(g.root, 'elsewhere');
+  const made = await init(g, await database('servenamed'), { dir: real });
+  assert.equal(made.code, 0, `${made.stdout}\n${made.stderr}`);
+  symlinkSync(real, g.dir);
+  const option = await startServer({ cwd: g.project, dir: g.dir });
+  await option.stop();
+  const variable = startCli(['serve', '--port', String(await freePort())], { cwd: g.project, env: { CHOPMARK_DIR: g.dir }, timeoutMs: 30_000 });
+  const started = await variable.until('Review page:');
+  variable.kill();
+  assert.equal(started, 'seen');
 });

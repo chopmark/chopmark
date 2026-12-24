@@ -82,12 +82,40 @@ export async function settled(fake: FakeMysql): Promise<void> {
   });
 }
 
-// Not pty.spawn: on macOS it does not end when the command does.
+// Not pty.spawn: on macOS it does not end when the command does. The first argument holds the
+// options of startInTerminal, as JSON; the rest is the command. The command starts only once what
+// is typed ahead waits in the terminal.
 const TERMINAL = `
-import os, pty, select, sys
-pid, terminal = pty.fork()
+import json, os, pty, select, sys
+options = json.loads(sys.argv[1])
+command = sys.argv[2:]
+wait, go = os.pipe()
+if options.get('controlling', True):
+    pid, terminal = pty.fork()
+else:
+    terminal, side = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        # A session of its own, which has no controlling terminal: the open one is not made it.
+        os.setsid()
+        for fd in (0, 1, 2):
+            os.dup2(side, fd)
+        os.close(side)
+        os.close(terminal)
+    else:
+        os.close(side)
 if pid == 0:
-    os.execvp(sys.argv[1], sys.argv[1:])
+    if options.get('outputTo'):
+        os.dup2(os.open(options['outputTo'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 1)
+    if options.get('piped') is not None:
+        read, write = os.pipe()
+        os.write(write, options['piped'].encode())
+        os.close(write)
+        os.dup2(read, 0)
+    os.read(wait, 1)
+    os.execvp(command[0], command)
+os.write(terminal, options.get('typedAhead', '').encode())
+os.write(go, b'.')
 inputs = [terminal, 0]
 status = None
 while True:
@@ -126,11 +154,22 @@ export interface TerminalRun {
   finish(): Promise<CliResult>;
 }
 
-/** Starts chopmark with a terminal as its standard input and output. */
-export function startInTerminal(args: string[], options: { cwd: string; env: Record<string, string>; timeoutMs?: number }): TerminalRun {
+export interface TerminalOptions {
+  /** Typed before the command starts, so before it can ask anything. */
+  typedAhead?: string;
+  /** Standard output goes to this file, not to the terminal. */
+  outputTo?: string;
+  /** Standard input is a pipe that holds this text, then ends; the terminal is still there. */
+  piped?: string;
+  /** False: the terminal is standard input and output, but not the controlling terminal. */
+  controlling?: boolean;
+}
+
+/** Starts chopmark with a terminal as its standard input and output, and as its controlling terminal. */
+export function startInTerminal(args: string[], options: { cwd: string; env: Record<string, string>; timeoutMs?: number; terminal?: TerminalOptions }): TerminalRun {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('CHOPMARK_')) env[k] = v;
-  const child = spawn('python3', ['-c', TERMINAL, ...chopmarkCommand(), ...args], { cwd: options.cwd, env: { ...env, NO_COLOR: '1', ...options.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn('python3', ['-c', TERMINAL, JSON.stringify(options.terminal ?? {}), ...chopmarkCommand(), ...args], { cwd: options.cwd, env: { ...env, NO_COLOR: '1', ...options.env }, stdio: ['pipe', 'pipe', 'pipe'] });
   let output = '';
   let result: CliResult | undefined;
   child.stdout.on('data', (d: Buffer) => (output += d.toString()));

@@ -3,6 +3,7 @@
 // points to a dummy file in the test's own temporary folder.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,3 +66,30 @@ export function refusedEntry(result: CliResult, name: string, what: RegExp, labe
 }
 
 export const A_LINK = /\blink|not a (plain|regular) file/i;
+/** What a refusal says of a changes folder that is not a real folder. */
+export const NOT_A_FOLDER = /\blink|not a (real |plain )?folder/i;
+
+/** Runs git with none of the person's own settings, and returns what it printed. */
+export function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=tests', '-c', 'user.email=tests', '-c', 'core.symlinks=true', ...args], {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
+}
+
+/** init names .gitignore and gives the line to add to it by hand. */
+export function saysIgnoreLine(said: string): void {
+  assert.match(said, /\.gitignore/, said);
+  assert.match(said, /(?<![\w.~/-])\/\.mcp\.json(?![\w/])/, `init does not give the line /.mcp.json to add by hand:\n${said}`);
+}
+
+/** init names .mcp.json and gives the whole entry to add by hand: the address, and the token that works. */
+export function saysClientEntry(said: string, port: number, tokenSha256: string): void {
+  assert.match(said, /\.mcp\.json/, said);
+  assert.ok(said.includes(`http://localhost:${port}/mcp`), `init does not give the address to add by hand:\n${said}`);
+  const token = /\bBearer ([\w+/=-]+)/.exec(said)?.[1];
+  assert.ok(token, `init does not give the header to add by hand:\n${said}`);
+  assert.equal(createHash('sha256').update(token).digest('hex'), tokenSha256, 'the token init shows is not the one it made');
+}

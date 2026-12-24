@@ -159,13 +159,16 @@ mod tests {
             (THIRD, Some(MYSQL), None, RefuseRecorded(MYSQL), RefuseRecorded(MYSQL)),
             (OWN, Some(MYSQL), None, RefuseRecorded(MYSQL), RefuseRecorded(MYSQL)),
             (MYSQL, Some(OWN), None, RefuseRecorded(OWN), RefuseRecorded(OWN)),
-            // R4-5: the recorded user, init's own or another.
-            (MYSQL, Some(MYSQL), None, GoOn(MYSQL), GoOn(MYSQL)),
+            // R4-6: another user is asked about, or refused without a terminal, also when it is
+            // the recorded one: a configuration can come with a repository. init's own user goes on.
+            (MYSQL, Some(MYSQL), None, Ask, RefuseUnasked),
+            (0, Some(0), None, Ask, RefuseUnasked),
             (OWN, Some(OWN), None, GoOn(OWN), GoOn(OWN)),
             // R4-3 and R4-4: the address says it. The connection then demands that id, so a
             // wrong one is refused there, whatever was recorded.
             (MYSQL, None, Some(MYSQL), GoOn(MYSQL), GoOn(MYSQL)),
             (MYSQL, Some(OWN), Some(MYSQL), GoOn(MYSQL), GoOn(MYSQL)),
+            (MYSQL, Some(MYSQL), Some(MYSQL), GoOn(MYSQL), GoOn(MYSQL)),
             (THIRD, None, Some(MYSQL), GoOn(MYSQL), GoOn(MYSQL)),
         ] {
             assert_eq!(decide(OWN, peer, recorded, explicit, true), with_terminal, "{peer} {recorded:?} {explicit:?}, a terminal");

@@ -27,13 +27,15 @@ export interface CliResult {
   stderr: string;
 }
 
-export function runCli(args: string[], options: { cwd: string; env?: Record<string, string>; input?: string; timeoutMs?: number }): Promise<CliResult> {
+/** With `noTerminal`, the command has no controlling terminal, also when the tests run in one. */
+export function runCli(args: string[], options: { cwd: string; env?: Record<string, string>; input?: string; timeoutMs?: number; noTerminal?: boolean }): Promise<CliResult> {
   const [command, ...prefix] = chopmarkCommand();
   return new Promise((resolveRun, reject) => {
     const child = spawn(command!, [...prefix, ...args], {
       cwd: options.cwd,
       env: { ...cleanEnv(), ...(options.env ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: options.noTerminal === true,
     });
     let stdout = '';
     let stderr = '';
@@ -62,6 +64,8 @@ export interface RunningCli {
   ended(): boolean;
   /** Closes standard input and waits for the command to end. */
   finish(): Promise<CliResult>;
+  /** Ends the process at once (SIGKILL). */
+  kill(): void;
 }
 
 /**
@@ -121,6 +125,7 @@ export function startCli(args: string[], options: { cwd: string; env?: Record<st
       if (failure) throw failure;
       return result!;
     },
+    kill: () => void child.kill('SIGKILL'),
   };
 }
 

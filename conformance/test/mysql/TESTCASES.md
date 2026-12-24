@@ -2940,3 +2940,72 @@ also finds the version inside a command line given to a shell.
 - On a copy with the launch lines and sentences as wanted, all pass.
 
 Runs after the fix (same machine, with `CHOPMARK_TEST_NPM=reachable`): 34 checks, 34 pass, none skipped, in 22 to 27 s (two runs).
+
+## The third audit's leads 4 and 6, second round (after an independent review; written before the build)
+
+The review found more of the same class. A repository could still bring a link at the project's `.gitignore`
+and `.mcp.json` or at `.chopmark/changes`, a `.chopmark/.gitignore` that ignores nothing, a
+`moving-aside.json` that names a folder elsewhere, and a `config.json` whose recorded user id answered init's
+question for the person. The question also took an answer typed before it was shown. And MySQL init said
+"Nothing was changed" after its SQL had run. The wanted behaviour is the owner's.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| DD-L6-22 | ../data-dir-links.test.ts | A first init with `.chopmark/changes` a link to a folder outside: refused, naming it, before any SQL; the folder stays as it was | 6 |
+| DD-L6-23 | ../data-dir-links.test.ts | The same for a link to nothing: no roles are made, and the folder is not made | 6 |
+| DD-L6-24, -25 | ../data-dir-links.test.ts | The same for a link to a file, and for a plain file | 6 |
+| DD-L6-26 | ../data-dir-links.test.ts | `init --replace` with a linked `changes`: refused; the configuration and the roles' passwords stay | 6 |
+| DD-L6-27 | ../data-dir-links.test.ts | serve with a `changes` that is a link to a folder, a link to nothing or a plain file: refused, and no old record outside is removed | 6 |
+| DD-L6-28 | ../data-dir-links.test.ts | Control: an ordinary `changes` folder with init, `init --replace` and serve | 6 |
+| DD-L6-29 | ../data-dir-links.test.ts | A planted `.chopmark/.gitignore` with `!*`: replaced, not written into, and init says so; `git add -A` stages neither the configuration nor the lock file | 6 |
+| DD-L6-30 | ../data-dir-links.test.ts | A `.chopmark/.gitignore` that is a link to a file, a link to nothing or a folder: init and `init --replace` refuse, naming it, before any SQL | 6 |
+| DD-L6-31 | ../data-dir-links.test.ts | git tracks `.chopmark/config.json`: `init --replace` warns, and says that it holds the roles' passwords | 6 |
+| DD-L6-32 | ../data-dir-links.test.ts | Control: git ignores it: no warning, and Chopmark's own `.gitignore` is left alone | 6 |
+| DD-L6-33 | ../data-dir-links.test.ts | A `moving-aside.json` whose folder is not one Chopmark makes (`..`, a separator, a whole path elsewhere, another name, empty): init refuses, says that Chopmark did not write it, and prints no command for it | 6 |
+| DD-L6-34 | ../data-dir-links.test.ts | Control: the folder as Chopmark writes it, a whole path in the data directory: the commands are given as before | 6 |
+| DD-L6-35 | ../data-dir-links.test.ts | No `--dir` and no `CHOPMARK_DIR`, and `.chopmark` is a link: serve refuses, saying to pass `--dir` | 6 |
+| DD-L6-36 | ../data-dir-links.test.ts | Control: serve with `--dir` or `CHOPMARK_DIR` that names a link to a folder | 6 |
+| DD-L6-37, -38 | ../project-files.test.ts | The project's `.gitignore` is a link to a file outside, or to nothing: the link and the target stay (the missing one is not made), init gives the line to add, writes `.mcp.json` and exits 0 | 6 |
+| DD-L6-39 | ../project-files.test.ts | `.mcp.json` is a link to a JSON file outside: the link and the file stay, nothing of the file is copied or shown, init gives the address and the token to add and exits 0 | 6 |
+| DD-L6-40 | ../project-files.test.ts | The same for a link to nothing: the file is not made | 6 |
+| DD-L6-41 | ../project-files.test.ts | Links to a named pipe and to a file that is not JSON: the targets are not opened | 6 |
+| DD-L6-42, -43 | ../project-files.test.ts | `.gitignore` or `.mcp.json` is itself a folder, or a named pipe: left as it is, init says what to add and exits 0 | 6 |
+| DD-L6-44 | ../project-files.test.ts | Plain files are replaced, not written into; their other content and the mode of `.gitignore` stay | 6 |
+| DD-L6-45 | ../project-files.test.ts | Control: neither file is there: both are written, and `init --replace` adds no second line | 6 |
+| DD-L6-46 | data-dir-links.test.ts | MySQL init and `init --replace` with a linked `changes`: refused, and no login is sent | 6 |
+| DD-L6-47 | data-dir-links.test.ts | DD-L6-37 and -39 together for MySQL init | 6 |
+| DD-L6-48 | data-dir-links.test.ts | DD-L6-29 and -31 for MySQL init | 6 |
+| DD-L6-49 | data-dir-links.test.ts | Control: MySQL init with ordinary files in a git repository | 6 |
+| MY-L4-11 | socket-first-contact.test.ts | `init --replace`, no terminal, and `config.json` records the other user who serves the socket: refused, naming `socket-peer-uid=<uid>` and that it is the recorded one; no login bytes | 4 |
+| MY-L4-12 | socket-first-contact.test.ts | The same in a terminal: init asks first and says that it is the recorded one; "no" sends nothing, a yes goes on | 4 |
+| MY-L4-13, -14 | socket-first-contact.test.ts | "yes", or "no", typed before the question is shown is thrown away; the answer after it counts | 4 |
+| MY-L4-15 | socket-first-contact.test.ts | Standard output in a file: the question is on the terminal, not in the file, and is answered there | 4 |
+| MY-L4-16 | socket-first-contact.test.ts | Standard input is a terminal but not the controlling one: refused as without a terminal | 4 |
+| MY-L4-17 | socket-first-contact.test.ts | Control: "yes" in a pipe while the person's terminal is there is no answer | 4 |
+| MY-MSG-01 to -06 | init-after-sql.test.ts | init's connection is lost after its last GRANT, at six different checks: init does not say "Nothing was changed", says that the accounts or grants are there, and says to run init again | |
+| MY-MSG-07 | init-after-sql.test.ts | Control: the connection is lost before the SQL: "Nothing was changed.", and no account is made | |
+
+MY-L4-11 to -17 need the listener of another user, as MY-L4-03 to -05 do, and skip without it. MY-L4-03 now runs
+init without a controlling terminal, so that it means the same on a person's machine as in CI. On every machine,
+the unit test `who_may_be_sent_the_owners_login` in `src/engine/mysql/peer.rs` pins the decision: its row for a
+recorded user that is not init's own said "go on" in round one, and now says "ask", or "refuse" with no terminal.
+
+### Runs (second round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-22 to -25 fail: init made the roles (and in -23 then failed after its COMMIT). DD-L6-26 fails: the roles
+  got new passwords. DD-L6-27 fails: serve removed the old record in the folder outside. DD-L6-46 fails: init
+  went on to the login.
+- DD-L6-29 fails: `git add -A` staged `config.json` and `serve.lock`. DD-L6-30 fails: init went on. DD-L6-31
+  fails: no warning. DD-L6-48 fails: the planted file stayed. DD-L6-33 fails: init printed `rm` and `rmdir` for
+  the folder outside. DD-L6-35 fails: serve started.
+- DD-L6-37 and -47 fail: init wrote the ignore line into the file outside. DD-L6-38 fails: init made the file
+  outside. DD-L6-39 fails: the JSON of the file outside was in the new `.mcp.json`. DD-L6-40 fails: the link was
+  replaced. DD-L6-41 and -43 fail: init waited on the pipe until the test ended it. DD-L6-42 fails: init ended
+  with 1 after its SQL. DD-L6-44 fails: `.gitignore` was written into.
+- MY-MSG-01 to -06 fail: "Nothing was changed.", with both accounts there. The unit test in `peer.rs` fails.
+- MY-L4-11 to -17 skip on this machine, so they were not observed with a real second user. In a simulation
+  outside the repository (init was told that the listener is `nobody`): -11, -12, -13 and -16 fail, as the
+  listener got the password; -14 fails, as init took the early "no"; -15 fails, as the question was in the file;
+  -17 passes. Against a stand-in that asks as wanted, all seven pass, and so do MY-L4-03 to -05.
+- The other controls pass: DD-L6-28, -32, -34, -36, -45 and -49, and MY-MSG-07. So do all cases of round one
+  that ran.

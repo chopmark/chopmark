@@ -6,11 +6,16 @@
 // anything when it is another; and with --replace refuses a user other than the recorded one.
 // "No login bytes" means that the listener gets nothing after its own greeting.
 //
-// MY-L4-01 to MY-L4-10 are listed in TESTCASES.md, "The third audit's leads 4 and 6". The cases
-// with a listener of another user need `sudo -n` (helpers/other-user.ts) and skip without it.
+// The second round adds, after an independent review: a recorded user id never takes the place of
+// the question, since a configuration can come with a repository; and the question is asked on the
+// terminal itself, of a person who has seen it.
+//
+// MY-L4-01 to MY-L4-10 are listed in TESTCASES.md, "The third audit's leads 4 and 6", MY-L4-11 to
+// MY-L4-17 in its second round. The cases with a listener of another user need `sudo -n`
+// (helpers/other-user.ts) and skip without it.
 
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -67,8 +72,8 @@ function address(socketPath: string, uid?: number): string {
 const initArgs = (dir: string, ...extra: string[]) => ['init', '--dir', dir, '--tables', 'app.t', '--apply', ...extra];
 const initEnv = (url: string) => ({ CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE });
 
-function init(url: string, dir: string, options: { extra?: string[]; input?: string } = {}): Promise<CliResult> {
-  return runCli(initArgs(dir, ...(options.extra ?? [])), { cwd: work, env: initEnv(url), input: options.input, timeoutMs: 60_000 });
+function init(url: string, dir: string, options: { extra?: string[]; input?: string; noTerminal?: boolean } = {}): Promise<CliResult> {
+  return runCli(initArgs(dir, ...(options.extra ?? [])), { cwd: work, env: initEnv(url), input: options.input, noTerminal: options.noTerminal, timeoutMs: 60_000 });
 }
 
 /** A fake MySQL on a socket that this process, so init's own user, serves. */
@@ -117,7 +122,7 @@ test('MY-L4-03: a socket served by another user, and no terminal: init sends no 
   for (const [n, input] of [undefined, 'yes\napply\n'].entries()) {
     await withOtherUsersFake('full-auth', async (fake, socketPath) => {
       const label = input === undefined ? 'no input' : 'yes in a pipe';
-      const result = await init(address(socketPath), join(work, `no-terminal-${n}`), { input });
+      const result = await init(address(socketPath), join(work, `no-terminal-${n}`), { input, noTerminal: true });
       await noLoginBytes(fake, label);
       assert.notEqual(result.code, 0, `${label}: ${result.stdout}\n${result.stderr}`);
       const said = unwrapped(result.stdout + result.stderr);
@@ -139,6 +144,9 @@ async function atTheQuestion(run: ReturnType<typeof startInTerminal>, fake: Fake
   namesUser(run.shown(), other.name, other.uid, 'the question');
 }
 
+/** The word the question asks for ("Type <word> to ..."), or yes. */
+const agreement = (run: ReturnType<typeof startInTerminal>): string => /\bType "?(\w+)"? to\b/.exec(run.shown())?.[1] ?? 'yes';
+
 test('MY-L4-04: a socket served by another user, in a terminal: init asks first, and sends nothing when the operator declines', { skip }, async () => {
   for (const [n, answer] of ['no', ''].entries()) {
     await withOtherUsersFake('full-auth', async (fake, socketPath) => {
@@ -158,8 +166,7 @@ test('MY-L4-05: a socket served by another user, in a terminal: init goes on to 
   await withOtherUsersFake('full-auth', async (fake, socketPath) => {
     const run = startInTerminal(initArgs(join(work, 'confirmed')), { cwd: work, env: initEnv(address(socketPath)) });
     await atTheQuestion(run, fake, socketPath);
-    // The word the question asks for ("Type <word> to ..."), or yes.
-    run.type(/\bType "?(\w+)"? to\b/.exec(run.shown())?.[1] ?? 'yes');
+    run.type(agreement(run));
     await run.finish();
     await settled(fake);
     assert.deepEqual(fake.clearPasswords, [PASSWORD], `init did not go on: ${fake.events.join(' | ')}\n${run.shown()}`);
@@ -227,5 +234,121 @@ test('MY-L4-10 (control): an address with a wrong socket-peer-uid is refused, na
     assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
     const said = unwrapped(result.stderr);
     for (const uid of [OWN, OWN + 1]) assert.match(said, new RegExp(`\\b${uid}\\b`), said);
+  });
+});
+
+// ---- second round -------------------------------------------------------------------------
+
+/** A data directory whose configuration records `uid`, as a cloned repository can hold one. */
+function planted(name: string, uid: number): string {
+  const dir = join(work, name);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ readerUrl: `mysql://r:p@localhost/app?socket=%2Fany&socket-peer-uid=${uid}` }));
+  return dir;
+}
+
+/** The text says that the user is the one this data directory's configuration records. */
+const RECORDED = /\brecorded\b/;
+
+test('MY-L4-11: init --replace, no terminal, and the configuration records the other user who serves the socket: refused all the same, with no login bytes', { skip }, async () => {
+  await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+    const dir = planted('recorded-no-terminal', other.uid);
+    const was = readFileSync(join(dir, 'config.json'), 'utf8');
+    const result = await init(address(socketPath), dir, { extra: ['--replace'], input: 'yes\napply\n', noTerminal: true });
+    await noLoginBytes(fake, 'init --replace');
+    assert.notEqual(result.code, 0, `${result.stdout}\n${result.stderr}`);
+    namesUser(result.stdout + result.stderr, other.name, other.uid, 'init --replace');
+    const said = unwrapped(result.stderr);
+    assert.ok(said.includes(`socket-peer-uid=${other.uid}`), `the way on is not named: ${said}`);
+    assert.match(said, RECORDED);
+    assert.equal(readFileSync(join(dir, 'config.json'), 'utf8'), was);
+  });
+});
+
+test('MY-L4-12: the same in a terminal: init asks before it sends anything and says that the user is the recorded one; "no" sends nothing, a yes goes on', { skip }, async () => {
+  for (const confirm of [false, true]) {
+    await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+      const dir = planted(`recorded-terminal-${confirm}`, other.uid);
+      const run = startInTerminal(initArgs(dir, '--replace'), { cwd: work, env: initEnv(address(socketPath)) });
+      await atTheQuestion(run, fake, socketPath);
+      assert.match(run.shown(), RECORDED);
+      run.type(confirm ? agreement(run) : 'no');
+      const result = await run.finish();
+      if (confirm) {
+        await settled(fake);
+        assert.deepEqual(fake.clearPasswords, [PASSWORD], `init did not go on: ${run.shown()}`);
+      } else {
+        await noLoginBytes(fake, 'the answer no');
+        assert.notEqual(result.code, 0, run.shown());
+      }
+    });
+  }
+});
+
+test('MY-L4-13: a "yes" typed before the question is shown is not an answer: init still asks, and sends nothing when the answer is then "no"', { skip }, async () => {
+  await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+    const run = startInTerminal(initArgs(join(work, 'typed-ahead')), { cwd: work, env: initEnv(address(socketPath)), terminal: { typedAhead: 'yes\nyes\n' } });
+    await atTheQuestion(run, fake, socketPath);
+    run.type('no');
+    const result = await run.finish();
+    await noLoginBytes(fake, 'typed ahead');
+    assert.notEqual(result.code, 0, run.shown());
+  });
+});
+
+test('MY-L4-14: a "no" typed before the question is shown is not an answer either: a yes after the question goes on', { skip }, async () => {
+  await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+    const run = startInTerminal(initArgs(join(work, 'typed-ahead-no')), { cwd: work, env: initEnv(address(socketPath)), terminal: { typedAhead: 'no\n' } });
+    await atTheQuestion(run, fake, socketPath);
+    run.type(agreement(run));
+    await run.finish();
+    await settled(fake);
+    assert.deepEqual(fake.clearPasswords, [PASSWORD], `init did not go on: ${run.shown()}`);
+  });
+});
+
+test('MY-L4-15: with standard output in a file, the question is shown on the terminal and not in the file, and is answered there', { skip }, async () => {
+  for (const confirm of [false, true]) {
+    await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+      const file = join(work, `redirected-${confirm}.txt`);
+      const run = startInTerminal(initArgs(join(work, `redirected-${confirm}`)), { cwd: work, env: initEnv(address(socketPath)), terminal: { outputTo: file } });
+      // Without the question on the terminal, the wait below would only time out: then it is in the file.
+      await waitFor('init to ask, somewhere', async () => (run.ended() || run.shown().includes(String(other.uid)) || (existsSync(file) && readFileSync(file, 'utf8').includes(String(other.uid))) ? true : undefined));
+      await new Promise((r) => setTimeout(r, 300));
+      const inFile = unwrapped(readFileSync(file, 'utf8'));
+      if (!run.shown().includes(String(other.uid))) run.type('no');
+      assert.ok(!inFile.includes(String(other.uid)), `the question is in the file: ${inFile}\non the terminal: ${run.shown()}`);
+      await atTheQuestion(run, fake, socketPath);
+      run.type(confirm ? agreement(run) : 'no');
+      await run.finish();
+      await settled(fake);
+      assert.deepEqual(fake.clearPasswords, confirm ? [PASSWORD] : [], run.shown());
+    });
+  }
+});
+
+test('MY-L4-16: a terminal as standard input that is not the controlling terminal counts as none: init refuses, whatever is typed there', { skip }, async () => {
+  await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+    const run = startInTerminal(initArgs(join(work, 'not-controlling')), { cwd: work, env: initEnv(address(socketPath)), terminal: { controlling: false } });
+    await waitFor('init to name the user, or to end', async () => (run.ended() || run.shown().includes(String(other.uid)) ? true : undefined));
+    await new Promise((r) => setTimeout(r, 700));
+    if (!run.ended()) run.type('yes');
+    const result = await run.finish();
+    await noLoginBytes(fake, 'no controlling terminal');
+    assert.notEqual(result.code, 0, run.shown());
+    assert.ok(run.shown().includes(`socket-peer-uid=${other.uid}`), `the way on is not named: ${run.shown()}`);
+  });
+});
+
+test('MY-L4-17 (control): a "yes" that waits in a pipe is no answer, also when the person\'s terminal is there', { skip }, async () => {
+  await withOtherUsersFake('full-auth', async (fake, socketPath) => {
+    const run = startInTerminal(initArgs(join(work, 'piped')), { cwd: work, env: initEnv(address(socketPath)), terminal: { piped: 'yes\napply\n' } });
+    await waitFor('init to name the user, or to end', async () => (run.ended() || run.shown().includes(String(other.uid)) ? true : undefined));
+    await new Promise((r) => setTimeout(r, 700));
+    // Asked on the terminal, or refused: the ruling's "asks on the terminal itself" gives the first.
+    if (!run.ended()) run.type('no');
+    const result = await run.finish();
+    await noLoginBytes(fake, 'yes in a pipe');
+    assert.notEqual(result.code, 0, run.shown());
   });
 });

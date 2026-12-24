@@ -1,27 +1,52 @@
 // DD-L6-19 to DD-L6-21: the MySQL init takes the data directory's lock as the Postgres one does
 // (../data-dir-links.test.ts), so it must refuse a serve.lock that is a link in the same way,
-// before it writes anything and before a login is sent. No real server is needed.
+// before it writes anything and before a login is sent. No real server is needed for these.
 //
-// Listed in TESTCASES.md, "The third audit's leads 4 and 6".
+// DD-L6-46 to DD-L6-49 are the second round's cases that also run in the MySQL init: the changes
+// folder, the project's own files and git (../data-dir-links.test.ts and ../project-files.test.ts).
+//
+// Listed in TESTCASES.md, "The third audit's leads 4 and 6" and its second round.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { makeCertificates } from '../helpers/certs.ts';
 import { runCli, type CliResult } from '../helpers/chopmark.ts';
-import { A_LINK, canary, refusedEntry, tree, type Canary } from '../helpers/links.ts';
+import { A_LINK, canary, git, NOT_A_FOLDER, refusedEntry, saysClientEntry, saysIgnoreLine, tree, type Canary } from '../helpers/links.ts';
 import { FakeMysql } from './helpers/fake-mysql.ts';
-import { scratchDir } from './helpers/mysql-server.ts';
-import { freePort, PASSPHRASE } from './helpers/scenario.ts';
+import { scratchDir, startMysql, type MysqlServer } from './helpers/mysql-server.ts';
+import { createAppDatabase, freePort, ownerUrl, PASSPHRASE, readConfig, runInit, unwrapped } from './helpers/scenario.ts';
 
 let work: string;
+let server: Promise<MysqlServer> | null = null;
 
 before(() => {
   work = scratchDir();
 });
 
-after(() => rmSync(work, { recursive: true, force: true }));
+after(async () => {
+  await server?.then(
+    (mysql) => mysql.stop(),
+    () => {},
+  );
+  rmSync(work, { recursive: true, force: true });
+});
+
+/** A real server with the table app.t; started once, for the cases that need one. */
+function real(): Promise<MysqlServer> {
+  server ??= (async () => {
+    const mysql = await startMysql();
+    try {
+      await createAppDatabase(mysql, 'CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=InnoDB;');
+      return mysql;
+    } catch (error) {
+      await mysql.stop();
+      throw error;
+    }
+  })();
+  return server;
+}
 
 /** A project whose .chopmark holds only a link named serve.lock, to a dummy file beside the project. */
 function planted(name: string): { project: string; outside: Canary } {
@@ -69,4 +94,81 @@ test('DD-L6-20: the same over TLS to a port where nothing listens', async () => 
 
 test('DD-L6-21: the same for a socket that does not exist, with no socket-peer-uid: the link is what init names', async () => {
   await refuses('dead', `mysql://app_owner:dummy-password@localhost/app?socket=${encodeURIComponent(join(work, 'none.sock'))}`);
+});
+
+test('DD-L6-46: MySQL init and init --replace refuse a .chopmark/changes that is a link, and send no login', async () => {
+  const socketPath = join(work, 'changes.sock');
+  const fake = new FakeMysql('full-auth', { socketPath });
+  await fake.start();
+  try {
+    for (const replace of [false, true]) {
+      const label = replace ? 'init --replace' : 'init';
+      const root = join(work, replace ? 'changes-replace' : 'changes-first');
+      const project = join(root, 'project');
+      mkdirSync(join(project, '.chopmark'), { recursive: true });
+      mkdirSync(join(root, 'outside'));
+      const outside = canary(join(root, 'outside', '00000000-0000-4000-8000-000000000001.json'), '{}\n');
+      symlinkSync('../../outside', join(project, '.chopmark', 'changes'));
+      if (replace) writeFileSync(join(project, '.chopmark', 'config.json'), '{}\n');
+      const result = await runCli(['init', '--tables', 'app.t', '--apply', ...(replace ? ['--replace'] : [])], {
+        cwd: project,
+        env: { CHOPMARK_DATABASE_URL: socketUrl(socketPath), CHOPMARK_PASSPHRASE: PASSPHRASE },
+        timeoutMs: 30_000,
+      });
+      outside.unchanged(label);
+      refusedEntry(result, 'changes', NOT_A_FOLDER, label);
+      assert.deepEqual(fake.afterConnect(), [], `${label} sent something: ${fake.events.join(' | ')}`);
+    }
+  } finally {
+    await fake.stop();
+  }
+});
+
+/** runInit with --client claude, for a project folder and account names of the case's own. */
+async function realInit(name: string, plant: (root: string, project: string) => void, ...args: string[]) {
+  const mysql = await real();
+  const root = join(work, name);
+  const project = join(root, 'project');
+  if (!existsSync(project)) {
+    mkdirSync(join(project, '.chopmark'), { recursive: true });
+    plant(root, project);
+  }
+  const port = await freePort();
+  const result = await runInit(project, { tables: ['app.t'], url: ownerUrl(mysql), port, args: ['--role-prefix', name, ...args] });
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  return { root, project, port, said: unwrapped(`${result.stdout}\n${result.stderr}`), config: readConfig(join(project, '.chopmark')) };
+}
+
+test('DD-L6-47: MySQL init leaves a .gitignore and a .mcp.json that are links as they are, with the files outside, and says what to add', async () => {
+  const run = await realInit('links', (root, project) => {
+    canary(join(root, 'outside-rc'), 'export A=1\n');
+    canary(join(root, 'private.json'), '{"secret": "dummy-outside-value"}\n');
+    symlinkSync('../outside-rc', join(project, '.gitignore'));
+    symlinkSync('../private.json', join(project, '.mcp.json'));
+  });
+  assert.equal(readFileSync(join(run.root, 'outside-rc'), 'utf8'), 'export A=1\n', 'init wrote into the file outside');
+  for (const name of ['.gitignore', '.mcp.json']) assert.ok(lstatSync(join(run.project, name)).isSymbolicLink(), `init replaced the link ${name}`);
+  assert.equal(readFileSync(join(run.root, 'private.json'), 'utf8'), '{"secret": "dummy-outside-value"}\n');
+  saysIgnoreLine(run.said);
+  saysClientEntry(run.said, run.port, run.config.tokenSha256);
+});
+
+test('DD-L6-48: MySQL init replaces a planted .chopmark/.gitignore that ignores nothing and says so; init --replace warns when git tracks the configuration', async () => {
+  const first = await realInit('ignored', (_root, project) => {
+    git(project, 'init', '--quiet');
+    writeFileSync(join(project, '.chopmark', '.gitignore'), '!*\n');
+  });
+  assert.match(readFileSync(join(first.project, '.chopmark', '.gitignore'), 'utf8'), /^\*$/m, 'the planted file is still there');
+  assert.match(first.said, /\.chopmark\/\.gitignore[^.]*\breplaced\b|\breplaced\b[^.]{0,60}\.chopmark\/\.gitignore/i);
+  git(first.project, 'add', '--force', '.chopmark/config.json');
+  const second = await realInit('ignored', () => {}, '--replace');
+  assert.match(second.said, /config\.json is tracked|git tracks \S*config\.json|config\.json could be committed/i, `no warning:\n${second.said}`);
+});
+
+test('DD-L6-49 (control): MySQL init with ordinary files writes .gitignore and .mcp.json, and gives no warning about config.json', async () => {
+  const run = await realInit('plain', (_root, project) => void git(project, 'init', '--quiet'));
+  assert.match(readFileSync(join(run.project, '.gitignore'), 'utf8'), /^\/\.mcp\.json$/m);
+  assert.equal(JSON.parse(readFileSync(join(run.project, '.mcp.json'), 'utf8')).mcpServers.chopmark.url, `http://localhost:${run.port}/mcp`);
+  assert.doesNotMatch(run.said, /config\.json is tracked|git tracks \S*config\.json|config\.json could be committed/i);
+  assert.equal(git(run.project, 'status', '--porcelain'), '?? .gitignore\n');
 });
