@@ -112,6 +112,7 @@ const AFTER_BASELINE = [
   { file: 'marker-gap.test.ts', ruling: 'PG-L1' },
   { file: 'json-code.test.ts', ruling: 'PG-L2' },
   { file: 'json-operator-class.test.ts', ruling: 'PG-L3' },
+  { file: 'operator-class-reach.test.ts', ruling: 'PG-L2' },
 ];
 
 function arg(name) {
