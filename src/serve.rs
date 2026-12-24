@@ -430,7 +430,9 @@ mod tests {
         std::fs::write(&outside, "canary").unwrap();
         let refused = |words: &str| {
             let said = lock_data_dir(&root.join("data")).unwrap_err();
-            assert!(said.starts_with(&format!("{} is {words}", lock.display())), "{said}");
+            // No message here: the refusal names a file's owner, and a scanner
+            // reads a printed user id as a secret written to a log.
+            assert!(said.starts_with(&format!("{} is {words}", lock.display())));
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "canary");
         };
         symlink(&outside, &lock).unwrap();
