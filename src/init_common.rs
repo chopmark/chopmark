@@ -3,7 +3,7 @@
 // the MCP client file and git. The Postgres flow is in engine/postgres/init.rs; each engine's
 // init is built from these.
 
-use crate::config::{Config, Found, TableSettings, config_path, own_gitignore, read_plain, write_atomic, write_atomic_keeping, write_new_private};
+use crate::config::{Config, Found, TableSettings, config_path, ensure_data_dir, own_gitignore, read_plain, renew_own_gitignore, write_atomic, write_atomic_keeping, write_new_private};
 use crate::prompt::Io;
 use crate::term::{Line, Printer, Program, Refusal, wrap};
 use crate::util::shell_word;
@@ -298,6 +298,39 @@ fn config_step(says: &GitSays, options: &InitOptions, who: &str) -> Option<Step>
         GitSays::NotIgnored => Some((format!("{shown} is not ignored by git, so it could be committed, and it holds the {who}' passwords. Do not commit it."), vec![])),
         _ => None,
     }
+}
+
+/// The last steps on the data directory: Chopmark's own .gitignore, then the new configuration,
+/// with the records of another database moved aside when there is a `plan`. True when another
+/// .gitignore was replaced. The SQL has been committed by now, so an error says what that means
+/// (ruling R-MSG-2). `who` is what the engine calls its two roles.
+pub(crate) fn save_setup(dir: &Path, plan: Option<&crate::replace::Plan>, label: &str, text: &str, who: &str) -> Result<bool, Refusal> {
+    let save = || {
+        ensure_data_dir(dir).map_err(|e| format!("Could not create {}: {e}.", dir.display()))?;
+        let renewed = renew_own_gitignore(dir)?;
+        match plan {
+            Some(plan) => crate::replace::finish(dir, plan, label, text.as_bytes())?,
+            None => write_atomic(&config_path(dir), text.as_bytes()).map_err(|e| format!("Could not write {}: {e}.", config_path(dir).display()))?,
+        }
+        Ok(renewed)
+    };
+    save().map_err(|why: String| Refusal(crate::term::error_text(&after_sql(dir, text, who, &why))))
+}
+
+/// `why` a step on the data directory failed after init's SQL, with what became of the passwords.
+/// Where the new configuration (`text`) is in place already, the directory does hold them, and
+/// `why` stays as it is.
+pub(crate) fn after_sql(dir: &Path, text: &str, who: &str, why: &str) -> String {
+    if in_place(&config_path(dir), text) {
+        return why.to_string();
+    }
+    format!("{why} The {who}' passwords were already changed in the database, and the data directory does not hold them. Once this is put right, run init --replace again.")
+}
+
+/// Whether a write that gave an error still left the new text in place: only the last flush of
+/// the folder failed.
+fn in_place(path: &Path, text: &str) -> bool {
+    matches!(read_plain(path), Ok(Found::Plain { content, .. }) if content == text.as_bytes())
 }
 
 /// What init did with the files of the project, for its closing text.

@@ -36,7 +36,6 @@ use crate::prompt::Io;
 use crate::term::{Line, Printer, Refusal, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word, uuid_v4};
 use serde::Serialize;
-use std::path::Path;
 use std::time::Duration;
 
 struct Statement {
@@ -234,12 +233,6 @@ fn config_text(config: &Config) -> Result<String, String> {
     let mut text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
     text.push('\n');
     Ok(text)
-}
-
-fn save(dir: &Path, config: &Config) -> Result<(), String> {
-    crate::config::ensure_data_dir(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let text = config_text(config)?;
-    crate::config::write_atomic(&config_path(dir), text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", config_path(dir).display()))
 }
 
 fn could_not_connect(url: &MySqlUrl, e: &conn::OpenError) -> Refusal {
@@ -972,11 +965,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         marker_sealed: false,
         marker_lost_at: None,
     };
-    let renewed = crate::config::renew_own_gitignore(&options.dir)?;
-    match &plan {
-        Some(plan) => crate::replace::finish(&options.dir, plan, &database.label, config_text(&config)?.as_bytes())?,
-        None => save(&options.dir, &config)?,
-    }
+    let renewed = crate::init_common::save_setup(&options.dir, plan.as_ref(), &database.label, &config_text(&config)?, "accounts")?;
     let cwd = &options.cwd;
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
     let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token)?;

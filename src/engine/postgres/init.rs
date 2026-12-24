@@ -16,7 +16,7 @@
 use crate::catalog::{
     Compatibility, TableInfo, TableSettings, compatibility, list_tables, read_identity, read_installation_id, read_table, table_label,
 };
-use crate::config::{Config, Limits, Roles, config_path, process_env, renew_own_gitignore, save_config};
+use crate::config::{Config, Limits, Roles, config_path, process_env, save_config};
 use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::pg::{Conn, ConnInfo, Login, PgError, role_url};
 use crate::privileges::{problem_parts, public_lines};
@@ -1151,15 +1151,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     };
     // The last two steps on the data directory: the records of another database are
     // moved aside and the new configuration saved, together (replace.rs).
-    let renewed = renew_own_gitignore(&options.dir)?;
-    match &plan {
-        Some(plan) => {
-            let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-            text.push('\n');
-            crate::replace::finish(&options.dir, plan, &database.label, text.as_bytes())?;
-        }
-        None => save_config(&options.dir, &config)?,
-    }
+    let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let renewed = crate::init_common::save_setup(&options.dir, plan.as_ref(), &database.label, &text, "roles")?;
     let cwd = &options.cwd;
 
     // 9. The MCP client configuration, kept out of git.
