@@ -1329,6 +1329,10 @@ Chopmark's reader does not bypass row-level security. A chosen table that has it
   - The note says "may". It cannot tell whether rows were hidden, or how many. A view owned by another role is filtered by the policies for its owner, who can be shown every row.
   - A policy can change between two reads. Two counts can differ though no row changed.
   - A function that reads a table inside a block that then fails and is caught (`BEGIN ... EXCEPTION`) gives the lock back when the block is rolled back. If nothing else in the statement uses the table, the note does not appear.
+  - A query that a function runs can be given to parallel workers. A worker takes its lock under its own process and gives it back when it ends, so a table that only a worker read leaves no lock for the question to find, and the note can be missing. An independent review saw this in 13 of 20 runs of one such statement. The read's own cursor is never run in parallel.
+  - A foreign table over a table with row-level security: the policy is applied in the other session, where Chopmark cannot see it. No note.
+  - A materialised view: rows hidden when it was last refreshed cannot be found this way. No note.
+  - The note can also appear where no row can be hidden. A table with row-level security that is a partition of a table without it, read through the parent: Postgres applies only the parent's policies, but the partition is locked, so it is named. A statement that reads a view's definition (`pg_views`, `pg_get_viewdef`) locks the tables under the view, so they are named though none of their rows are read. Both err on the careful side.
   - Views and functions can hide rows in other ways, such as a `WHERE` of their own. Chopmark does not look for that.
 
 Tests: `rls-reads.test.ts` (PG-RLS-01 to PG-RLS-26); unit tests in `engine/postgres/row_security.rs`.
