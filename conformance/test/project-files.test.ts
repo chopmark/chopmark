@@ -13,11 +13,15 @@
 // The third round, DD-L6-61 to DD-L6-72: init warns unless git clearly says that the file with the
 // token is ignored and not tracked, and a .mcp.json or a .gitignore that init cannot use does not
 // hide that the setup is done, nor that git tracks the configuration.
+//
+// The fourth round, DD-L6-87 to DD-L6-93: the cautious warning gives no command to paste, each
+// tracked name of one file is named, the token is not written under a name the disk takes for
+// another entry's, and a command that is given names exactly the file's path.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli, type CliResult } from './helpers/chopmark.ts';
@@ -25,16 +29,22 @@ import { createAppDatabase, freePort, startCluster, type Cluster } from './helpe
 import {
   canary,
   caseSensitive,
+  each,
   git,
   GIT_ENV,
   gitWarningAt,
   likeABareRepository,
+  namesDiffer,
   nothingSecretStaged,
+  nothingSecretUpdated,
   runAdvice,
   saysClientEntry,
   saysIgnoreLine,
   saysLeft,
+  saysNoGitCommand,
   saysSetupDone,
+  trackNames,
+  untrackCommands,
   warnsOfGit,
 } from './helpers/links.ts';
 import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
@@ -404,3 +414,127 @@ test('DD-L6-72: init in a project folder that cannot be written: neither file is
     chmodSync(g.project, 0o755);
   }
 });
+
+// ---- fourth round: the cautious warning gives no command (R6-14) ----------------------------
+
+test('DD-L6-87: a cloned subfolder that looks like a bare repository and names a pager program: init warns in words, says what it saw and why git is not to be run there, and gives no command', async () => {
+  const g = ground('pager');
+  const ran = join(cluster.dir, 'pager-ran');
+  likeABareRepository(g.project, ran);
+  appendFileSync(join(g.project, 'config'), `[pager]\n\tls-files = "touch '${ran}';cat"\n\tcheck-ignore = "touch '${ran}';cat"\n`);
+  commitAll(g.root);
+  git(cluster.dir, 'clone', '--quiet', g.root, 'pagerclone');
+  const project = join(cluster.dir, 'pagerclone', 'project');
+  const { result, said } = await init({ ...g, project, ignore: join(project, '.gitignore'), client: join(project, '.mcp.json') });
+  assert.ok(!existsSync(ran), 'git ran a program the folder names');
+  saysNoGitCommand(unwrapped(result.stdout + result.stderr));
+  for (const [name, holds] of [['.mcp.json', TOKEN], ['config.json', PASSWORDS]] as const) {
+    warnsOfGit(said, name, holds, 'cautious');
+    const at = said.search(new RegExp(`could not confirm that (\\S*/)?${name.replace('.', '\\.')}`));
+    const warning = said.slice(at, at + 900);
+    for (const word of [/\bHEAD\b/, /\bobjects\b/, /\brefs\b/]) assert.match(warning, word, `init does not say what it saw:\n${said}`);
+    assert.match(warning, /\bown (git )?(configuration|settings)\b/i, `init does not say that git would use the folder's own configuration:\n${said}`);
+    assert.match(warning, /\btrust\b|\blook (at|in|into|through)\b/i, `init does not say what to do first:\n${said}`);
+  }
+});
+
+// ---- fourth round: two tracked names for one file (R6-15) -----------------------------------
+
+test('DD-L6-88: git tracks .mcp.json and another name for it on this disk (.MCP.JSON, or one with a long s): init names both, and after both commands no token is staged', async (t) => {
+  const others = ['.MCP.JSON', '.mcp.j\u017fon'].filter((held) => !namesDiffer(cluster.dir, '.mcp.json', held));
+  if (others.length === 0) return t.skip('the file system of the temporary folder takes these names for other files than .mcp.json');
+  await each(others, async (other) => {
+    const g = ground(`twoclients${other.length}${other === '.MCP.JSON' ? 'case' : 'longs'}`);
+    trackNames(g.project, [other, '.mcp.json']);
+    writeFileSync(g.client, '{}\n');
+    const { result, port, said } = await init(g);
+    clientWritten(g, port);
+    for (const name of [other, '.mcp.json']) warnsOfGit(said, name, TOKEN);
+    assert.equal(untrackCommands(result.stdout).length, 2, result.stdout);
+    runAdvice(g.project, result.stdout);
+    assert.equal(git(g.project, 'ls-files'), '', 'git still tracks the client file');
+    nothingSecretUpdated(g.project);
+    nothingSecretStaged(g.project);
+  });
+});
+
+// ---- fourth round: an entry the disk takes for .mcp.json (R6-16) ----------------------------
+
+test('DD-L6-89: an entry .MCP.JSON, or one with a long s, tracked or not: init leaves it, writes no token there, names it, gives the entry to add and exits 0', async (t) => {
+  const others = ['.MCP.JSON', '.mcp.j\u017fon'].filter((held) => !namesDiffer(cluster.dir, '.mcp.json', held));
+  if (others.length === 0) return t.skip('the file system of the temporary folder takes these names for other files than .mcp.json');
+  await each(
+    others.flatMap((held) => [true, false].map((tracked) => ({ held, tracked }))),
+    async ({ held, tracked }) => {
+      const g = ground(`inway${held === '.MCP.JSON' ? 'case' : 'longs'}${tracked ? 'tracked' : 'new'}`);
+      if (!tracked) commitAll(g.project);
+      writeFileSync(join(g.project, held), '{}\n');
+      if (tracked) commitAll(g.project);
+      const { port, said } = await init(g);
+      assert.equal(readFileSync(join(g.project, held), 'utf8'), '{}\n', `init wrote into ${held}`);
+      const names = readdirSync(g.project);
+      assert.ok(names.includes(held) && !names.includes('.mcp.json'), names.join(', '));
+      saysClientEntry(said, port, tokenHash(g), held);
+      saysSetupDone(said);
+      nothingSecretStaged(g.project);
+    },
+  );
+});
+
+test('DD-L6-90 (control): on a disk that keeps the names apart, .MCP.JSON is another file: init writes .mcp.json and leaves the other', async (t) => {
+  if (!caseSensitive(cluster.dir)) return t.skip('the file system of the temporary folder does not tell upper from lower case');
+  const g = ground('apartclient');
+  writeFileSync(join(g.project, '.MCP.JSON'), 'dummy\n');
+  commitAll(g.project);
+  const { port, said } = await init(g);
+  clientWritten(g, port);
+  assert.equal(readFileSync(join(g.project, '.MCP.JSON'), 'utf8'), 'dummy\n');
+  assert.equal(gitWarningAt(said, '.mcp.json'), -1, said);
+});
+
+// ---- fourth round: the path in a command (R6-17) --------------------------------------------
+
+/** init --replace in a folder of this name whose two files the repository around it tracks. It looks like a repository, so the command has the folder's name in it. */
+async function initInFolder(name: string, folder: string): Promise<{ g: Ground; result: CliResult; said: string }> {
+  const made = ground(name);
+  const project = join(made.root, folder);
+  mkdirSync(project);
+  const g = { ...made, project, ignore: join(project, '.gitignore'), client: join(project, '.mcp.json') };
+  likeABareRepository(project, join(cluster.dir, `${name}-ran`));
+  plantConfig(g);
+  writeFileSync(g.client, '{}\n');
+  commitAll(g.root);
+  const { result, said } = await init(g, '--replace');
+  return { g, result, said };
+}
+
+/** git no longer tracks either file, and nothing the folder's name says was run. */
+function untracked(g: Ground): void {
+  assert.doesNotMatch(git(g.root, 'ls-files', '-z'), /config\.json|\.mcp\.json/, 'git still tracks a file with a secret');
+  for (const folder of [g.root, g.project]) assert.ok(!existsSync(join(folder, 'PLANTED')), 'the command ran what the folder\'s name says');
+  nothingSecretUpdated(g.root);
+}
+
+test('DD-L6-91 (control): a folder name with quotes, spaces and shell syntax: each command, pasted, names exactly the file', () =>
+  each([['syntax', 'a b\'c "d" \\*? [x] $(touch PLANTED) `touch PLANTED`'], ['dash', '-c a;touch PLANTED;']] as const, async ([name, folder]) => {
+    const { g, result } = await initInFolder(name, folder);
+    assert.equal(untrackCommands(result.stdout).length, 2, result.stdout);
+    runAdvice(g.project, result.stdout);
+    untracked(g);
+  }));
+
+test('DD-L6-92: a folder name with a line break or a control character: init gives no command, and says to remove the files from git by hand', () =>
+  each([['line', 'line\nbreak'], ['escape', 'escape\u001b[2J'], ['bell', 'bell\u0007']] as const, async ([name, folder]) => {
+    const { result, said } = await initInFolder(name, folder);
+    assert.deepEqual(untrackCommands(result.stdout), [], 'init gives a command that does not name the file');
+    assert.match(said, /by hand/i, said);
+    for (const file of ['.mcp.json', 'config.json']) assert.ok(said.includes(file), said);
+  }));
+
+test('DD-L6-93: a folder name with a blank character or one that reorders text: a command init gives works when pasted, and without one init says to do it by hand', () =>
+  each([['braille', 'blank\u2800name'], ['nobreak', 'space\u00a0name'], ['reorder', 'order\u202ename']] as const, async ([name, folder]) => {
+    const { g, result, said } = await initInFolder(name, folder);
+    if (untrackCommands(result.stdout).length === 0) return assert.match(said, /by hand/i, said);
+    runAdvice(g.project, result.stdout);
+    untracked(g);
+  }));

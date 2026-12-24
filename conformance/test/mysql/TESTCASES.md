@@ -3074,3 +3074,64 @@ true there. The unit tests in `src/replace.rs` cover those steps.
 
 Runs after the fix, on the same machine: DD-L6-50 to -75 and MY-MSG-08 to -10 pass, with the cases of the first two
 rounds in these files. The cases of `socket-first-contact.test.ts` that need a listener of another user skip here.
+
+## The third audit's leads 4 and 6, fourth round (after a final check; written before the build)
+
+The final check found that the third round closes what it was for, and four things around it. Commands in the cautious
+warning ran a program that a cloned folder names, when a person pasted them. Only one of two tracked names of a file
+was named. The token could be written under a name that the ignore line does not match. Text of a planted
+`config.json` read as a sentence of Chopmark's own. The rulings are the owner's: R6-14 (the cautious warning gives no
+command), R6-15 (every tracked name is named), R6-16 (no secret is written under a name the disk treats as another
+entry's) and R6-17 (a value from `config.json` is shown as a value, and a command names exactly the path).
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| DD-L6-63, -65 | ../project-files.test.ts | Changed from the third round: the cautious warning had to say how to check; now init gives no git command and no setting for git's environment | R6-14 |
+| DD-L6-76 | ../data-dir-links.test.ts | git tracks `.chopmark/CONFIG.JSON` and `.chopmark/config.json`, one file on this disk: `init --replace` names both, each with its command; after both, `git add -u` and `git add -A` stage nothing secret | R6-15 |
+| DD-L6-77 | ../data-dir-links.test.ts | An entry that the disk takes for `config.json`, `changes`, `serve.lock` or `.gitignore` (letter case, a ligature, a long s): init refuses before any SQL, naming it, and changes nothing | R6-16 |
+| DD-L6-78 | ../data-dir-links.test.ts | `.Chopmark` under the default path: init, `init --replace` and serve refuse, naming it | R6-16 |
+| DD-L6-79 | ../data-dir-links.test.ts | serve refuses the entries of DD-L6-77 | R6-16 |
+| DD-L6-80 | ../data-dir-links.test.ts | Control: on a disk that keeps the names apart, all of them are other files; init, `init --replace` and serve work and leave them alone | R6-16 |
+| DD-L6-81 | ../data-dir-links.test.ts | Control: `--dir` that names `.Chopmark` as the disk holds it works | R6-16 |
+| DD-L6-82 | ../data-dir-links.test.ts | serve's error for an engine it does not know: the planted name is in double quotes, with U+2800 as a token | R6-17 |
+| DD-L6-83 | ../data-dir-links.test.ts | serve's error for settings of an earlier version: the same for trigger, column and table names | R6-17 |
+| DD-L6-84 | ../data-dir-links.test.ts | "Earlier records" of `init --replace`: the same for the old database name, label and server identifier | R6-17 |
+| DD-L6-85 | ../data-dir-links.test.ts | "it was set up for ..." after a move that stopped, from init and serve: the label is in double quotes each time, an ordinary one too | R6-17 |
+| DD-L6-86 | ../data-dir-links.test.ts | serve that starts writes U+2800 in the label as a token. Whether the label there is in double quotes is not pinned | R6-17 |
+| DD-L6-87 | ../project-files.test.ts | A cloned subfolder looks like a bare repository and names a pager program: init says what it saw (`HEAD`, `objects`, `refs`), that git there would use the folder's own configuration, and what to do first; no command | R6-14 |
+| DD-L6-88 | ../project-files.test.ts | As DD-L6-76 for `.mcp.json` with `.MCP.JSON`, and with a name that has a long s | R6-15 |
+| DD-L6-89 | ../project-files.test.ts | An entry `.MCP.JSON`, or one with a long s, tracked or not: init leaves it, writes no token there, names it, gives the entry to add and exits 0 | R6-16 |
+| DD-L6-90 | ../project-files.test.ts | Control: on a disk that keeps the names apart, init writes `.mcp.json` and leaves `.MCP.JSON` | R6-16 |
+| DD-L6-91 | ../project-files.test.ts | Control: a folder name with quotes, spaces and shell syntax, or a dash first: each command, pasted, names exactly the file | R6-17 |
+| DD-L6-92 | ../project-files.test.ts | A folder name with a line break or a control character: no command, and init says to do it by hand | R6-17 |
+| DD-L6-93 | ../project-files.test.ts | A folder name with U+2800, U+00A0 or U+202E: a command that is given works; without one, init says to do it by hand | R6-17 |
+| DD-L6-94 | data-dir-links.test.ts | DD-L6-63 for MySQL init | R6-14 |
+| DD-L6-95 | data-dir-links.test.ts | MySQL init refuses `.chopmark/CONFIG.JSON` and `.Chopmark`, and sends no login | R6-16 |
+| DD-L6-96 | data-dir-links.test.ts | DD-L6-84 for MySQL init, for the database name | R6-17 |
+| DD-L6-97 | data-dir-links.test.ts | DD-L6-89 for MySQL init, for `.MCP.JSON` | R6-16 |
+
+A unit test in `src/term.rs` pins the characters that are written as tokens. DD-L6-76 to -79, -88, -89, -95 and -97
+skip, or leave out a name, where the disk takes the names for different files. DD-L6-80 and -90 run only there.
+
+DD-L6-50 and -51 of the third round still expect a warning and exit 0 where the disk itself holds `CONFIG.JSON` or
+`.Chopmark`. R6-16 says that init refuses there, so those two have to change with the fix. So do the expectations in
+`init.test.ts`, `init-replace-order.test.ts`, `identity.test.ts` and `mysql/identity-review.test.ts` that hold a name or
+a label without double quotes.
+
+### Runs (fourth round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-63, -65, -87 and -94 fail: init prints `git ls-files` and `git check-ignore` to paste, in a folder that looks
+  like a repository with `GIT_CONFIG_COUNT=1 ...` before them.
+- DD-L6-76 and -88 fail: only one of the two names is in the warning, with one command.
+- DD-L6-77, -78 and -79 fail in every part: init ends with 0, and serve starts. DD-L6-95 fails: init goes on to the
+  login. DD-L6-89 and -97 fail: the token is in `.MCP.JSON`, or in the name with a long s.
+- DD-L6-82 fails for U+2800 only: ordinary spaces are in double quotes already. DD-L6-83, -84, -85 and -96 fail: the
+  values have no double quotes, and U+2800 is printed as it is. DD-L6-86 fails: so it is in serve's first lines.
+- DD-L6-92 fails: the command holds `<U+000A>`, `<U+001B>` or `<U+0007>`. DD-L6-93 fails for U+202E only, for the same
+  reason; its other two parts pass, and a command that shows the new tokens would break them.
+- The unit test in `src/term.rs` fails for each character that is new in the list. It was compiled and run apart from
+  the crate, with the functions it calls.
+- The controls DD-L6-81 and -91 pass, and so do all other cases in these files. DD-L6-80 and -90 were skipped: they
+  have not run yet, and need a disk that tells the names apart.
+- One of the two whole runs of `data-dir-links.test.ts` was ended by the runner's limit of 180 seconds, after the last
+  case. The other took 65 seconds.

@@ -646,6 +646,17 @@ mod tests {
         assert!(!styled.contains("\x1b[2m"), "no dim");
     }
 
+    /// Ruling R6-17: a name made of these would read as a sentence with gaps, or as another name.
+    #[test]
+    fn a_character_that_shows_as_blank_or_not_at_all_is_a_token() {
+        let blank = ['\u{A0}', '\u{1680}', '\u{2800}', '\u{3000}', '\u{3164}', '\u{FEFF}', '\u{061C}'];
+        let ranges = ['\u{2000}'..='\u{200F}', '\u{2028}'..='\u{202F}', '\u{205F}'..='\u{2064}', '\u{2066}'..='\u{2069}'];
+        let missed: Vec<String> = blank.into_iter().chain(ranges.into_iter().flatten()).filter(|c| visible(&format!("a{c}b")) != format!("a<U+{:04X}>b", *c as u32)).map(|c| format!("U+{:04X}", c as u32)).collect();
+        assert!(missed.is_empty(), "written as they are: {}", missed.join(" "));
+        assert_eq!(quoted("run\u{2800}this"), "\"run<U+2800>this\"");
+        assert_eq!(visible("two words, \u{4f60}\u{597d}"), "two words, \u{4f60}\u{597d}", "an ordinary space and other letters are kept");
+    }
+
     #[test]
     fn database_text_cannot_move_the_cursor_or_start_a_line() {
         assert_eq!(visible("plain text, \"quoted\""), "plain text, \"quoted\"");

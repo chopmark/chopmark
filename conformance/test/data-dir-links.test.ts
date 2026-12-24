@@ -17,6 +17,10 @@
 // case, a git answer lost in a folder that looks like a repository, records moved aside with no
 // .gitignore left behind, text of moving-aside.json on the terminal, and what init says when it
 // cannot save what its SQL has already changed.
+//
+// The fourth round, DD-L6-76 to DD-L6-86, adds what a final check found: two tracked names for one
+// file, an entry whose name the disk takes for one of Chopmark's, and text of config.json that
+// reads as a sentence of Chopmark's own.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -25,7 +29,29 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli, startCli, startServer, type CliResult } from './helpers/chopmark.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
-import { A_LINK, canary, caseSensitive, git, GIT_ENV, likeABareRepository, NOT_A_FOLDER, nothingSecretStaged, refusedEntry, runAdvice, saysPasswordsChanged, tree, warnsOfGit } from './helpers/links.ts';
+import {
+  A_LINK,
+  canary,
+  caseSensitive,
+  each,
+  git,
+  GIT_ENV,
+  likeABareRepository,
+  namesDiffer,
+  NOT_A_FOLDER,
+  nothingSecretStaged,
+  nothingSecretUpdated,
+  refusedEntry,
+  refusedName,
+  runAdvice,
+  saysAsValue,
+  saysPasswordsChanged,
+  SENTENCES,
+  trackNames,
+  tree,
+  untrackCommands,
+  warnsOfGit,
+} from './helpers/links.ts';
 import { FaultProxy } from './helpers/proxy.ts';
 import { PASSPHRASE, unwrapped } from './helpers/scenario.ts';
 
@@ -837,3 +863,224 @@ test('DD-L6-59: the same when the data directory\'s .gitignore cannot be written
 
 test('DD-L6-60: the same when the records of another database cannot be moved aside', () =>
   failsAfterCommit('aftermove', true, (dir) => folderAt(join(dir, 'config.json.next'))));
+
+// ---- fourth round: two tracked names for one file (R6-15) -----------------------------------
+
+test('DD-L6-76: git tracks .chopmark/CONFIG.JSON and .chopmark/config.json, one file on this disk: init --replace names both, and after both commands nothing of it is staged', async (t) => {
+  const skip = caseSensitive(cluster.dir);
+  if (skip) return t.skip(skip);
+  const g = ground('twonames');
+  const names = ['.chopmark/CONFIG.JSON', '.chopmark/config.json'];
+  trackNames(g.project, names);
+  mkdirSync(g.dir);
+  writeFileSync(join(g.dir, 'config.json'), '{}\n');
+  const result = await init(g, await database('twonames'), { dir: null, args: ['--replace'] });
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  for (const name of ['CONFIG.JSON', 'config.json']) warnsOfGit(unwrapped(result.stdout), name, /passwords/);
+  assert.deepEqual(untrackCommands(result.stdout).sort(), names.map((name) => `git rm --cached ${name}`), result.stdout);
+  runAdvice(g.project, result.stdout);
+  assert.equal(git(g.project, 'ls-files'), '', 'git still tracks the configuration');
+  nothingSecretUpdated(g.project);
+  nothingSecretStaged(g.project);
+});
+
+// ---- fourth round: an entry the disk takes for one of Chopmark's (R6-16) --------------------
+
+/** A name Chopmark uses in the data directory, and another that a disk can take for it. */
+const VARIANTS = [
+  ['config.json', 'CONFIG.JSON'],
+  ['config.json', 'con\ufb01g.json'],
+  ['changes', 'CHANGES'],
+  ['changes', 'change\u017f'],
+  ['serve.lock', 'Serve.lock'],
+  ['.gitignore', '.GITIGNORE'],
+] as const;
+
+/** Those this disk takes for one file, or why there is none. */
+function foldedHere(): { found: (typeof VARIANTS)[number][]; skip: string | false } {
+  const found = VARIANTS.filter(([name, held]) => !namesDiffer(cluster.dir, name, held));
+  return { found, skip: found.length ? false : 'the file system of the temporary folder takes every such name for another file' };
+}
+
+/** What serve said when it ended; it is stopped, and that is a failure, when it starts. */
+async function serveRefuses(g: Ground, dir: string | null, held: string): Promise<void> {
+  const serve = startCli(['serve', ...(dir === null ? [] : ['--dir', dir]), '--port', String(await freePort())], { cwd: g.project, timeoutMs: 20_000 });
+  const seen = await serve.until('Review page:');
+  if (seen === 'seen') serve.kill();
+  assert.equal(seen, 'ended', `serve started, with ${held} in the way`);
+  refusedName(await serve.finish(), held, 'serve');
+}
+
+test('DD-L6-77: an entry of the data directory that the disk takes for config.json, changes, serve.lock or .gitignore under another name: init refuses before any SQL, naming it', async (t) => {
+  const { found, skip } = foldedHere();
+  if (skip) return t.skip(skip);
+  const url = await database('variants');
+  await each(found, async ([name, held]) => {
+    const g = ground(`variant${VARIANTS.findIndex((v) => v[1] === held)}`);
+    mkdirSync(g.dir);
+    if (name === 'changes') mkdirSync(join(g.dir, held));
+    else writeFileSync(join(g.dir, held), name === 'config.json' ? '{}\n' : '');
+    // init may have made its lock file by then.
+    const entries = () => tree(g.dir).filter((line) => !line.startsWith('serve.lock '));
+    const was = entries();
+    const result = await init(g, url, { dir: null, args: name === 'config.json' ? ['--replace'] : [] });
+    refusedName(result, held, 'init');
+    assert.deepEqual(await roles(g), [], 'init changed the database');
+    assert.deepEqual(entries(), was, 'init changed the data directory');
+  });
+});
+
+test('DD-L6-78: without --dir, a .Chopmark that the disk takes for .chopmark: init, init --replace and serve refuse, naming it, before any SQL', async (t) => {
+  const skip = namesDiffer(cluster.dir, '.chopmark', '.Chopmark');
+  if (skip) return t.skip(skip);
+  const url = await database('dirvariant');
+  await each(['init', 'init --replace', 'serve'] as const, async (command) => {
+    const g = ground(`dirvariant${command.length}`);
+    const held = join(g.project, '.Chopmark');
+    if (command === 'init') mkdirSync(held);
+    else {
+      await initialised(g, url);
+      renameSync(g.dir, held);
+    }
+    assert.deepEqual(readdirSync(g.project), ['.Chopmark']);
+    const before = await roles(g);
+    if (command === 'serve') await serveRefuses(g, null, '.Chopmark');
+    else refusedName(await init(g, url, { dir: null, args: command === 'init' ? [] : ['--replace'] }), '.Chopmark', command);
+    assert.deepEqual(await roles(g), before, 'the roles changed');
+  });
+});
+
+test('DD-L6-79: serve refuses such an entry in the data directory, naming it', async (t) => {
+  const { found, skip } = foldedHere();
+  if (skip) return t.skip(skip);
+  const g = ground('servevariant');
+  await initialised(g, await database('servevariant'));
+  await each(found, async ([name, held]) => {
+    const [own, other] = [join(g.dir, name), join(g.dir, held)];
+    if (!existsSync(own)) name === 'changes' ? mkdirSync(own) : writeFileSync(own, '');
+    renameSync(own, other);
+    try {
+      assert.ok(readdirSync(g.dir).includes(held));
+      await serveRefuses(g, g.dir, held);
+    } finally {
+      renameSync(other, own);
+    }
+  });
+});
+
+test('DD-L6-80 (control): on a disk that keeps such names apart they are other files: init, init --replace and serve work and leave them alone', async (t) => {
+  if (!caseSensitive(cluster.dir)) return t.skip('the file system of the temporary folder does not tell upper from lower case');
+  const g = ground('apart');
+  const url = await database('apart');
+  mkdirSync(g.dir);
+  mkdirSync(join(g.project, '.Chopmark'));
+  for (const [, held] of VARIANTS) writeFileSync(join(g.dir, held), 'dummy\n');
+  await initialised(g, url);
+  const again = await init(g, url, { dir: null, args: ['--replace'] });
+  assert.equal(again.code, 0, `${again.stdout}\n${again.stderr}`);
+  const server = await startServer({ cwd: g.project, dir: g.dir });
+  await server.stop();
+  for (const [, held] of VARIANTS) assert.equal(readFileSync(join(g.dir, held), 'utf8'), 'dummy\n', held);
+});
+
+test('DD-L6-81 (control): --dir that names .Chopmark as the disk holds it works for init, init --replace and serve', async () => {
+  const g = ground('nameddir');
+  const url = await database('nameddir');
+  const dir = join(g.project, '.Chopmark');
+  for (const args of [[], ['--replace']]) {
+    const result = await init(g, url, { dir, args });
+    assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  }
+  assert.deepEqual(readdirSync(g.project), ['.Chopmark']);
+  const server = await startServer({ cwd: g.project, dir });
+  await server.stop();
+});
+
+// ---- fourth round: what is shown of config.json (R6-17) -------------------------------------
+
+let base: Promise<{ url: string; config: string }> | null = null;
+
+/** A database with a data directory set up for it, made once: its address and its configuration. */
+function baseSetup(): Promise<{ url: string; config: string }> {
+  base ??= (async () => {
+    const g = ground('values');
+    const url = await database('values');
+    await initialised(g, url);
+    return { url, config: config(g.dir) };
+  })();
+  return base;
+}
+
+/** A data directory with that configuration, changed by `edit`, and one record. */
+async function withConfig(name: string, edit: (config: any) => void): Promise<Ground> {
+  const g = ground(name);
+  const changed = JSON.parse((await baseSetup()).config);
+  edit(changed);
+  mkdirSync(join(g.dir, 'changes'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(g.dir, 'config.json'), JSON.stringify(changed), { mode: 0o600 });
+  writeFileSync(join(g.dir, 'changes', '0.json'), '{}\n', { mode: 0o600 });
+  return g;
+}
+
+/** What serve said when it refused this configuration. */
+async function serveSays(g: Ground): Promise<string> {
+  const result = await runCli(['serve', '--dir', g.dir, '--port', String(await freePort())], { cwd: g.project, timeoutMs: 10_000 });
+  assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+  return unwrapped(result.stderr);
+}
+
+test('DD-L6-82: serve\'s error for an engine it does not know shows the name from config.json in double quotes, a blank character as its token', () =>
+  each(SENTENCES, async ({ planted, shown }) => {
+    const g = await withConfig(`engine${shown.length}`, (c) => Object.assign(c, { version: 2, engine: planted }));
+    saysAsValue(await serveSays(g), shown);
+  }));
+
+test('DD-L6-83: serve\'s error for settings of an earlier version shows trigger, column and table names from config.json in the same way', () =>
+  each(
+    SENTENCES.flatMap((sentence) => ['acknowledgedTriggers', 'automaticColumns', 'name'].map((field) => ({ ...sentence, field }))),
+    async ({ planted, shown, field }) => {
+      const g = await withConfig(`earlier${field.toLowerCase()}${shown.length}`, (c) => Object.assign(c.tables[0], field === 'name' ? { name: planted, acceptUnseenEffects: true } : { [field]: [planted] }));
+      const said = await serveSays(g);
+      assert.match(said, /not supported in this release/, said);
+      saysAsValue(said, shown);
+    },
+  ));
+
+test('DD-L6-84: "Earlier records" of init --replace shows the database name, the label and the server identifier of the old config.json in the same way', async () => {
+  const { url } = await baseSetup();
+  await each(
+    SENTENCES.flatMap((sentence) => ['database', 'label', 'systemIdentifier'].map((field) => ({ ...sentence, field }))),
+    async ({ planted, shown, field }) => {
+      const g = await withConfig(`records${field.toLowerCase()}${shown.length}`, (c) => Object.assign(c.database, { systemIdentifier: '1', [field]: planted }));
+      const result = await init(g, url, { dir: null, args: ['--replace'] });
+      const all = unwrapped(`${result.stdout}\n${result.stderr}`);
+      assert.equal(result.code, 0, all);
+      assert.match(all, /Earlier records 1 change record was for/, all);
+      saysAsValue(all, shown);
+    },
+  );
+});
+
+test('DD-L6-85: the label of config.json in "it was set up for ...", after a move that stopped, is in double quotes each time, a blank character as its token', () =>
+  each([{ planted: 'plain_name', shown: 'plain_name' }, SENTENCES[1]], async ({ planted, shown }) => {
+    let place = '';
+    let label = '';
+    const g = await withConfig(`setupfor${shown.length}`, (c) => {
+      place = ` on ${c.database.host}:${c.database.port}`;
+      label = planted + place;
+      Object.assign(c.database, { database: planted, label });
+    });
+    for (const { said } of await bothRefuse(g, JSON.stringify({ ...genuine(g), from: label }), shown)) {
+      assert.match(said, /it was set up for/, said);
+      saysAsValue(said, shown + place);
+    }
+  }));
+
+test('DD-L6-86: serve that starts shows no blank character of the label in config.json as it is', async () => {
+  const { planted, shown } = SENTENCES[1];
+  const g = await withConfig('startlabel', (c) => Object.assign(c.database, { label: planted }));
+  const server = await startServer({ cwd: g.project, dir: g.dir });
+  await server.stop();
+  assert.doesNotMatch(server.output(), /\u2800/, server.output());
+  assert.ok(unwrapped(server.output()).includes(shown), server.output());
+});

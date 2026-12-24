@@ -8,7 +8,10 @@
 // DD-L6-73 to DD-L6-75 are the third round's: git's answer, a project file init cannot use, and the
 // data directory's .gitignore after records were moved aside.
 //
-// Listed in TESTCASES.md, "The third audit's leads 4 and 6" and its second and third rounds.
+// DD-L6-94 to DD-L6-97 are the fourth round's: no command in the cautious warning, an entry the
+// disk takes for one of Chopmark's, and the old configuration's database name.
+//
+// Listed in TESTCASES.md, "The third audit's leads 4 and 6" and its later rounds.
 
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -19,17 +22,22 @@ import { runCli, type CliResult } from '../helpers/chopmark.ts';
 import {
   A_LINK,
   canary,
+  each,
   git,
   GIT_ENV,
   likeABareRepository,
+  namesDiffer,
   NOT_A_FOLDER,
   nothingSecretStaged,
   refusedEntry,
+  refusedName,
+  saysAsValue,
   runAdvice,
   saysClientEntry,
   saysIgnoreLine,
   saysLeft,
   saysSetupDone,
+  SENTENCES,
   tree,
   warnsOfGit,
   type Canary,
@@ -256,4 +264,65 @@ test('DD-L6-75: MySQL init --replace moves records aside where the data director
   assert.ok(names.some((name) => name.startsWith('moved-aside-')), 'the records were moved aside');
   assert.ok(names.includes('.gitignore'), `the data directory has no .gitignore: ${names.join(', ')}`);
   nothingSecretStaged(run.project);
+});
+
+test('DD-L6-94: MySQL init in a folder that only looks like a bare repository warns about both files and gives no git command', async () => {
+  const ran = join(work, 'alone-ran');
+  const run = await realInit('alone', (_root, project) => likeABareRepository(project, ran));
+  assert.ok(!existsSync(ran), 'git ran a program the folder names');
+  warnsOfGit(run.said, '.mcp.json', /agent token/, 'cautious');
+  warnsOfGit(run.said, 'config.json', /passwords/, 'cautious');
+});
+
+test('DD-L6-95: MySQL init refuses a .chopmark/CONFIG.JSON and a .Chopmark that the disk takes for its own, and sends no login', async (t) => {
+  const skip = namesDiffer(work, 'config.json', 'CONFIG.JSON');
+  if (skip) return t.skip(skip);
+  const socketPath = join(work, 'variant.sock');
+  const fake = new FakeMysql('full-auth', { socketPath });
+  await fake.start();
+  try {
+    await each(['CONFIG.JSON', '.Chopmark'], async (held) => {
+      const project = join(work, `variant${held.length}`, 'project');
+      const dir = join(project, held === '.Chopmark' ? held : '.chopmark');
+      mkdirSync(dir, { recursive: true });
+      if (held === 'CONFIG.JSON') writeFileSync(join(dir, held), '{}\n');
+      const result = await runCli(['init', '--tables', 'app.t', '--apply', '--replace'], {
+        cwd: project,
+        env: { ...GIT_ENV, CHOPMARK_DATABASE_URL: socketUrl(socketPath), CHOPMARK_PASSPHRASE: PASSPHRASE },
+        timeoutMs: 30_000,
+      });
+      refusedName(result, held, 'init --replace');
+      assert.deepEqual(fake.afterConnect(), [], `init sent something: ${fake.events.join(' | ')}`);
+    });
+  } finally {
+    await fake.stop();
+  }
+});
+
+test('DD-L6-97: MySQL init leaves a .MCP.JSON that the disk takes for .mcp.json, writes no token there, and gives the entry', async (t) => {
+  const skip = namesDiffer(work, '.mcp.json', '.MCP.JSON');
+  if (skip) return t.skip(skip);
+  const run = await realInit('inway', (_root, project) => writeFileSync(join(project, '.MCP.JSON'), '{}\n'));
+  assert.equal(readFileSync(join(run.project, '.MCP.JSON'), 'utf8'), '{}\n', 'init wrote into .MCP.JSON');
+  saysClientEntry(run.said, run.port, run.config.tokenSha256, '.MCP.JSON');
+  saysSetupDone(run.said);
+});
+
+test('DD-L6-96: "Earlier records" of MySQL init --replace shows the database name of the old config.json in double quotes, a blank character as its token', async () => {
+  const made = await realInit('valuesbase', () => {});
+  await each(SENTENCES, async ({ planted, shown }) => {
+    const run = await realInit(
+      `values${shown.length}`,
+      (_root, project) => {
+        const old = structuredClone(made.config) as any;
+        old.database.database = planted;
+        mkdirSync(join(project, '.chopmark', 'changes'));
+        writeFileSync(join(project, '.chopmark', 'config.json'), JSON.stringify(old));
+        writeFileSync(join(project, '.chopmark', 'changes', 'x.json'), '{}\n');
+      },
+      '--replace',
+    );
+    assert.match(run.said, /Earlier records 1 change record was for/, run.said);
+    saysAsValue(run.said, shown);
+  });
 });
