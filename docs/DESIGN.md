@@ -1260,3 +1260,23 @@ Three ways another database role could make its code run with Chopmark's authori
   - `jit = off` on every connection. This is for speed only: it changes no value and no name, so it is not one of the fifteen settings that are set again and checked. A read by the agent runs without compiling too.
 
 Tests: `marker-gap.test.ts` (PG-L1), `json-code.test.ts` (PG-L2), `json-operator-class.test.ts` (PG-L3), `operator-class-reach.test.ts` (PG-L2-06, PG-L2-07, PG-L2-15, PG-L3-05 to PG-L3-10), `foreign-key-cast.test.ts`, `primary-key-cast.test.ts` and `cast-through-built-in.test.ts` (PG-L4); unit tests in `marker.rs`, `catalog.rs` and `defaults.rs`.
+
+## 32. The third audit's leads 4 and 6: the data directory's links, and the first login over a MySQL socket (2026-12-24)
+
+Both were observed on the code before the fix: a file outside the data directory was overwritten, and a program that was not MySQL received the owner's password. The tests were written first.
+
+- **32.1 Links in the data directory.** The default data directory is `.chopmark` in the current folder, and git can carry a `.chopmark` that holds a link named `serve.lock`. init opened that name, followed the link, and wrote its process id over the file it points to, before it connected. `config.json.next` and `moving-aside.json` were written the same way.
+  - `serve::open_lock_file` opens with `O_NOFOLLOW` (and `O_NONBLOCK`, so that a named pipe is not waited on), and makes a missing file with `O_EXCL`. Then it checks the opened file, not the path: a regular file, one hard link, owned by the user Chopmark runs as. A check of the path before the open could be out of date when the open runs. After a refused open the path is looked at once more, only to choose the words.
+  - `config::write_new_private` now only makes new files (`O_EXCL`, `O_NOFOLLOW`), and removes one it could not write whole. Nothing that calls it can write into an entry that is there.
+  - `replace::before_init` refuses an odd entry at the two other names as soon as init holds the lock, so before any SQL. Without it the exclusive open would still keep the write from going through the link, but init would fail after its SQL, with the roles' passwords already changed. A plain `config.json.next` is removed and made anew. When a step fails, init removes only the files this run made.
+  - A `.chopmark` that is itself a link is refused only when nobody named it. With `--dir` or `CHOPMARK_DIR` the person chose the path, and a link there is a common way to keep data on another disk.
+  - Two neighbours had the same fault and are closed with it: a `.gitignore` in the data directory that is a link to nothing is left alone, and a client file (`.mcp.json`) that is a link to nothing is replaced, as a link to a file already was. Before, each made the file the link points to, the second with the agent token in it.
+  - Not covered, and said in NOTES: a `changes` folder that is a link, and a `config.json` that came with a repository.
+- **32.2 The first login over a MySQL socket.** Every connection demands the socket's user id that init recorded, but init took that id from whoever listened at the time, said nothing, and sent the login there. MySQL's full login sends the password itself over a socket. So another user of the machine who listened at the path while MySQL was stopped got the owner's password.
+  - `peer.rs` decides before the login. The rule is one function without side effects (`decide`): init's own user goes on, and so does the recorded user; a user other than the recorded one is refused; any other user is a question for a person, or a refusal without a terminal. init cannot tell MySQL's own user from a stranger's by itself: the name `mysql` proves little, and the servers people install run under several names.
+  - The answer binds. The id the person agreed to is the one the login's connection demands, so a listener that changes after the question is refused.
+  - Where a user id is recorded, init's own user is refused as well when it differs: MySQL does not change its user by itself, and any program of the operator's could be the one that listens.
+  - A piped answer does not count, unlike `apply`. A script knows its server, and can say so in the address with `socket-peer-uid`.
+  - The lock is now taken before the socket is touched, so a refusal of the data directory comes first.
+
+Tests: `data-dir-links.test.ts` (DD-L6-01 to DD-L6-18), `mysql/data-dir-links.test.ts` (DD-L6-19 to DD-L6-21), `mysql/socket-first-contact.test.ts` (MY-L4); unit tests in `serve.rs`, `replace.rs` and `engine/mysql/peer.rs`.

@@ -208,11 +208,17 @@ fn f7_notes_says_a_setting_between_two_checks_still_applies_and_what_a_refused_i
     let notes = read("docs/NOTES.md");
     assert!(!notes.contains("the data directory is left exactly as it was"));
     assert!(notes.contains("the data directory is left as it was, but for `serve.lock`: init takes the same lock on the directory that serve takes, and that writes init's process id into the file"));
+    // Design section 32: into a plain file of its own, never through a link.
+    assert!(notes.contains("init writes it only into a plain file of its own, never through a link (below), so no file elsewhere is touched"));
+    assert!(notes.contains("they refuse a `serve.lock` that is a link, a file with a second hard link, a folder, a named pipe, or a file of another user"));
     // As the code does it: init takes serve's lock, which writes the process id.
     let init = read("src/engine/postgres/init.rs");
     let serve = read("src/serve.rs");
     assert!(init.contains("crate::serve::lock_data_dir(&options.dir)") && serve.contains("writeln!(file, \"{}\", std::process::id())"));
-    assert!(read("docs/INTERFACE.md").contains("Nothing in the data directory is changed before step 11, but for `serve.lock`"));
+    assert!(serve.contains("let mut file = open_lock_file(&path)?;") && serve.contains("custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)") && serve.contains("found.nlink() > 1"));
+    let interface = read("docs/INTERFACE.md");
+    assert!(interface.contains("Nothing in the data directory is changed before step 11, but for `serve.lock`"));
+    assert!(interface.contains("a `serve.lock` that is not a plain file of its own is refused before anything is written, below"));
 }
 
 #[test]
