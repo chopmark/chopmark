@@ -801,6 +801,7 @@ CREATE TABLE IF NOT EXISTS chopmark.installation (
   id         pg_catalog.text NOT NULL,
   created_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now()
 );
+LOCK TABLE chopmark.applied, chopmark.installation IN SHARE ROW EXCLUSIVE MODE;
 INSERT INTO chopmark.installation (id) VALUES (pg_catalog.gen_random_uuid()::pg_catalog.text) ON CONFLICT (only_row) DO NOTHING;
 COMMENT ON TABLE chopmark.installation IS '...';
 REVOKE ALL ON TABLE chopmark.installation FROM PUBLIC;
