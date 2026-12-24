@@ -5,8 +5,9 @@
 # and against 13 only the case that init refuses it; the same release binary against
 # the MySQL conformance suite on MySQL 26.10; the Linux steps of
 # docs/SEPARATE-USER.md, run as written on the runner; and that the files the MCP
-# directories read name the version in Cargo.toml. The MySQL job installs PostgreSQL
-# 16 as well, since the shared test helpers read its version when they load.
+# directories read name the version in Cargo.toml and start npx outside the open
+# project. The MySQL job installs PostgreSQL 16 as well, since the shared test helpers
+# read its version when they load.
 #
 # Rules for every workflow here: no permissions unless a job names them; every
 # action pinned to a full commit; nothing from the event put into a shell line;
@@ -312,6 +313,9 @@ jobs:
 
       - name: Check the versions
         run: node tools/listing-versions.mjs
+
+      - name: Start the plugins' launch lines from a hostile project
+        run: CHOPMARK_TEST_NPM=reachable node --test tools/plugin-launch.test.mjs
 
   directory-container:
     name: Directory container start script (Debian bookworm, as root)
