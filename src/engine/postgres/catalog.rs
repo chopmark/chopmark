@@ -1224,13 +1224,15 @@ SELECT origin, via, function, not_built_in, digest, extension, counts, volatilit
    ORDER BY f.origin, p.oid, j.counts DESC, pg_catalog.length(f.via), f.via
 ) found_code
 UNION ALL
--- A SQL/JSON expression (JSON_OBJECT, JSON_VALUE, IS JSON, ...; Postgres 16 and later). It finds
+-- A SQL/JSON expression (JSON_OBJECT, JSON_VALUE, ...; Postgres 16 and later). It finds
 -- a cast to json, or a RETURNING domain's checks, when it runs, and neither pg_depend nor the
 -- tree's function fields name them, so none is followed. Every such node's name begins with
 -- JSON (primnodes.h of 16, 17 and 18). Text a user chose cannot look like one: Postgres
--- escapes a brace and a space in it.
+-- escapes a brace and a space in it. One node is let through: the predicate IS JSON, which only
+-- parses the value of its argument (design section 31.6). What is inside the argument is in the
+-- same text, and is found there as anywhere.
 SELECT t.origin, pg_catalog.min(t.via), 'a SQL/JSON expression', false, '', '', true, 'j', pg_catalog.max(t.events)
-  FROM tree t WHERE t.body ~ '[{]JSON[A-Z]+ :' GROUP BY t.origin
+  FROM tree t WHERE t.body ~ '[{]JSON(?!ISPREDICATE :)[A-Z]+ :' GROUP BY t.origin
 UNION ALL
 -- Where the search stopped at its limit: one row per origin, with no function.
 SELECT n.origin, pg_catalog.min(n.via), '', false, '', '', true, '', pg_catalog.max(n.events) FROM node n WHERE n.depth = 13 GROUP BY n.origin
@@ -2387,7 +2389,7 @@ mod tests {
             "a.attrelid = t.typrelid",
             "t.typrelid <> 0",
             "oc.oid = r.rngsubopc",
-            "'[{]JSON[A-Z]+ :'",
+            "'[{]JSON(?!ISPREDICATE :)[A-Z]+ :'",
             "OR (p.proname = 'satisfies_hash_partition' AND pn.nspname = 'pg_catalog')",
             "ps.oid = oc.opcintype AND ps.typtype = 'p'",
             "k.casttarget = oc.opcintype\n                                              AND k.castmethod = 'b' AND k.castcontext = 'i'",

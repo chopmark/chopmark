@@ -388,8 +388,9 @@ fn alone(column: &ColumnInfo, node: &Node) -> Option<Filled> {
 }
 
 /// The nodes an expression that is immutable throughout may hold: none of them runs
-/// code other than the functions named in it.
-const PLAIN_NODES: [&str; 5] = ["CONST", "FUNCEXPR", "OPEXPR", "RELABELTYPE", "ARRAYEXPR"];
+/// code other than the functions named in it. JSONISPREDICATE is IS JSON, which only parses the
+/// value of its argument (design section 31.6); every other SQL/JSON node is refused.
+const PLAIN_NODES: [&str; 6] = ["CONST", "FUNCEXPR", "OPEXPR", "RELABELTYPE", "ARRAYEXPR", "JSONISPREDICATE"];
 
 /// Built in and IMMUTABLE throughout (A2, first bullet), or why not.
 fn immutable_throughout(column: &ColumnInfo, tree: &Node) -> Result<(), String> {
@@ -795,6 +796,24 @@ mod tests {
         // A SQL/JSON expression is no node a preview runs.
         let built = column("114", "column", "{JSONCONSTRUCTOREXPR :type 1 :args <> :func <> :coercion <> :location 1}", vec![], vec![]);
         assert!(judge(&built).when_left_out.unwrap_err().contains("(JSONCONSTRUCTOREXPR)"));
+        // But IS JSON is, as 16, 17 and 18 store it; what is inside its argument is still judged.
+        let is_json = |argument: &str, calls: Vec<CalledFunction>| {
+            judge(&column("16", "column", &format!("{{JSONISPREDICATE :expr {argument} :format <> :item_type 1 :unique_keys false :location 1}}"), calls, vec![])).when_left_out
+        };
+        let text = "{CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location 1 :constvalue 6 [ 24 0 0 0 123 125 ]}";
+        assert_eq!(is_json(text, vec![]), Ok(Filled::Constant));
+        for inside in ["JSONCONSTRUCTOREXPR", "JSONVALUEEXPR", "JSONEXPR", "JSONFORMAT", "JSONISPREDICATEX"] {
+            assert!(is_json(&format!("{{{inside} :a {text} :location 1}}"), vec![]).unwrap_err().contains(&format!("({inside})")), "{inside}");
+        }
+        assert!(is_json(&format!("{{COERCETODOMAIN :arg {text} :resulttype 16500 :location 1}}"), vec![]).is_err());
+        let call = format!("{{FUNCEXPR :funcid 16600 :funcresulttype 25 :args ({text}) :location 1}}");
+        let made = CalledFunction { built_in: false, ..f("16600", "made_text", 1, "i") };
+        assert!(is_json(&call, vec![made]).unwrap_err().contains("which is not built into Postgres"));
+        // Text that looks like a node, as Postgres escapes it, is no node.
+        let like = r"{JSONISPREDICATE :expr {PARAM :name \{JSONEXPR\ :op\ 1\} :location 1} :location 1}";
+        let mut names = Vec::new();
+        parse_tree(like).expect("read").names(&mut names);
+        assert_eq!(names, ["JSONISPREDICATE", "PARAM"]);
     }
 
     #[test]
