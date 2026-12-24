@@ -2724,3 +2724,21 @@ standard input stays open) and `../helpers/unseen-update.ts`.
   PG-L3-03 fail: the function ran as `chopmark_writer`, in the preview and, for the CHECKs, again in
   the apply that committed. PG-L2-03 and -04 skip. The controls pass.
 - Postgres 17 and 18 (leads 2 and 3 only): the same, and PG-L2-03 and -04 fail in the same way.
+
+### Second round (after an independent review of the fixes; written before their second build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-10 | marker-gap.test.ts | Default privileges that give another role only SELECT: init refuses, and beside the `ALTER DEFAULT PRIVILEGES ... REVOKE` it offers, a sentence says that other tables are affected too | 1 |
+| PG-L2-06 | operator-class-reach.test.ts | A CHECK that calls satisfies_hash_partition on a table partitioned with an operator class that is not built in: not supported, and the class's hash function does not run | 2 |
+| PG-L2-07 | operator-class-reach.test.ts | An insert that leaves out a column whose default makes that call is refused, and the function does not run | 2 |
+| PG-L3-04 | json-operator-class.test.ts | PG-L3-02 where json appears only inside the CHECK, in no column | 3 |
+| PG-L3-05 | operator-class-reach.test.ts | A default class of a type that json is cast to without a function (binary coercible), reached by array_position over json: not supported, and the class's function does not run | 3 |
+| PG-L3-06 | operator-class-reach.test.ts | A default hash class for json, reached by hash_array over an array made inside the CHECK: the same | 3 |
+
+Runs before the second build, on the branch's first fixes: on Postgres 16, 17 and 18, PG-L2-06 and
+PG-L3-05 fail (supported; the function ran as `chopmark_writer` in the preview and in the apply), and
+so does PG-L2-07 (the function ran in the preview). PG-L3-04 and PG-L3-06 pass: the first fixes cover
+them, and they stay as regression tests. PG-L1-10 fails on Postgres 16, the one version it ran on. A
+second installation under another `--role-prefix` is held by PG-P13-03 and -04 in
+`../init-closing.test.ts`, which pass with the new check of grants.
