@@ -1375,7 +1375,14 @@ impl Conn {
             }
         }
         // Fixed settings, then a check of every one the server reports back.
-        let sql: Vec<String> = SESSION_SETTINGS.iter().map(|s| format!("SET {} = {}", s.name, s.sql)).collect();
+        let mut sql: Vec<String> = SESSION_SETTINGS.iter().map(|s| format!("SET {} = {}", s.name, s.sql)).collect();
+        // For speed only, so it is not one of the settings above, which are checked. The catalog
+        // queries are long and return little: compiling one takes longer than running it, and
+        // Postgres decides to compile by an estimate that is far too high for them. Before 11 there
+        // is no such setting, and init must still get to say that the server is too old.
+        if conn.server_major() >= 11 {
+            sql.push("SET jit = off".into());
+        }
         conn.simple(&sql.join("; ")).await?;
         for (name, expected) in REPORTED {
             let actual = conn.parameter(name).unwrap_or("");
