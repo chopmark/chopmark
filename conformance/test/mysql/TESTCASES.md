@@ -2797,3 +2797,17 @@ references an enum key, has no case: Postgres 16, 17 and 18 refuse to make such 
 Runs before the build, on Postgres 16, 17 and 18: PG-L4-01 and -02 fail (the function ran as
 `chopmark_writer`, in the preview and in the apply), PG-L4-03 and -04 fail (it ran as the tables' owner, in
 both), and PG-L4-05 to -07 pass and must keep passing.
+
+### Sixth round (a primary key's implicit cast; written after the build that fixed it)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-08 | primary-key-cast.test.ts | A primary key of an enum with a user's implicit cast to text, which "key = $1" with no type on the parameter reaches: not supported, and the cast's function does not run | 4 |
+| PG-L4-09 | primary-key-cast.test.ts | The same for a domain over that enum | 4 |
+| PG-L4-10 | primary-key-cast.test.ts | The same for an array of an enum, where the cast is from the array | 4 |
+| PG-L4-11 | primary-key-cast.test.ts | An integer key where a user's implicit cast from integer to an enum exists: supported, an update applies, and nothing runs | 4 |
+| PG-L4-12 | primary-key-cast.test.ts | An enum key with no cast, and one whose cast to text is for assignment only: the same | 4 |
+
+Runs on Postgres 16, 17 and 18: on the build before the fix (78e33f7) PG-L4-08 to -10 fail (the function ran
+as `chopmark_writer`, in the preview and in the apply that committed) and PG-L4-11 and -12 pass; on the
+fixed build all pass.
