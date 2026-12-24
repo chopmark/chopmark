@@ -114,6 +114,8 @@ const AFTER_BASELINE = [
   { file: 'json-operator-class.test.ts', ruling: 'PG-L3' },
   { file: 'operator-class-reach.test.ts', ruling: 'PG-L2' },
   { file: 'foreign-key-cast.test.ts', ruling: 'PG-L4' },
+  { file: 'primary-key-cast.test.ts', ruling: 'PG-L4' },
+  { file: 'cast-through-built-in.test.ts', ruling: 'PG-L4' },
 ];
 
 function arg(name) {
