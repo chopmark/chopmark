@@ -89,6 +89,9 @@ pub struct TypeInTree {
     /// The column's type, or a type it is built from (a domain's base, an array's element):
     /// judged with the table already.
     pub own: bool,
+    /// The default operator class, btree or hash, that is not built in and that Postgres would
+    /// compare values of this type (or of an array's elements) with; empty when there is none.
+    pub class: String,
 }
 
 /// A sequence a column takes numbers from, with what decides whether a preview may.
@@ -215,10 +218,14 @@ pub struct ShapeCode {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extension: String,
     /// For a built-in function that counts: its mark, "v" (VOLATILE) or "s" (STABLE).
+    /// For a SQL/JSON expression, which is no function: `SQL_JSON`.
     /// Empty otherwise, and in records made before design section 22.3.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub volatility: String,
 }
+
+/// The mark of a SQL/JSON expression in `ShapeCode::volatility`, as CODE_QUERY writes it.
+const SQL_JSON: &str = "j";
 
 impl ShapeCode {
     /// "check constraint c runs public.f(), which is not built into Postgres".
@@ -227,6 +234,8 @@ impl ShapeCode {
         let kind = if self.extension.is_empty() { "a built-in function".to_string() } else { format!("a function of the extension {},", self.extension) };
         let why = if self.not_built_in {
             "which is not built into Postgres".to_string()
+        } else if self.volatility == SQL_JSON {
+            return format!("{}{via} holds {}, which can run a cast, a function or a domain's check that Postgres does not record for it", self.origin, self.function);
         } else if self.volatility == "s" {
             format!(
                 "{kind} marked stable whose result or arguments are not all plain numbers, dates, times or booleans (such a function can run code that a value names when it runs)"
@@ -804,7 +813,13 @@ SELECT 'sequence', q.col, c.oid::pg_catalog.text, n.nspname::pg_catalog.text, c.
 UNION ALL
 SELECT DISTINCT 'type', f.col, ty.oid::pg_catalog.text, pg_catalog.format_type(ty.oid, NULL),
        CASE WHEN ty.oid < 16384 THEN 't' ELSE 'f' END, CASE WHEN ty.typtype = 'p' THEN 't' ELSE 'f' END,
-       CASE WHEN EXISTS (SELECT 1 FROM own o WHERE o.col = f.col AND o.t = ty.oid) THEN 't' ELSE 'f' END, NULL, NULL, NULL
+       CASE WHEN EXISTS (SELECT 1 FROM own o WHERE o.col = f.col AND o.t = ty.oid) THEN 't' ELSE 'f' END,
+       (SELECT pg_catalog.min(pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname))
+          FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
+         WHERE oc.opcdefault AND oc.oid >= 16384 AND am.amname IN ('btree', 'hash')
+           AND (oc.opcintype IN (ty.oid, ty.typelem) OR oc.opcintype IN ('pg_catalog."any"'::pg_catalog.regtype, 'pg_catalog.anyelement'::pg_catalog.regtype)
+                OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource IN (ty.oid, ty.typelem) AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))),
+       NULL, NULL
   FROM defs f
  CROSS JOIN LATERAL pg_catalog.regexp_matches(f.tree, ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
   JOIN pg_catalog.pg_type ty ON ty.oid = m.m[2]::pg_catalog.oid
@@ -851,7 +866,7 @@ async fn read_defaults(conn: &mut Conn, table_oid: &str, columns: &mut [ColumnIn
                 other_defaults: s(&r[9]).split('/').next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
                 cache: s(&r[9]).split('/').nth(1).unwrap_or_default().to_string(),
             }),
-            "type" => d.types.push(TypeInTree { oid: s(&r[2]), name: s(&r[3]), built_in: t(&r[4]), pseudo: t(&r[5]), own: t(&r[6]) }),
+            "type" => d.types.push(TypeInTree { oid: s(&r[2]), name: s(&r[3]), built_in: t(&r[4]), pseudo: t(&r[5]), own: t(&r[6]), class: s(&r[7]) }),
             "call" => d.calls.push(CalledFunction {
                 oid: s(&r[2]),
                 signature: s(&r[3]),
@@ -976,7 +991,8 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      -- Every type a stored expression names that is not built in, wherever it appears (a
      -- column's type in an index or statistics expression, a built-in function's result):
      -- pg_depend records only some of them (design section 23.17, T2).
-     SELECT 'type', m.m[2]::pg_catalog.oid, ''
+     -- A type that is built in counts only where a default class was added for one (below).
+     SELECT DISTINCT 'type', m.m[2]::pg_catalog.oid, ''
        FROM pg_catalog.regexp_matches(
               CASE n.kind WHEN 'check' THEN (SELECT c.conbin::pg_catalog.text FROM pg_catalog.pg_constraint c WHERE c.oid = n.obj)
                           WHEN 'generated' THEN (SELECT d.adbin::pg_catalog.text FROM pg_catalog.pg_attrdef d WHERE d.oid = n.obj)
@@ -985,15 +1001,28 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
                           WHEN 'index' THEN (SELECT COALESCE(i.indexprs::pg_catalog.text, '') || ' ' || COALESCE(i.indpred::pg_catalog.text, '') FROM pg_catalog.pg_index i WHERE i.indexrelid = n.obj)
                           ELSE NULL END,
               ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS m(m)
-      WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
+      WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid <> 0
+        AND (m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
+                         WHERE oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND oc.opcintype < '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')))
      UNION ALL
      -- Postgres's type cache finds a type's equality, ordering and hashing in its default
      -- operator classes: a built-in function over a value of the type, an ORDER BY, or a
-     -- comparison of arrays or rows of it runs them (design section 23.17, T1). A built-in
-     -- type's default classes are built in, and there can be only one per access method.
+     -- comparison of arrays or rows of it runs them (design section 23.17, T1).
      SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace
       WHERE n.kind = 'type' AND n.obj >= '16384'::pg_catalog.oid AND oc.opcintype = n.obj AND oc.opcdefault
+     UNION ALL
+     -- A built-in type can ship without a default class (json does), and a superuser can add
+     -- one. The type cache takes a btree or hash class for the type itself, or for a type a
+     -- value of it is taken as without a conversion. Only such a class that is not built in is
+     -- followed: Postgres's own run nothing else.
+     SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
+       FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
+      WHERE n.kind = 'type' AND oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
+        AND ((oc.opcintype = n.obj AND n.obj < '16384'::pg_catalog.oid)
+             OR oc.opcintype IN ('pg_catalog."any"'::pg_catalog.regtype, 'pg_catalog.anyelement'::pg_catalog.regtype)
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = n.obj AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))
      UNION ALL
      SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(opc)
@@ -1184,6 +1213,14 @@ SELECT origin, via, function, not_built_in, digest, extension, counts, volatilit
    WHERE j.counts OR a.extension IS NOT NULL
    ORDER BY f.origin, p.oid, j.counts DESC, pg_catalog.length(f.via), f.via
 ) found_code
+UNION ALL
+-- A SQL/JSON expression (JSON_OBJECT, JSON_VALUE, IS JSON, ...; Postgres 16 and later). It finds
+-- a cast to json, or a RETURNING domain's checks, when it runs, and neither pg_depend nor the
+-- tree's function fields name them, so none is followed. Every such node's name begins with
+-- JSON (primnodes.h of 16, 17 and 18). Text a user chose cannot look like one: Postgres
+-- escapes a brace and a space in it.
+SELECT t.origin, pg_catalog.min(t.via), 'a SQL/JSON expression', false, '', '', true, 'j', pg_catalog.max(t.events)
+  FROM tree t WHERE t.body ~ '[{]JSON[A-Z]+ :' GROUP BY t.origin
 UNION ALL
 -- Where the search stopped at its limit: one row per origin, with no function.
 SELECT n.origin, pg_catalog.min(n.via), '', false, '', '', true, '', pg_catalog.max(n.events) FROM node n WHERE n.depth = 13 GROUP BY n.origin
@@ -2340,6 +2377,8 @@ mod tests {
             "a.attrelid = t.typrelid",
             "t.typrelid <> 0",
             "oc.oid = r.rngsubopc",
+            "'[{]JSON[A-Z]+ :'",
+            "oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')",
         ] {
             assert!(CODE_QUERY.contains(part), "{part}");
         }
@@ -2362,6 +2401,24 @@ mod tests {
             assert!(FUNCTION_DIGEST_SQL.contains(part), "{part}");
         }
         assert!(CODE_QUERY.contains(FUNCTION_DIGEST_SQL));
+    }
+
+    #[test]
+    fn a_sql_json_expression_is_said_as_what_it_is() {
+        let code = ShapeCode {
+            origin: "check constraint c".into(),
+            via: String::new(),
+            function: "a SQL/JSON expression".into(),
+            not_built_in: false,
+            digest: String::new(),
+            extension: String::new(),
+            volatility: SQL_JSON.into(),
+        };
+        assert!(CODE_QUERY.contains(&format!("'{}', false, '', '', true, '{SQL_JSON}'", code.function)));
+        assert_eq!(
+            code.sentence(),
+            "check constraint c holds a SQL/JSON expression, which can run a cast, a function or a domain's check that Postgres does not record for it"
+        );
     }
 
     #[test]

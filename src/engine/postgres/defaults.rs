@@ -453,6 +453,13 @@ fn computed_over_own_type(column: &ColumnInfo, tree: &Node) -> Option<String> {
     }
     let mut named = Vec::new();
     inner.type_oids(&mut named);
+    // A built-in type too, when a default operator class was added for it (json ships with none).
+    if let Some(t) = column.default.types.iter().find(|t| !t.class.is_empty()) {
+        return Some(format!(
+            "its default computes a value of the type {}, which Postgres compares with the default operator class {}, which is not built into Postgres; a function over it can run that class's code",
+            t.name, t.class
+        ));
+    }
     let not_built_in = |oid: &String| oid.parse::<u32>().map_or(true, |o| o >= 16384);
     let oid = named.iter().find(|o| not_built_in(o))?;
     let name = column.default.types.iter().find(|t| t.oid == *oid).map_or_else(|| format!("with OID {oid}"), |t| t.name.clone());
@@ -756,7 +763,7 @@ mod tests {
         // range_eq over a user range whose subtype comparison is a user's.
         use crate::catalog::TypeInTree;
         let tree = "{OPEXPR :opno 3882 :opfuncid 3855 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({CONST :consttype 16500 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location 1 :constvalue 8 [ 0 0 0 0 0 0 0 0 ]} {CONST :consttype 16500 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location 2 :constvalue 8 [ 0 0 0 0 0 0 0 0 ]}) :location 3}";
-        let ty = |oid: &str, name: &str, built_in: bool, pseudo: bool, own: bool| TypeInTree { oid: oid.into(), name: name.into(), built_in, pseudo, own };
+        let ty = |oid: &str, name: &str, built_in: bool, pseudo: bool, own: bool| TypeInTree { oid: oid.into(), name: name.into(), built_in, pseudo, own, class: String::new() };
         let mut c = column("16", "column", tree, vec![f("3855", "range_eq", 2, "i")], vec![]);
         c.default.types = vec![ty("16", "boolean", true, false, true), ty("16500", "public.user_range", false, false, false)];
         assert!(judge(&c).when_left_out.unwrap_err().starts_with("its default holds a value of the type public.user_range, which is not built into Postgres"));
@@ -771,6 +778,16 @@ mod tests {
         let mut own = column("16500", "column", constant, vec![], vec![]);
         own.default.types = vec![ty("16500", "public.mood", false, false, true)];
         assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
+        // A built-in type with a default operator class that is not built in: the same.
+        let json = TypeInTree { class: "public.json_ops".into(), ..ty("114", "json", true, false, true) };
+        c.default.types[1] = json.clone();
+        let why = judge(&c).when_left_out.unwrap_err();
+        assert!(why.starts_with("its default computes a value of the type json,") && why.contains("default operator class public.json_ops, which is not built into Postgres"), "{why}");
+        own.default.types = vec![json];
+        assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
+        // A SQL/JSON expression is no node a preview runs.
+        let built = column("114", "column", "{JSONCONSTRUCTOREXPR :type 1 :args <> :func <> :coercion <> :location 1}", vec![], vec![]);
+        assert!(judge(&built).when_left_out.unwrap_err().contains("(JSONCONSTRUCTOREXPR)"));
     }
 
     #[test]
