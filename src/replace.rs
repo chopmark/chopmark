@@ -25,8 +25,8 @@
 // changes nothing in the database either.
 
 use crate::catalog::{DatabaseIdentity, identity_difference};
-use crate::config::{Config, changes_dir, config_path, not_a_plain_file, odd_changes, own_gitignore, sync_dir, write_new_private};
-use crate::util::{now_iso, shell_word};
+use crate::config::{Config, Found, changes_dir, config_path, not_a_plain_file, odd_changes, own_gitignore, read_plain, sync_dir, write_new_private};
+use crate::util::{iso_from_ms, ms_from_iso, now_iso, shell_word};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -37,8 +37,11 @@ pub const MARKER: &str = "moving-aside.json";
 /// The new configuration, until it is renamed over the old one.
 pub const STAGED: &str = "config.json.next";
 
+/// The format of the marker this build writes, and the only one it takes.
+const MARKER_FORMAT: u32 = 1;
+
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Marker {
     format: u32,
     started_at: String,
@@ -167,6 +170,28 @@ fn own_folder(dir: &Path, named: &str) -> Option<PathBuf> {
     (named.is_absolute() && is_own_name(name) && (parent == dir || here()?)).then(|| dir.join(name))
 }
 
+/// The marker, when its form is the one Chopmark writes: these fields and no other, this format,
+/// and a time as `now_iso` writes it. None otherwise, whatever the reason: a reason could hold the
+/// file's text (ruling R6-13).
+fn read_marker(path: &Path) -> Option<Marker> {
+    let Ok(Found::Plain { content, .. }) = read_plain(path) else { return None };
+    let marker: Marker = serde_json::from_slice(&content).ok()?;
+    let own_time = ms_from_iso(&marker.started_at).is_some_and(|ms| iso_from_ms(ms) == marker.started_at);
+    (marker.format == MARKER_FORMAT && own_time).then_some(marker)
+}
+
+/// The label of the database a configuration in the data directory is for, when it is the one
+/// Chopmark makes from that database's name and its place, and neither holds a space: a sentence
+/// is not printed as a name.
+fn label_in(path: &Path) -> Option<String> {
+    let Ok(Found::Plain { content, .. }) = read_plain(path) else { return None };
+    let database = serde_json::from_slice::<Config>(&content).ok()?.database;
+    let place = database.label.strip_prefix(database.database.as_str())?.strip_prefix(" on ")?;
+    let one_word = |text: &str| !text.is_empty() && !text.contains(char::is_whitespace);
+    let own = one_word(&database.database) && (place == "localhost (socket)" || (one_word(place) && place == format!("{}:{}", database.host, database.port)));
+    own.then_some(database.label)
+}
+
 /// The new configuration beside the old one. A plain file an interrupted run left is removed
 /// and made anew, never written into; anything else of that name is an error.
 fn write_staged(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -238,7 +263,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
             Hook::Fail => Err(io::Error::other(format!("{step:?} made to fail"))),
             Hook::Go => match step {
                 Step::WriteMarker => serde_json::to_string_pretty(&Marker {
-                    format: 1,
+                    format: MARKER_FORMAT,
                     started_at: now_iso(),
                     folder: plan.folder.to_string_lossy().into_owned(),
                     from: plan.from.clone(),
@@ -324,16 +349,14 @@ pub fn pending(dir: &Path) -> Option<Vec<String>> {
         return None;
     }
     let shown = |p: &Path| shell_word(&p.to_string_lossy());
-    let marker: Marker = match fs::read_to_string(&marker_path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
-        Ok(m) => m,
-        Err(e) => {
-            return Some(vec![format!(
-                "{} is there, which means init --replace stopped while it was moving another database's change records aside, but Chopmark cannot read it ({e}). Look at {}: the records belong in its changes folder, with the configuration of their database. Remove {} when that is so.",
-                marker_path.display(),
-                dir.display(),
-                marker_path.display()
-            )]);
-        }
+    // One message for every marker Chopmark did not write in this form, with nothing of the file.
+    let Some(marker) = read_marker(&marker_path) else {
+        return Some(vec![format!(
+            "{} is there, which means init --replace stopped while it was moving another database's change records aside, but Chopmark cannot read it as a file it wrote. Look at {}: the records belong in its changes folder, with the configuration of their database. Remove {} when that is so, or when you never ran init --replace here: the file can come with a cloned repository.",
+            marker_path.display(),
+            dir.display(),
+            marker_path.display()
+        )]);
     };
     // The file can have come with a cloned repository: commands are printed only for a folder
     // Chopmark makes, in this directory (design section 32).
@@ -366,9 +389,16 @@ pub fn pending(dir: &Path) -> Option<Vec<String>> {
     let changes = changes_dir(dir);
     let config = config_path(dir);
     let moved = folder.join("changes");
+    // A name in the marker is printed only when a configuration here has it too, in the place
+    // where the move would have left it.
+    let archived = folder.join("config.json");
+    let known = |name: &str, places: &[&Path]| places.iter().any(|p| label_in(p).as_deref() == Some(name));
+    let from = if known(&marker.from, &[&archived, &config]) { marker.from.as_str() } else { "the earlier database" };
+    let saved = !staged.exists() && archived.exists();
+    let to = if known(&marker.to, &[&staged]) || (saved && known(&marker.to, &[&config])) { marker.to.as_str() } else { "the new database" };
     let mut out = vec![format!(
         "init --replace stopped before it finished setting this data directory up for {} (it was set up for {}). Chopmark will not start until that is settled. What is there:",
-        marker.to, marker.from
+        to, from
     )];
     let back_folder = |parts: &mut Vec<String>| {
         if folder.join("config.json").exists() {
@@ -379,39 +409,39 @@ pub fn pending(dir: &Path) -> Option<Vec<String>> {
         }
     };
     if !moved.exists() && changes.exists() {
-        out.push(format!("  Nothing was moved yet: the change records of {} are still in {}, and the configuration is still theirs.", marker.from, changes.display()));
+        out.push(format!("  Nothing was moved yet: the change records of {} are still in {}, and the configuration is still theirs.", from, changes.display()));
         let mut parts = Vec::new();
         if staged.exists() {
             parts.push(format!("rm {}", shown(&staged)));
         }
         back_folder(&mut parts);
         parts.push(format!("rm {}", shown(&marker_path)));
-        out.push(format!("To go back to {} as it was, run:", marker.from));
+        out.push(format!("To go back to {} as it was, run:", from));
         out.push(format!("  {}", parts.join(" && ")));
-        out.push(format!("To set it up for {}, go back as above, then run init --replace again.", marker.to));
+        out.push(format!("To set it up for {}, go back as above, then run init --replace again.", to));
     } else if moved.exists() && !changes.exists() && staged.exists() {
         out.push(format!(
             "  The change records of {} were moved to {}, but the configuration for {} was not yet saved (it is in {}).",
-            marker.from,
+            from,
             moved.display(),
-            marker.to,
+            to,
             staged.display()
         ));
         let mut parts = vec![format!("mv {} {}", shown(&moved), shown(&changes)), format!("rm {}", shown(&staged))];
         back_folder(&mut parts);
         parts.push(format!("rm {}", shown(&marker_path)));
-        out.push(format!("To go back to {} with its change records, run:", marker.from));
+        out.push(format!("To go back to {} with its change records, run:", from));
         out.push(format!("  {}", parts.join(" && ")));
-        out.push(format!("To finish setting up for {} (the records of {} stay in {}), run:", marker.to, marker.from, folder.display()));
+        out.push(format!("To finish setting up for {} (the records of {} stay in {}), run:", to, from, folder.display()));
         out.push(format!("  mv {} {} && rm {}", shown(&staged), shown(&config), shown(&marker_path)));
     } else if moved.exists() && !staged.exists() {
         out.push(format!(
             "  The change records of {} were moved to {} and the configuration for {} was saved; only removing the marker was left.",
-            marker.from,
+            from,
             moved.display(),
-            marker.to
+            to
         ));
-        out.push(format!("To finish setting up for {}, run:", marker.to));
+        out.push(format!("To finish setting up for {}, run:", to));
         out.push(format!("  rm {}", shown(&marker_path)));
     } else {
         out.push(format!(
@@ -553,14 +583,14 @@ mod tests {
                 continue;
             }
             let said = said.unwrap_or_else(|| panic!("killed before {killed_before:?}: not detected"));
-            assert!(said.starts_with("init --replace stopped before it finished setting this data directory up for ok on 127.0.0.1:6000"), "{said}");
+            assert!(said.starts_with("init --replace stopped before it finished setting this data directory up for the new database (it was set up for the earlier database)"), "{said}");
             match killed_before {
                 Step::WriteStaged | Step::MakeFolder | Step::MoveRecords => assert!(said.contains("Nothing was moved yet"), "{killed_before:?}: {said}"),
                 // The kill between the move and the save (design section 17, finding 2).
                 Step::SaveConfig => assert!(said.contains("were moved to") && said.contains("was not yet saved"), "{said}"),
                 _ => assert!(said.contains("only removing the marker was left"), "{said}"),
             }
-            if let Some(undo) = command(&said, "To go back to app on 127.0.0.1:5000") {
+            if let Some(undo) = command(&said, "To go back to the earlier database") {
                 run(&undo);
                 assert_eq!(snapshot(&dir), before, "killed before {killed_before:?}; after {undo}");
                 assert_eq!(pending_text(&dir), None);
@@ -574,7 +604,7 @@ mod tests {
             let plan = the_plan(&dir);
             assert!(finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| if step == killed_before { Hook::Die } else { Hook::Go }).is_err());
             let said = pending_text(&dir).unwrap();
-            if let Some(finish) = command(&said, "To finish setting up for ok on 127.0.0.1:6000") {
+            if let Some(finish) = command(&said, "To finish setting up for the new database") {
                 run(&finish);
                 assert_eq!(fs::read(dir.join("config.json")).unwrap(), NEW, "killed before {killed_before:?}; after {finish}");
                 assert!(plan.folder.join("changes").join(RECORD).exists());
@@ -631,7 +661,7 @@ mod tests {
 
     /// `directory()` with a marker that names `folder`.
     fn with_marker(dir: &Path, folder: &str) {
-        let marker = serde_json::json!({ "format": 1, "startedAt": "x", "folder": folder, "from": "A", "to": "B" });
+        let marker = serde_json::json!({ "format": 1, "startedAt": "2026-12-12T00:00:00.000Z", "folder": folder, "from": "A", "to": "B" });
         fs::write(dir.join(MARKER), marker.to_string()).unwrap();
     }
 
@@ -708,11 +738,91 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_that_cannot_be_read_still_stops_serve() {
+    fn a_marker_chopmark_does_not_write_in_this_form_gets_one_fixed_message_with_nothing_of_it() {
         let dir = directory();
-        fs::write(dir.join(MARKER), "not json").unwrap();
-        assert!(pending_text(&dir).unwrap().contains("cannot read it"));
+        let path = dir.join(MARKER);
+        let folder = dir.join("moved-aside-2026-12-12T00-00-00Z");
+        fs::create_dir(&folder).unwrap();
+        let genuine = serde_json::json!({ "format": 1, "startedAt": "2026-12-12T00:00:00.000Z", "folder": folder, "from": "A", "to": "B" });
+        let with = |field: &str, value: serde_json::Value| {
+            let mut marker = genuine.clone();
+            marker[field] = value;
+            marker.to_string()
+        };
+        let fixed = format!(
+            "{} is there, which means init --replace stopped while it was moving another database's change records aside, but Chopmark cannot read it as a file it wrote. Look at {}: the records belong in its changes folder, with the configuration of their database. Remove {} when that is so, or when you never ran init --replace here: the file can come with a cloned repository.",
+            path.display(),
+            dir.display(),
+            path.display()
+        );
+        for text in [
+            "planted words".to_string(),
+            "\"planted words\"".to_string(),
+            with("format", "planted words".into()),
+            with("format", 2.into()),
+            with("format", 0.into()),
+            with("startedAt", "planted words".into()),
+            with("startedAt", "2026-12-12".into()),
+            with("from", 7.into()),
+            with("note", "planted words".into()),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert_eq!(pending(&dir), Some(vec![fixed.clone()]), "{text}");
+            assert_eq!(before_init(&dir), pending(&dir), "{text}");
+        }
+        fs::write(&path, [0xe9, b'x']).unwrap();
+        assert_eq!(pending(&dir), Some(vec![fixed]));
+        fs::write(&path, genuine.to_string()).unwrap();
+        assert!(pending_text(&dir).unwrap().starts_with("init --replace stopped before it finished"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_in_the_marker_is_printed_only_when_the_configuration_in_its_place_has_it() {
+        let config = |database: &str, label: &str| {
+            let mut config = crate::engine::tests::sample_config("postgresql://r:p@127.0.0.1:5000/app?sslmode=disable");
+            (config.database.host, config.database.port) = ("127.0.0.1".into(), "5000".into());
+            (config.database.database, config.database.label) = (database.into(), label.into());
+            serde_json::to_string(&config).unwrap()
+        };
+        let said = |old: &str, new: &str, from: &str, to: &str| {
+            let dir = directory();
+            fs::write(dir.join("config.json"), old).unwrap();
+            let plan = Plan { from: from.into(), ..the_plan(&dir) };
+            finish_with(&dir, &plan, to, new.as_bytes(), &mut |step| if step == Step::SaveConfig { Hook::Die } else { Hook::Go }).unwrap_err();
+            let said = pending_text(&dir).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            said
+        };
+        let (a, b) = ("app on 127.0.0.1:5000", "ok on 127.0.0.1:5000");
+        assert!(said(&config("app", a), &config("ok", b), a, b).starts_with(&format!("init --replace stopped before it finished setting this data directory up for {b} (it was set up for {a}).")));
+        // The other way round, neither is in its place.
+        let swapped = said(&config("app", a), &config("ok", b), b, a);
+        assert!(!swapped.contains(a) && !swapped.contains(b), "{swapped}");
+        // A label Chopmark does not make from the configuration's own database, and one that is a sentence.
+        for (database, label) in [("ok", "planted on 127.0.0.1:5000"), ("ok", "ok on 127.0.0.1:5000. Now run x"), ("ok. Now run x", "ok. Now run x on 127.0.0.1:5000"), ("ok", "ok on elsewhere:1")] {
+            let said = said(&config("app", a), &config(database, label), a, label);
+            assert!(said.contains(a) && said.contains("up for the new database") && !said.contains(label), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_step_that_fails_once_the_new_configuration_is_in_place_does_not_say_that_the_directory_lacks_the_passwords() {
+        for failing in STEPS {
+            let dir = directory();
+            let why = finish_with(&dir, &the_plan(&dir), "ok on 127.0.0.1:6000", NEW, &mut |step| if step == failing { Hook::Fail } else { Hook::Go }).unwrap_err();
+            let said = crate::init_common::after_sql(&dir, std::str::from_utf8(NEW).unwrap(), "roles", &why);
+            if matches!(failing, Step::FlushConfig | Step::RemoveMarker) {
+                assert_eq!(said, why, "{failing:?}");
+            } else {
+                assert_eq!(
+                    said,
+                    format!("{why} The roles' passwords were already changed in the database, and the data directory does not hold them. Once this is put right, run init --replace again."),
+                    "{failing:?}"
+                );
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

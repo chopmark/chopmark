@@ -398,7 +398,7 @@ pub fn own_gitignore(dir: &Path) -> PathBuf {
 
 /// Puts Chopmark's own text in the data directory's .gitignore when another plain file is there,
 /// such as one of a cloned repository that ignores nothing. True when it was replaced. A
-/// directory without one gets it from `ensure_data_dir`.
+/// directory without one gets it from `ensure_data_dir`, which init calls first on every path.
 pub fn renew_own_gitignore(dir: &Path) -> Result<bool, String> {
     let path = own_gitignore(dir);
     match read_plain(&path).map_err(|e| format!("Could not read {}: {e}.", path.display()))? {
@@ -582,13 +582,24 @@ pub fn save_config(dir: &Path, config: &Config) -> Result<(), String> {
     write_atomic(&config_path(dir), text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", config_path(dir).display()))
 }
 
+fn not_a_configuration(path: &Path, e: &serde_json::Error) -> String {
+    format!("{} is not a Chopmark configuration{}.", path.display(), json_place(e))
+}
+
+/// Where in a file a parse failed, for a message: the parser's own words can hold the file's text
+/// (`invalid type: string "..."`), which can have come with a cloned repository, so they are
+/// never printed (ruling R6-13). Empty where the parser gives no place.
+pub fn json_place(e: &serde_json::Error) -> String {
+    if e.line() == 0 { String::new() } else { format!(" (line {}, column {})", e.line(), e.column()) }
+}
+
 pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
     let path = config_path(dir);
     if !path.exists() {
         return Err(format!("No Chopmark configuration at {}. Run \"chopmark init\" first, or pass --dir.", path.display()));
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| not_a_configuration(&path, &e))?;
     let held = earlier_settings(&raw);
     if !held.is_empty() {
         return Err(format!(
@@ -598,7 +609,8 @@ pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
             held.join("; ")
         ));
     }
-    let config: Config = serde_json::from_value(raw).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    // Only the text knows the line, so a refused value is read from it again.
+    let config: Config = serde_json::from_value(raw).map_err(|e| not_a_configuration(&path, &serde_json::from_str::<Config>(&text).err().unwrap_or(e)))?;
     // Version 1 names no engine (Postgres); version 2 names one (plan 3.3).
     if !matches!((config.version, &config.engine), (1, None) | (2, Some(_))) {
         return Err(format!("Unknown configuration version in {}.", path.display()));
@@ -668,6 +680,18 @@ mod tests {
         write(3, None);
         assert_eq!(load_config(&dir).err(), Some(unknown));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_configuration_that_does_not_parse_is_refused_with_its_place_and_none_of_its_text() {
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::random_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = config_path(&dir);
+        for (text, place) in [("{ planted", "(line 1, column 3)"), ("{\n \"version\": \"planted words\"}", "(line 2, column 27)"), ("\"planted words\"", "(line 1, column 15)")] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(load_config(&dir).err(), Some(format!("{} is not a Chopmark configuration {place}.", path.display())));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Records each step and does it on the real disk.
