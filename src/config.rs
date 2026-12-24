@@ -323,6 +323,37 @@ pub fn default_dir_is_a_link(dir: &Path, command: &str) -> Option<String> {
     })
 }
 
+/// The entry of `folder` that the disk takes for `name` though its name is another one, such as
+/// `CONFIG.JSON` for `config.json` (ruling R6-16): the folder is listed, and the entry is told by
+/// its device and inode. None when the entry has exactly this name, or there is none. A secret
+/// written there would be under a name that an ignore rule for the right one need not match.
+pub fn other_name(folder: &Path, name: &str) -> std::io::Result<Option<String>> {
+    let path = folder.join(name);
+    let there = || path.symlink_metadata().is_ok();
+    if !there() {
+        return Ok(None);
+    }
+    let mut same = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let held = entry?.file_name();
+        if held == name {
+            return Ok(None);
+        }
+        if same_file(&folder.join(&held), &path) {
+            same.push(held.to_string_lossy().into_owned());
+        }
+    }
+    // Another hard link to the file has the same inode: the name that folds to this one is meant.
+    if let Some(at) = same.iter().position(|held| folded(held) == folded(name)) {
+        return Ok(Some(same.swap_remove(at)));
+    }
+    match same.pop() {
+        Some(held) => Ok(Some(held)),
+        None if there() => Err(std::io::Error::other(format!("no entry of {} has the name {name}, and yet one is found under it", folder.display()))),
+        None => Ok(None),
+    }
+}
+
 /// A name without its letter case, as a disk may take it: `ſ` for `s` and `ﬁ` for `fi` as well.
 pub fn folded(name: &str) -> String {
     name.to_uppercase().to_lowercase()
@@ -338,6 +369,39 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 pub fn same_file(a: &Path, b: &Path) -> bool {
     folded(&a.to_string_lossy()) == folded(&b.to_string_lossy())
+}
+
+/// Why `command` (init or serve) does not use the default data directory: the disk finds another
+/// entry under the name `.chopmark`.
+pub fn default_dir_has_another_name(dir: &Path, command: &str) -> Option<String> {
+    if std::env::var("CHOPMARK_DIR").is_ok_and(|d| !d.is_empty()) {
+        return None;
+    }
+    let folder = parent_of(dir);
+    let name = dir.file_name()?.to_str()?;
+    Some(match other_name(folder, name) {
+        Ok(None) => return None,
+        Ok(Some(held)) => format!(
+            "{} is in the place of {name}: this disk takes the two names for one. So {command} will not use it as the data directory: git and other programs can tell the names apart, and what keeps {name} out of git need not keep the other out. It can come with a cloned repository. If you made it, rename it to {name}, or name it with --dir. If not, look at what is there, and remove it. Nothing was changed.",
+            folder.join(held).display()
+        ),
+        Err(e) => format!("Could not read the names in {}: {e}. Nothing was changed.", folder.display()),
+    })
+}
+
+/// Why init and serve do not use this data directory: the disk finds another entry under one of
+/// the names Chopmark uses in it. Asked before anything in the directory is opened.
+pub fn entry_has_another_name(dir: &Path) -> Option<String> {
+    ["config.json", "changes", "serve.lock", ".gitignore"].into_iter().find_map(|name| {
+        Some(match other_name(dir, name) {
+            Ok(None) => return None,
+            Ok(Some(held)) => format!(
+                "{} is in the place of {name}: this disk takes the two names for one. Chopmark uses only the exact name in its data directory: git and other programs can tell the names apart, and what keeps {name} out of git need not keep the other out. Look at what is there. Rename it to {name} if it is Chopmark's, and remove it if you did not put it there. Nothing was changed.",
+                dir.join(held).display()
+            ),
+            Err(e) => format!("Could not read the names in {}: {e}. Nothing was changed.", dir.display()),
+        })
+    })
 }
 
 pub fn absolute(path: &Path) -> PathBuf {

@@ -174,7 +174,7 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
         }
         "init" => {
             if parsed.single("dir")?.is_none()
-                && let Some(why) = config::default_dir_is_a_link(&dir, "init")
+                && let Some(why) = config::default_dir_has_another_name(&dir, "init").or_else(|| config::default_dir_is_a_link(&dir, "init"))
             {
                 return Err(Failure::Error(why.into()));
             }
@@ -206,7 +206,7 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
         }
         "serve" => {
             if parsed.single("dir")?.is_none()
-                && let Some(why) = config::default_dir_is_a_link(&dir, "serve")
+                && let Some(why) = config::default_dir_has_another_name(&dir, "serve").or_else(|| config::default_dir_is_a_link(&dir, "serve"))
             {
                 return Err(Failure::Error(why.into()));
             }

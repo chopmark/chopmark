@@ -662,6 +662,9 @@ function tracksConfig(g: Ground, folder: string, file: string): void {
   writeFileSync(join(g.project, folder, file), '{}\n');
   git(g.project, 'add', '--force', `${folder}/${file}`);
   git(g.project, 'commit', '--quiet', '-m', 'A repository with a configuration');
+  // On the disk both have the names Chopmark uses: another name there is refused (ruling R6-16).
+  renameSync(join(g.project, folder, file), join(g.project, folder, 'config.json'));
+  renameSync(join(g.project, folder), g.dir);
 }
 
 for (const [id, folder, file] of [

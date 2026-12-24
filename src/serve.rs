@@ -120,6 +120,10 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // From here on, a panic's message reaches serve's log only filtered (ruling B7).
     // A log line that cannot be written is dropped: it never ends serve (ruling P1A-17).
     std::panic::set_hook(panic_hook(crate::util::log_line));
+    // No name of Chopmark's in the directory is another entry's (ruling R6-16).
+    if let Some(why) = crate::config::entry_has_another_name(dir) {
+        return Err(why.into());
+    }
     // An install of an engine this build was made without is refused before any file is
     // touched, serve.lock included (audit R1-1); engine ids are matched exactly (R1-7).
     if let Some(why) = engine_not_built_in(&load_config(dir)?.0) {

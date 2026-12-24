@@ -4,7 +4,7 @@
 // init is built from these.
 
 use crate::config::{
-    Config, Found, TableSettings, config_path, ensure_data_dir, folded, own_gitignore, parent_of, read_plain, renew_own_gitignore, same_file, write_atomic,
+    Config, Found, TableSettings, config_path, ensure_data_dir, folded, other_name, own_gitignore, parent_of, read_plain, renew_own_gitignore, same_file, write_atomic,
     write_atomic_keeping, write_new_private,
 };
 use crate::prompt::Io;
@@ -140,7 +140,12 @@ pub(crate) static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 pub(crate) static DATABASE_HEADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub async fn run_init(options: InitOptions, io: &Io) -> i32 {
-    match crate::engine::init(&options, io).await {
+    // No name of Chopmark's in the data directory is another entry's (ruling R6-16).
+    let result = match crate::config::entry_has_another_name(&options.dir) {
+        Some(why) => Err(why.into()),
+        None => crate::engine::init(&options, io).await,
+    };
+    match result {
         Ok(code) => code,
         Err(Refusal(lines)) => {
             if STARTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -236,7 +241,7 @@ pub(crate) fn git_lines(git: &GitIgnore, client: &Path, cwd: &Path) -> (String, 
         Did::Listed => "unchanged".to_string(),
         Did::Left(left) => {
             let what_to_do = match left {
-                Left::Odd(_) => "init did not read or change it, and git may not read it either. Put a plain file there with this line, so that git does not record the agent token:",
+                Left::Odd(_) | Left::Name(_) => "init did not read or change it, and git may not read it either. Put a plain file there with this line, so that git does not record the agent token:",
                 _ => "init did not change it. Add this line to it, so that git does not record the agent token:",
             };
             steps.push((format!("{} {}. {what_to_do}", shown_path(&git.file, cwd), left.sentence()), vec![format!("/{name}")]));
@@ -260,6 +265,8 @@ pub(crate) fn git_lines(git: &GitIgnore, client: &Path, cwd: &Path) -> (String, 
             let what = format!("git tracks {}, so the next commit of it would record the agent token: a .gitignore entry does not apply to a tracked file.", visible(&held_name(held)));
             untrack_step(what, "Stop tracking it before you commit, or move the client file with --client-config:", top, held, cwd)
         })),
+        // The token is not in the entry that has the other name.
+        GitSays::NotIgnored | GitSays::Unsure(_) if other_name(parent_of(client), &name).is_ok_and(|other| other.is_some()) => {}
         GitSays::NotIgnored if left => {
             steps.push((format!("git does not ignore {name}, so {name} could be committed, and it is the file for the agent token. Do not commit it."), vec![]));
         }
@@ -418,6 +425,7 @@ pub(crate) fn project_files(options: &InitOptions, who: &str, renewed: bool, mcp
 fn entry_lines(shown: &str, left: &Left, mcp_url: &str, token: &str) -> Vec<Line> {
     let entry = serde_json::json!({ "mcpServers": { "chopmark": client_entry(mcp_url, token) } });
     let what_to_do = match left {
+        Left::Name(_) => "init did not read or change that entry, and wrote no agent token there: what keeps the right name out of git need not keep the other out. Look at the entry, and rename or remove it. Then put a file there under the exact name with this entry, or add the entry to your client's settings.",
         Left::Odd(_) => "init did not read or change it. Put a plain file there with this entry, or add the entry to your client's settings.",
         _ => "init did not change it. Add this entry to it by hand, or to your client's settings.",
     };
@@ -438,6 +446,8 @@ fn client_entry(mcp_url: &str, token: &str) -> serde_json::Value {
 pub enum Left {
     /// Not a plain file: what it is. It was neither read nor changed.
     Odd(&'static str),
+    /// Another entry, of this name, is what the disk finds under the file's name (ruling R6-16).
+    Name(String),
     /// It holds something init cannot add to: what it is not.
     Content(&'static str),
     Unread(String),
@@ -449,6 +459,7 @@ impl Left {
     fn row(&self) -> String {
         match self {
             Left::Odd(what) => format!("{what}; left as it is"),
+            Left::Name(held) => format!("not written: {} is in its place", visible(held)),
             Left::Content(what) => format!("not {what}; left as it is"),
             Left::Unread(e) => format!("could not be read ({e}); left as it is"),
             Left::Unwritten(e) => format!("could not be written ({e})"),
@@ -459,6 +470,7 @@ impl Left {
     fn sentence(&self) -> String {
         match self {
             Left::Odd(what) => format!("is {what}"),
+            Left::Name(held) => format!("was not written: the entry {} is in its place, and this disk takes the two names for one", visible(held)),
             Left::Content(what) => format!("is not {what}"),
             Left::Unread(e) => format!("could not be read ({e})"),
             Left::Unwritten(e) => format!("could not be written ({e})"),
@@ -483,6 +495,11 @@ fn in_place(path: &Path, text: &str) -> bool {
 /// read and replaced: a cloned repository can bring a link of that name (design section 32).
 pub(crate) fn write_client_config(path: &Path, mcp_url: &str, token: &str) -> Written {
     let mut current = serde_json::Map::new();
+    match other_name(parent_of(path), &path.file_name().unwrap_or_default().to_string_lossy()) {
+        Ok(None) => {}
+        Ok(Some(held)) => return Written::Left(Left::Name(held)),
+        Err(e) => return Written::Left(Left::Unread(e.to_string())),
+    }
     let found = match read_plain(path) {
         Ok(found) => found,
         Err(e) => return Written::Left(Left::Unread(e.to_string())),
