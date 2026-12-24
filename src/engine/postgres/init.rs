@@ -1158,7 +1158,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
 
     // 9. The MCP client configuration, kept out of git.
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "roles", renewed, &mcp_url, &token)?;
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "roles", renewed, &mcp_url, &token);
     if let Some(plan) = &plan {
         let (records, from, from_database, why, folder) = plan.moved();
         // Which database they were for, as briefly as tells the two apart.
@@ -2185,13 +2185,13 @@ To fix
         let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".mcp.json");
-        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Created);
-        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Listed);
+        assert_eq!(ignore_in_git(&file).did, Did::Created);
+        assert_eq!(ignore_in_git(&file).did, Did::Listed);
         std::fs::write(dir.join(".gitignore"), "node_modules/").unwrap();
-        let added = ignore_in_git(&file).unwrap();
+        let added = ignore_in_git(&file);
         assert_eq!((added.did, added.file.clone()), (Did::Added, dir.join(".gitignore")));
         // Outside a repository, the row says so in a few words, and nothing follows.
-        let (value, after) = git_lines(&ignore_in_git(&file).unwrap(), &file, &dir);
+        let (value, after) = git_lines(&ignore_in_git(&file), &file, &dir);
         assert_eq!(value, "unchanged; no git repository");
         assert!(after.is_empty(), "{after:?}");
         assert_eq!(

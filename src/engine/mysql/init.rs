@@ -968,7 +968,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     let renewed = crate::init_common::save_setup(&options.dir, plan.as_ref(), &database.label, &config_text(&config)?, "accounts")?;
     let cwd = &options.cwd;
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token)?;
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token);
     if let Some(plan) = &plan {
         let (records, from, from_database, _why, folder) = plan.moved();
         let what = if !from_database.is_empty() && from_database != database.database { format!("database {from_database}, not {}", database.database) } else { format!("{from}, not {}", database.label) };
