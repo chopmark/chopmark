@@ -2893,3 +2893,48 @@ MY-L4-03 to -05 run the listener as `nobody` through `sudo -n`, and skip where t
   outside the repository (init was told that the listener is `nobody`), all three fail: the listener got the
   password, and nothing was asked. Against a stand-in that asks as wanted, they pass.
 - The controls pass: DD-L6-15, -17 and -18, MY-L4-07 to -10.
+
+## The third audit's lead 5 (written before the fix)
+
+The Claude plugin, the Cursor plugin and the Gemini extension start the server with npx, in a folder the
+host chooses. When that is the open project, the project's files choose what runs. The wanted behaviour is
+the owner's: npm's working folder is never the open project. These are not conformance tests: they need no
+build and no database, so they live in `tools/plugin-launch.test.mjs`, and `AFTER_BASELINE` does not name them.
+
+```sh
+node --test tools/plugin-launch.test.mjs
+```
+
+PL-L5-11 to -18 start the real package from the public npm registry, once for each of the three, with an empty
+home and npm cache, and with `version` in the place of `mcp`. They skip when the registry cannot be reached or
+the version in `Cargo.toml` is not published yet. `CHOPMARK_TEST_NPM=reachable` makes the first a failure,
+`CHOPMARK_TEST_NPM=required` both. The other cases need no network.
+
+| Case | Where | What it pins |
+| --- | --- | --- |
+| PL-L5-01, -02, -03 | tools/plugin-launch.test.mjs | Claude, Cursor, Gemini: the launch line, started with a project open, starts npx in a folder outside that project (a stand-in for npx writes its folder down) |
+| PL-L5-04 | tools/plugin-launch.test.mjs | Claude, with no `CLAUDE_PLUGIN_ROOT`: the same |
+| PL-L5-05 | tools/plugin-launch.test.mjs | Control: each launch line gives npx the version in `Cargo.toml` once, and ends with `mcp` |
+| PL-L5-06, -07 | tools/plugin-launch.test.mjs | The Claude and the Cursor README say that npx starts outside the project, that your own npm settings still apply, and that `npx chopmark init` or `serve` typed in a project reads its `.npmrc` and `node_modules`, so only in a project you trust |
+| PL-L5-08 | tools/plugin-launch.test.mjs | The Claude README does not say that nothing is installed from `package-lock.json` |
+| PL-L5-09 | tools/plugin-launch.test.mjs | `README.md` or `docs/NOTES.md` says the limit of `npx chopmark init` and `serve` typed in a project |
+| PL-L5-10 | tools/plugin-launch.test.mjs | Control: each manifest has one server, chopmark, with a command and arguments |
+| PL-L5-11 | tools/plugin-launch.test.mjs | Control: from an empty project, the real package runs |
+| PL-L5-12 | tools/plugin-launch.test.mjs | Case A, the project has its own `node_modules/chopmark` of this version: the real package runs, not that one |
+| PL-L5-13 | tools/plugin-launch.test.mjs | Case A2, a file `node_modules/.bin/chopmark@<version>`: the same |
+| PL-L5-14 | tools/plugin-launch.test.mjs | Case B, `.npmrc` names another registry: npm does not ask it, and the real package runs |
+| PL-L5-15, -16 | tools/plugin-launch.test.mjs | Cases C and D, `.npmrc` sets `script-shell` or `node-options`: the project's program does not run, the real package does |
+| PL-L5-17, -18 | tools/plugin-launch.test.mjs | Cases E and F, `node_modules/.bin/sh` or `node_modules/.bin/node`: the same |
+
+`tools/listing-versions.mjs`, which CI runs, compares the version in each launch line with `Cargo.toml`. It now
+also finds the version inside a command line given to a shell.
+
+### Runs (lead 5, before the fix, on macOS with Node 22.23.3 and npm 10.9.9)
+
+- PL-L5-01 to -04 fail: npx started in the project's folder.
+- PL-L5-06, -07 and -09 fail: the sentences are not there. PL-L5-08 fails: the README says that the plugin
+  installs nothing from the lock file.
+- PL-L5-12, -13, -15, -16, -17 and -18 fail for all three: the project's file ran. In PL-L5-16 the real package
+  ran too. PL-L5-14 fails for all three: npm asked the project's registry, where nothing listens, and ended with 1.
+- The controls pass: PL-L5-05, -10 and -11.
+- On a copy with the launch lines and sentences as wanted, all pass.

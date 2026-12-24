@@ -27,7 +27,12 @@ if (!version) {
 
 const server = json('server.json');
 const gemini = json('gemini-extension.json');
-const pin = (args) => args.find((a) => a.startsWith('chopmark@'))?.slice('chopmark@'.length);
+// The version npx is asked for: an argument of its own, or inside the command line a shell is given.
+// Two different ones in one manifest are both shown, and so are wrong.
+const pin = (args) => {
+  const named = new Set(args.flatMap((a) => [...a.matchAll(/(?<![\w/@.-])chopmark@([^\s"';&|]+)/g)].map((m) => m[1])));
+  return named.size > 0 ? [...named].join(' and ') : undefined;
+};
 const found = [
   ['server.json, version', server.version],
   ['server.json, packages[0].version', server.packages?.[0]?.version],
