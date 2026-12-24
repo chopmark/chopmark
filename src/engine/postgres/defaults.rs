@@ -408,6 +408,9 @@ fn immutable_throughout(column: &ColumnInfo, tree: &Node) -> Result<(), String> 
     if let Some(f) = calls.iter().find(|f| !f.built_in) {
         return Err(format!("its default calls {}, which is not built into Postgres", f.signature));
     }
+    if let Some(f) = calls.iter().find(|f| f.name == "satisfies_hash_partition") {
+        return Err(format!("its default calls {}, which runs the hash functions of the table it is given, and they can be a user's", f.signature));
+    }
     let mutable = |f: &&CalledFunction| f.volatility != "i";
     if let Some(f) = calls.iter().filter(mutable).find(|f| !LISTED.contains(&f.name.as_str())).or_else(|| calls.iter().find(mutable)) {
         return Err(format!("its default calls {}, which is not immutable and is not one of the time or uuid functions Chopmark runs alone", f.signature));
@@ -785,6 +788,10 @@ mod tests {
         assert!(why.starts_with("its default computes a value of the type json,") && why.contains("default operator class public.json_ops, which is not built into Postgres"), "{why}");
         own.default.types = vec![json];
         assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
+        // Immutable and built in, and still refused (design section 31.5).
+        let call = "{FUNCEXPR :funcid 5028 :funcresulttype 16 :funcretset false :funcvariadic false :funcformat 0 :funccollid 0 :inputcollid 0 :args <> :location 1}";
+        let hash = column("16", "column", call, vec![f("5028", "satisfies_hash_partition", 4, "i")], vec![]);
+        assert!(judge(&hash).when_left_out.unwrap_err().contains("runs the hash functions of the table it is given"));
         // A SQL/JSON expression is no node a preview runs.
         let built = column("114", "column", "{JSONCONSTRUCTOREXPR :type 1 :args <> :func <> :coercion <> :location 1}", vec![], vec![]);
         assert!(judge(&built).when_left_out.unwrap_err().contains("(JSONCONSTRUCTOREXPR)"));

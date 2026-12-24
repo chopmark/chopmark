@@ -217,7 +217,8 @@ pub struct ShapeCode {
     /// The extension the function belongs to, if any. Absent from records made before slice 7.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extension: String,
-    /// For a built-in function that counts: its mark, "v" (VOLATILE) or "s" (STABLE).
+    /// For a built-in function that counts: its mark, "v" (VOLATILE) or "s" (STABLE),
+    /// or "i" (IMMUTABLE) for `satisfies_hash_partition`, which counts whatever its mark.
     /// For a SQL/JSON expression, which is no function: `SQL_JSON`.
     /// Empty otherwise, and in records made before design section 22.3.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -236,6 +237,8 @@ impl ShapeCode {
             "which is not built into Postgres".to_string()
         } else if self.volatility == SQL_JSON {
             return format!("{}{via} holds {}, which can run a cast, a function or a domain's check that Postgres does not record for it", self.origin, self.function);
+        } else if self.volatility == "i" {
+            "a built-in function that runs the hash functions of the table it is given, which can be a user's".to_string()
         } else if self.volatility == "s" {
             format!(
                 "{kind} marked stable whose result or arguments are not all plain numbers, dates, times or booleans (such a function can run code that a value names when it runs)"
@@ -817,7 +820,7 @@ SELECT DISTINCT 'type', f.col, ty.oid::pg_catalog.text, pg_catalog.format_type(t
        (SELECT pg_catalog.min(pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname))
           FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
          WHERE oc.opcdefault AND oc.oid >= 16384 AND am.amname IN ('btree', 'hash')
-           AND (oc.opcintype IN (ty.oid, ty.typelem) OR oc.opcintype IN ('pg_catalog."any"'::pg_catalog.regtype, 'pg_catalog.anyelement'::pg_catalog.regtype)
+           AND (oc.opcintype IN (ty.oid, ty.typelem) OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid = oc.opcintype AND ps.typtype = 'p')
                 OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource IN (ty.oid, ty.typelem) AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))),
        NULL, NULL
   FROM defs f
@@ -991,7 +994,7 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      -- Every type a stored expression names that is not built in, wherever it appears (a
      -- column's type in an index or statistics expression, a built-in function's result):
      -- pg_depend records only some of them (design section 23.17, T2).
-     -- A type that is built in counts only where a default class was added for one (below).
+     -- A type that is built in counts only where a default class was added that can serve one (below).
      SELECT DISTINCT 'type', m.m[2]::pg_catalog.oid, ''
        FROM pg_catalog.regexp_matches(
               CASE n.kind WHEN 'check' THEN (SELECT c.conbin::pg_catalog.text FROM pg_catalog.pg_constraint c WHERE c.oid = n.obj)
@@ -1004,7 +1007,10 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
       WHERE n.kind IN ('check', 'generated', 'index', 'when', 'stats') AND m.m[1] !~ 'typmod' AND m.m[2]::pg_catalog.oid <> 0
         AND (m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
-                         WHERE oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND oc.opcintype < '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')))
+                         WHERE oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
+                           AND (oc.opcintype < '16384'::pg_catalog.oid
+                                OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource < '16384'::pg_catalog.oid AND k.casttarget = oc.opcintype
+                                              AND k.castmethod = 'b' AND k.castcontext = 'i'))))
      UNION ALL
      -- Postgres's type cache finds a type's equality, ordering and hashing in its default
      -- operator classes: a built-in function over a value of the type, an ORDER BY, or a
@@ -1015,13 +1021,14 @@ WITH RECURSIVE node(kind, obj, origin, via, depth, events) AS (
      UNION ALL
      -- A built-in type can ship without a default class (json does), and a superuser can add
      -- one. The type cache takes a btree or hash class for the type itself, or for a type a
-     -- value of it is taken as without a conversion. Only such a class that is not built in is
+     -- value of it is taken as without a conversion: the target of an implicit binary cast, or a
+     -- pseudo-type ("any", anyelement, anynonarray, anycompatible and the like). Only such a class that is not built in is
      -- followed: Postgres's own run nothing else.
      SELECT 'opclass', oc.oid, 'default operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
        FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace ocn ON ocn.oid = oc.opcnamespace JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
       WHERE n.kind = 'type' AND oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')
         AND ((oc.opcintype = n.obj AND n.obj < '16384'::pg_catalog.oid)
-             OR oc.opcintype IN ('pg_catalog."any"'::pg_catalog.regtype, 'pg_catalog.anyelement'::pg_catalog.regtype)
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_type ps WHERE ps.oid = oc.opcintype AND ps.typtype = 'p')
              OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource = n.obj AND k.casttarget = oc.opcintype AND k.castmethod = 'b' AND k.castcontext = 'i'))
      UNION ALL
      SELECT 'opclass', oc.oid, 'operator class ' || pg_catalog.quote_ident(ocn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname)
@@ -1203,6 +1210,9 @@ SELECT origin, via, function, not_built_in, digest, extension, counts, volatilit
    -- with only plain types for its result and every argument (design section 22.3).
    CROSS JOIN LATERAL (
      SELECT NOT k.built_in
+            -- Immutable, but it runs the hash functions of the partition key of the table it is
+            -- given, which a value can name when it runs (design section 31.5).
+            OR (p.proname = 'satisfies_hash_partition' AND pn.nspname = 'pg_catalog')
             OR (f.called AND NOT (p.provolatile = 'i'
                                   OR (p.provolatile = 's'
                                       AND p.prorettype = ANY (pl.types)
@@ -2378,6 +2388,9 @@ mod tests {
             "t.typrelid <> 0",
             "oc.oid = r.rngsubopc",
             "'[{]JSON[A-Z]+ :'",
+            "OR (p.proname = 'satisfies_hash_partition' AND pn.nspname = 'pg_catalog')",
+            "ps.oid = oc.opcintype AND ps.typtype = 'p'",
+            "k.casttarget = oc.opcintype\n                                              AND k.castmethod = 'b' AND k.castcontext = 'i'",
             "oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')",
         ] {
             assert!(CODE_QUERY.contains(part), "{part}");
@@ -2418,6 +2431,11 @@ mod tests {
         assert_eq!(
             code.sentence(),
             "check constraint c holds a SQL/JSON expression, which can run a cast, a function or a domain's check that Postgres does not record for it"
+        );
+        let hash = ShapeCode { function: "pg_catalog.satisfies_hash_partition(oid, integer, integer, \"any\")".into(), volatility: "i".into(), ..code };
+        assert_eq!(
+            hash.sentence(),
+            "check constraint c runs pg_catalog.satisfies_hash_partition(oid, integer, integer, \"any\"), a built-in function that runs the hash functions of the table it is given, which can be a user's"
         );
     }
 
