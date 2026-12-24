@@ -975,12 +975,12 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         let mut marker = checked.differences;
         // Who else holds a right on them, once init has taken away what it takes away.
         let grants = crate::marker::other_grants(admin, &me_name, (&roles.reader, &roles.writer), &present, true).await.map_err(sql)?;
-        if !marker.is_empty() || !grants.is_empty() {
+        if !marker.is_empty() || !grants.differences.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
             if marker.is_empty() {
                 return Err(Refusal(crate::marker::grants_refusal(&grants)));
             }
-            marker.extend(grants);
+            marker.extend(grants.differences);
             return Err(Refusal(crate::marker::init_refusal(&marker)));
         }
         let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
