@@ -1055,7 +1055,20 @@ node(kind, obj, origin, via, depth, events) AS (
         AND (m.m[2]::pg_catalog.oid >= '16384'::pg_catalog.oid
              OR EXISTS (SELECT 1 FROM added m WHERE m.l < '16384'::pg_catalog.oid OR m.r < '16384'::pg_catalog.oid
                            OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.castsource < '16384'::pg_catalog.oid AND k.casttarget IN (m.l, m.r)
-                                         AND k.castmethod = 'b' AND k.castcontext = 'i')))
+                                         AND k.castmethod = 'b' AND k.castcontext = 'i'))
+                AND NOT EXISTS (
+                  -- A stored generated column that only calls functions and operators of fixed,
+                  -- plain types: running it looks no class up, and nothing plans with it.
+                  SELECT 1 FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+                   WHERE n.kind = 'generated' AND d.oid = n.obj AND a.attgenerated = 's'
+                     AND d.adbin::pg_catalog.text !~ '[{](?!(VAR|CONST|FUNCEXPR|OPEXPR|RELABELTYPE) :)'
+                     AND NOT EXISTS (SELECT 1 FROM pg_catalog.regexp_matches(d.adbin::pg_catalog.text, ':([A-Za-z_]*type[A-Za-z_]*) ([0-9]+)', 'g') AS u(u)
+                                       JOIN pg_catalog.pg_type ty ON ty.oid = u.u[2]::pg_catalog.oid
+                                      WHERE u.u[1] !~ 'typmod' AND (ty.oid >= '16384'::pg_catalog.oid OR ty.typtype <> 'b' OR ty.typelem <> 0))
+                     AND NOT EXISTS (SELECT 1 FROM pg_catalog.regexp_matches(d.adbin::pg_catalog.text, 'funcid ([0-9]+)', 'g') AS u(u)
+                                       JOIN pg_catalog.pg_proc p ON p.oid = u.u[1]::pg_catalog.oid
+                                       JOIN pg_catalog.pg_type ty ON ty.oid = ANY (p.proargtypes)
+                                      WHERE ty.typtype = 'p')))
      UNION ALL
      -- Postgres's type cache finds a type's equality, ordering and hashing in its default
      -- operator classes: a built-in function over a value of the type, an ORDER BY, or a
@@ -2457,6 +2470,7 @@ mod tests {
             "h.prosrc IN ('bthandler', 'hashhandler') AND (fa.oid >= '16384'::pg_catalog.oid OR x.member >= '16384'::pg_catalog.oid)",
             "FROM added m\n      WHERE n.kind = 'etype' AND (m.l = n.obj OR m.r = n.obj",
             "n.kind = 'opfamily' AND ap.amprocfamily = n.obj",
+            "a.attgenerated = 's'\n                     AND d.adbin::pg_catalog.text !~ '[{](?!(VAR|CONST|FUNCEXPR|OPEXPR|RELABELTYPE) :)'",
             "n.kind = 'opfamily' AND ao.amopfamily = n.obj",
             "oc.opcdefault AND oc.oid >= '16384'::pg_catalog.oid AND am.amname IN ('btree', 'hash')",
         ] {
