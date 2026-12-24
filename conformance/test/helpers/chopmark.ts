@@ -53,6 +53,77 @@ export function runCli(args: string[], options: { cwd: string; env?: Record<stri
   });
 }
 
+export interface RunningCli {
+  /** Resolves 'seen' once standard output holds `text`, or 'ended' when the command ended without it. */
+  until(text: string): Promise<'seen' | 'ended'>;
+  /** Types a line, as a person would, and leaves standard input open. */
+  type(line: string): void;
+  /** True once the command has ended. */
+  ended(): boolean;
+  /** Closes standard input and waits for the command to end. */
+  finish(): Promise<CliResult>;
+}
+
+/**
+ * Starts a command and keeps its standard input open, so that a test can act while the command
+ * waits for an answer (runCli closes standard input at once). It is killed after `timeoutMs`.
+ */
+export function startCli(args: string[], options: { cwd: string; env?: Record<string, string>; timeoutMs?: number }): RunningCli {
+  const [command, ...prefix] = chopmarkCommand();
+  const child = spawn(command!, [...prefix, ...args], {
+    cwd: options.cwd,
+    env: { ...cleanEnv(), ...(options.env ?? {}) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  servers.add(child);
+  let stdout = '';
+  let stderr = '';
+  let result: CliResult | undefined;
+  let failure: Error | undefined;
+  child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
+  child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+  // A command that ended before it read its answer closes the pipe; its result says why it ended.
+  child.stdin.on('error', () => {});
+  const timer = setTimeout(() => {
+    failure = new Error(`chopmark ${args.join(' ')} did not finish in time.\n${stdout}\n${stderr}`);
+    child.kill('SIGKILL');
+  }, options.timeoutMs ?? 90_000);
+  const over = new Promise<void>((resolveOver) => {
+    child.on('error', (error) => {
+      failure = error;
+      clearTimeout(timer);
+      servers.delete(child);
+      resolveOver();
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      servers.delete(child);
+      result = { code, stdout, stderr };
+      resolveOver();
+    });
+  });
+  return {
+    until: async (text) => {
+      for (;;) {
+        if (stdout.includes(text)) return 'seen';
+        if (failure) throw failure;
+        if (result) return 'ended';
+        await sleep(20);
+      }
+    },
+    type: (line) => {
+      child.stdin.write(`${line}\n`);
+    },
+    ended: () => result !== undefined || failure !== undefined,
+    finish: async () => {
+      child.stdin.end();
+      await over;
+      if (failure) throw failure;
+      return result!;
+    },
+  };
+}
+
 /** The environment without any CHOPMARK_* variables from the person running the tests. */
 function cleanEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
