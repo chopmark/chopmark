@@ -174,7 +174,7 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
         }
         "init" => {
             if parsed.single("dir")?.is_none()
-                && let Some(why) = config::default_dir_is_a_link(&dir)
+                && let Some(why) = config::default_dir_is_a_link(&dir, "init")
             {
                 return Err(Failure::Error(why.into()));
             }
@@ -205,6 +205,11 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
             Ok(init_common::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
+            if parsed.single("dir")?.is_none()
+                && let Some(why) = config::default_dir_is_a_link(&dir, "serve")
+            {
+                return Err(Failure::Error(why.into()));
+            }
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
             serve::serve(&dir, chosen, program, arenas).await?;
             Ok(0)

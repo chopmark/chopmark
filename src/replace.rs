@@ -25,7 +25,7 @@
 // changes nothing in the database either.
 
 use crate::catalog::{DatabaseIdentity, identity_difference};
-use crate::config::{Config, changes_dir, config_path, not_a_plain_file, sync_dir, write_new_private};
+use crate::config::{Config, changes_dir, config_path, not_a_plain_file, odd_changes, own_gitignore, sync_dir, write_new_private};
 use crate::util::{now_iso, shell_word};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -129,11 +129,42 @@ fn odd_entry(dir: &Path, name: &str) -> Option<String> {
     ))
 }
 
+/// The same for the data directory's own .gitignore, which init writes.
+fn odd_gitignore(dir: &Path) -> Option<String> {
+    let path = own_gitignore(dir);
+    let what = not_a_plain_file(fs::symlink_metadata(&path).ok()?.file_type())?;
+    Some(format!(
+        "{} is {what}. Chopmark keeps a plain file of its own there, which keeps the data directory out of git, and does not write into anything else. Look at what is there, and remove it if you did not put it there. Nothing was changed.",
+        path.display()
+    ))
+}
+
 /// What init checks in the data directory once it holds the lock, before it connects to the
-/// database: no link or other odd entry has one of the two fixed names it writes, and no move
-/// was left half-finished.
+/// database: no link or other odd entry has a name it writes, `changes` is a real folder, and
+/// no move was left half-finished.
 pub fn before_init(dir: &Path) -> Option<Vec<String>> {
-    odd_entry(dir, STAGED).map(|why| vec![why]).or_else(|| pending(dir))
+    odd_changes(dir).or_else(|| odd_gitignore(dir)).or_else(|| odd_entry(dir, STAGED)).map(|why| vec![why]).or_else(|| pending(dir))
+}
+
+/// Whether `name` is one `plan` gives a folder: moved-aside-<YYYY-MM-DDTHH-MM-SSZ>, then
+/// nothing or `-<n>` from 2 on.
+fn is_own_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("moved-aside-") else { return false };
+    let form = b"0000-00-00T00-00-00Z";
+    let Some((stamp, more)) = rest.split_at_checked(form.len()) else { return false };
+    let stamped = stamp.bytes().zip(form).all(|(c, f)| if *f == b'0' { c.is_ascii_digit() } else { c == *f });
+    let numbered = |n: &str| n.parse::<u16>().is_ok_and(|v| v >= 2 && v.to_string() == n);
+    stamped && (more.is_empty() || more.strip_prefix('-').is_some_and(numbered))
+}
+
+/// The folder a marker names, when it is one Chopmark makes in this data directory; its path is
+/// made from `dir`, so that no other path the file holds is printed. The directory itself may be
+/// written in another way than now (`--dir ../data`), so then the two are compared as resolved.
+fn own_folder(dir: &Path, named: &str) -> Option<PathBuf> {
+    let named = Path::new(named);
+    let (parent, name) = (named.parent()?, named.file_name()?.to_str()?);
+    let here = || Some(fs::canonicalize(parent).ok()? == fs::canonicalize(dir).ok()?);
+    (named.is_absolute() && is_own_name(name) && (parent == dir || here()?)).then(|| dir.join(name))
 }
 
 /// The new configuration beside the old one. A plain file an interrupted run left is removed
@@ -258,7 +289,7 @@ pub fn finish_with(dir: &Path, plan: &Plan, to: &str, config_text: &[u8], hook: 
         // Put back what the steps before this one did; the configuration was not replaced.
         if !changes.exists() && moved.exists() && fs::rename(&moved, &changes).is_err() {
             return Err(format!(
-                "Chopmark could not finish moving the old records aside ({error}), nor put them back. Nothing else was changed; serve will say how to finish or undo the move."
+                "Chopmark could not finish moving the old records aside ({error}), nor put them back. Nothing else in the data directory was changed; serve will say how to finish or undo the move."
             ));
         }
         if folder_made {
@@ -304,7 +335,33 @@ pub fn pending(dir: &Path) -> Option<Vec<String>> {
             )]);
         }
     };
-    let folder = PathBuf::from(&marker.folder);
+    // The file can have come with a cloned repository: commands are printed only for a folder
+    // Chopmark makes, in this directory (design section 32).
+    let Some(folder) = own_folder(dir, &marker.folder) else {
+        return Some(vec![
+            format!(
+                "{} is not one Chopmark wrote for this data directory: the folder it names is not one init --replace makes here. Chopmark will not start while it is there, and gives no commands for that folder.",
+                marker_path.display()
+            ),
+            "This also happens when the data directory was moved or copied after init --replace was interrupted. Then put it back where it was, and start Chopmark there: it says how to finish.".into(),
+            "Otherwise look at the file, and remove it if you did not put it there. Nothing was changed.".into(),
+        ]);
+    };
+    if let Ok(found) = fs::symlink_metadata(&folder)
+        && !found.is_dir()
+    {
+        return Some(vec![
+            format!(
+                "{} is {}. init --replace stopped while it was moving change records into a folder of that name, and Chopmark made no such entry.",
+                folder.display(),
+                if found.file_type().is_symlink() { "a link, not a folder" } else { "not a folder" }
+            ),
+            format!(
+                "Chopmark will not start while {} names it, and gives no commands that go through it. Look at what is there, and at where the change records are. Nothing was changed.",
+                marker_path.display()
+            ),
+        ]);
+    }
     let staged = dir.join(STAGED);
     let changes = changes_dir(dir);
     let config = config_path(dir);
@@ -570,6 +627,84 @@ mod tests {
             assert!(fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink());
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// `directory()` with a marker that names `folder`.
+    fn with_marker(dir: &Path, folder: &str) {
+        let marker = serde_json::json!({ "format": 1, "startedAt": "x", "folder": folder, "from": "A", "to": "B" });
+        fs::write(dir.join(MARKER), marker.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_marker_chopmark_did_not_write_for_this_directory_gets_the_same_refusal_from_init_and_serve() {
+        let dir = directory();
+        let own = "moved-aside-2026-12-12T00-00-00Z";
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        for folder in [
+            "", "..", "victim", own, &format!("./{own}"), &format!("/{own}"), &format!("/elsewhere/{own}"), &at("changes"), &at("moved-aside-"), &at("moved-aside-x"),
+            &at(&format!("{own}-1")), &at(&format!("{own}-02")), &at(&format!("{own}-2x")), &at(&format!("{own}/..")), &at(&format!("{own}/changes")), &at("moved-aside-2026-12-12T00:00:00Z"),
+        ] {
+            with_marker(&dir, folder);
+            let said = pending_text(&dir).unwrap();
+            assert!(said.starts_with(&format!("{} is not one Chopmark wrote for this data directory", dir.join(MARKER).display())), "{folder}: {said}");
+            assert!(!said.contains("run:") && !said.contains("rm") && !said.contains("mv "), "{folder}: {said}");
+            assert!(!said.contains("elsewhere") && !said.contains("victim"), "{folder}: {said}");
+            assert_eq!(before_init(&dir), pending(&dir), "{folder}");
+        }
+        for folder in [at(own), at(&format!("{own}-2")), at(&format!("{own}-1000"))] {
+            with_marker(&dir, &folder);
+            assert!(pending_text(&dir).unwrap().starts_with("init --replace stopped before it finished"), "{folder}");
+        }
+        // serve asks the same function, under its lock and before it opens the records.
+        let serve = include_str!("serve.rs");
+        let place = |words: &str| serve.find(words).unwrap_or_else(|| panic!("{words}"));
+        assert!(place("lock_data_dir(dir)?") < place("crate::config::odd_changes(dir)"));
+        assert!(place("crate::config::odd_changes(dir)") < place("crate::replace::pending(dir)"));
+        assert!(place("crate::replace::pending(dir)") < place("ChangeService::new("));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_named_in_another_way_still_gets_the_commands_and_they_name_it_as_now() {
+        let dir = directory();
+        let other = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &other).unwrap();
+        let own = "moved-aside-2026-12-12T00-00-00Z";
+        fs::create_dir(dir.join(own)).unwrap();
+        with_marker(&dir, &other.join(own).to_string_lossy());
+        let said = pending_text(&dir).unwrap();
+        assert!(said.contains(&format!("rmdir {}", dir.join(own).display())), "{said}");
+        assert!(!said.contains(&other.display().to_string()), "{said}");
+        fs::remove_file(&other).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_aside_entry_that_is_a_link_or_a_file_gets_no_commands() {
+        let dir = directory();
+        let folder = dir.join("moved-aside-2026-12-12T00-00-00Z");
+        let outside = dir.with_extension("outside");
+        fs::create_dir_all(outside.join("changes")).unwrap();
+        fs::write(outside.join("config.json"), "keep").unwrap();
+        with_marker(&dir, &folder.to_string_lossy());
+        for (what, make) in [
+            ("a link, not a folder", Box::new(|| std::os::unix::fs::symlink(&outside, &folder).unwrap()) as Box<dyn Fn()>),
+            ("a link, not a folder", Box::new(|| std::os::unix::fs::symlink(outside.join("none"), &folder).unwrap())),
+            ("not a folder", Box::new(|| fs::write(&folder, "").unwrap())),
+        ] {
+            make();
+            let said = pending_text(&dir).unwrap();
+            assert!(said.starts_with(&format!("{} is {what}.", folder.display())), "{said}");
+            assert!(!said.contains("run:") && !said.contains("rm ") && !said.contains("rmdir") && !said.contains("mv "), "{said}");
+            assert!(!said.contains(&outside.display().to_string()), "{said}");
+            assert_eq!(before_init(&dir), pending(&dir));
+            fs::remove_file(&folder).unwrap();
+        }
+        assert_eq!(fs::read_to_string(outside.join("config.json")).unwrap(), "keep");
+        fs::remove_dir_all(&outside).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

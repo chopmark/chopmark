@@ -309,15 +309,15 @@ pub fn default_dir() -> PathBuf {
     }
 }
 
-/// Why init does not use the default data directory: `.chopmark` in the current folder is itself
-/// a link, which a cloned repository can hold. A directory the person names, with --dir or
-/// CHOPMARK_DIR, may be a link.
-pub fn default_dir_is_a_link(dir: &Path) -> Option<String> {
+/// Why `command` (init or serve) does not use the default data directory: `.chopmark` in the
+/// current folder is itself a link, which a cloned repository can hold. A directory the person
+/// names, with --dir or CHOPMARK_DIR, may be a link.
+pub fn default_dir_is_a_link(dir: &Path, command: &str) -> Option<String> {
     let named = std::env::var("CHOPMARK_DIR").is_ok_and(|d| !d.is_empty());
     let link = fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
     (!named && link).then(|| {
         format!(
-            "{} is a link, so init will not use it as the data directory. It can come with a cloned repository, and Chopmark would keep its passwords in the folder it points to. If you made the link, run init again with --dir and the real path of that folder. If not, remove the link. Nothing was changed.",
+            "{} is a link, so {command} will not use it as the data directory. It can come with a cloned repository, and Chopmark would keep its passwords in the folder it points to. If you made the link, run {command} again with --dir and the real path of that folder. If not, remove the link. Nothing was changed.",
             dir.display()
         )
     })
@@ -346,6 +346,22 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why the data directory cannot be used: `changes` in it is there and is not a real folder.
+/// Records are read, written and removed in it, so a link that came with a cloned repository
+/// would let all three happen elsewhere (design section 32).
+pub fn odd_changes(dir: &Path) -> Option<String> {
+    let path = changes_dir(dir);
+    let kind = fs::symlink_metadata(&path).ok()?.file_type();
+    if kind.is_dir() {
+        return None;
+    }
+    let what = if kind.is_symlink() { "a link, not a folder" } else { "not a folder" };
+    Some(format!(
+        "{} is {what}. Chopmark keeps its change records in a real folder of its own there, and reads, writes and removes nothing through anything else. Look at what is there, and remove it if you did not put it there. To keep the records on another disk, move the whole data directory and name it with --dir. Nothing was changed.",
+        path.display()
+    ))
+}
+
 /// Creates the data directory and its changes folder, and flushes both folders
 /// and the folder above, so that no record is ever written into a folder a
 /// crash could lose (design section 15.1, finding 7).
@@ -353,18 +369,93 @@ pub fn ensure_data_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     set_mode(dir, 0o700)?;
     let changes = changes_dir(dir);
-    if !changes.exists() {
-        fs::create_dir_all(&changes)?;
-        set_mode(&changes, 0o700)?;
+    match fs::symlink_metadata(&changes) {
+        Ok(found) if found.is_dir() => {}
+        // Looked at before (`odd_changes`); it is not followed when it appears since.
+        Ok(_) => return Err(std::io::Error::other(format!("{} is not a folder", changes.display()))),
+        Err(_) => {
+            fs::create_dir(&changes)?;
+            set_mode(&changes, 0o700)?;
+        }
     }
-    let ignore = dir.join(".gitignore");
-    // Any entry of that name is left alone, a link to nothing included.
+    let ignore = own_gitignore(dir);
+    // Any entry of that name is left alone, a link to nothing included; init replaces a plain
+    // file that is not its own (`renew_own_gitignore`).
     if fs::symlink_metadata(&ignore).is_err() {
-        write_new_private(&ignore, b"# Chopmark data: connection strings and row images. Never commit.\n*\n")?;
+        write_new_private(&ignore, OWN_GITIGNORE)?;
     }
     sync_dir(parent_of(dir))?;
     sync_dir(dir)?;
     sync_dir(&changes)
+}
+
+/// What the data directory's own .gitignore holds: git takes nothing in the directory.
+const OWN_GITIGNORE: &[u8] = b"# Chopmark data: connection strings and row images. Never commit.\n*\n";
+
+pub fn own_gitignore(dir: &Path) -> PathBuf {
+    dir.join(".gitignore")
+}
+
+/// Puts Chopmark's own text in the data directory's .gitignore when another plain file is there,
+/// such as one of a cloned repository that ignores nothing. True when it was replaced. A
+/// directory without one gets it from `ensure_data_dir`.
+pub fn renew_own_gitignore(dir: &Path) -> Result<bool, String> {
+    let path = own_gitignore(dir);
+    match read_plain(&path).map_err(|e| format!("Could not read {}: {e}.", path.display()))? {
+        Found::Missing => Ok(false),
+        Found::Plain { content, .. } if content == OWN_GITIGNORE => Ok(false),
+        Found::Plain { .. } => write_atomic(&path, OWN_GITIGNORE).map(|_| true).map_err(|e| format!("Could not write {}: {e}.", path.display())),
+        Found::Odd(what) => Err(format!("{} is {what}.", path.display())),
+    }
+}
+
+/// What is at a path, a link not followed.
+pub enum Found {
+    Missing,
+    /// Not a plain file: what it is, for a sentence. It was not read.
+    Odd(&'static str),
+    Plain {
+        content: Vec<u8>,
+        mode: u32,
+    },
+}
+
+/// Reads a plain file, never through a link and without waiting on a named pipe. What was
+/// opened is what is checked.
+pub fn read_plain(path: &Path) -> std::io::Result<Found> {
+    use std::io::Read;
+    let odd = || fs::symlink_metadata(path).ok().and_then(|m| not_a_plain_file(m.file_type()));
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Missing),
+        // Not opened; the path is looked at only for the words.
+        Err(e) => return odd().map(Found::Odd).ok_or(e),
+    };
+    let found = file.metadata()?;
+    if let Some(what) = not_a_plain_file(found.file_type()) {
+        return Ok(Found::Odd(what));
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    Ok(Found::Plain { content, mode: mode_of(&found) })
+}
+
+#[cfg(unix)]
+fn mode_of(found: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    found.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_found: &fs::Metadata) -> u32 {
+    0
 }
 
 /// The folder a path is in; "." for a bare name, whose parent is the empty path
@@ -431,6 +522,30 @@ impl Steps for Disk {
     fn remove(&mut self, path: &Path) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// The real file system, for a file that keeps the mode it had.
+struct Keeping(u32);
+
+impl Steps for Keeping {
+    fn write_file(&mut self, path: &Path, content: &[u8]) -> std::io::Result<()> {
+        write_new_private(path, content)?;
+        set_mode(path, self.0).inspect_err(|_| self.remove(path))
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        Disk.rename(from, to)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        sync_dir(dir)
+    }
+    fn remove(&mut self, path: &Path) {
+        Disk.remove(path);
+    }
+}
+
+/// `write_atomic`, with the mode the file had.
+pub fn write_atomic_keeping(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    write_atomic_with(&mut Keeping(mode), path, content)
 }
 
 /// Flushes a folder's entries to the disk.

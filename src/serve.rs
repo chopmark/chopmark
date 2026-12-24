@@ -127,6 +127,11 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // One serve per data directory: a second one would mark the first one's
     // in-flight change as interrupted and could report a wrong outcome.
     let _lock = lock_data_dir(dir)?;
+    // Records are read, written and removed in the changes folder: never through a link
+    // (design section 32).
+    if let Some(why) = crate::config::odd_changes(dir) {
+        return Err(why.into());
+    }
     // init --replace stopped while moving another database's records aside: settle that
     // first, or this directory's configuration and records may not belong together
     // (design section 17, finding 2).
