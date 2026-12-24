@@ -3,9 +3,12 @@
 // the MCP client file and git. The Postgres flow is in engine/postgres/init.rs; each engine's
 // init is built from these.
 
-use crate::config::{Config, Found, TableSettings, config_path, ensure_data_dir, own_gitignore, parent_of, read_plain, renew_own_gitignore, write_atomic, write_atomic_keeping, write_new_private};
+use crate::config::{
+    Config, Found, TableSettings, config_path, ensure_data_dir, folded, own_gitignore, parent_of, read_plain, renew_own_gitignore, same_file, write_atomic,
+    write_atomic_keeping, write_new_private,
+};
 use crate::prompt::Io;
-use crate::term::{Line, Printer, Program, Refusal, wrap};
+use crate::term::{Line, Printer, Program, Refusal, visible, wrap};
 use crate::util::shell_word;
 use std::path::{Path, PathBuf};
 
@@ -253,13 +256,10 @@ pub(crate) fn git_lines(git: &GitIgnore, client: &Path, cwd: &Path) -> (String, 
         GitSays::NotIgnored => value.push_str(&format!("; {name} not ignored")),
     }
     match &git.says {
-        GitSays::Tracked { top, held } => steps.push((
-            format!(
-                "git tracks {}, so the next commit of it would record the agent token: a .gitignore entry does not apply to a tracked file. Stop tracking it before you commit, or move the client file with --client-config:",
-                held_name(held)
-            ),
-            vec![untrack_command(top, held, cwd)],
-        )),
+        GitSays::Tracked { .. } => steps.extend(git.tracked.iter().map(|(top, held)| {
+            let what = format!("git tracks {}, so the next commit of it would record the agent token: a .gitignore entry does not apply to a tracked file.", visible(&held_name(held)));
+            untrack_step(what, "Stop tracking it before you commit, or move the client file with --client-config:", top, held, cwd)
+        })),
         GitSays::NotIgnored if left => {
             steps.push((format!("git does not ignore {name}, so {name} could be committed, and it is the file for the agent token. Do not commit it."), vec![]));
         }
@@ -275,6 +275,16 @@ pub(crate) fn git_lines(git: &GitIgnore, client: &Path, cwd: &Path) -> (String, 
 /// The last part of a path as git holds it, for a sentence.
 fn held_name(held: &Path) -> String {
     held.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// What to do about one tracked path that is the file. A command only where the person sees every
+/// character of it, so that what they paste names exactly that path (ruling R6-17).
+fn untrack_step(what: String, then: &str, top: &Path, held: &Path, cwd: &Path) -> Step {
+    let command = untrack_command(top, held, cwd);
+    if command.chars().any(|c| crate::term::hidden(c) || c == char::REPLACEMENT_CHARACTER) {
+        return (format!("{what} Its path holds a character that does not show as it is, so init prints no command for it. Remove that file from git by hand before you commit, and keep it on the disk."), vec![]);
+    }
+    (format!("{what} {then}"), vec![command])
 }
 
 /// The command that makes git stop tracking `held`, a path from the repository's folder `top` as
@@ -304,22 +314,25 @@ fn untrack_command(top: &Path, held: &Path, cwd: &Path) -> String {
 /// passwords: git tracks it, so that the data directory's own .gitignore does not apply to it,
 /// does not ignore it, or gave no clear answer. `who` is what the engine calls the two: roles,
 /// accounts.
-fn config_step(says: &GitSays, options: &InitOptions, who: &str) -> Option<Step> {
+fn config_steps(asked: &Asked, options: &InitOptions, who: &str) -> Vec<Step> {
     let shown = shown_path(&config_path(&options.dir), &options.cwd);
-    match says {
-        GitSays::Tracked { top, held } => {
-            // Named as git holds it where that differs only in letter case.
-            let named = if shown.ends_with(&held_name(held)) { shown } else { held.display().to_string() };
-            Some((
-                format!(
-                    "git tracks {named}, so the next commit of it would record the {who}' passwords, which it holds: a .gitignore entry does not apply to a tracked file. Stop tracking it before you commit:"
-                ),
-                vec![untrack_command(top, held, &options.cwd)],
-            ))
-        }
-        GitSays::NotIgnored => Some((format!("{shown} is not ignored by git, so it could be committed, and it holds the {who}' passwords. Do not commit it."), vec![])),
-        GitSays::Unsure(unsure) => Some(unsure.step(&shown, &format!("the {who}' passwords"), &options.cwd)),
-        GitSays::Ignored | GitSays::NotRepository => None,
+    match &asked.says {
+        GitSays::Tracked { .. } => asked
+            .tracked
+            .iter()
+            .map(|(top, held)| {
+                // Named as git holds it where that is another name of the file.
+                let named = if shown.ends_with(&held_name(held)) { shown.clone() } else { held.display().to_string() };
+                let what = format!(
+                    "git tracks {}, so the next commit of it would record the {who}' passwords, which it holds: a .gitignore entry does not apply to a tracked file.",
+                    visible(&named)
+                );
+                untrack_step(what, "Stop tracking it before you commit:", top, held, &options.cwd)
+            })
+            .collect(),
+        GitSays::NotIgnored => vec![(format!("{shown} is not ignored by git, so it could be committed, and it holds the {who}' passwords. Do not commit it."), vec![])],
+        GitSays::Unsure(unsure) => vec![unsure.step(&shown, &format!("the {who}' passwords"), &options.cwd)],
+        GitSays::Ignored | GitSays::NotRepository => vec![],
     }
 }
 
@@ -371,10 +384,10 @@ pub(crate) fn project_files(options: &InitOptions, who: &str, renewed: bool, mcp
         rows.push((shown_path(&own_gitignore(&options.dir), cwd), "replaced: it was not the one Chopmark writes".into()));
     }
     // What git does say comes before what it does not.
-    let of_config = ask_git(&config_path(&options.dir));
-    let sure = !matches!(of_config, GitSays::Unsure(_));
-    let of_config = config_step(&of_config, options, who);
-    let mut steps: Vec<Step> = of_config.iter().filter(|_| sure).cloned().collect();
+    let of_config = ask_every(&config_path(&options.dir));
+    let sure = !matches!(of_config.says, GitSays::Unsure(_));
+    let mut of_config = config_steps(&of_config, options, who);
+    let mut steps: Vec<Step> = if sure { std::mem::take(&mut of_config) } else { vec![] };
     let (mut by_hand, mut client) = (None, None);
     if options.client.as_deref() == Some("claude") {
         let path = cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json"));
@@ -392,7 +405,7 @@ pub(crate) fn project_files(options: &InitOptions, who: &str, renewed: bool, mcp
         steps.extend(more);
         client = by_hand.is_none().then_some(path);
     }
-    steps.extend(of_config.filter(|_| !sure));
+    steps.extend(of_config);
     let mut files = vec![Line::blank(), Line::heading("Files")];
     files.extend(crate::term::columns(2, &rows, 32));
     if !steps.is_empty() {
@@ -514,14 +527,19 @@ pub(crate) enum GitSays {
     Unsure(Unsure),
 }
 
-/// Why git gave no clear answer, and where to ask it.
+/// What every repository the file is under says of it: the answer, and each path they track that is
+/// the file, with the repository's folder (ruling R6-15). `Tracked` names the first of them.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    says: GitSays,
+    tracked: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Why git gave no clear answer, and for which folder.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Unsure {
     why: String,
-    /// The folder the commands to check run in.
     folder: PathBuf,
-    /// The file, from there.
-    file: PathBuf,
     /// The folder only looks like a repository: git would take its settings from files that can
     /// have come with a clone, and one of them names a program that git runs.
     planted: bool,
@@ -531,23 +549,20 @@ const NO_GIT: &str = "git could not be run";
 const NO_ANSWER: &str = "git did not answer";
 
 impl Unsure {
-    /// The cautious warning (ruling R6-10): what could not be confirmed, what the file holds, and
-    /// how to check.
+    /// The cautious warning (rulings R6-10 and R6-14): what could not be confirmed, why, and what
+    /// the file holds. No command: a person would run it where init itself does not trust what git
+    /// reads, and in a folder that looks like a repository git runs programs the folder names.
     fn step(&self, shown: &str, holds: &str, cwd: &Path) -> Step {
-        let file = self.file.to_string_lossy();
-        let here = std::fs::canonicalize(cwd).is_ok_and(|c| c == self.folder);
-        let git = format!(
-            "{}git{}",
-            if self.planted { "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false " } else { "" },
-            if here { String::new() } else { format!(" -C {}", shell_word(&self.folder.display().to_string())) }
-        );
-        (
+        let what = format!("init could not confirm that {} is kept out of git: {}. It is the file for {holds}", visible(shown), visible(&self.why));
+        let then = if self.planted {
+            let folder = if std::fs::canonicalize(cwd).is_ok_and(|c| c == self.folder) { "this folder" } else { "that folder" };
             format!(
-                "init could not confirm that {shown} is kept out of git: {}. It is the file for {holds}: do not commit it before you have checked. git keeps it out when the first command prints nothing and the second prints its name:",
-                self.why
-            ),
-            vec![format!("{git} ls-files -- {}", shell_word(&format!(":(icase){file}"))), format!("{git} check-ignore -- {}", shell_word(&file))],
-        )
+                ": do not commit it before you have checked. Any git command run in {folder} would use the folder's own configuration, which can name programs for git to run, and it can have come with a cloned repository. Look at the folder first, or check from a folder you trust."
+            )
+        } else {
+            ": do not commit it before you have checked that git ignores it and does not track it.".to_string()
+        };
+        (what + &then, vec![])
     }
 }
 
@@ -558,33 +573,57 @@ fn holds_git_entry(dir: &Path) -> bool {
 /// Whether git could take the folder itself for a repository, a bare one: what git looks for is
 /// there. A cloned repository can hold such files in any of its folders.
 fn looks_like_a_repository(dir: &Path) -> bool {
+    seen_of_a_repository(dir).is_some()
+}
+
+/// What git would take the folder for a bare repository by, in words.
+fn seen_of_a_repository(dir: &Path) -> Option<&'static str> {
     let there = |name: &str| dir.join(name).symlink_metadata().is_ok();
-    there("HEAD") && (there("commondir") || (there("objects") && there("refs")))
+    match (there("HEAD"), there("objects") && there("refs"), there("commondir")) {
+        (true, true, _) => Some("HEAD, objects and refs"),
+        (true, false, true) => Some("HEAD and commondir"),
+        _ => None,
+    }
 }
 
 /// Asks git whether the file is kept out of every repository it is under. Each folder above it
 /// that holds a `.git` entry is asked from that folder itself: from the file's own folder git can
 /// find another repository, or refuse, when files that came with a clone make a folder between
 /// look like one. Nothing is changed.
+pub(crate) fn ask_every(path: &Path) -> Asked {
+    let mut tracked = Vec::new();
+    let says = ask_each(path, &mut tracked);
+    Asked { says: tracked.first().map_or(says, |(top, held)| GitSays::Tracked { top: top.clone(), held: held.clone() }), tracked }
+}
+
+#[cfg(test)]
 pub(crate) fn ask_git(path: &Path) -> GitSays {
+    ask_every(path).says
+}
+
+/// The answer of the repositories that do not track the file; what the others track goes to `tracked`.
+fn ask_each(path: &Path, tracked: &mut Vec<(PathBuf, PathBuf)>) -> GitSays {
     let name = PathBuf::from(path.file_name().unwrap_or_default());
     let folder = match std::fs::canonicalize(parent_of(path)) {
         Ok(folder) => folder,
-        Err(e) => return GitSays::Unsure(Unsure { why: format!("its folder could not be read ({e})"), folder: parent_of(path).to_path_buf(), file: name, planted: false }),
+        Err(e) => return GitSays::Unsure(Unsure { why: format!("its folder could not be read ({e})"), folder: parent_of(path).to_path_buf(), planted: false }),
     };
     let file = folder.join(name_on_disk(&folder, &name));
     let (mut innermost, mut ignored, mut unsure) = (true, None, None);
     for top in folder.ancestors() {
         let below = file.strip_prefix(top).unwrap_or(&file).to_path_buf();
         if !holds_git_entry(top) {
-            if innermost && unsure.is_none() && looks_like_a_repository(top) {
-                let why = format!("the folder {} looks like a git repository itself", top.display());
-                unsure = Some(Unsure { why, folder: top.to_path_buf(), file: below, planted: true });
+            if innermost
+                && unsure.is_none()
+                && let Some(seen) = seen_of_a_repository(top)
+            {
+                let why = format!("the folder {} looks like a git repository itself (it holds {seen})", top.display());
+                unsure = Some(Unsure { why, folder: top.to_path_buf(), planted: true });
             }
             continue;
         }
         match ask_repository(top, &file, &below, ignored.is_none()) {
-            Ok(Answer::Tracked(held)) => return GitSays::Tracked { top: top.to_path_buf(), held },
+            Ok(Answer::Tracked(held)) => tracked.extend(held.into_iter().map(|held| (top.to_path_buf(), held))),
             Ok(Answer::Untracked(answer)) => ignored = ignored.or(answer),
             // One without files of its own around a repository that has them records nothing.
             Ok(Answer::Bare) if !innermost => {}
@@ -592,7 +631,7 @@ pub(crate) fn ask_git(path: &Path) -> GitSays {
                 // The folder that has the `.git` entry is the better one to ask in.
                 if unsure.as_ref().is_none_or(|u: &Unsure| u.planted) {
                     let why = other.err().unwrap_or_else(|| NO_ANSWER.into());
-                    unsure = Some(Unsure { why, folder: top.to_path_buf(), file: below, planted: false });
+                    unsure = Some(Unsure { why, folder: top.to_path_buf(), planted: false });
                 }
             }
         }
@@ -616,21 +655,10 @@ fn name_on_disk(folder: &Path, name: &Path) -> PathBuf {
     names().find(|n| same_file(&folder.join(n), &folder.join(name))).unwrap_or_else(|| name.to_path_buf())
 }
 
-/// Whether two paths name one entry of the disk, a link not followed.
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!((a.symlink_metadata(), b.symlink_metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
-}
-
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
 /// What one repository says of the file.
 enum Answer {
-    Tracked(PathBuf),
+    /// Every path it tracks that is the file.
+    Tracked(Vec<PathBuf>),
     /// Whether it is ignored, when that was asked.
     Untracked(Option<bool>),
     /// The repository has no files of its own.
@@ -668,19 +696,28 @@ fn ask_repository(top: &Path, file: &Path, below: &Path, ask_ignored: bool) -> R
     if std::fs::canonicalize(&found).ok().as_deref() != Some(top) {
         return Err(format!("git answers for {} there, not for {}", found.display(), top.display()));
     }
-    // Every tracked path with this name, in any letter case; the disk says which is this file.
+    // Every tracked path whose name could be this one; the disk says which are this file. git
+    // itself folds only ASCII letters, and a disk folds more (`ſ` for `s`), so git also lists each
+    // name that is not all ASCII.
     let mut question = words("ls-files -z --");
     let pattern = any_case_pattern(below);
-    question.push(std::ffi::OsStr::new(&pattern));
+    question.extend([std::ffi::OsStr::new(&pattern), std::ffi::OsStr::new(":(glob)**/*[! -~]*")]);
     let listed = ask(&question, b"")?;
     if !listed.status.success() {
         return Err(NO_ANSWER.into());
     }
-    let held = listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(path_of).find(|held| {
-        let same_words = || held.to_string_lossy().to_lowercase() == below.to_string_lossy().to_lowercase();
-        held == below || same_file(&top.join(held), file) || (file.symlink_metadata().is_err() && same_words())
-    });
-    if let Some(held) = held {
+    let (on_disk, wanted, depth) = (file.symlink_metadata().is_ok(), folded(&below.to_string_lossy()), below.components().count());
+    let mut held: Vec<PathBuf> = Vec::new();
+    for path in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(path_of) {
+        let name = folded(&path.to_string_lossy());
+        // An accent can be written in two ways, which only the disk compares.
+        let alike = name == wanted || (!(name.is_ascii() && wanted.is_ascii()) && path.components().count() == depth);
+        // A path in conflict is listed once for each side.
+        if alike && !held.contains(&path) && (path == below || same_file(&top.join(&path), file) || (!on_disk && name == wanted)) {
+            held.push(path);
+        }
+    }
+    if !held.is_empty() {
         return Ok(Answer::Tracked(held));
     }
     if !ask_ignored {
@@ -758,6 +795,7 @@ pub struct GitIgnore {
     pub file: PathBuf,
     pub did: Did,
     says: GitSays,
+    tracked: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Adds the client file to the .gitignore beside it (creating it if absent), so the
@@ -767,7 +805,8 @@ pub struct GitIgnore {
 /// tracked file.
 pub fn ignore_in_git(path: &Path) -> GitIgnore {
     let (file, did) = add_to_gitignore(path);
-    GitIgnore { file, did, says: ask_git(path) }
+    let Asked { says, tracked } = ask_every(path);
+    GitIgnore { file, did, says, tracked }
 }
 
 /// Adds `/<name>` to the .gitignore beside the file, and says what it did. A plain file is
@@ -935,13 +974,9 @@ mod tests {
         let GitSays::Unsure(unsure) = ask_git(&file) else { panic!("a clear answer") };
         let (text, commands) = unsure.step(".mcp.json", "the agent token", &project);
         assert!(text.starts_with("init could not confirm that .mcp.json is kept out of git: the folder ") && text.contains("the agent token"), "{text}");
-        // What it says to run does not run a program the folder names.
-        let ran = root.join("ran");
-        std::fs::write(project.join("config"), format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"touch '{}';false\"\n", ran.display())).unwrap();
-        for command in &commands {
-            assert!(std::process::Command::new("/bin/sh").arg("-c").arg(command).current_dir(&project).env("GIT_CONFIG_GLOBAL", "/dev/null").output().is_ok());
-            assert!(!ran.exists(), "{command}");
-        }
+        // It gives no command: git run there would run a program the folder names.
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(text.contains("it holds HEAD, objects and refs") && text.contains("Any git command run in this folder would use the folder's own configuration") && text.contains("check from a folder you trust"), "{text}");
         std::fs::remove_dir_all(project.join("refs")).unwrap();
         // A `.git` that leads nowhere, in the folder or above it.
         std::fs::write(root.join(".git"), "gitdir: not-there\n").unwrap();

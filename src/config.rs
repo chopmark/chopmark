@@ -323,6 +323,23 @@ pub fn default_dir_is_a_link(dir: &Path, command: &str) -> Option<String> {
     })
 }
 
+/// A name without its letter case, as a disk may take it: `ſ` for `s` and `ﬁ` for `fi` as well.
+pub fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+/// Whether two paths name one entry of the disk, a link not followed.
+#[cfg(unix)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.symlink_metadata(), b.symlink_metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    folded(&a.to_string_lossy()) == folded(&b.to_string_lossy())
+}
+
 pub fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) }
 }
