@@ -107,6 +107,15 @@ const AFTER_BASELINE = [
   // of "Needs a look" is stable (R39).
   { file: 'close-lock-held.test.ts', ruling: 'R33' },
   { file: 'inbox-order.test.ts', ruling: 'R39' },
+  // The third security audit (design section 31): the marker tables while init runs, SQL/JSON
+  // expressions, and a default operator class added for a built-in type.
+  { file: 'marker-gap.test.ts', ruling: 'PG-L1' },
+  { file: 'json-code.test.ts', ruling: 'PG-L2' },
+  { file: 'json-operator-class.test.ts', ruling: 'PG-L3' },
+  { file: 'operator-class-reach.test.ts', ruling: 'PG-L2' },
+  { file: 'foreign-key-cast.test.ts', ruling: 'PG-L4' },
+  { file: 'primary-key-cast.test.ts', ruling: 'PG-L4' },
+  { file: 'cast-through-built-in.test.ts', ruling: 'PG-L4' },
 ];
 
 function arg(name) {

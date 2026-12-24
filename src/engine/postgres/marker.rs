@@ -313,6 +313,15 @@ pub struct BeforeInit {
     /// chopmark.applied exists without the seal column: a table release 0.3.0 made, or one
     /// that lost the column, which init's ALTER TABLE puts back.
     pub applied_without_seal: bool,
+    /// What exists already: "chopmark" for the schema, "applied", "installation".
+    pub present: Vec<String>,
+}
+
+impl BeforeInit {
+    /// What exists already, or init's refusal when something of it is not as init makes it.
+    pub fn refuse(self) -> Result<Vec<String>, crate::term::Refusal> {
+        if self.differences.is_empty() { Ok(self.present) } else { Err(crate::term::Refusal(before_init_refusal(&self.differences))) }
+    }
 }
 
 /// Before init runs any statement that reads or writes them (design section 22.11): a
@@ -325,7 +334,7 @@ pub struct BeforeInit {
 pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<BeforeInit, PgError> {
     let owners = conn.catalog_query(OWNERS, &[]).await?.rows;
     if owners.is_empty() {
-        return Ok(BeforeInit { differences: Vec::new(), applied_without_seal: false });
+        return Ok(BeforeInit { differences: Vec::new(), applied_without_seal: false, present: Vec::new() });
     }
     let mut out = Vec::new();
     for r in &owners {
@@ -341,7 +350,189 @@ pub async fn check_before_init(conn: &mut Conn, operator: &str) -> Result<Before
     }
     let rows = conn.catalog_query(QUERY, &[]).await?.rows;
     out.extend(compare(&rows, false).into_iter().map(|d| Difference { text: d.text, fix: None }));
-    Ok(BeforeInit { differences: out, applied_without_seal: applied_without_seal(&rows) })
+    let present = owners.iter().map(|r| cell(r, 1)).collect();
+    Ok(BeforeInit { differences: out, applied_without_seal: applied_without_seal(&rows), present })
+}
+
+/// `check_before_init` inside init's transaction (design section 31.1). When something
+/// differs, the grants of other roles are named with it.
+pub async fn check_in_init(conn: &mut Conn, operator: &str, own: (&str, &str)) -> Result<BeforeInit, PgError> {
+    let mut found = check_before_init(conn, operator).await?;
+    if !found.differences.is_empty() {
+        // PUBLIC's grants are left out: init's SQL has not taken them away yet.
+        let grants = other_grants(conn, operator, own, &found.present, false).await?;
+        found.differences.extend(grants.differences);
+    }
+    Ok(found)
+}
+
+/// Every grant on the chopmark schema, the marker tables and their columns: what it is on
+/// ("schema" or "table", its name, the column or empty), the grantee's OID and name (0 is
+/// PUBLIC), the privilege, whether with grant option, and whether the owner's default
+/// privileges give the same, for every schema and for this one.
+const GRANTS: &str = "
+SELECT o.kind, o.name, o.col, a.grantee::pg_catalog.text, COALESCE(r.rolname::pg_catalog.text, ''), a.privilege_type::pg_catalog.text, a.is_grantable,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_default_acl d CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) x
+                WHERE d.defaclrole = o.owner AND d.defaclobjtype = o.objtype AND d.defaclnamespace = 0
+                  AND x.grantee = a.grantee AND x.privilege_type = a.privilege_type),
+       EXISTS (SELECT 1 FROM pg_catalog.pg_default_acl d CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) x
+                WHERE d.defaclrole = o.owner AND d.defaclobjtype = o.objtype AND d.defaclnamespace = o.nsp
+                  AND x.grantee = a.grantee AND x.privilege_type = a.privilege_type)
+  FROM (
+    SELECT 'schema' AS kind, n.nspname::pg_catalog.text AS name, '' AS col, n.nspacl AS acl, n.nspowner AS owner, 'n'::pg_catalog.\"char\" AS objtype, n.oid AS nsp
+      FROM pg_catalog.pg_namespace n WHERE n.nspname = 'chopmark'
+    UNION ALL
+    SELECT 'table', c.relname::pg_catalog.text, '', c.relacl, c.relowner, 'r'::pg_catalog.\"char\", n.oid
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
+    UNION ALL
+    SELECT 'table', c.relname::pg_catalog.text, t.attname::pg_catalog.text, t.attacl, c.relowner, 'c'::pg_catalog.\"char\", n.oid
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute t ON t.attrelid = c.oid AND NOT t.attisdropped
+     WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
+  ) o
+ CROSS JOIN LATERAL pg_catalog.aclexplode(o.acl) a
+  LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+ ORDER BY 1, 2, 3, 5, 4, 6";
+
+/// The grants init refuses, and what its refusal says of them besides.
+pub struct OtherGrants {
+    pub differences: Vec<Difference>,
+    /// They let a role read the marker tables, and nothing else (SELECT, with or without USAGE).
+    read_only: bool,
+    /// What else the offered change of the operator's default privileges reaches, or empty.
+    also: String,
+    /// A REVOKE offered has CASCADE.
+    cascade: bool,
+}
+
+impl OtherGrants {
+    /// What the SQL offered takes away besides the rights listed, in sentences, or empty.
+    pub fn besides(&self) -> String {
+        let mut out = String::new();
+        if !self.also.is_empty() {
+            out.push_str(&format!(" A right above comes from a default of the role running init. Revoking that default, as below, also takes it away for {}.", self.also));
+        }
+        if self.cascade {
+            out.push_str(" Where a statement below ends in CASCADE, it also takes away what that role granted to others.");
+        }
+        out
+    }
+}
+
+/// The grants on the chopmark schema and the marker tables that init refuses (design section
+/// 22.11), read on this connection. `present`: what was there before init's SQL. `public`:
+/// whether PUBLIC's grants count.
+pub async fn other_grants(conn: &mut Conn, operator: &str, own: (&str, &str), present: &[String], public: bool) -> Result<OtherGrants, PgError> {
+    let rows = conn.catalog_query(GRANTS, &[]).await?.rows;
+    Ok(refused_grants(&rows, operator, own, present, public))
+}
+
+/// Whether init gives this right to the writer of an installation, and the name has the form
+/// init gives a writer: another installation in the same database (another --role-prefix).
+/// Init gives a reader nothing here.
+fn of_another_installation(role: &str, kind: &str, name: &str, column: &str, privilege: &str, grantable: bool) -> bool {
+    let named = role.strip_suffix("_writer").is_some_and(|prefix| !prefix.is_empty()) && crate::sql::quote_own_name(role).is_ok();
+    let given = if kind == "schema" {
+        crate::privileges::expected_schema(role, ("", role), name, &[])
+    } else {
+        crate::privileges::expected(role, ("", role), "chopmark", name, &[])
+    };
+    named && column.is_empty() && !grantable && given.contains(privilege)
+}
+
+/// The rows of GRANTS that init refuses, one difference for each role, object and column. The
+/// operator's own, and those of this installation's two roles (which `privileges::check`
+/// judges), are not among them.
+fn refused_grants(rows: &[Vec<Cell>], operator: &str, own: (&str, &str), present: &[String], public: bool) -> OtherGrants {
+    let yes = |r: &[Cell], i: usize| cell(r, i) == "t";
+    let mut groups: Vec<([String; 5], Vec<&Vec<Cell>>)> = Vec::new();
+    for r in rows {
+        let [kind, name, column, oid, role, privilege] = [0, 1, 2, 3, 4, 5].map(|i| cell(r, i));
+        let everyone = oid == "0";
+        let passed = if everyone {
+            !public
+        } else {
+            role == operator || role == own.0 || role == own.1 || of_another_installation(&role, &kind, &name, &column, &privilege, yes(r, 6))
+        };
+        if passed {
+            continue;
+        }
+        let key = [kind, name, column, oid, role];
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, held)) => held.push(r),
+            None => groups.push((key, vec![r])),
+        }
+    }
+    let quote = |name: &str| crate::sql::quote_unseen(&crate::sql::Ident::from_catalog(name.to_string()));
+    let mut out = Vec::new();
+    for ([kind, name, column, oid, role], held) in &groups {
+        let (who, to) = match (oid.as_str(), role.as_str()) {
+            ("0", _) => ("PUBLIC (every role)".to_string(), "PUBLIC".to_string()),
+            (oid, "") => (format!("the role with OID {oid}"), String::new()),
+            (_, role) => (crate::sql::shown_name_unseen(role), quote(role)),
+        };
+        let words: Vec<String> = held.iter().map(|r| if yes(r, 6) { format!("{} (with grant option)", cell(r, 5)) } else { cell(r, 5) }).collect();
+        let object = match (kind.as_str(), column.as_str()) {
+            ("schema", _) => format!("the schema {}", quoted(name)),
+            (_, "") => format!("chopmark.{name}"),
+            (_, column) => format!("the column {} of chopmark.{name}", quoted(column)),
+        };
+        let mut fixes = Vec::new();
+        if !to.is_empty() {
+            // What was not there before this SQL is gone with the rollback, and so is the grant.
+            if present.contains(name) {
+                let list: Vec<String> = held.iter().map(|r| if column.is_empty() { cell(r, 5) } else { format!("{} ({})", cell(r, 5), quote(column)) }).collect();
+                let on = if kind == "schema" { "SCHEMA chopmark".to_string() } else { format!("TABLE chopmark.{name}") };
+                let cascade = if held.iter().any(|r| yes(r, 6)) { " CASCADE" } else { "" };
+                fixes.push(format!("REVOKE {} ON {on} FROM {to}{cascade};", list.join(", ")));
+            }
+            for (i, within) in [(7, ""), (8, " IN SCHEMA chopmark")] {
+                let list: Vec<String> = held.iter().filter(|r| yes(r, i)).map(|r| cell(r, 5)).collect();
+                if !list.is_empty() {
+                    let kinds = if kind == "schema" { "SCHEMAS" } else { "TABLES" };
+                    fixes.push(format!("ALTER DEFAULT PRIVILEGES FOR ROLE {}{within} REVOKE {} ON {kinds} FROM {to};", quote(operator), list.join(", ")));
+                }
+            }
+        }
+        out.push(Difference { text: format!("{who} holds {} on {object}", words.join(", ")), fix: (!fixes.is_empty()).then(|| fixes.join(" ")) });
+    }
+    let held = |privilege: &str| groups.iter().flat_map(|(_, rows)| rows).any(|r| cell(r, 5) == privilege);
+    let read_only = held("SELECT") && groups.iter().flat_map(|(_, rows)| rows).all(|r| ["SELECT", "USAGE"].contains(&cell(r, 5).as_str()));
+    let default = |i: usize, kind: &str| groups.iter().any(|(k, rows)| k[0] == kind && rows.iter().any(|r| yes(r, i)));
+    let mut also = Vec::new();
+    if default(7, "schema") {
+        also.push("every other schema the role running init makes later");
+    }
+    if default(7, "table") {
+        also.push("every other table the role running init makes later");
+    } else if default(8, "table") {
+        also.push("any other table the role running init makes later in the schema chopmark");
+    }
+    let cascade = out.iter().any(|d| d.fix.as_ref().is_some_and(|f| f.contains(" CASCADE;")));
+    OtherGrants { differences: out, read_only, also: also.join(", and for "), cascade }
+}
+
+/// What init says, after rolling its SQL back, when another role holds a right on the marker
+/// schema or tables.
+pub fn grants_refusal(grants: &OtherGrants) -> Vec<Line> {
+    let (texts, mut fixes) = parts(&grants.differences);
+    fixes.dedup();
+    let mut after = if grants.read_only {
+        "With this a role can read the installation id or the rows of applied changes, not change them or add code. init refuses it all the same: only the role running init and Chopmark's own roles may hold a right there."
+    } else {
+        "With such a right a role can add code that runs as the role running init, or read or write what Chopmark relies on. Only the role running init and Chopmark's own roles may hold one."
+    }
+    .to_string();
+    after.push_str(" Nothing was changed: the SQL was rolled back.");
+    after.push_str(&grants.besides());
+    crate::term::listed_error(
+        "Another role holds a right on the schema \"chopmark\" or on a table in it.",
+        &texts,
+        &after,
+        if fixes.is_empty() { "" } else { "Take the rights away, then run init again:" },
+        &fixes,
+    )
 }
 
 /// What init says, running nothing, when a chopmark schema made before it is not as
@@ -372,12 +563,13 @@ pub fn sentence(differences: &[Difference]) -> String {
 }
 
 /// What init says, after rolling its SQL back, when the marker tables differ.
-pub fn init_refusal(differences: &[Difference]) -> Vec<Line> {
+/// `besides`: what the SQL offered for the grants among them also takes away.
+pub fn init_refusal(differences: &[Difference], besides: &str) -> Vec<Line> {
     let (texts, fixes) = parts(differences);
     crate::term::listed_error(
         "chopmark.applied and chopmark.installation are not as init makes them.",
         &texts,
-        "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back.",
+        &format!("{}{besides}", "Whether a change was applied is read from these tables, so they must be ordinary, logged tables with their columns and constraints, and no triggers, rules or row security. Nothing was changed: the SQL was rolled back."),
         if fixes.is_empty() { "" } else { "An administrator can put them right:" },
         &fixes,
     )
@@ -403,6 +595,89 @@ pub fn parts(differences: &[Difference]) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grant(kind: &str, name: &str, column: &str, role: &str, privilege: &str, flags: [&str; 3]) -> Vec<Cell> {
+        let oid = if role == "PUBLIC" { "0" } else { "20000" };
+        let role = if role == "PUBLIC" { "" } else { role };
+        [kind, name, column, oid, role, privilege, flags[0], flags[1], flags[2]].iter().map(|c| Some(c.to_string())).collect()
+    }
+
+    #[test]
+    fn a_right_another_role_holds_on_the_marker_tables_is_refused_with_its_removal() {
+        let no = ["f", "f", "f"];
+        let there: Vec<String> = ["chopmark", "applied", "installation"].map(String::from).to_vec();
+        let judge = |rows: &[Vec<Cell>], present: &[String], public: bool| {
+            refused_grants(rows, "op", ("chopmark_reader", "chopmark_writer"), present, public)
+                .differences
+                .into_iter()
+                .map(|d| (d.text, d.fix.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let one = |row: Vec<Cell>| judge(&[row], &there, true);
+        let said = |text: &str, fix: &str| vec![(text.to_string(), fix.to_string())];
+        assert_eq!(
+            one(grant("table", "installation", "", "planter", "TRIGGER", no)),
+            said("planter holds TRIGGER on chopmark.installation", "REVOKE TRIGGER ON TABLE chopmark.installation FROM \"planter\";")
+        );
+        assert_eq!(
+            one(grant("schema", "chopmark", "", "planter", "CREATE", ["t", "f", "f"])),
+            said("planter holds CREATE (with grant option) on the schema \"chopmark\"", "REVOKE CREATE ON SCHEMA chopmark FROM \"planter\" CASCADE;")
+        );
+        assert_eq!(
+            one(grant("table", "installation", "id", "planter", "UPDATE", no)),
+            said("planter holds UPDATE on the column \"id\" of chopmark.installation", "REVOKE UPDATE (\"id\") ON TABLE chopmark.installation FROM \"planter\";")
+        );
+        // A table this SQL made is gone after the rollback: only the default privileges are left.
+        let by_default = [grant("table", "applied", "", "planter", "TRIGGER", ["f", "t", "f"])];
+        assert_eq!(
+            judge(&by_default, &[], true),
+            said("planter holds TRIGGER on chopmark.applied", "ALTER DEFAULT PRIVILEGES FOR ROLE \"op\" REVOKE TRIGGER ON TABLES FROM \"planter\";")
+        );
+        // What the refusal says besides: reading alone is not said to add code, and a change of
+        // the default privileges is said to reach other tables.
+        let refusal = |rows: &[Vec<Cell>]| {
+            let grants = refused_grants(rows, "op", ("chopmark_reader", "chopmark_writer"), &there, true);
+            (grants.read_only, grants.also.clone())
+        };
+        let usage = || grant("schema", "chopmark", "", "planter", "USAGE", no);
+        assert_eq!(refusal(&[usage(), grant("table", "applied", "", "planter", "SELECT", no)]), (true, String::new()));
+        assert!(!refusal(&[usage()]).0);
+        assert!(!refusal(&[grant("table", "applied", "", "planter", "SELECT", no), grant("table", "applied", "", "planter", "INSERT", no)]).0);
+        assert_eq!(refusal(&by_default), (false, "every other table the role running init makes later".to_string()));
+        assert_eq!(refusal(&[grant("table", "applied", "", "planter", "SELECT", ["f", "f", "t"])]).1, "any other table the role running init makes later in the schema chopmark");
+        let both = [grant("schema", "chopmark", "", "planter", "USAGE", ["f", "t", "f"]), grant("table", "applied", "", "planter", "SELECT", ["t", "f", "t"])];
+        let grants = refused_grants(&both, "op", ("chopmark_reader", "chopmark_writer"), &there, true);
+        assert_eq!(
+            grants.besides(),
+            " A right above comes from a default of the role running init. Revoking that default, as below, also takes it away for every other schema the role running init makes later, and for any other table the role running init makes later in the schema chopmark. Where a statement below ends in CASCADE, it also takes away what that role granted to others."
+        );
+        let everyone = [grant("table", "applied", "", "PUBLIC", "SELECT", no)];
+        assert_eq!(judge(&everyone, &there, true), said("PUBLIC (every role) holds SELECT on chopmark.applied", "REVOKE SELECT ON TABLE chopmark.applied FROM PUBLIC;"));
+        assert!(judge(&everyone, &there, false).is_empty());
+        // The operator, this installation's roles, and what init gives another one's writer.
+        for role in ["op", "chopmark_reader", "chopmark_writer"] {
+            assert!(one(grant("table", "applied", "", role, "DELETE", no)).is_empty(), "{role}");
+        }
+        for (kind, name, privilege) in [("schema", "chopmark", "USAGE"), ("table", "applied", "INSERT"), ("table", "applied", "SELECT"), ("table", "installation", "SELECT")] {
+            assert!(one(grant(kind, name, "", "other_writer", privilege, no)).is_empty(), "{name} {privilege}");
+            for role in ["other_reader", "_writer", "Other_writer", "planter"] {
+                assert_eq!(one(grant(kind, name, "", role, privilege, no)).len(), 1, "{role} {name} {privilege}");
+            }
+            assert_eq!(one(grant(kind, name, "", "other_writer", privilege, ["t", "f", "f"])).len(), 1, "{name} {privilege} with grant option");
+        }
+        for (kind, name, column, privilege) in [
+            ("schema", "chopmark", "", "CREATE"),
+            ("table", "installation", "", "INSERT"),
+            ("table", "installation", "", "TRIGGER"),
+            ("table", "applied", "", "UPDATE"),
+            ("table", "applied", "", "DELETE"),
+            ("table", "applied", "", "TRUNCATE"),
+            ("table", "applied", "", "REFERENCES"),
+            ("table", "applied", "digest", "SELECT"),
+        ] {
+            assert_eq!(one(grant(kind, name, column, "other_writer", privilege, no)).len(), 1, "{name} {column} {privilege}");
+        }
+    }
 
     #[test]
     fn the_pages_know_the_apply_that_met_a_lost_seal_column() {

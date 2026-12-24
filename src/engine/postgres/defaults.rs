@@ -388,8 +388,9 @@ fn alone(column: &ColumnInfo, node: &Node) -> Option<Filled> {
 }
 
 /// The nodes an expression that is immutable throughout may hold: none of them runs
-/// code other than the functions named in it.
-const PLAIN_NODES: [&str; 5] = ["CONST", "FUNCEXPR", "OPEXPR", "RELABELTYPE", "ARRAYEXPR"];
+/// code other than the functions named in it. JSONISPREDICATE is IS JSON, which only parses the
+/// value of its argument (design section 31.6); every other SQL/JSON node is refused.
+const PLAIN_NODES: [&str; 6] = ["CONST", "FUNCEXPR", "OPEXPR", "RELABELTYPE", "ARRAYEXPR", "JSONISPREDICATE"];
 
 /// Built in and IMMUTABLE throughout (A2, first bullet), or why not.
 fn immutable_throughout(column: &ColumnInfo, tree: &Node) -> Result<(), String> {
@@ -407,6 +408,9 @@ fn immutable_throughout(column: &ColumnInfo, tree: &Node) -> Result<(), String> 
     let calls = &column.default.calls;
     if let Some(f) = calls.iter().find(|f| !f.built_in) {
         return Err(format!("its default calls {}, which is not built into Postgres", f.signature));
+    }
+    if let Some(f) = calls.iter().find(|f| f.name == "satisfies_hash_partition") {
+        return Err(format!("its default calls {}, which runs the hash functions of the table it is given, and they can be a user's", f.signature));
     }
     let mutable = |f: &&CalledFunction| f.volatility != "i";
     if let Some(f) = calls.iter().filter(mutable).find(|f| !LISTED.contains(&f.name.as_str())).or_else(|| calls.iter().find(mutable)) {
@@ -458,6 +462,20 @@ fn computed_over_own_type(column: &ColumnInfo, tree: &Node) -> Option<String> {
     let name = column.default.types.iter().find(|t| t.oid == *oid).map_or_else(|| format!("with OID {oid}"), |t| t.name.clone());
     Some(format!(
         "its default computes a value of the type {name}, which is not built into Postgres; only a constant of such a type runs in a preview (a function over it can reach that type's own code)"
+    ))
+}
+
+/// Why a default that computes over a type an added operator family can serve may not run, or
+/// None (design section 31.7). A single constant and the listed time and uuid functions compare
+/// nothing, and are let through before this.
+fn served_by_added_family(column: &ColumnInfo, tree: &Node) -> Option<String> {
+    if unwrap(column, tree).name() == Some("CONST") {
+        return None;
+    }
+    let t = column.default.types.iter().find(|t| !t.class.is_empty())?;
+    Some(format!(
+        "its default computes a value of the type {}, which Postgres can compare, itself or a part of it, with the operator family {}, which is not built into Postgres or has a member that is not; a function over it can run that family's code",
+        t.name, t.class
     ))
 }
 
@@ -558,6 +576,10 @@ pub fn judge(column: &ColumnInfo) -> Judged {
     }
     if let Some(filled) = listed(column, &tree) {
         out.when_left_out = Ok(filled);
+        return out;
+    }
+    if let Some(why) = served_by_added_family(column, &tree) {
+        out.when_left_out = Err(why);
         return out;
     }
     out.when_left_out = immutable_throughout(column, &tree).map(|()| Filled::Constant);
@@ -756,7 +778,7 @@ mod tests {
         // range_eq over a user range whose subtype comparison is a user's.
         use crate::catalog::TypeInTree;
         let tree = "{OPEXPR :opno 3882 :opfuncid 3855 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({CONST :consttype 16500 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location 1 :constvalue 8 [ 0 0 0 0 0 0 0 0 ]} {CONST :consttype 16500 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location 2 :constvalue 8 [ 0 0 0 0 0 0 0 0 ]}) :location 3}";
-        let ty = |oid: &str, name: &str, built_in: bool, pseudo: bool, own: bool| TypeInTree { oid: oid.into(), name: name.into(), built_in, pseudo, own };
+        let ty = |oid: &str, name: &str, built_in: bool, pseudo: bool, own: bool| TypeInTree { oid: oid.into(), name: name.into(), built_in, pseudo, own, class: String::new() };
         let mut c = column("16", "column", tree, vec![f("3855", "range_eq", 2, "i")], vec![]);
         c.default.types = vec![ty("16", "boolean", true, false, true), ty("16500", "public.user_range", false, false, false)];
         assert!(judge(&c).when_left_out.unwrap_err().starts_with("its default holds a value of the type public.user_range, which is not built into Postgres"));
@@ -771,6 +793,40 @@ mod tests {
         let mut own = column("16500", "column", constant, vec![], vec![]);
         own.default.types = vec![ty("16500", "public.mood", false, false, true)];
         assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
+        // A built-in type that an added operator family can serve: the same.
+        let json = TypeInTree { class: "public.json_ops".into(), ..ty("114", "json", true, false, true) };
+        let over_json = tree.replace("16500", "114");
+        let mut c = column("16", "column", &over_json, vec![f("3855", "range_eq", 2, "i")], vec![]);
+        c.default.types = vec![ty("16", "boolean", true, false, true), json.clone()];
+        let why = judge(&c).when_left_out.unwrap_err();
+        assert!(why.starts_with("its default computes a value of the type json,") && why.contains("with the operator family public.json_ops, which is not built into Postgres"), "{why}");
+        own.default.types = vec![json];
+        assert_eq!(judge(&own).when_left_out, Ok(Filled::Constant));
+        // Immutable and built in, and still refused (design section 31.5).
+        let call = "{FUNCEXPR :funcid 5028 :funcresulttype 16 :funcretset false :funcvariadic false :funcformat 0 :funccollid 0 :inputcollid 0 :args <> :location 1}";
+        let hash = column("16", "column", call, vec![f("5028", "satisfies_hash_partition", 4, "i")], vec![]);
+        assert!(judge(&hash).when_left_out.unwrap_err().contains("runs the hash functions of the table it is given"));
+        // A SQL/JSON expression is no node a preview runs.
+        let built = column("114", "column", "{JSONCONSTRUCTOREXPR :type 1 :args <> :func <> :coercion <> :location 1}", vec![], vec![]);
+        assert!(judge(&built).when_left_out.unwrap_err().contains("(JSONCONSTRUCTOREXPR)"));
+        // But IS JSON is, as 16, 17 and 18 store it; what is inside its argument is still judged.
+        let is_json = |argument: &str, calls: Vec<CalledFunction>| {
+            judge(&column("16", "column", &format!("{{JSONISPREDICATE :expr {argument} :format <> :item_type 1 :unique_keys false :location 1}}"), calls, vec![])).when_left_out
+        };
+        let text = "{CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location 1 :constvalue 6 [ 24 0 0 0 123 125 ]}";
+        assert_eq!(is_json(text, vec![]), Ok(Filled::Constant));
+        for inside in ["JSONCONSTRUCTOREXPR", "JSONVALUEEXPR", "JSONEXPR", "JSONFORMAT", "JSONISPREDICATEX"] {
+            assert!(is_json(&format!("{{{inside} :a {text} :location 1}}"), vec![]).unwrap_err().contains(&format!("({inside})")), "{inside}");
+        }
+        assert!(is_json(&format!("{{COERCETODOMAIN :arg {text} :resulttype 16500 :location 1}}"), vec![]).is_err());
+        let call = format!("{{FUNCEXPR :funcid 16600 :funcresulttype 25 :args ({text}) :location 1}}");
+        let made = CalledFunction { built_in: false, ..f("16600", "made_text", 1, "i") };
+        assert!(is_json(&call, vec![made]).unwrap_err().contains("which is not built into Postgres"));
+        // Text that looks like a node, as Postgres escapes it, is no node.
+        let like = r"{JSONISPREDICATE :expr {PARAM :name \{JSONEXPR\ :op\ 1\} :location 1} :location 1}";
+        let mut names = Vec::new();
+        parse_tree(like).expect("read").names(&mut names);
+        assert_eq!(names, ["JSONISPREDICATE", "PARAM"]);
     }
 
     #[test]

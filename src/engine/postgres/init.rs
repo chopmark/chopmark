@@ -29,6 +29,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+/// The two statements after which init checks the marker schema and tables again. The lock
+/// keeps a trigger, a rule, statistics, a column's change or a new owner out until the
+/// transaction ends.
+const CREATE_SCHEMA: &str = "CREATE SCHEMA IF NOT EXISTS chopmark";
+const LOCK_MARKERS: &str = "LOCK TABLE chopmark.applied, chopmark.installation IN SHARE ROW EXCLUSIVE MODE";
+
 struct Statement {
     show: String,
     run: String,
@@ -945,17 +951,38 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     };
     let ran: Result<(crate::privileges::Access, Option<crate::replace::Plan>, bool), Refusal> = async {
         let sql = |e: PgError| Refusal(crate::term::error("The SQL failed and was rolled back.", &e.to_string()));
+        // Read committed whatever the role's default is: a check after a lock must see what was
+        // committed while init waited for the lock.
+        admin.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED").await.map_err(sql)?;
         admin.execute("BEGIN").await.map_err(sql)?;
+        // What of the marker schema and tables was there before this SQL made anything.
+        let mut present = Vec::new();
         for s in &statements {
             admin.execute(&s.run).await.map_err(sql)?;
+            // The check of before the questions, again (design section 31.1): once the schema is
+            // there, so that someone else's is refused by name; and once the marker tables are
+            // locked, before the INSERT, the first statement that can run a marker table's code.
+            if s.run == CREATE_SCHEMA || s.run == LOCK_MARKERS {
+                let found = crate::marker::check_in_init(admin, &me_name, (&roles.reader, &roles.writer)).await.map_err(sql)?.refuse()?;
+                if s.run == CREATE_SCHEMA {
+                    present = found;
+                }
+            }
         }
         // The marker tables, which CREATE TABLE IF NOT EXISTS keeps as they were when
         // they exist already, must be as init makes them (design section 18, finding 2).
         let checked = crate::marker::check(admin).await.map_err(sql)?;
-        let marker = checked.differences;
-        if !marker.is_empty() {
+        let mut marker = checked.differences;
+        // Who else holds a right on them, once init has taken away what it takes away.
+        let grants = crate::marker::other_grants(admin, &me_name, (&roles.reader, &roles.writer), &present, true).await.map_err(sql)?;
+        if !marker.is_empty() || !grants.differences.is_empty() {
             admin.execute("ROLLBACK").await.map_err(sql)?;
-            return Err(Refusal(crate::marker::init_refusal(&marker)));
+            if marker.is_empty() {
+                return Err(Refusal(crate::marker::grants_refusal(&grants)));
+            }
+            let besides = grants.besides();
+            marker.extend(grants.differences);
+            return Err(Refusal(crate::marker::init_refusal(&marker, &besides)));
         }
         let access = crate::privileges::check(admin, &roles.reader, &roles.writer, &me_name, &settings_list).await.map_err(sql)?;
         if !access.problems.is_empty() {
@@ -1657,7 +1684,7 @@ async fn build_statements(
             }
         }
     }
-    plain(&mut out, "CREATE SCHEMA IF NOT EXISTS chopmark".into());
+    plain(&mut out, CREATE_SCHEMA.into());
     plain(&mut out, "REVOKE ALL ON SCHEMA chopmark FROM PUBLIC".into());
     // Printed after two spaces, a table's columns stand four further in and its closing
     // bracket under the statement: the spaces are part of the statement that is sent.
@@ -1673,6 +1700,7 @@ async fn build_statements(
         &mut out,
         "CREATE TABLE IF NOT EXISTS chopmark.installation (\n      only_row   pg_catalog.bool PRIMARY KEY DEFAULT true CHECK (only_row),\n      id         pg_catalog.text NOT NULL,\n      created_at pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now()\n  )".into(),
     );
+    plain(&mut out, LOCK_MARKERS.into());
     plain(&mut out, "INSERT INTO chopmark.installation (id) VALUES (pg_catalog.gen_random_uuid()::pg_catalog.text) ON CONFLICT (only_row) DO NOTHING".into());
     plain(
         &mut out,

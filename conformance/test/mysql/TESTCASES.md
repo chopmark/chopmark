@@ -2689,3 +2689,147 @@ recovery look is held at the fault proxy); PG-R52-01 and PG-R52-02 in `../page-d
 `../setup-pages.test.ts`; PG-R52-06 in `../app-script.test.ts` (the script holds "Still not
 reachable."); review-pages' "every change page …" and PG-R42-01 changed as MY-R6-01 and MY-R42-01.
 R51 on Postgres: PG-R44-01 (the Postgres Database page never says "preview") already holds it.
+
+## The third audit's leads (Postgres only; written before the fix)
+
+A source-only audit left three leads about code of another database role that runs with Chopmark's
+authority on Postgres. These cases settle them by observation and stay as regression tests. The
+wanted behaviour is the owner's: init refuses, naming the object or the grant, and a planted trigger
+never runs; a table whose CHECK reaches a user's function is not supported, and the function never
+runs as the writer. The files are in `..`: `marker-gap.test.ts`, `json-code.test.ts` and
+`json-operator-class.test.ts`. New helpers: `startCli` in `../helpers/chopmark.ts` (a command whose
+standard input stays open) and `../helpers/unseen-update.ts`.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-01, -02 | marker-gap.test.ts | Another role makes the schema `chopmark`, `installation` and a BEFORE INSERT trigger while init waits at "Type apply to run" (init run by the database owner; by a superuser): the trigger never runs, and init refuses, naming the schema's owner | 1 |
+| PG-L1-03 | marker-gap.test.ts | A role holds USAGE on the schema and TRIGGER on `installation` before `init --replace`: init refuses, naming the grant of TRIGGER; a trigger the role adds at the prompt never runs | 1 |
+| PG-L1-04 | marker-gap.test.ts | The grants and the trigger both arrive at the prompt: refused, naming the trigger, which never runs | 1 |
+| PG-L1-05 | marker-gap.test.ts | A trigger uncommitted when init's SQL starts, committed while init waits for the table: it never runs (a check without a lock before it is not enough) | 1 |
+| PG-L1-06 | marker-gap.test.ts | Control: a trigger there before `init --replace` starts is refused by name | 1 |
+| PG-L1-07 | marker-gap.test.ts | USAGE or CREATE on the schema, SELECT or INSERT on `applied`, TRIGGER on `installation`, each held by another role: `init --replace` refuses, naming it, and leaves config.json as it was; with none left, init runs | 1 |
+| PG-L1-08 | marker-gap.test.ts | The same for a grant on one column of a marker table | 1 |
+| PG-L1-09 | marker-gap.test.ts | The operator's default privileges give another role TRIGGER on new tables: a first init refuses, naming the grant, and rolls back | 1 |
+| PG-L2-01, -02 | json-code.test.ts | A CHECK with JSON_OBJECT, or JSON_ARRAY, over an enum with a user's cast to json (Postgres 16 and later): not supported, and the cast function does not run | 2 |
+| PG-L2-03, -04 | json-code.test.ts | A CHECK with JSON_VALUE, or JSON_QUERY, returning a user domain whose CHECK calls a user's function (Postgres 17 and later): the same | 2 |
+| PG-L2-05 | json-code.test.ts | Control: to_json over the same enum is refused | 2 |
+| PG-L3-01 | json-operator-class.test.ts | Control: array_position over json[] fails without a default operator class for json, and runs the class's function with one | 3 |
+| PG-L3-02 | json-operator-class.test.ts | A CHECK that compares json through such a class: not supported, and the class's function does not run | 3 |
+| PG-L3-03 | json-operator-class.test.ts | An insert that leaves out a column whose default compares json through such a class is refused, and the function does not run | 3 |
+
+### Runs (the third audit's leads, before the fix, on release 0.4.0)
+
+- Postgres 16: PG-L1-01 to -05 fail: the trigger ran as the role running init, and init then rolled
+  back. PG-L1-07 to -09 fail: init ended with 0 and named no grant. PG-L2-01, PG-L2-02, PG-L3-02 and
+  PG-L3-03 fail: the function ran as `chopmark_writer`, in the preview and, for the CHECKs, again in
+  the apply that committed. PG-L2-03 and -04 skip. The controls pass.
+- Postgres 17 and 18 (leads 2 and 3 only): the same, and PG-L2-03 and -04 fail in the same way.
+
+### Second round (after an independent review of the fixes; written before their second build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-10 | marker-gap.test.ts | Default privileges that give another role only SELECT: init refuses, and beside the `ALTER DEFAULT PRIVILEGES ... REVOKE` it offers, a sentence says that other tables are affected too | 1 |
+| PG-L2-06 | operator-class-reach.test.ts | A CHECK that calls satisfies_hash_partition on a table partitioned with an operator class that is not built in: not supported, and the class's hash function does not run | 2 |
+| PG-L2-07 | operator-class-reach.test.ts | An insert that leaves out a column whose default makes that call is refused, and the function does not run | 2 |
+| PG-L3-04 | json-operator-class.test.ts | PG-L3-02 where json appears only inside the CHECK, in no column | 3 |
+| PG-L3-05 | operator-class-reach.test.ts | A default class of a type that json is cast to without a function (binary coercible), reached by array_position over json: not supported, and the class's function does not run | 3 |
+| PG-L3-06 | operator-class-reach.test.ts | A default hash class for json, reached by hash_array over an array made inside the CHECK: the same | 3 |
+
+Runs before the second build, on the branch's first fixes: on Postgres 16, 17 and 18, PG-L2-06 and
+PG-L3-05 fail (supported; the function ran as `chopmark_writer` in the preview and in the apply), and
+so does PG-L2-07 (the function ran in the preview). PG-L3-04 and PG-L3-06 pass: the first fixes cover
+them, and they stay as regression tests. PG-L1-10 fails on Postgres 16, the one version it ran on. A
+second installation under another `--role-prefix` is held by PG-P13-03 and -04 in
+`../init-closing.test.ts`, which pass with the new check of grants.
+
+### Third round (`IS JSON` is allowed, by the owner's decision; written before that build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L2-08 | json-code.test.ts | `CHECK (doc IS JSON)` on a text column (Postgres 16 and later, as all of this round): supported with no reason, and an update of another column is applied as reviewed | 2 |
+| PG-L2-09 | json-code.test.ts | The same for IS JSON OBJECT, ARRAY, SCALAR, WITH UNIQUE KEYS, and IS NOT JSON | 2 |
+| PG-L2-10 | json-code.test.ts | The same for IS JSON OBJECT on a json and on a jsonb column | 2 |
+| PG-L2-11 | json-code.test.ts | IS JSON over a call of another role's function: not supported, and the function does not run as the writer | 2 |
+| PG-L2-12 | json-code.test.ts | IS JSON over a cast to a user domain whose CHECK calls a user's function: the same | 2 |
+| PG-L2-13 | json-code.test.ts | IS JSON over JSON_OBJECT of an enum with a user's cast to json: the same | 2 |
+| PG-L2-14 | json-code.test.ts | IS JSON in one constraint, that JSON_OBJECT in a second: not supported, naming the second | 2 |
+
+Runs before that build, on Postgres 16, 17 and 18: PG-L2-08 to -10 fail in every form, as every SQL/JSON
+expression is refused ("holds a SQL/JSON expression"). PG-L2-11 to -14 pass, and must keep passing:
+each first shows that the function runs when the table's owner updates the row.
+
+### Fourth round (after a second review of the fixes; written before their next build)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L1-11 | marker-gap.test.ts | Default privileges on schemas and, in the schema chopmark, on tables: beside the two statements it offers, the refusal says what each also changes | 1 |
+| PG-L1-12 | marker-gap.test.ts | A right held with grant option and granted on: beside `REVOKE ... CASCADE`, the refusal says that it also takes away what that role granted to others | 1 |
+| PG-L2-15 | operator-class-reach.test.ts | satisfies_hash_partition through VARIADIC, on a table named at run time, in a domain's CHECK, in a stored generated column, in an index predicate: each not supported | 2 |
+| PG-L2-16 | json-code.test.ts | IS JSON on a bytea column stays not supported | 2 |
+| PG-L2-17 | json-code.test.ts | An insert that leaves out a column whose default is IS JSON over a constant is previewed and applied | 2 |
+| PG-L3-07 | operator-class-reach.test.ts | A CHECK that compares rows through a user's class that is not a default one: not supported, and its function does not run | 3 |
+| PG-L3-08 | operator-class-reach.test.ts | The same for IN over ten constants in a virtual generated column, through a hash class that is not a default one (Postgres 18) | 3 |
+| PG-L3-09 | operator-class-reach.test.ts | An insert that leaves out a column whose default compares rows of pg_namespace, whose aclitem column has a user's default class: refused, and its function does not run | 3 |
+| PG-L3-10 | operator-class-reach.test.ts | A CHECK that compares rows of integers stays supported, and an update is applied | 3 |
+
+Runs before that build: PG-L3-07 and PG-L3-09 fail on Postgres 16, 17 and 18 and PG-L3-08 on 18 (it
+skips before): the function ran as `chopmark_writer`. PG-L1-11 and -12 fail on 16, the one version they
+ran on: the sentence is missing. PG-L2-15 to -17 and PG-L3-10 pass on 16, 17 and 18, and must keep passing.
+
+### Fifth round (a foreign key's implicit cast, after a third review; written before the build)
+
+Lead 4 is this round's own: a role that is not a superuser owns an enum, a function and an implicit cast
+from the enum. On Postgres 16 and 17 the cast is to text. Postgres 18 refuses that key ("key columns
+are not both collatable"), so there the cast is to an integer. The reverse, a text column that
+references an enum key, has no case: Postgres 16, 17 and 18 refuse to make such a key.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-01 | foreign-key-cast.test.ts | A table whose foreign key needs a user's implicit cast: not supported, and the cast's function does not run for an update of another column | 4 |
+| PG-L4-02 | foreign-key-cast.test.ts | The same where the column is of a domain over the enum | 4 |
+| PG-L4-03 | foreign-key-cast.test.ts | An insert into that table is refused, and the function does not run, as any role | 4 |
+| PG-L4-04 | foreign-key-cast.test.ts | A delete from the referenced table is refused, and the function does not run, as any role | 4 |
+| PG-L4-05 | foreign-key-cast.test.ts | A key from an integer to a bigint column stays supported: an update, an insert and a delete from the referenced table apply | 4 |
+| PG-L4-06 | foreign-key-cast.test.ts | A column of that enum in no foreign key stays supported, and the function does not run | 4 |
+| PG-L4-07 | foreign-key-cast.test.ts | A key between two columns of one enum type, whose cast to text is for assignment only, stays supported, and the function does not run | 4 |
+
+Runs before the build, on Postgres 16, 17 and 18: PG-L4-01 and -02 fail (the function ran as
+`chopmark_writer`, in the preview and in the apply), PG-L4-03 and -04 fail (it ran as the tables' owner, in
+both), and PG-L4-05 to -07 pass and must keep passing.
+
+### Sixth round (a primary key's implicit cast; written after the build that fixed it)
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-08 | primary-key-cast.test.ts | A primary key of an enum with a user's implicit cast to text, which "key = $1" with no type on the parameter reaches: not supported, and the cast's function does not run | 4 |
+| PG-L4-09 | primary-key-cast.test.ts | The same for a domain over that enum | 4 |
+| PG-L4-10 | primary-key-cast.test.ts | The same for an array of an enum, where the cast is from the array | 4 |
+| PG-L4-11 | primary-key-cast.test.ts | An integer key where a user's implicit cast from integer to an enum exists: supported, an update applies, and nothing runs | 4 |
+| PG-L4-12 | primary-key-cast.test.ts | An enum key with no cast, and one whose cast to text is for assignment only: the same | 4 |
+
+Runs on Postgres 16, 17 and 18: on the build before the fix (78e33f7) PG-L4-08 to -10 fail (the function ran
+as `chopmark_writer`, in the preview and in the apply that committed) and PG-L4-11 and -12 pass; on the
+fixed build all pass.
+
+### Seventh round (a key's cast by a built-in polymorphic function, after a fourth review; written before the build)
+
+The key's implicit cast is made with quote_literal(anyelement) or to_jsonb(anyelement), which finds the
+type's cast to text or to json, a user's function, when it runs. Postgres 18 refuses a key between a
+column with a collation and one without, so there PG-L4-14 and PG-L4-17 use a jsonb key and PG-L4-13
+skips. An enum key whose cast to text is by a built-in IMMUTABLE function has no case: Postgres 16, 17
+and 18 have no such function that takes an enum and returns text.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| PG-L4-13 | cast-through-built-in.test.ts | An insert into a table whose foreign key casts by quote_literal: refused, the table not supported, and the user's cast to text does not run | 4 |
+| PG-L4-14 | cast-through-built-in.test.ts | A delete of an unused row from the table such a key references: refused, and the user's cast does not run | 4 |
+| PG-L4-15 | cast-through-built-in.test.ts | PG-L4-13 for a key that casts by to_jsonb, which finds the cast to json | 4 |
+| PG-L4-16 | cast-through-built-in.test.ts | A primary key with an implicit cast by quote_literal: not supported, and the user's cast does not run in the lookup | 4 |
+| PG-L4-17 | cast-through-built-in.test.ts | The type's owner adds the cast that the built-in function finds after the proposal: it does not run at apply | 4 |
+| PG-L4-18 | cast-through-built-in.test.ts | Keys that need only a built-in cast (integer to numeric, varchar to text) stay supported: an insert and a delete from the referenced table apply | 4 |
+
+Runs before the build, on Postgres 16, 17 and 18: PG-L4-13 to -15 fail (the function ran as the tables'
+owner, in the preview and in the apply), PG-L4-16 fails (it ran as `chopmark_writer`, and the proposal was
+then refused for want of the row), PG-L4-17 fails (it ran as the tables' owner in the apply), and PG-L4-18
+passes and must keep passing.

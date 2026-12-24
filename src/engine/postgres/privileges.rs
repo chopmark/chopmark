@@ -158,7 +158,7 @@ fn ident(name: String) -> Ident {
 /// D2: recorded in the configuration; a table set up by release 0.2 records none, and
 /// then SELECT and UPDATE, a superset of what that release granted, as before), use or
 /// read the sequences init granted it for inserts, and record and read its marks.
-fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, tables: &[TableSettings]) -> BTreeSet<&'static str> {
+pub(crate) fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, tables: &[TableSettings]) -> BTreeSet<&'static str> {
     let (reader, writer) = roles;
     let settings = tables.iter().find(|t| t.schema == schema && t.name == table);
     let mut out = BTreeSet::new();
@@ -188,7 +188,7 @@ fn expected(role: &str, roles: (&str, &str), schema: &str, table: &str, tables: 
 }
 
 /// What Chopmark grants on schemas: USAGE on the chosen tables' schemas, and on chopmark for the writer.
-fn expected_schema(role: &str, roles: (&str, &str), schema: &str, chosen: &[(String, String)]) -> BTreeSet<&'static str> {
+pub(crate) fn expected_schema(role: &str, roles: (&str, &str), schema: &str, chosen: &[(String, String)]) -> BTreeSet<&'static str> {
     let mut out = BTreeSet::new();
     if chosen.iter().any(|(sc, _)| sc == schema) || (role == roles.1 && schema == "chopmark") {
         out.insert("USAGE");
