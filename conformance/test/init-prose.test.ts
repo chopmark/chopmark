@@ -84,7 +84,8 @@ async function init(name: string, database: string, tables: string, args: string
 test('PROSE-R6-21: a refusal prints the user\'s name and the database\'s whole', async () => {
   const { code, stdout, stderr } = await init('proseweak', spacedUrl(spaced('w')), 'public.plain');
   assert.equal(code, 1);
-  assert.match(stderr, /cannot set Chopmark/);
+  // The refusal's own words may wrap at 78 columns; only the names must stay whole.
+  assert.match(stderr, /cannot set\s+Chopmark/);
   assert.deepEqual(broken('init', stdout + stderr, 'we'), []);
   assert.ok(whole(stderr, 'w') > 0 && whole(stderr, 'e') > 0, stderr);
 });
