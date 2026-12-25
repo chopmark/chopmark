@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, rawRequest, startServer } from './helpers/chopmark.ts';
+import { digestOf } from './helpers/edited-record.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
 import { beingCheckedProblems, groupsOf, offered } from './helpers/closing.ts';
 import { attrsOfElement, byClass, outer } from './helpers/page-states.ts';
@@ -567,6 +568,7 @@ test('every change page, in every status and mode, keeps the rules and is titled
     r.status = 'unknown';
     // Another installation id: recovery cannot decide, so the change stays unknown.
     r.database.installationId = '00000000-0000-4000-8000-000000000000';
+    r.digest = r.authorisation.digest = digestOf(r);
     r.statusReason = 'Unknown. The reply to COMMIT was lost.';
     r.updatedAt = now;
     r.history.push({ at: now, status: 'unknown', note: 'The reply to COMMIT was lost.' });

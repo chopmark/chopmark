@@ -610,6 +610,8 @@ enum Holder {
     Other(u64),
     /// No session held it any more when Chopmark asked which one did.
     Released,
+    /// Two looks found two sessions, and neither showed whose it is (ruling R-LOCK-1).
+    Changing(u64, u64),
     /// Chopmark could not read which session holds it.
     Unread(String),
 }
@@ -625,6 +627,26 @@ fn holder_of(row: Option<&Vec<Option<String>>>, writer: &str) -> Holder {
     }
 }
 
+/// What two looks at the lock's holder show together (pure, for tests; ruling R-LOCK-1). One look
+/// reads the holder's id and then the process list, and the holder can leave in between: an id
+/// with no user is then no session of another account. So `Other` is said only when both looks
+/// give it with the same id. A first look that names the holder, or finds none, stands.
+fn settled(first: Holder, second: Holder) -> Holder {
+    match (first, second) {
+        (Holder::Other(a), Holder::Other(b)) if a != b => Holder::Changing(a, b),
+        (Holder::Other(_), second) => second,
+        (first, _) => first,
+    }
+}
+
+/// One look at who holds that lock, on the connection that asked for it.
+async fn look(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Holder {
+    match send::rows(conn, &sql::lock_holder(name)).await {
+        Ok(rows) => holder_of(rows.first(), &engine.roles.writer),
+        Err(e) => Holder::Unread(e.to_string()),
+    }
+}
+
 /// GET_LOCK(name, 0) on this connection; when it does not give the lock, who holds it.
 async fn take_lock(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Result<(), NoLock> {
     let answer = match send::rows(conn, &sql::get_lock(name)).await {
@@ -633,10 +655,17 @@ async fn take_lock(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Result<
     };
     match answer.as_deref() {
         Some("1") => Ok(()),
-        Some("0") => Err(NoLock::Held(match send::rows(conn, &sql::lock_holder(name)).await {
-            Ok(rows) => holder_of(rows.first(), &engine.roles.writer),
-            Err(e) => Holder::Unread(e.to_string()),
-        })),
+        Some("0") => {
+            let first = look(conn, engine, name).await;
+            let holder = match first {
+                Holder::Other(_) => {
+                    let second = look(conn, engine, name).await;
+                    settled(first, second)
+                }
+                named => named,
+            };
+            Err(NoLock::Held(holder))
+        }
         other => Err(NoLock::Null(other.unwrap_or("NULL").to_string())),
     }
 }
@@ -667,10 +696,13 @@ fn busy_in_apply(no: &NoLock, writer: &str) -> String {
             "MySQL says another session holds the lock Chopmark takes to apply this change: connection {id}, a session of another account than Chopmark's {writer}. Chopmark applies changes only as {writer}, so that session is not an apply of Chopmark's, and Chopmark cannot see why it holds the lock. {SENT}"
         ),
         NoLock::Held(Holder::Released) => format!(
-            "MySQL said another session held the lock Chopmark takes to apply this change (GET_LOCK answered 0); when Chopmark then asked which session, none held it any more. {SENT}"
+            "Another session held the lock Chopmark takes to apply this change a moment ago (MySQL's GET_LOCK answered 0), and it is not held now: when Chopmark asked which session holds it, none held it any more. {SENT} You can try again."
+        ),
+        NoLock::Held(Holder::Changing(a, b)) => format!(
+            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark looked twice and found two sessions (connection {a}, then connection {b}), so it could not tell whose session holds it. {SENT} You can try again."
         ),
         NoLock::Held(Holder::Unread(e)) => format!(
-            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark could not read which session ({e}). {SENT}"
+            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark could not read which session ({e}). {SENT} You can try again."
         ),
         NoLock::Null(answer) => format!(
             "MySQL did not give Chopmark the lock it takes to apply this change: GET_LOCK answered {answer}, which MySQL gives on an error of its own. {SENT}"
@@ -697,6 +729,9 @@ fn busy_in_recovery(no: &NoLock, writer: &str, left: Option<u64>) -> String {
         ),
         NoLock::Held(Holder::Released) => format!(
             "Recovery cannot read this change yet: another session held the change's lock in MySQL when recovery asked for it, and none did a moment later. {none}"
+        ),
+        NoLock::Held(Holder::Changing(a, b)) => format!(
+            "Recovery cannot read this change yet: another session holds the change's lock in MySQL; Chopmark looked twice and found two sessions (connection {a}, then connection {b}), so it could not tell whose session holds it. {none}"
         ),
         NoLock::Held(Holder::Unread(e)) => format!("Recovery cannot read this change yet: another session holds the change's lock in MySQL; Chopmark could not read which ({e}). {none}"),
         NoLock::Null(answer) => format!("Recovery cannot read this change yet: MySQL did not give it the change's lock (GET_LOCK answered {answer}). {none}"),
@@ -1596,6 +1631,39 @@ mod tests {
         assert_eq!(holder_of(Some(&row(Some("1234"), Some("chopmark_writer2"))), w), Holder::Other(1234));
         assert_eq!(holder_of(Some(&row(None, None)), w), Holder::Released);
         assert!(matches!(holder_of(None, w), Holder::Unread(_)));
+    }
+
+    #[test]
+    fn r_lock_1_another_account_is_said_only_when_two_looks_agree() {
+        let unread = || Holder::Unread("no answer".into());
+        // The same id, with no user Chopmark can see, both times: another account's session.
+        assert_eq!(settled(Holder::Other(41), Holder::Other(41)), Holder::Other(41));
+        // Gone at the second look: held a moment ago, not held now.
+        assert_eq!(settled(Holder::Other(41), Holder::Released), Holder::Released, "the holder had left: its id says nothing about its account");
+        // A holder it can name at the second look is named.
+        assert_eq!(settled(Holder::Other(41), Holder::Writer(52)), Holder::Writer(52));
+        assert_eq!(settled(Holder::Other(41), Holder::Writer(41)), Holder::Writer(41));
+        // Two ids, neither with a user it can see: the looks do not agree, so no account is named.
+        let two = settled(Holder::Other(41), Holder::Other(52));
+        assert!(!matches!(two, Holder::Other(_) | Holder::Writer(_)), "{two:?}");
+        // A second look that could not be read does not make the first one true.
+        assert!(!matches!(settled(Holder::Other(41), unread()), Holder::Other(_) | Holder::Writer(_)));
+    }
+
+    #[test]
+    fn r_lock_1_a_first_look_that_names_or_finds_none_stands() {
+        // Controls: no id without a user, so nothing to look at twice.
+        assert_eq!(settled(Holder::Writer(57), Holder::Released), Holder::Writer(57));
+        assert_eq!(settled(Holder::Released, Holder::Released), Holder::Released);
+    }
+
+    #[test]
+    fn r_lock_1_a_lock_that_is_free_again_says_to_try_again() {
+        let said = busy_in_apply(&NoLock::Held(Holder::Released), "chopmark_writer");
+        assert!(said.contains("held") && !said.contains("another account"), "{said}");
+        assert!(said.to_lowercase().contains("try again"), "the person is not told to try again: {said}");
+        let recovery = busy_in_recovery(&NoLock::Held(Holder::Released), "chopmark_writer", None);
+        assert!(recovery.contains("Chopmark will try again") && !recovery.contains("another account"), "{recovery}");
     }
 
     #[test]

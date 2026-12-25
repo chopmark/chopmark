@@ -404,8 +404,15 @@ async fn preview_in(
         )));
     }
 
-    // Whether the delete could be undone, by the rules known now (design section 23.15, R10).
-    let (undo_note, undo_summary) = match if action == Action::Delete { undo_blocker(settings, &compat, &info, &rows) } else { None } {
+    // Whether the change could be undone, by the rules known now (design section 23.15, R10; the
+    // value limit: section 34.2). The undo of an update names the values the update named, so the
+    // limit that let the update through lets its undo through.
+    let blocker = match action {
+        Action::Update => None,
+        Action::Insert => crate::engine::rows::undo_over_value_limit(&crate::engine::rows::undo_of_insert(&rows)),
+        Action::Delete => undo_blocker(settings, &compat, &info, &rows),
+    };
+    let (undo_note, undo_summary) = match blocker {
         Some((full, short)) => (Some(full), Some(short)),
         None => (None, None),
     };
@@ -674,7 +681,7 @@ async fn preview_update(
 
 /// Why Chopmark could not undo a delete of these rows, by the rules that would judge the
 /// undo's insert of each whole row, or None (design section 23.15, R10): inserts not
-/// possible on the table; a value in a column that must be null in an inserted row (a key
+/// possible on the table; more values than one change names (ruling R-UNDO-1); a value in a column that must be null in an inserted row (a key
 /// out of reach); a number from a sequence that an undo may not give back, or whose
 /// sequence the writer was not granted. Where a sequence stands is not judged here: it can
 /// move on before the undo.
@@ -682,6 +689,12 @@ fn undo_blocker(settings: &TableSettings, compat: &Compatibility, info: &TableIn
     let label = table_label(info.schema.as_str(), info.name.as_str());
     if let Err(reasons) = crate::catalog::action_state(compat, settings, Action::Insert) {
         return Some((format!("rows cannot be inserted into {label}: {}", reasons.join("; ")), format!("{label} does not take new rows through Chopmark")));
+    }
+    let columns: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+    let generated: Vec<bool> = info.columns.iter().map(|c| c.generated).collect();
+    let deleted: Vec<&[Cell]> = rows.iter().map(|r| r.before.as_slice()).collect();
+    if let Some(over) = crate::engine::rows::undo_over_value_limit(&crate::engine::rows::undo_of_delete(&columns, &generated, &deleted)) {
+        return Some(over);
     }
     let pk_names: Vec<String> = info.primary_key.iter().map(|p| p.to_string()).collect();
     let judged: Vec<Judged> = info.columns.iter().map(judge).collect();

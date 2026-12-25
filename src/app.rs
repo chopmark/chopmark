@@ -681,6 +681,12 @@ fn look_note(c: &ChangeSummary) -> &'static str {
     }
 }
 
+/// The chip of a decided change whose record was changed after it was made (ruling R7-LISTS-1), for
+/// History and the Inbox's other groups; nothing for any other.
+fn edited_chip(c: &ChangeSummary) -> String {
+    if c.edited { format!(" <span class=\"chip warn\">{}Record changed</span>", icon::WARN_SM) } else { String::new() }
+}
+
 /// One list item: a link to the change, so the list works without the script. `href` is
 /// already escaped. The selected item carries aria-current; the script turns the list into a
 /// listbox with one tab stop.
@@ -793,7 +799,7 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
             .iter()
             .map(|c| {
                 let (class, svg, word) = chip_of(c.status, c.cannot_decide);
-                let third = format!("<span class=\"chip{class}\">{svg}{word}</span><span class=\"i-note\">{}</span>", look_note(c));
+                let third = format!("<span class=\"chip{class}\">{svg}{word}</span><span class=\"i-note\">{}</span>{}", look_note(c), edited_chip(c));
                 let at = c.decided_at.as_deref().unwrap_or(&c.updated_at);
                 list_item(c, &format!("{root}changes/{}", esc(&c.id)), selected == Some(c.id.as_str()), &short_ago(at, now_ms), &format!("Decided {}", full_time(at)), &third)
             })
@@ -818,7 +824,7 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
         let items: String = checking
             .iter()
             .map(|c| {
-                let third = format!("{}<span class=\"i-note\">{}</span>", status_chip(c.status, c.cannot_decide), look_note(c));
+                let third = format!("{}<span class=\"i-note\">{}</span>{}", status_chip(c.status, c.cannot_decide), look_note(c), edited_chip(c));
                 list_item(c, &format!("{root}changes/{}", esc(&c.id)), selected == Some(c.id.as_str()), &short_ago(&c.created_at, now_ms), &format!("Proposed {}", full_time(&c.created_at)), &third)
             })
             .collect();
@@ -836,6 +842,14 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
                 let third = if c.status != Status::Pending {
                     // The change just decided keeps its place until the person moves on.
                     status_chip(c.status, c.cannot_decide)
+                } else if c.edited {
+                    // Ruling R6-DIGEST-1: one sentence, begun by the chip. Beside a change's own page
+                    // the chip stands alone, so that the sentence there is only ever that change's.
+                    let note = if selected.is_none() { " <span class=\"i-note\">after it was made; nothing was written</span>" } else { "" };
+                    format!("<span class=\"chip warn\">{}Record changed</span>{note}", icon::WARN_SM)
+                } else if c.earlier {
+                    // Ruling R7-EARLIER-1.
+                    format!("<span class=\"chip warn\">{}Never applied: earlier rules</span>", icon::WARN_SM)
                 } else {
                     let mut parts = Vec::new();
                     if let Some(f) = c.flags {
@@ -1055,6 +1069,7 @@ pub fn history_pane(shell: &Shell, list: &HistoryList, selected: Option<&str>, n
                     if c.status == Status::Rejected && c.reject_message.is_some() {
                         third.push_str("<span class=\"i-note\">with a message</span>");
                     }
+                    third.push_str(&edited_chip(c));
                     list_item(c, &format!("{root}changes/{}{q}", esc(&c.id)), selected == Some(c.id.as_str()), &format!("{:02}:{:02}", t.hour, t.minute), &format!("Decided {}", full_time(at)), &third)
                 })
                 .collect();
@@ -1144,6 +1159,7 @@ mod tests {
         change.kind = if undo_of.is_some() { "undo" } else { "change" }.into();
         change.undo_of = undo_of.map(str::to_string);
         change.reason = format!("Reason of {id} <i>.");
+        change.digest = crate::model::change_digest(&change);
         ChangeSummary::of(&change, 0)
     }
 

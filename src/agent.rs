@@ -93,7 +93,7 @@ pub const DATABASE_TEXT: [&str; 6] = ["The database refused", "The query failed:
 /// Every kind of refusal serve itself makes, and Chopmark's own short words for it (rulings U8 and
 /// X6 of the page states): the first entry whose words the refusal holds, outside its quoted
 /// parts, names the kind. The order matters where one refusal holds the words of two kinds.
-pub const KINDS: [(&[&str], &str); 41] = [
+pub const KINDS: [(&[&str], &str); 45] = [
     // Any tool: Chopmark's own limits.
     (&["Chopmark is already doing"], "Chopmark was already doing as much for the agent as it does at once"),
     (&["changes are waiting for review, the most Chopmark keeps"], "as many changes are waiting as Chopmark keeps"),
@@ -106,6 +106,8 @@ pub const KINDS: [(&[&str], &str); 41] = [
     (&["Undoing this insert would delete its rows"], "undoing it would delete rows, and MySQL takes no deletes in this build"),
     (&["does not hold the rows as this change wrote them"], "Chopmark does not hold the rows as the change wrote them"),
     (&["record holds a table shape Chopmark cannot read"], "the change's record cannot be read for an undo"),
+    (&["it was previewed by an earlier version of Chopmark under rules"], "the change was made under rules of an earlier version"),
+    (&["its record was changed after it was made"], "the change's record was changed after it was made"),
     (&[crate::store::OTHER_ENGINE_REASON], "the change was reviewed on another kind of database"),
     (&["Stale:"], "the table changed since the change was applied"),
     // propose: the arguments.
@@ -175,7 +177,9 @@ pub const KINDS: [(&[&str], &str); 41] = [
         "the preview did not pass Chopmark's checks",
     ),
     // read.
-    (&["advisory lock function"], "the read calls an advisory lock function"),
+    (&["advisory lock function"], "the read names an advisory lock function"),
+    (&["it names pg_logical_emit_message"], "the read names a function that sends a message"),
+    (&["it names pg_terminate_backend", "it names pg_cancel_backend"], "the read names a function that ends or stops another session"),
     (&["The read takes one statement of this form", "the read takes only the tables themselves", "Give one SELECT statement.", "The query is longer than", "The query holds a NUL character"], "the read was not of a form Chopmark takes"),
 ];
 

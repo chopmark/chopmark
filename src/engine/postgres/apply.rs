@@ -431,7 +431,7 @@ fn outcome_of_marker(change: &Change, row: MarkerRow, secret: &str, state: SealS
     let judged = verdict(Some(&row), change, secret, state, lost_at, &[]).unwrap_or_else(|| Judged::Unknown(unsealed_no_attempt()));
     match judged {
         Judged::Applied => {
-            let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
+            let read_back = change.learned_rows();
             ApplyOutcome::Applied {
                 execution: Execution {
                     outcome: "applied".into(),

@@ -1,5 +1,6 @@
 // chopmark: review and approve an agent's exact Postgres row changes.
 
+mod access_list;
 mod agent;
 mod app;
 mod arena;
@@ -51,6 +52,16 @@ mod bridge_tests;
 mod page_states_tests;
 #[cfg(test)] mod m7_docs_tests;
 #[cfg(test)] mod r8_docs_tests;
+#[cfg(test)]
+mod message_docs_tests;
+#[cfg(test)]
+mod r7_docs_tests;
+#[cfg(test)]
+mod record_docs_tests;
+#[cfg(test)]
+mod record_digest_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod acl_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).

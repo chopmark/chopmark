@@ -35,6 +35,11 @@
 //     P3). Chopmark does not change the person's schema grants; it names the
 //     schema, its owner, the two roles, the statement that removes the grant,
 //     and who must run it for it to (ruling C7 of round P3).
+//   - pg_logical_emit_message, which everyone may execute by default: a read can
+//     send a message with it that a rollback does not take back. It is reported
+//     while the reader may execute any function of that name in pg_catalog, with
+//     the statements that take it from whom it comes from: everyone, or a role
+//     (rulings R-EMIT-2 and R6-DESCRIBE-2).
 //
 // init runs this inside its transaction, after its own grants, and rolls back
 // on any problem; serve runs it at every start, before each propose and each
@@ -43,7 +48,7 @@
 
 use crate::catalog::TableSettings;
 use crate::pg::{Cell, Conn, PgError};
-use crate::sql::{Ident, has_control, qualified_visible, quote_visible};
+use crate::sql::{Ident, has_control, qualified_unseen, quote_unseen};
 use crate::term::quoted;
 use crate::term::Line;
 use serde::Serialize;
@@ -116,6 +121,43 @@ pub struct CreateSchema {
     pub line: String,
 }
 
+/// The reader's right to execute pg_logical_emit_message (rulings R-EMIT-2 and R6-DESCRIBE-2).
+#[derive(Clone, Debug, Default)]
+pub struct Messages {
+    /// Each function's argument types, with who has the right the reader uses: None for everyone.
+    pub rights: Vec<(String, Option<String>)>,
+    /// How each of `rights` was given, in the same order (ruling R7-REVOKE-1).
+    pub given: Vec<Given>,
+    /// Whether the server is one whose upgrade to Postgres 17 or later the REVOKE makes fail: the
+    /// function has other arguments from 17 on, and the dump names the old ones.
+    pub before_17: bool,
+}
+
+/// The role that the REVOKE of another role's grant runs as (ruling R8-GRANTOR-1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TakenAs {
+    /// The role that gave it.
+    #[default]
+    Itself,
+    /// That role is a superuser now, so a REVOKE it runs acts as the function's owner's and changes
+    /// nothing: a new role of this name, a member of it, which has its rights but is no superuser.
+    Made(String),
+    /// None works: that role no longer has the right with grant option, and only with it can a grant
+    /// be taken back.
+    None,
+}
+
+/// Who gave a right, and what hangs on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    /// The role that gave it, when that is not the function's owner: a REVOKE takes back only what
+    /// the role that runs it gave, or for a superuser what the owner gave.
+    pub by: Option<String>,
+    pub taken_as: TakenAs,
+    /// Whoever has it gave it on to a role the reader has no part in: that goes with it.
+    pub given_on: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Access {
     /// Chopmark's two roles, as the check was asked of them.
@@ -138,6 +180,9 @@ pub struct Access {
     pub settings: Vec<String>,
     /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3).
     pub create_schemas: Vec<CreateSchema>,
+    /// Where the reader's right to execute pg_logical_emit_message comes from, for each function of
+    /// that name in pg_catalog (ruling R-EMIT-2).
+    pub messages: Messages,
     /// The roles of Chopmark's two that the role which ran init (the operator) is a member of:
     /// allowed, and said once by init on Postgres 14 and 15 (ruling C10 of round P3).
     pub operator_member_of: Vec<String>,
@@ -282,7 +327,7 @@ SELECT 'marker owner', NULL, 'table', n.nspname::pg_catalog.text, c.relname::pg_
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'chopmark' AND c.relname IN ('applied', 'installation')
 UNION ALL
-SELECT 'owns', role, pg_catalog.pg_describe_object(classid, objid, objsubid), NULL, NULL, NULL, NULL FROM dep WHERE deptype = 'o'
+SELECT 'owns', role, @object, NULL, NULL, NULL, NULL FROM dep WHERE deptype = 'o'
 UNION ALL
 SELECT 'relation', dep.role, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind::pg_catalog.text, att.attname::pg_catalog.text,
        pg_catalog.string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '+' ELSE '' END, ',' ORDER BY x.privilege_type)
@@ -328,7 +373,7 @@ SELECT 'large object', dep.role, m.oid::pg_catalog.text, NULL, NULL, NULL,
  WHERE dep.deptype = 'a' AND dep.classid = 'pg_catalog.pg_largeobject'::pg_catalog.regclass AND x.grantee = dep.roleid
  GROUP BY dep.role, m.oid
 UNION ALL
-SELECT 'other', dep.role, pg_catalog.pg_describe_object(dep.classid, dep.objid, dep.objsubid), NULL, NULL, NULL, NULL
+SELECT 'other', dep.role, @object, NULL, NULL, NULL, NULL
   FROM dep
  WHERE dep.deptype = 'a'
    AND dep.classid <> ALL (ARRAY['pg_catalog.pg_class'::pg_catalog.regclass, 'pg_catalog.pg_proc'::pg_catalog.regclass,
@@ -363,7 +408,7 @@ SELECT 'public relation', NULL, n.nspname::pg_catalog.text, c.relname::pg_catalo
         OR NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(ip.initprivs) y WHERE y.grantee = 0 AND y.privilege_type = x.privilege_type))
  GROUP BY n.nspname, c.relname, c.relkind, att.attname
 UNION ALL
-SELECT 'public function', NULL, n.nspname || '.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')',
+SELECT 'public function', NULL, pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(p.proname) || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')',
        CASE WHEN p.oid < 16384 THEN 'beyond the defaults' WHEN p.prosecdef THEN 'definer' WHEN e.oid IS NOT NULL THEN 'extension' ELSE 'language' END,
        l.lanname::pg_catalog.text, e.extname::pg_catalog.text, NULL
   FROM pg_catalog.pg_proc p
@@ -400,6 +445,8 @@ SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident
  CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x
  WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'
 UNION ALL
+@messages
+UNION ALL
 SELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL
   FROM pg_catalog.pg_db_role_setting s
   JOIN roles r ON r.oid = s.setrole
@@ -430,9 +477,58 @@ impl Expected {
     }
 }
 
+/// An object of `dep` in words, its names quoted where they need it (ruling R7-PROSE-1).
+/// pg_describe_object quotes a name only with its schema, so any other kind is written from
+/// pg_identify_object, and the default privileges, which it says in another form, from their row.
+const OBJECT: &str = "CASE
+         WHEN dep.classid = 'pg_catalog.pg_default_acl'::pg_catalog.regclass THEN
+           (SELECT 'default privileges on new ' || CASE a.defaclobjtype WHEN 'r' THEN 'relations' WHEN 'S' THEN 'sequences' WHEN 'f' THEN 'functions' WHEN 'T' THEN 'types' WHEN 'n' THEN 'schemas' WHEN 'L' THEN 'large objects' ELSE 'objects' END
+                   || ' belonging to role ' || pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(a.defaclrole))
+                   || COALESCE(' in schema ' || (SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_namespace n WHERE n.oid = a.defaclnamespace), '')
+              FROM pg_catalog.pg_default_acl a WHERE a.oid = dep.objid)
+         WHEN dep.classid = ANY (ARRAY['pg_catalog.pg_namespace'::pg_catalog.regclass, 'pg_catalog.pg_database'::pg_catalog.regclass, 'pg_catalog.pg_tablespace'::pg_catalog.regclass,
+                'pg_catalog.pg_language'::pg_catalog.regclass, 'pg_catalog.pg_foreign_data_wrapper'::pg_catalog.regclass, 'pg_catalog.pg_foreign_server'::pg_catalog.regclass,
+                'pg_catalog.pg_user_mapping'::pg_catalog.regclass, 'pg_catalog.pg_extension'::pg_catalog.regclass, 'pg_catalog.pg_event_trigger'::pg_catalog.regclass,
+                'pg_catalog.pg_publication'::pg_catalog.regclass, 'pg_catalog.pg_subscription'::pg_catalog.regclass]::pg_catalog.oid[]) THEN
+           (SELECT i.type || ' ' || i.identity FROM pg_catalog.pg_identify_object(dep.classid, dep.objid, dep.objsubid) i)
+         ELSE pg_catalog.pg_describe_object(dep.classid, dep.objid, dep.objsubid) END";
+
+/// Every function named pg_logical_emit_message in pg_catalog that the role $1 may execute, once
+/// for each grant the right comes from (rulings R6-DESCRIBE-2 and R7-REVOKE-1): to everyone (NULL),
+/// to the role itself, or to a role whose rights it has as a member; then the role that made the
+/// grant, unless it is the owner, whether the one who has it gave it on to a role that is none of
+/// these, and, where a REVOKE run as the role that made the grant does nothing, the name of a role to
+/// make for it, one that is free, or '' when that does not work either (`TakenAs`).
+const MESSAGES: &str = "SELECT DISTINCT 'message function', NULL, pg_catalog.oidvectortypes(p.proargtypes),
+       CASE WHEN x.grantee = 0 THEN NULL ELSE pg_catalog.pg_get_userbyid(x.grantee)::pg_catalog.text END,
+       CASE WHEN x.grantor <> p.proowner THEN pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text END,
+       CASE WHEN x.is_grantable AND x.grantee <> p.proowner AND EXISTS (
+              SELECT 1 FROM pg_catalog.aclexplode(p.proacl) y
+               WHERE y.grantor = x.grantee AND y.grantee <> 0 AND NOT pg_catalog.pg_has_role(a.oid, y.grantee, 'USAGE')) THEN 'given on' END,
+       CASE WHEN x.grantor = p.proowner THEN NULL
+            WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) z WHERE z.grantee = x.grantor AND z.is_grantable) THEN ''
+            WHEN g.rolsuper THEN (SELECT 'chopmark_revoke_' || n::pg_catalog.text FROM pg_catalog.generate_series(1, 1000) n
+                   WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'chopmark_revoke_' || n::pg_catalog.text)
+                   ORDER BY n LIMIT 1) END
+  FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_roles a ON a.rolname = $1::pg_catalog.text
+ CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) x
+  LEFT JOIN pg_catalog.pg_roles g ON g.oid = x.grantor
+ WHERE p.proname = 'pg_logical_emit_message' AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace AND p.prokind <> 'p'
+   AND x.privilege_type = 'EXECUTE' AND CASE WHEN x.grantee = 0 THEN true ELSE pg_catalog.pg_has_role(a.oid, x.grantee, 'USAGE') END";
+
+/// Asks now which of these functions the reader may execute, on a connection of any role: for
+/// describe, whose answer is true when it is given (ruling R6-DESCRIBE-1).
+pub async fn messages_now(conn: &mut Conn, reader: &str) -> Result<Messages, PgError> {
+    let rows = conn.catalog_query(&format!("{MESSAGES} ORDER BY 3, 4, 5"), &[Some(reader)]).await?.rows;
+    let mut found = Messages { before_17: conn.server_major() < 17, ..Messages::default() };
+    rows.iter().for_each(|r| found.add(r));
+    Ok(found)
+}
+
 /// The query for a server of this major version.
 pub fn query_for(major: u32) -> String {
-    QUERY.replace("@parameters", if major >= 15 { PARAMETERS } else { "" })
+    QUERY.replace("@messages", MESSAGES).replace("@object", OBJECT).replace("@parameters", if major >= 15 { PARAMETERS } else { "" })
 }
 
 /// Asks Postgres, in one query, what the reader and the writer can reach, and
@@ -440,7 +536,9 @@ pub fn query_for(major: u32) -> String {
 pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, tables: &[TableSettings]) -> Result<Access, PgError> {
     let sql = query_for(conn.server_major());
     let rows = conn.catalog_query(&sql, &[Some(reader), Some(writer)]).await?.rows;
-    Ok(classify(&rows, (reader, writer), operator, tables))
+    let mut access = classify(&rows, (reader, writer), operator, tables);
+    access.messages.before_17 = conn.server_major() < 17;
+    Ok(access)
 }
 
 /// Column grants to a role on one table: the columns, the privileges held
@@ -466,13 +564,15 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     for r in rows {
         let cell = |i: usize| s(&r[i]);
         let (kind, role) = (cell(0), cell(1));
-        let role_name = || quote_visible(&ident(role.clone()));
+        let role_name = || quote_unseen(&ident(role.clone()));
+        // Every name in a sentence is whole and in quotes unless it is plain (ruling R7-PROSE-1).
+        let shown = named(&role);
         match kind.as_str() {
             "attributes" => match cell(2).as_str() {
-                "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None, setting: false, superuser_fix: false }),
+                "missing" => access.problems.push(Problem { text: format!("the role {shown} does not exist"), fix: None, setting: false, superuser_fix: false }),
                 "" => {}
                 attributes => access.problems.push(Problem {
-                    text: format!("{role} has {attributes}; Chopmark will not run as such a role"),
+                    text: format!("{shown} has {attributes}; Chopmark will not run as such a role"),
                     fix: Some(format!("ALTER ROLE {} NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;", role_name())),
                     setting: false, superuser_fix: false,
                 }),
@@ -481,9 +581,10 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let granted = cell(2);
                 access.problems.push(Problem {
                     text: format!(
-                        "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
+                        "{shown} is a member of {}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given",
+                        named(&granted)
                     ),
-                    fix: Some(format!("REVOKE {} FROM {};", quote_visible(&ident(granted)), role_name())),
+                    fix: Some(format!("REVOKE {} FROM {};", quote_unseen(&ident(granted)), role_name())),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -505,7 +606,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         "{shown_member} is a member of {shown_role}, so it can act as {shown_role} (SET ROLE) and reach or write what only Chopmark should. Only the role that ran init ({}) may be a member. Revoke the membership, or drop {shown_role} and run init again, or run init with another --role-prefix",
                         quoted(operator)
                     ),
-                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_visible(&ident(role.clone())), quote_visible(&ident(member.clone())))),
+                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_unseen(&ident(role.clone())), quote_unseen(&ident(member.clone())))),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -529,15 +630,15 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     setting: false, superuser_fix: false,
                 });
             }
-            "owns" => owned.push(Problem { text: format!("{role} owns {}, so it can do anything with it; Chopmark's roles must own nothing", cell(2)), fix: None, setting: false, superuser_fix: false }),
+            "owns" => owned.push(Problem { text: format!("{shown} owns {}, so it can do anything with it; Chopmark's roles must own nothing", crate::term::once(&cell(2))), fix: None, setting: false, superuser_fix: false }),
             "relation" => {
                 let (schema, table, relkind, column) = (cell(2), cell(3), cell(4), r[5].clone());
                 let held = privileges_of(&r[6]);
                 let allowed = expected(&role, roles, &schema, &table, tables);
                 let (extra, options) = beyond(&held, &allowed);
-                let label = format!("{schema}.{table}");
+                let label = named_in(&schema, &table);
                 let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
-                let target = qualified_visible(&ident(schema.clone()), &ident(table.clone()));
+                let target = qualified_unseen(&ident(schema.clone()), &ident(table.clone()));
                 match column {
                     Some(column) => {
                         if !extra.is_empty() || !options.is_empty() {
@@ -551,14 +652,14 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         if !extra.is_empty() {
                             let revoke = if allowed.is_empty() { "ALL".to_string() } else { extra.join(", ") };
                             access.problems.push(Problem {
-                                text: format!("{role} can {} on {label} through a grant Chopmark did not make", extra.join(", ")),
+                                text: format!("{shown} can {} on {label} through a grant Chopmark did not make", extra.join(", ")),
                                 fix: Some(format!("REVOKE {revoke} ON {what} {target} FROM {};", role_name())),
                                 setting: false, superuser_fix: false,
                             });
                         }
                         if !options.is_empty() {
                             access.problems.push(Problem {
-                                text: format!("{role} holds {} on {label} WITH GRANT OPTION, which Chopmark did not give", options.join(", ")),
+                                text: format!("{shown} holds {} on {label} WITH GRANT OPTION, which Chopmark did not give", options.join(", ")),
                                 fix: Some(format!("REVOKE GRANT OPTION FOR {} ON {what} {target} FROM {};", options.join(", "), role_name())),
                                 setting: false, superuser_fix: false,
                             });
@@ -577,8 +678,8 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let what = if flags.starts_with('p') { "PROCEDURE" } else { "FUNCTION" };
                 let owner_rights = if flags.ends_with("definer") { ", which runs with its owner's rights," } else { "" };
                 access.problems.push(Problem {
-                    text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
-                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_visible(&ident(schema.clone()), &ident(name.clone())), role_name())),
+                    text: format!("{shown} can run {}({}){owner_rights} through a grant Chopmark did not make", named_in(&schema, &name), crate::term::once(&arguments)),
+                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_unseen(&ident(schema.clone()), &ident(name.clone())), role_name())),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -595,11 +696,11 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 if !all.is_empty() {
                     let what = kind.to_uppercase();
                     access.problems.push(Problem {
-                        text: format!("{role} holds {} on {kind} {name} through a grant Chopmark did not make", all.join(", ")),
+                        text: format!("{shown} holds {} on {kind} {} through a grant Chopmark did not make", all.join(", "), named(&name)),
                         fix: Some(if extra.is_empty() {
-                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_visible(&ident(name.clone())), role_name())
+                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_unseen(&ident(name.clone())), role_name())
                         } else {
-                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_visible(&ident(name.clone())), role_name())
+                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_unseen(&ident(name.clone())), role_name())
                         }),
                         setting: false, superuser_fix: false,
                     });
@@ -609,14 +710,14 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let oid = cell(2);
                 let held: Vec<String> = privileges_of(&r[6]).into_iter().map(|(p, _)| p).collect();
                 access.problems.push(Problem {
-                    text: format!("{role} can {} large object {oid} through a grant Chopmark did not make", held.join(", ")),
+                    text: format!("{shown} can {} large object {oid} through a grant Chopmark did not make", held.join(", ")),
                     fix: Some(format!("REVOKE ALL ON LARGE OBJECT {oid} FROM {};", role_name())),
                     setting: false, superuser_fix: false,
                 });
             }
-            "other" => access.problems.push(Problem { text: format!("{role} holds a grant on {} that Chopmark did not make", cell(2)), fix: None, setting: false, superuser_fix: false }),
+            "other" => access.problems.push(Problem { text: format!("{shown} holds a grant on {} that Chopmark did not make", crate::term::once(&cell(2))), fix: None, setting: false, superuser_fix: false }),
             "public relation" => {
-                let label = format!("{}.{}", cell(2), cell(3));
+                let label = crate::sql::table_label(&cell(2), &cell(3));
                 let column = r[5].clone();
                 let entry = public_tables.entry(((cell(2), cell(3)), column.is_some())).or_insert_with(|| PublicTable {
                     table: label,
@@ -658,6 +759,8 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     None => creates.push(Creatable { plain: cell(3) == name, name, owner: cell(4), grantors: vec![cell(5)], database_owner: cell(6) }),
                 }
             }
+            // Ruling R-EMIT-2: whatever its arguments (Postgres 17 added one).
+            "message function" => access.messages.add(r),
             // Ruling C3 of round P3: a setting either role carries, for every database or this one.
             "role setting" => access.problems.push(setting_problem(&role, r[2].as_deref(), &cell(3))),
             "descendant" => {
@@ -669,18 +772,18 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
         }
     }
     for ((role, schema, table, relkind), (names, held, table_allowed)) in columns {
-        let label = format!("{schema}.{table}");
+        let label = named_in(&schema, &table);
         let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
         let held: Vec<String> = held.into_iter().collect();
-        let quoted: Vec<String> = names.iter().map(|c| quote_visible(&ident(c.clone()))).collect();
+        let quoted: Vec<String> = names.iter().map(|c| quote_unseen(&ident(c.clone()))).collect();
         let revoke = if table_allowed { held.join(", ") } else { "ALL".into() };
         access.problems.push(Problem {
-            text: format!("{role} holds a column grant on {label} ({}: {}), which Chopmark did not make", names.join(", "), held.join(", ")),
+            text: format!("{} holds a column grant on {label} ({}: {}), which Chopmark did not make", named(&role), names.iter().map(|c| named(c)).collect::<Vec<_>>().join(", "), held.join(", ")),
             fix: Some(format!(
                 "REVOKE {revoke} ({}) ON {what} {} FROM {};",
                 quoted.join(", "),
-                qualified_visible(&ident(schema.clone()), &ident(table.clone())),
-                quote_visible(&ident(role.clone()))
+                qualified_unseen(&ident(schema.clone()), &ident(table.clone())),
+                quote_unseen(&ident(role.clone()))
             )),
             setting: false, superuser_fix: false,
         });
@@ -689,7 +792,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     // parent's privileges. A chosen table's children must be chosen too; a table everyone
     // may read is listed with its children (design section 18, finding 3).
     let is_chosen = |(schema, table): &(String, String)| chosen.iter().any(|(sc, tb)| sc == schema && tb == table);
-    let label = |(schema, table): &(String, String)| format!("{schema}.{table}");
+    let label = |(schema, table): &(String, String)| named_in(schema, table);
     for (parent_key, (roles_reaching, kids)) in &children {
         let parent = label(parent_key);
         if is_chosen(parent_key) {
@@ -697,7 +800,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 access.problems.push(Problem {
                     text: format!(
                         "{parent} has the inheritance child {kid}, which Chopmark was not given: a query on {parent} also returns the rows of {kid}, and Postgres checks only {parent}'s privileges, so {} can read them. Give Chopmark {kid} too, or do not give it {parent}",
-                        roles_reaching.iter().cloned().collect::<Vec<_>>().join(" and ")
+                        roles_reaching.iter().map(|r| named(r)).collect::<Vec<_>>().join(" and ")
                     ),
                     fix: None,
                     setting: false, superuser_fix: false,
@@ -705,7 +808,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
             }
         } else {
             for (_, entry) in public_tables.iter_mut().filter(|((key, _), _)| key == parent_key) {
-                entry.inheritance_children = kids.iter().map(label).collect();
+                entry.inheritance_children = kids.iter().map(|(schema, table)| crate::sql::table_label(schema, table)).collect();
             }
         }
     }
@@ -869,7 +972,7 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
                     format!(" (and through it the rows of its inheritance children: {})", t.inheritance_children.join(", "))
                 };
                 match &t.columns {
-                    Some(c) => format!("{} ({}): {}{children}", t.table, c.join(", "), t.privileges.join(", ")),
+                    Some(c) => format!("{} ({}): {}{children}", t.table, c.iter().map(|c| crate::sql::shown_name(c)).collect::<Vec<_>>().join(", "), t.privileges.join(", ")),
                     None => format!("{}: {}{children}", t.table, t.privileges.join(", ")),
                 }
             })
@@ -885,7 +988,7 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
     if !access.extension_functions.is_empty() {
         groups.push((
             "Extensions whose functions anyone can run".into(),
-            access.extension_functions.iter().map(|e| format!("{}: {}", e.extension, crate::term::count(e.functions, "function", "functions"))).collect(),
+            access.extension_functions.iter().map(|e| format!("{}: {}", crate::sql::shown_name(&e.extension), crate::term::count(e.functions, "function", "functions"))).collect(),
         ));
     }
     if !access.catalog_functions.is_empty() {
@@ -915,7 +1018,8 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
         out.extend(crate::term::wrap(&lead, 2, 2));
         for (title, items) in groups {
             out.push(Line::plain(format!("  {title}")));
-            out.extend(items.into_iter().map(|i| Line::plain(format!("    {i}"))));
+            // Not prose, so not wrapped; and not to copy, so what does not show is a token.
+            out.extend(items.into_iter().map(|i| Line::plain(format!("    {}", crate::term::once(&i)))));
         }
     }
     // Rulings P3-A3 and C1 of round P3: each schema everyone may create objects in, under a
@@ -929,7 +1033,139 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
             out.push(Line::command(6, found.statement.clone()));
         }
     }
+    // Ruling R-EMIT-2: under a heading of its own, so that the sentence above about functions
+    // (ruling C9) stays with the functions it is about.
+    if !access.messages.rights.is_empty() {
+        out.extend([Line::blank(), Line::heading(MESSAGE_HEADING)]);
+        out.extend(crate::term::wrap(&access.messages.note(&access.reader), 2, 2));
+        out.extend(access.messages.statements().into_iter().map(|m| Line::command(4, m)));
+    }
     out
+}
+
+/// The built-in function that writes a message into the write-ahead log (ruling R-EMIT-1).
+pub const EMIT_MESSAGE: &str = "pg_logical_emit_message";
+
+/// The heading of what init and serve say of it (ruling R-EMIT-2).
+pub const MESSAGE_HEADING: &str = "Messages a read can send";
+
+impl Messages {
+    /// A row of `MESSAGES`.
+    fn add(&mut self, row: &[Option<String>]) {
+        self.rights.push((s(&row[2]), row[3].clone()));
+        let taken_as = match row[6].as_deref() {
+            None => TakenAs::Itself,
+            Some("") => TakenAs::None,
+            Some(name) => TakenAs::Made(name.to_string()),
+        };
+        self.given.push(Given { by: row[4].clone(), taken_as, given_on: row[5].is_some() });
+    }
+
+    /// How the right at `i` was given: by the function's owner where nothing else is known.
+    fn given(&self, i: usize) -> Given {
+        self.given.get(i).cloned().unwrap_or_default()
+    }
+
+    /// What init, serve and describe say while the reader may execute it (ruling R-EMIT-2): what it
+    /// lets a read do, where the right comes from, whom taking it away affects, and, before Postgres
+    /// 17, what to do before an upgrade (ruling R6-UPGRADE-1).
+    pub fn note(&self, reader: &str) -> String {
+        let reader = named(reader);
+        let mut who: Vec<Option<&str>> = Vec::new();
+        for (_, grantee) in &self.rights {
+            if !who.contains(&grantee.as_deref()) {
+                who.push(grantee.as_deref());
+            }
+        }
+        let everyone = who.contains(&None);
+        let sources: Vec<String> = who
+            .iter()
+            .map(|grantee| match grantee {
+                None => "everyone (PUBLIC) may execute".to_string(),
+                Some(role) if named(role) == reader => format!("{reader} itself was granted"),
+                Some(role) => format!("{} may execute, a role {reader} is a member of", named(role)),
+            })
+            .collect();
+        let (from, affects) = if everyone {
+            ("from everyone", " That affects every role, not only Chopmark's.")
+        } else if who.iter().flatten().any(|role| named(role) != reader) {
+            ("away", " That affects every role that has it in the same way, not only Chopmark's.")
+        } else {
+            ("away", "")
+        };
+        let upgrade = if self.before_17 {
+            " Before an upgrade to Postgres 17 or later, grant the right back to everyone, take away every separate grant of this function, so that it stands as in a new database, upgrade, then run what Chopmark prints again: the upgrade fails otherwise."
+        } else {
+            ""
+        };
+        // Ruling R7-REVOKE-1.
+        let other = if self.given.iter().any(|g| g.by.is_some() && g.taken_as == TakenAs::Itself) {
+            " Where a role other than the function's owner gave the right, only a REVOKE that runs as that role takes it back, so the SQL takes on that role first (SET ROLE) and gives it up after (RESET ROLE)."
+        } else {
+            ""
+        };
+        // Ruling R8-GRANTOR-1.
+        let made = if self.given.iter().any(|g| matches!(g.taken_as, TakenAs::Made(_))) {
+            " Where a role that gave the right is a superuser now, a REVOKE it runs acts as the function's owner's and would do nothing, so the SQL makes a role that is a member of it, runs the REVOKE as that one and drops it again, in one transaction, and changes no role that was there."
+        } else {
+            ""
+        };
+        let mut stuck: Vec<String> = Vec::new();
+        for by in self.given.iter().filter(|g| g.taken_as == TakenAs::None).filter_map(|g| g.by.as_deref()) {
+            if !stuck.contains(&named(by)) {
+                stuck.push(named(by));
+            }
+        }
+        let none = if stuck.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Chopmark gives no SQL for what {} gave, because no REVOKE run as the role that gave it would take it back: that role no longer has the right with grant option. Give it that again, and Chopmark gives the SQL.",
+                crate::term::and_list(&stuck)
+            )
+        };
+        let can = if stuck.is_empty() || self.given.iter().any(|g| g.taken_as != TakenAs::None) {
+            format!(" A superuser can take the right {from} with the SQL below, in this database.")
+        } else {
+            String::new()
+        };
+        let cascade = if self.given.iter().any(|g| g.given_on) { " A REVOKE with CASCADE also takes the right from the roles it was given on to." } else { "" };
+        format!(
+            "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which {}. read refuses a statement that names it, but that is a first check, not a complete one.{can}{other}{made}{none}{cascade}{affects}{upgrade}",
+            sources.join(", and which ")
+        )
+    }
+
+    /// For each grant, what takes it back when a superuser runs it: a REVOKE, run as the role that
+    /// made the grant when that is not the owner (Postgres refuses GRANTED BY another role). A role
+    /// that gave the right on loses its own last, or Postgres refuses to take it. Nothing for a grant
+    /// that no role's REVOKE takes back (ruling R8-GRANTOR-1).
+    pub fn statements(&self) -> Vec<String> {
+        let quote = |role: &String| crate::sql::quote_unseen(&ident(role.clone()));
+        let mut left: Vec<usize> = (0..self.rights.len()).collect();
+        let mut out = Vec::new();
+        while !left.is_empty() {
+            let gave_on = |i: usize| left.iter().any(|&j| self.rights[j].0 == self.rights[i].0 && self.rights[i].1.is_some() && self.given(j).by == self.rights[i].1);
+            // Grants never go round in a circle, so there is always one to take.
+            let next = left.iter().position(|&i| !gave_on(i)).unwrap_or(0);
+            let i = left.remove(next);
+            let (arguments, grantee) = &self.rights[i];
+            let Given { by, taken_as, given_on } = self.given(i);
+            let from = grantee.as_ref().map_or("PUBLIC".to_string(), quote);
+            let cascade = if given_on { " CASCADE" } else { "" };
+            let revoke = format!("REVOKE EXECUTE ON FUNCTION pg_catalog.{EMIT_MESSAGE}({arguments}) FROM {from}{cascade};");
+            out.push(match (by.as_ref().map(quote), taken_as) {
+                (None, _) => revoke,
+                (Some(role), TakenAs::Itself) => format!("SET ROLE {role}; {revoke} RESET ROLE;"),
+                (Some(role), TakenAs::Made(name)) => {
+                    let made = quote(&name);
+                    format!("BEGIN; CREATE ROLE {made}; GRANT {role} TO {made}; SET LOCAL ROLE {made}; {revoke} RESET ROLE; DROP ROLE {made}; COMMIT;")
+                }
+                (Some(_), TakenAs::None) => continue,
+            });
+        }
+        out
+    }
 }
 
 /// The heading of the schemas everyone may create objects in (ruling C1 of round P3).
@@ -958,6 +1194,11 @@ struct Creatable {
 /// its token (rulings C8 and F5 of round P3), for the terminal and the agent alike.
 fn named(role: &str) -> String {
     crate::sql::shown_name_unseen(role)
+}
+
+/// An object and its schema in a sentence, each as `named`.
+fn named_in(schema: &str, name: &str) -> String {
+    format!("{}.{}", named(schema), named(name))
 }
 
 /// The code points of the names that do not show, each once, in the order of the names (ruling
@@ -1014,7 +1255,7 @@ pub fn create_schema(name: &str, plain: bool, owner: &str, grantors: &[String], 
     };
     CreateSchema {
         unseen: crate::page::name_unseen_codes(name),
-        line: format!("{}, owned by {owner_said}: {run_by}:", crate::page::unseen_tokens(&schema)),
+        line: format!("{}, owned by {owner_said}: {run_by}:", crate::term::once(&schema)),
         schema,
         owner: crate::sql::shown_name(owner),
         owner_unseen: crate::page::name_unseen_codes(owner),
@@ -1040,7 +1281,7 @@ fn setting_problem(role: &str, database: Option<&str>, setting: &str) -> Problem
         Some(db) => (format!("in database {}", named(db)), format!(" IN DATABASE {}", crate::sql::quote_unseen(&ident(db.to_string())))),
         None => ("for every database".to_string(), String::new()),
     };
-    let shown = if plain { name.to_string() } else { quoted(&crate::page::unseen_tokens(name)) };
+    let shown = if plain { name.to_string() } else { quoted(name) };
     Problem {
         text: format!("{} has a setting of its own, {shown}, {place}: a setting changes how the role's sessions run, and Chopmark's roles must have none", named(role)),
         fix: Some(format!("ALTER ROLE {}{target} RESET {};", crate::sql::quote_unseen(&ident(role.to_string())), if plain { name } else { "ALL" })),
@@ -1484,6 +1725,91 @@ mod tests {
         // A name whose characters all show carries no list.
         let (access, _) = create_report(&[row(&[Some("public create"), None, Some("public"), Some("public"), Some("own"), Some("own"), Some("own")])]);
         assert!(!serde_json::to_string(&access.create_schemas[0]).unwrap().contains("unseen"));
+    }
+
+    #[test]
+    fn r_emit_2_the_message_function_is_reported_under_its_own_heading_with_one_statement_for_each_form() {
+        let form = |args: &'static str| row(&[Some("message function"), None, Some(args), None, None, None, None]);
+        let (access, text) = create_report(&[form("boolean, text, text, boolean"), form("boolean, text, bytea, boolean")]);
+        assert!(access.problems.is_empty(), "a report, not a refusal");
+        assert!(text.contains("\nMessages a read can send\n") && !text.contains("Grants to everyone"), "{text}");
+        for args in ["boolean, text, text, boolean", "boolean, text, bytea, boolean"] {
+            assert!(text.contains(&format!("\n    REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message({args}) FROM PUBLIC;")), "{text}");
+        }
+        let (_, text) = create_report(&[]);
+        assert!(!text.contains("Messages a read can send"), "{text}");
+    }
+
+    #[test]
+    fn r6_the_note_on_messages_names_whom_the_right_comes_from_and_the_upgrade_only_before_17() {
+        let right = |grantee: Option<&str>| ("boolean, text, text".to_string(), grantee.map(str::to_string));
+        let of = |rights: Vec<(String, Option<String>)>, before_17| Messages { rights, before_17, ..Messages::default() };
+        let everyone = of(vec![right(None)], true);
+        assert!(everyone.note("r").contains("which everyone (PUBLIC) may execute.") && everyone.note("r").contains("grant the right back to everyone"), "{}", everyone.note("r"));
+        assert!(!of(vec![right(None)], false).note("r").contains("upgrade"));
+        let itself = of(vec![right(Some("r"))], false);
+        assert!(itself.note("r").contains("which r itself was granted.") && !itself.note("r").contains("everyone"), "{}", itself.note("r"));
+        assert_eq!(itself.statements(), ["REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean, text, text) FROM \"r\";"]);
+        let member = of(vec![right(Some("a role"))], false);
+        assert!(member.note("r").contains("which \"a role\" may execute, a role r is a member of."), "{}", member.note("r"));
+        assert!(member.statements()[0].ends_with(" FROM \"a role\";"));
+    }
+
+    #[test]
+    fn r7_a_grant_of_another_role_is_taken_back_as_that_role_and_onward_grants_go_first() {
+        let form = |grantee: Option<&'static str>, by: Option<&'static str>, on: Option<&'static str>| row(&[Some("message function"), None, Some("text"), grantee, by, on, None]);
+        let mut found = Messages::default();
+        for r in [form(Some("a \"b\""), None, Some("given on")), form(None, Some("a \"b\""), None), form(Some("r"), None, None)] {
+            found.add(&r);
+        }
+        assert_eq!(
+            found.statements(),
+            [
+                "SET ROLE \"a \"\"b\"\"\"; REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(text) FROM PUBLIC; RESET ROLE;",
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(text) FROM \"a \"\"b\"\"\" CASCADE;",
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(text) FROM \"r\";",
+            ]
+        );
+        assert!(found.note("r").contains("(SET ROLE)") && found.note("r").contains("CASCADE"), "{}", found.note("r"));
+    }
+
+    #[test]
+    fn r8_a_grant_of_a_role_that_is_a_superuser_now_is_taken_back_as_a_member_of_it() {
+        let form = |by: &'static str, made: Option<&'static str>| row(&[Some("message function"), None, Some("text"), None, Some(by), None, made]);
+        let of = |rows: &[Vec<Cell>]| {
+            let mut found = Messages::default();
+            rows.iter().for_each(|r| found.add(r));
+            found
+        };
+        let made = of(&[form("a \"b\"", Some("chopmark_revoke_1"))]);
+        assert_eq!(
+            made.statements(),
+            ["BEGIN; CREATE ROLE \"chopmark_revoke_1\"; GRANT \"a \"\"b\"\"\" TO \"chopmark_revoke_1\"; SET LOCAL ROLE \"chopmark_revoke_1\"; REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(text) FROM PUBLIC; RESET ROLE; DROP ROLE \"chopmark_revoke_1\"; COMMIT;"]
+        );
+        assert!(made.note("r").contains("is a superuser now") && made.note("r").contains("SQL below") && !made.note("r").contains("(SET ROLE)"), "{}", made.note("r"));
+        // Nothing works: said, with the role's name, and no SQL is promised.
+        let none = of(&[form("odd one", Some(""))]);
+        assert!(none.statements().is_empty());
+        assert!(none.note("r").contains("no SQL for what \"odd one\" gave") && !none.note("r").contains("SQL below"), "{}", none.note("r"));
+        // Beside one that can be taken back, that one is given.
+        let both = of(&[form("odd one", Some("")), form("plain", None)]);
+        assert_eq!(both.statements().len(), 1);
+        assert!(both.note("r").contains("SQL below") && both.note("r").contains("no SQL for what"), "{}", both.note("r"));
+    }
+
+    #[test]
+    fn r7_names_in_the_problems_and_in_the_lists_for_everyone_are_quoted() {
+        let rows = vec![
+            row(&[Some("member"), Some("r"), Some("all  is well"), None, None, None, None]),
+            row(&[Some("relation"), Some("r"), Some("my s"), Some("a.b"), Some("r"), Some("x, y"), Some("SELECT")]),
+            row(&[Some("public relation"), None, Some("my s"), Some("a.b"), Some("r"), Some("x, y"), Some("SELECT")]),
+        ];
+        let access = classify(&rows, ("r", "w"), "op", &[]);
+        let texts: Vec<&str> = access.problems.iter().map(|p| p.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.starts_with("r is a member of \"all  is well\": ")), "{texts:?}");
+        assert!(texts.contains(&"r holds a column grant on \"my s\".\"a.b\" (\"x, y\": SELECT), which Chopmark did not make"), "{texts:?}");
+        let (_, text) = create_report(&rows[2..]);
+        assert!(text.contains("\n    \"my s\".\"a.b\" (\"x, y\"): SELECT\n") || text.ends_with("\n    \"my s\".\"a.b\" (\"x, y\"): SELECT"), "{text}");
     }
 
     #[test]

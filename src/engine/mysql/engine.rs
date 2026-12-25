@@ -629,10 +629,6 @@ impl Engine for MySqlEngine {
         let projected = super::preview::without_virtual(original);
         let original: &Change = &projected;
         let label = table_label(&original.table.schema, &original.table.name);
-        let applied_rows = match &original.applied_rows {
-            Some(rows) if rows.len() == original.rows.len() => rows.clone(),
-            _ => return Err(Refusal("Chopmark does not hold the rows as this change wrote them, so it cannot check that they are still true.".into())),
-        };
         match original.action() {
             Action::Update => {}
             // The undo of an insert is a delete, and of a delete an insert of rows a delete
@@ -643,8 +639,9 @@ impl Engine for MySqlEngine {
         }
         let index: HashMap<&str, usize> = original.columns.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
         let mut expected_before: HashMap<String, Vec<Cell>> = HashMap::new();
-        for (row, applied) in original.rows.iter().zip(&applied_rows) {
-            expected_before.insert(key_text(&original.primary_key, &row.after_key), applied.clone());
+        // From the images the digest covers, never from appliedRows (ruling R7-UNDO-1).
+        for (row, written) in original.rows.iter().zip(original.written_rows()) {
+            expected_before.insert(key_text(&original.primary_key, &row.after_key), written.clone());
         }
         let operations: Vec<Operation> = original
             .rows

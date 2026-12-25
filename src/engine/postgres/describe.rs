@@ -26,6 +26,21 @@ pub struct GrantedToEveryone {
     /// absent when there is none, so that describe answers as release 0.3.0 did.
     #[serde(skip_serializing_if = "Option::is_none")]
     schemas_anyone_may_create_in: Option<CreateInSchemas>,
+    /// What a read can send to the database's change stream, and the statements that take that away
+    /// (ruling R-EMIT-2); absent when the reader may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages_a_read_can_send: Option<MessagesARead>,
+}
+
+/// What pg_logical_emit_message lets a read do, and one statement for each function of that name.
+#[derive(Serialize, Clone, Debug)]
+struct MessagesARead {
+    note: String,
+    statements: Vec<String>,
+}
+
+fn messages_a_read(messages: &crate::privileges::Messages, reader: &str) -> Option<MessagesARead> {
+    (!messages.rights.is_empty()).then(|| MessagesARead { note: messages.note(reader), statements: messages.statements() })
 }
 
 /// The schemas everyone may create objects in: what that means, and each with its statement.
@@ -50,6 +65,7 @@ impl GrantedToEveryone {
                 note: crate::privileges::create_note(&access.reader, &access.writer),
                 schemas: access.create_schemas.clone(),
             }),
+            messages_a_read_can_send: messages_a_read(&access.messages, &access.reader),
         }
     }
 }
@@ -192,9 +208,17 @@ impl PostgresEngine {
         conn.set_catalog_budget(limits.catalog_max_bytes);
         let guard = CancelGuard::new(conn.cancel_key(), permit);
         let tables = self.describe_in(&mut conn).await;
+        // What a read can send is asked now, last: the other facts are the last check's, but an
+        // administrator who has just run the statements looks here (ruling R6-DESCRIBE-1).
+        let messages = match &tables {
+            Ok(_) => crate::privileges::messages_now(&mut conn, &self.expected.reader).await.map_err(|e| Refusal(format!("Could not read the catalogs: {e}"))),
+            Err(_) => Ok(crate::privileges::Messages::default()),
+        };
         conn.close().await;
         guard.done();
         let tables = tables?;
+        let mut granted_to_everyone = self.granted.lock().expect("granted").clone();
+        granted_to_everyone.messages_a_read_can_send = messages_a_read(&messages?, &self.expected.reader);
         Ok(Describe {
             database: self.database.label.clone(),
             tables,
@@ -205,7 +229,7 @@ impl PostgresEngine {
                 read_timeout_ms: limits.read_timeout_ms,
             },
             how_to_change: crate::engine::words::POSTGRES.how_to_change,
-            granted_to_everyone: self.granted.lock().expect("granted").clone(),
+            granted_to_everyone,
         })
     }
 

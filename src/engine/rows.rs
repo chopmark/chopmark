@@ -2,7 +2,8 @@
 // for shape before any database work (moved from preview.rs; plan step R3). Pure logic.
 
 use crate::config::Limits;
-use crate::model::{Action, Cell, Operation, OrderedMap};
+use crate::model::{Action, Cell, Operation, OrderedMap, RowImages};
+use crate::page::thousands;
 use crate::refusal::{Refusal, json_string, parse_reason};
 use serde_json::Value;
 
@@ -33,6 +34,32 @@ pub fn values_named(operations: Option<&Value>) -> Option<usize> {
 /// record (an undo), which does not pass through `values_named`.
 pub fn values_in(operations: &[Operation]) -> usize {
     operations.iter().map(|op| op.key.0.len() + op.set.0.len() + op.insert.as_ref().map_or(0, |m| m.0.len()) + op.delete.as_ref().map_or(0, |m| m.0.len())).sum()
+}
+
+/// The operations that undo an insert of these rows: each is deleted by its key.
+pub fn undo_of_insert(rows: &[RowImages]) -> Vec<Operation> {
+    rows.iter().map(|row| Operation::delete(row.key.clone())).collect()
+}
+
+/// The operations that undo a delete: each row inserted whole, every column but the generated
+/// ones, a null included. `columns` in the order of the rows' cells; `generated` in the same order.
+pub fn undo_of_delete(columns: &[&str], generated: &[bool], deleted: &[&[Cell]]) -> Vec<Operation> {
+    let given: Vec<(usize, &str)> = columns.iter().copied().enumerate().filter(|(i, _)| !generated.get(*i).copied().unwrap_or(false)).collect();
+    deleted
+        .iter()
+        .map(|cells| Operation::insert(OrderedMap(given.iter().map(|(i, name)| (name.to_string(), cells.get(*i).cloned().flatten())).collect())))
+        .collect()
+}
+
+/// Why the value limit would refuse the undo of a change, or None: the note, and the same in short
+/// for the page (ruling R-UNDO-1). `undo`: the operations the undo would hold, from the functions
+/// above, so the count is the one `propose_undo` makes.
+pub fn undo_over_value_limit(undo: &[Operation]) -> Option<(String, String)> {
+    let n = values_in(undo);
+    (n > MAX_VALUES).then(|| {
+        let why = format!("its undo would name {} values, and one change names at most {}", thousands(n), thousands(MAX_VALUES));
+        (why.clone(), why)
+    })
 }
 
 /// The refusal of a change that names more than MAX_VALUES values: one sentence for every
@@ -153,5 +180,24 @@ pub fn action_noun(action: Action) -> &'static str {
         Action::Update => "an update",
         Action::Insert => "an insert",
         Action::Delete => "a delete",
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    #[test]
+    fn r_undo_1_the_undo_of_a_delete_counts_every_column_but_the_generated_ones() {
+        let names: Vec<String> = (0..42).map(|i| format!("c{i}")).collect();
+        let columns: Vec<&str> = names.iter().map(String::as_str).collect();
+        let generated: Vec<bool> = (0..42).map(|i| i == 41).collect();
+        let cells: Vec<Cell> = (0..42).map(|i| (i % 2 == 0).then(|| "x".to_string())).collect();
+        let deleted = |rows: usize| vec![cells.as_slice(); rows];
+        let (note, _) = undo_over_value_limit(&undo_of_delete(&columns, &generated, &deleted(500))).expect("500 rows of 41 values, nulls included");
+        assert_eq!(note, "its undo would name 20,500 values, and one change names at most 20,000");
+        // Exactly the limit is allowed (ruling R-UNDO-2).
+        assert!(undo_over_value_limit(&undo_of_delete(&columns[..40], &generated[..40], &deleted(500))).is_none());
+        assert!(undo_over_value_limit(&undo_of_delete(&columns[..40], &generated[..40], &deleted(501))).is_some());
     }
 }
