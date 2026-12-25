@@ -143,3 +143,57 @@ export function reorderKeys(dataDir: string, id: string): void {
 /** Waits until the change's file says that it is approved: the apply is on its way. */
 export const approvedOnDisk = (g: Ground, id: string): Promise<boolean> =>
   waitFor('the approval on disk', async () => readRecord(g.dataDir, id).status === 'approved', 10_000, 20);
+
+// Round seven (rulings R7-UNDO-1, R7-UNDO-2 and R7-EARLIER-1): fields the digest does not cover.
+
+/** What a record of a build before release 0.1 can hold (docs/DESIGN.md section 21.2), with what is said of each. */
+export const EARLIER_MARKS: { field: string; value: unknown; empty: unknown }[] = [
+  { field: 'acknowledgedTriggers', value: ['x'], empty: [] },
+  { field: 'automaticColumns', value: ['v'], empty: [] },
+  { field: 'acceptUnseenEffects', value: true, empty: false },
+];
+
+/** Whether a text gives the refusal of a change made under the earlier rules. */
+export const saysEarlierRules = (text: string): boolean => /previewed by an earlier version of Chopmark under rules that are not supported in this release/i.test(plain(text));
+
+/** Approves a change that nobody edited, and checks that it was applied. */
+export async function apply(g: Ground, id: string): Promise<void> {
+  assert.equal((await g.browser.decide(id, 'approve', PASSPHRASE)).status, 303);
+  const record = readRecord(g.dataDir, id);
+  assert.equal(record.status, 'applied', record.statusReason);
+}
+
+/**
+ * Asks for the undo of an edited change. What is wrong when a change was made of it, or the answer
+ * does not say why in the words `why` looks for. A change that was made is approved, to say in the
+ * result what it would have written.
+ */
+export async function undoRefused(g: Ground, id: string, what: string, why: (text: string) => boolean): Promise<string[]> {
+  const before = await g.rows();
+  const undo = await g.agent.raw('propose_undo', { change_id: id, reason: 'Put it back.' });
+  if (undo.isError) return why(undo.text) ? [] : [`${what}: refused, but not for the record: ${undo.text.slice(0, 250)}`];
+  const made = JSON.parse(undo.text).change_id;
+  await g.browser.decide(made, 'approve', PASSPHRASE);
+  return [`${what}: the undo was proposed, and approved it is ${readRecord(g.dataDir, made).status}${(await g.rows()) === before ? '' : ' and wrote to the table'}`];
+}
+
+/** Makes an applied change's record one whose outcome was never learned, as after a lost reply. serve is stopped. */
+export function forgetOutcome(record: any): void {
+  assert.equal(record.status, 'applied');
+  assert.ok(record.attempt?.readBack, 'the attempt holds the rows as they were read back');
+  record.status = 'unknown';
+  record.statusReason = 'Unknown. The reply to COMMIT was lost.';
+  delete record.execution;
+  delete record.appliedRows;
+  record.history = record.history.filter((h: any) => h.status !== 'applied');
+  record.history.push({ at: record.updatedAt, status: 'unknown', note: record.statusReason });
+}
+
+/** The item of a change in the list of a page, or '' when it is not there. */
+export function listItem(html: string, id: string): string {
+  const at = html.indexOf(`id="opt-${id}"`);
+  return at < 0 ? '' : html.slice(at, html.indexOf('</a>', at));
+}
+
+/** Whether a list's item says that its record was changed. */
+export const marked = (item: string): boolean => /\brecord (was )?changed\b/i.test(plain(item.replace(/^[^>]*>/, '')));
