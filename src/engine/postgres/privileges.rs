@@ -133,12 +133,27 @@ pub struct Messages {
     pub before_17: bool,
 }
 
+/// The role that the REVOKE of another role's grant runs as (ruling R8-GRANTOR-1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TakenAs {
+    /// The role that gave it.
+    #[default]
+    Itself,
+    /// That role is a superuser now, so a REVOKE it runs acts as the function's owner's and changes
+    /// nothing: a new role of this name, a member of it, which has its rights but is no superuser.
+    Made(String),
+    /// None works: that role no longer has the right with grant option, and only with it can a grant
+    /// be taken back.
+    None,
+}
+
 /// Who gave a right, and what hangs on it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Given {
     /// The role that gave it, when that is not the function's owner: a REVOKE takes back only what
     /// the role that runs it gave, or for a superuser what the owner gave.
     pub by: Option<String>,
+    pub taken_as: TakenAs,
     /// Whoever has it gave it on to a role the reader has no part in: that goes with it.
     pub given_on: bool,
 }
@@ -481,17 +496,24 @@ const OBJECT: &str = "CASE
 /// Every function named pg_logical_emit_message in pg_catalog that the role $1 may execute, once
 /// for each grant the right comes from (rulings R6-DESCRIBE-2 and R7-REVOKE-1): to everyone (NULL),
 /// to the role itself, or to a role whose rights it has as a member; then the role that made the
-/// grant, unless it is the owner, and whether the one who has it gave it on to a role that is none
-/// of these.
+/// grant, unless it is the owner, whether the one who has it gave it on to a role that is none of
+/// these, and, where a REVOKE run as the role that made the grant does nothing, the name of a role to
+/// make for it, one that is free, or '' when that does not work either (`TakenAs`).
 const MESSAGES: &str = "SELECT DISTINCT 'message function', NULL, pg_catalog.oidvectortypes(p.proargtypes),
        CASE WHEN x.grantee = 0 THEN NULL ELSE pg_catalog.pg_get_userbyid(x.grantee)::pg_catalog.text END,
        CASE WHEN x.grantor <> p.proowner THEN pg_catalog.pg_get_userbyid(x.grantor)::pg_catalog.text END,
        CASE WHEN x.is_grantable AND x.grantee <> p.proowner AND EXISTS (
               SELECT 1 FROM pg_catalog.aclexplode(p.proacl) y
-               WHERE y.grantor = x.grantee AND y.grantee <> 0 AND NOT pg_catalog.pg_has_role(a.oid, y.grantee, 'USAGE')) THEN 'given on' END, NULL
+               WHERE y.grantor = x.grantee AND y.grantee <> 0 AND NOT pg_catalog.pg_has_role(a.oid, y.grantee, 'USAGE')) THEN 'given on' END,
+       CASE WHEN x.grantor = p.proowner THEN NULL
+            WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) z WHERE z.grantee = x.grantor AND z.is_grantable) THEN ''
+            WHEN g.rolsuper THEN (SELECT 'chopmark_revoke_' || n::pg_catalog.text FROM pg_catalog.generate_series(1, 1000) n
+                   WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'chopmark_revoke_' || n::pg_catalog.text)
+                   ORDER BY n LIMIT 1) END
   FROM pg_catalog.pg_proc p
   JOIN pg_catalog.pg_roles a ON a.rolname = $1::pg_catalog.text
  CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) x
+  LEFT JOIN pg_catalog.pg_roles g ON g.oid = x.grantor
  WHERE p.proname = 'pg_logical_emit_message' AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace AND p.prokind <> 'p'
    AND x.privilege_type = 'EXECUTE' AND CASE WHEN x.grantee = 0 THEN true ELSE pg_catalog.pg_has_role(a.oid, x.grantee, 'USAGE') END";
 
@@ -1031,7 +1053,12 @@ impl Messages {
     /// A row of `MESSAGES`.
     fn add(&mut self, row: &[Option<String>]) {
         self.rights.push((s(&row[2]), row[3].clone()));
-        self.given.push(Given { by: row[4].clone(), given_on: row[5].is_some() });
+        let taken_as = match row[6].as_deref() {
+            None => TakenAs::Itself,
+            Some("") => TakenAs::None,
+            Some(name) => TakenAs::Made(name.to_string()),
+        };
+        self.given.push(Given { by: row[4].clone(), taken_as, given_on: row[5].is_some() });
     }
 
     /// How the right at `i` was given: by the function's owner where nothing else is known.
@@ -1072,21 +1099,47 @@ impl Messages {
             ""
         };
         // Ruling R7-REVOKE-1.
-        let other = if self.given.iter().any(|g| g.by.is_some()) {
+        let other = if self.given.iter().any(|g| g.by.is_some() && g.taken_as == TakenAs::Itself) {
             " Where a role other than the function's owner gave the right, only a REVOKE that runs as that role takes it back, so the SQL takes on that role first (SET ROLE) and gives it up after (RESET ROLE)."
         } else {
             ""
         };
+        // Ruling R8-GRANTOR-1.
+        let made = if self.given.iter().any(|g| matches!(g.taken_as, TakenAs::Made(_))) {
+            " Where a role that gave the right is a superuser now, a REVOKE it runs acts as the function's owner's and would do nothing, so the SQL makes a role that is a member of it, runs the REVOKE as that one and drops it again, in one transaction, and changes no role that was there."
+        } else {
+            ""
+        };
+        let mut stuck: Vec<String> = Vec::new();
+        for by in self.given.iter().filter(|g| g.taken_as == TakenAs::None).filter_map(|g| g.by.as_deref()) {
+            if !stuck.contains(&named(by)) {
+                stuck.push(named(by));
+            }
+        }
+        let none = if stuck.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Chopmark gives no SQL for what {} gave, because no REVOKE run as the role that gave it would take it back: that role no longer has the right with grant option. Give it that again, and Chopmark gives the SQL.",
+                crate::term::and_list(&stuck)
+            )
+        };
+        let can = if stuck.is_empty() || self.given.iter().any(|g| g.taken_as != TakenAs::None) {
+            format!(" A superuser can take the right {from} with the SQL below, in this database.")
+        } else {
+            String::new()
+        };
         let cascade = if self.given.iter().any(|g| g.given_on) { " A REVOKE with CASCADE also takes the right from the roles it was given on to." } else { "" };
         format!(
-            "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which {}. read refuses a statement that names it, but that is a first check, not a complete one. A superuser can take the right {from} with the SQL below, in this database.{other}{cascade}{affects}{upgrade}",
+            "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which {}. read refuses a statement that names it, but that is a first check, not a complete one.{can}{other}{made}{none}{cascade}{affects}{upgrade}",
             sources.join(", and which ")
         )
     }
 
     /// For each grant, what takes it back when a superuser runs it: a REVOKE, run as the role that
     /// made the grant when that is not the owner (Postgres refuses GRANTED BY another role). A role
-    /// that gave the right on loses its own last, or Postgres refuses to take it.
+    /// that gave the right on loses its own last, or Postgres refuses to take it. Nothing for a grant
+    /// that no role's REVOKE takes back (ruling R8-GRANTOR-1).
     pub fn statements(&self) -> Vec<String> {
         let quote = |role: &String| crate::sql::quote_unseen(&ident(role.clone()));
         let mut left: Vec<usize> = (0..self.rights.len()).collect();
@@ -1097,11 +1150,19 @@ impl Messages {
             let next = left.iter().position(|&i| !gave_on(i)).unwrap_or(0);
             let i = left.remove(next);
             let (arguments, grantee) = &self.rights[i];
-            let Given { by, given_on } = self.given(i);
+            let Given { by, taken_as, given_on } = self.given(i);
             let from = grantee.as_ref().map_or("PUBLIC".to_string(), quote);
             let cascade = if given_on { " CASCADE" } else { "" };
             let revoke = format!("REVOKE EXECUTE ON FUNCTION pg_catalog.{EMIT_MESSAGE}({arguments}) FROM {from}{cascade};");
-            out.push(by.as_ref().map_or(revoke.clone(), |role| format!("SET ROLE {}; {revoke} RESET ROLE;", quote(role))));
+            out.push(match (by.as_ref().map(quote), taken_as) {
+                (None, _) => revoke,
+                (Some(role), TakenAs::Itself) => format!("SET ROLE {role}; {revoke} RESET ROLE;"),
+                (Some(role), TakenAs::Made(name)) => {
+                    let made = quote(&name);
+                    format!("BEGIN; CREATE ROLE {made}; GRANT {role} TO {made}; SET LOCAL ROLE {made}; {revoke} RESET ROLE; DROP ROLE {made}; COMMIT;")
+                }
+                (Some(_), TakenAs::None) => continue,
+            });
         }
         out
     }
@@ -1710,6 +1771,30 @@ mod tests {
             ]
         );
         assert!(found.note("r").contains("(SET ROLE)") && found.note("r").contains("CASCADE"), "{}", found.note("r"));
+    }
+
+    #[test]
+    fn r8_a_grant_of_a_role_that_is_a_superuser_now_is_taken_back_as_a_member_of_it() {
+        let form = |by: &'static str, made: Option<&'static str>| row(&[Some("message function"), None, Some("text"), None, Some(by), None, made]);
+        let of = |rows: &[Vec<Cell>]| {
+            let mut found = Messages::default();
+            rows.iter().for_each(|r| found.add(r));
+            found
+        };
+        let made = of(&[form("a \"b\"", Some("chopmark_revoke_1"))]);
+        assert_eq!(
+            made.statements(),
+            ["BEGIN; CREATE ROLE \"chopmark_revoke_1\"; GRANT \"a \"\"b\"\"\" TO \"chopmark_revoke_1\"; SET LOCAL ROLE \"chopmark_revoke_1\"; REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(text) FROM PUBLIC; RESET ROLE; DROP ROLE \"chopmark_revoke_1\"; COMMIT;"]
+        );
+        assert!(made.note("r").contains("is a superuser now") && made.note("r").contains("SQL below") && !made.note("r").contains("(SET ROLE)"), "{}", made.note("r"));
+        // Nothing works: said, with the role's name, and no SQL is promised.
+        let none = of(&[form("odd one", Some(""))]);
+        assert!(none.statements().is_empty());
+        assert!(none.note("r").contains("no SQL for what \"odd one\" gave") && !none.note("r").contains("SQL below"), "{}", none.note("r"));
+        // Beside one that can be taken back, that one is given.
+        let both = of(&[form("odd one", Some("")), form("plain", None)]);
+        assert_eq!(both.statements().len(), 1);
+        assert!(both.note("r").contains("SQL below") && both.note("r").contains("no SQL for what"), "{}", both.note("r"));
     }
 
     #[test]

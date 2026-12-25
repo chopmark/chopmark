@@ -46,6 +46,10 @@
 //   REVOKE-R8-02  the reader has it from such a role: the same;
 //   REVOKE-R8-03  the same run by that role itself: it stays a superuser;
 //   REVOKE-R8-04  serve's start and init say it too, and give the same statements.
+//   REVOKE-R8-05  the role that gave the right has lost its grant option: neither its own REVOKE nor that
+//                 of a member of it takes the right away, and Chopmark names the role and gives no
+//                 statement; with the option back, and the role a member of the function's owner as
+//                 well, what is given works. Added with the fix.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -462,5 +466,35 @@ test('REVOKE-R8-04: serve\'s start and init say it too, and give the statements 
     }
   });
   await serving();
+  assert.deepEqual(problems, []);
+});
+
+test('REVOKE-R8-05: a grant that no role can take back: Chopmark names the role that made it, and gives no statement until one can', async () => {
+  const form = forms[0]!;
+  const owner = quoted((await s.db.query('SELECT pg_catalog.pg_get_userbyid(p.proowner)::text AS o FROM pg_catalog.pg_proc p WHERE p.oid = $1::pg_catalog.regprocedure', [form])).rows[0].o);
+  const revoke = `REVOKE EXECUTE ON FUNCTION ${form} FROM PUBLIC`;
+  const problems: string[] = [];
+  await fromSuperuser('PUBLIC', async () => {
+    await s.db.query(`REVOKE ALL ON FUNCTION ${form} FROM helper CASCADE`);
+    const text = await described();
+    const statements = await given();
+    if (statements.length) problems.push(`describe gives ${statements.join(' ')}`);
+    if (!/no SQL for what helper gave/.test(text)) problems.push('describe does not say that it gives no SQL, or for whose grant');
+    if (/with the SQL below/.test(text)) problems.push('describe promises SQL');
+    // The premise: what Chopmark prints in the other cases would leave the right.
+    for (const sql of [`SET ROLE helper; ${revoke}; RESET ROLE`, `BEGIN; CREATE ROLE other; GRANT helper TO other; SET LOCAL ROLE other; ${revoke}; RESET ROLE; DROP ROLE other; COMMIT`]) {
+      await s.db.query(sql).catch(() => s.db.query('ROLLBACK'));
+      await s.db.query('RESET ROLE');
+      assert.equal(await may(), true, `the premise: the right stays after ${sql}`);
+    }
+    await s.db.query(`GRANT EXECUTE ON FUNCTION ${form} TO helper WITH GRANT OPTION`);
+    await s.db.query(`GRANT ${owner} TO helper`);
+    try {
+      if (!(await given()).length) problems.push('with the option back describe still gives nothing');
+      problems.push(...(await superuserGrant()));
+    } finally {
+      await s.db.query(`REVOKE ${owner} FROM helper`);
+    }
+  });
   assert.deepEqual(problems, []);
 });
