@@ -1,5 +1,6 @@
 // chopmark: review and approve an agent's exact Postgres row changes.
 
+mod access_list;
 mod agent;
 mod app;
 mod arena;

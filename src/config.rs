@@ -443,21 +443,48 @@ pub fn odd_changes(dir: &Path) -> Option<String> {
     ))
 }
 
+/// Makes a folder that only its owner can use, with no access-control list entry of the folder
+/// above it (ruling R-ACL-1). Nothing is in it before that is so.
+pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    let closed = || {
+        set_mode(path, 0o700)?;
+        #[cfg(unix)]
+        crate::access_list::clear_made(&fs::File::open(path)?)?;
+        Ok(())
+    };
+    closed().inspect_err(|_| {
+        let _ = fs::remove_dir(path);
+    })
+}
+
+/// Lets only its owner into a data directory that is there: its mode, and on macOS its
+/// access-control list (ruling R-ACL-2), which `access_list::closed` then has a sentence for.
+pub fn close_data_dir(dir: &Path) -> std::io::Result<()> {
+    set_mode(dir, 0o700)?;
+    #[cfg(unix)]
+    crate::access_list::clear_data_dir(dir)?;
+    Ok(())
+}
+
 /// Creates the data directory and its changes folder, and flushes both folders
 /// and the folder above, so that no record is ever written into a folder a
 /// crash could lose (design section 15.1, finding 7).
 pub fn ensure_data_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    set_mode(dir, 0o700)?;
+    fs::create_dir_all(parent_of(dir))?;
+    match make_private_dir(dir) {
+        Err(_) if dir.is_dir() => close_data_dir(dir)?,
+        made => made?,
+    }
     let changes = changes_dir(dir);
     match fs::symlink_metadata(&changes) {
         Ok(found) if found.is_dir() => {}
         // Looked at before (`odd_changes`); it is not followed when it appears since.
         Ok(_) => return Err(std::io::Error::other(format!("{} is not a folder", changes.display()))),
-        Err(_) => {
-            fs::create_dir(&changes)?;
-            set_mode(&changes, 0o700)?;
-        }
+        Err(_) => make_private_dir(&changes)?,
     }
     let ignore = own_gitignore(dir);
     // Any entry of that name is left alone, a link to nothing included; init replaces a plain
@@ -548,10 +575,17 @@ pub fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Creates a file readable only by its owner. The file is always a new one: an entry that has
-/// the name already, a link included, is an error, and nothing is written through it. A file
-/// that could not be written whole is removed again.
+/// Creates a file readable only by its owner, with no access-control list entry of its folder
+/// (ruling R-ACL-1). The file is always a new one: an entry that has the name already, a link
+/// included, is an error, and nothing is written through it. A file that could not be written
+/// whole is removed again.
 pub fn write_new_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_new(path, content, crate::access_list::clear_made)
+}
+
+/// The three steps in their order: the file is made, empty and private; `list` settles its
+/// access-control list on the open descriptor; only then is the content written.
+fn write_new(path: &Path, content: &[u8], list: impl FnOnce(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -560,7 +594,7 @@ pub fn write_new_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
-    file.write_all(content).and_then(|_| file.sync_all()).inspect_err(|_| {
+    list(&file).and_then(|_| file.write_all(content)).and_then(|_| file.sync_all()).inspect_err(|_| {
         let _ = fs::remove_file(path);
     })
 }
@@ -605,13 +639,17 @@ impl Steps for Disk {
     }
 }
 
-/// The real file system, for a file that keeps the mode it had.
-struct Keeping(u32);
+/// The real file system, for a file of the person's that keeps the mode and the access-control
+/// list it had (ruling R-ACL-2).
+struct Keeping<'a> {
+    mode: u32,
+    old: &'a Path,
+}
 
-impl Steps for Keeping {
+impl Steps for Keeping<'_> {
     fn write_file(&mut self, path: &Path, content: &[u8]) -> std::io::Result<()> {
-        write_new_private(path, content)?;
-        set_mode(path, self.0).inspect_err(|_| self.remove(path))
+        write_new(path, content, |new| crate::access_list::keep(&fs::File::open(self.old)?, new))?;
+        set_mode(path, self.mode).inspect_err(|_| self.remove(path))
     }
     fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         Disk.rename(from, to)
@@ -624,9 +662,9 @@ impl Steps for Keeping {
     }
 }
 
-/// `write_atomic`, with the mode the file had.
+/// `write_atomic`, for a file that is there, with the mode and the access-control list it had.
 pub fn write_atomic_keeping(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
-    write_atomic_with(&mut Keeping(mode), path, content)
+    write_atomic_with(&mut Keeping { mode, old: path }, path, content)
 }
 
 /// Flushes a folder's entries to the disk.

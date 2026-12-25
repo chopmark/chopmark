@@ -161,6 +161,13 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
         )
         .into());
     }
+    // The data directory lets only its owner in, before anything more is written there. What that
+    // changed on macOS is said at once, so that it is said also when serve stops below.
+    crate::config::close_data_dir(dir).map_err(|e| format!("Could not make {} private: {e}.", dir.display()))?;
+    if let Some(said) = crate::access_list::closed() {
+        out.lines(&wrap(&said, 0, 2));
+        out.line(Line::blank());
+    }
     // A configuration from before slice 5 has no secret for apply's lock keys (design
     // section 17): one is made now, saved with the configuration, and never shown.
     if config.lock_secret.is_none() {
@@ -305,10 +312,11 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     options.read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     // The file can appear or go between the two opens, when another chopmark starts.
     let mut tries = 0;
+    let mut made = false;
     let file = loop {
         tries += 1;
         let opened = match options.clone().open(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => options.clone().create_new(true).open(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => options.clone().create_new(true).open(path).inspect(|_| made = true),
             other => other,
         };
         match opened {
@@ -321,6 +329,10 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
             }
         }
     };
+    // A file made here is still empty (ruling R-ACL-1); one that was there keeps its list.
+    if made {
+        crate::access_list::clear_made(&file).map_err(|e| format!("Could not make {} private: {e}.", path.display()))?;
+    }
     let found = file.metadata().map_err(|e| format!("Could not look at {}: {e}. Nothing was changed.", path.display()))?;
     if let Some(what) = crate::config::not_a_plain_file(found.file_type()) {
         return Err(refused(what));

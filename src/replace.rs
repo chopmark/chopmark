@@ -25,7 +25,7 @@
 // changes nothing in the database either.
 
 use crate::catalog::{DatabaseIdentity, identity_difference};
-use crate::config::{Config, Found, changes_dir, config_path, not_a_plain_file, odd_changes, own_gitignore, read_plain, sync_dir, write_new_private};
+use crate::config::{Config, Found, changes_dir, config_path, make_private_dir, not_a_plain_file, odd_changes, own_gitignore, read_plain, sync_dir, write_new_private};
 use crate::util::{iso_from_ms, ms_from_iso, now_iso, shell_word};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -203,16 +203,6 @@ fn write_staged(path: &Path, content: &[u8]) -> io::Result<()> {
 
 fn parent(path: &Path) -> &Path {
     crate::config::parent_of(path)
-}
-
-fn make_private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// The steps, in order.
