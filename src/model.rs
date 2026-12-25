@@ -723,12 +723,27 @@ impl Change {
     /// Whether the record no longer holds what it held when the change was made: its digest, computed
     /// again, is not the one it carries (ruling R6-DIGEST-1), or the rows it says were read back are
     /// not the ones the digest covers (ruling R7-UNDO-1). Asked whatever else the record holds: a mark
-    /// of the earlier rules takes nothing from it (ruling R7-EARLIER-1). A record from before release
-    /// 0.1, whose digest covered fields this build does not keep, is edited by this measure too, so
-    /// what is said of it is `earlier_rules`, which is asked first. The digest has no key: whoever
-    /// changes a record can compute a new digest for it, and this does not see that (design section 35).
+    /// of the earlier rules takes nothing from it (ruling R7-EARLIER-1), so a record from before release
+    /// 0.1 that holds one is edited by this measure. Without one, such a record is held to its own
+    /// digest, `digest_before_0_1`. The digest has no key: whoever changes a record can compute a new
+    /// digest for it, and this does not see that (design section 35).
     pub fn edited(&self) -> bool {
-        change_digest(self) != self.digest || self.read_back_differs()
+        !(change_digest(self) == self.digest || (self.earlier_marks().is_none() && self.as_made_before_0_1())) || self.read_back_differs()
+    }
+
+    /// Whether people and the agent are told that the record was changed (ruling R8-MARK-1). Of a
+    /// change that waits and holds a mark of the earlier rules, those are said instead: it is never
+    /// applied for them. Of a decided change an edit is said whatever marks it holds, but for a record
+    /// that is as a build before release 0.1 made it, by the digest such a build computed.
+    pub fn called_changed(&self) -> bool {
+        self.edited() && if self.status == Status::Pending { self.earlier_marks().is_none() } else { !self.as_made_before_0_1() }
+    }
+
+    /// Whether the record holds what it held when a build before release 0.1 made it. Its `format` is
+    /// 1, as today's, so only the digest tells the two forms apart. A mark put into a later record does
+    /// not make it one of these: its digest did not cover the marks.
+    fn as_made_before_0_1(&self) -> bool {
+        digest_before_0_1(self) == self.digest
     }
 
     /// The rows as the change left them, or for a delete the rows it took, from the images the digest
@@ -821,8 +836,24 @@ pub struct UtcTimes {
 }
 
 pub fn change_digest(change: &Change) -> String {
+    digest_with(change, serde_json::Map::new())
+}
+
+/// The digest as a build before release 0.1 computed it: over the three fields of its rules as well,
+/// which its records always held, also when they said nothing.
+fn digest_before_0_1(change: &Change) -> String {
+    let marks = serde_json::json!({
+        "automaticColumns": change.earlier_automatic_columns,
+        "acknowledgedTriggers": change.earlier_acknowledged_triggers,
+        "acceptUnseenEffects": change.earlier_accept_unseen_effects,
+    });
+    let serde_json::Value::Object(marks) = marks else { unreachable!("an object") };
+    digest_with(change, marks)
+}
+
+/// The digest of the fields of `DIGESTED` and of `content`.
+fn digest_with(change: &Change, mut content: serde_json::Map<String, serde_json::Value>) -> String {
     let full = serde_json::to_value(change).expect("a change always serialises");
-    let mut content = serde_json::Map::new();
     if let serde_json::Value::Object(map) = full {
         for name in DIGESTED {
             if let Some(v) = map.get(name) {
@@ -970,6 +1001,42 @@ mod tests {
         change.action = None;
         assert_eq!(change_digest(&change), without, "a record of release 0.2 keeps its digest");
         assert!(!serde_json::to_string(&change).unwrap().contains("\"action\""));
+    }
+
+    #[test]
+    fn r8_a_record_made_before_release_0_1_is_told_from_one_that_was_given_its_marks() {
+        // Ruling R8-MARK-1, on the fixture in the form such a build wrote. Its format is 1, as today's.
+        let old: Change = serde_json::from_str(include_str!("../tests/fixtures/records/pre-0.1-update-pending.json")).unwrap();
+        assert!(old.format == 1 && old.earlier_marks().is_some() && old.as_made_before_0_1());
+        let decided = [Status::Applied, Status::Rejected, Status::Stale, Status::NotApplied, Status::Unknown];
+        for status in decided {
+            let mut change = old.clone();
+            change.status = status;
+            assert!(!change.called_changed(), "{status:?}: as it was made");
+            // The rows an automatic column's write left were never the previewed ones.
+            change.applied_rows = Some(change.rows.iter().map(|r| r.before.clone()).collect());
+            assert!(!change.called_changed(), "{status:?}: other rows read back");
+            change.reason = "another".into();
+            assert!(change.called_changed(), "{status:?}: edited");
+        }
+        // While it waits, its rules are said, and an approval is refused as before.
+        assert!(old.edited() && !old.called_changed());
+        // One that says nothing of those rules is held to its own digest, and only to that.
+        let mut plain = old.clone();
+        plain.earlier_automatic_columns.clear();
+        plain.digest = digest_before_0_1(&plain);
+        assert!(plain.digest != change_digest(&plain) && !plain.edited() && !plain.called_changed());
+        plain.reason = "another".into();
+        assert!(plain.edited() && plain.called_changed());
+        // A later record that was edited and given the mark is not one of these.
+        for status in decided {
+            let mut later: Change = serde_json::from_str(include_str!("../tests/fixtures/records/0.2.0-update-pending.json")).unwrap();
+            later.status = status;
+            later.earlier_automatic_columns = vec!["updated_at".into()];
+            assert!(!later.called_changed(), "{status:?}: the mark alone");
+            later.reason = "another".into();
+            assert!(later.called_changed() && later.earlier_marks().is_some(), "{status:?}");
+        }
     }
 
     #[test]

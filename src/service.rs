@@ -280,13 +280,14 @@ impl ChangeService {
         // R6-DIGEST-1). Recovery, a rejection, a close and a dismissal do not ask: they write
         // nothing to a table.
         let edited = change.edited();
-        self.store.note_edited(&change.id, edited, change.earlier_rules().is_some());
-        // The earlier rules come first (ruling R7-EARLIER-1): a true record of such a build does not
-        // fit its digest either, and was not changed.
+        // While a change waits, the earlier rules come first (ruling R7-EARLIER-1); once it is decided,
+        // a mark of them hides no edit (ruling R8-MARK-1).
+        let called_changed = change.called_changed();
+        self.store.note_edited(&change.id, called_changed, change.earlier_marks().is_some());
         view.earlier_rules = change.earlier_rules().map(|why| format!("{}.", crate::engine::capitalise(&why)));
         // What `propose_undo` refuses for the record alone is not offered on the receipt.
         view.undo_refused = edited || view.earlier_rules.is_some() || !holds_applied_rows(change);
-        view.record_changed = (edited && view.earlier_rules.is_none()).then_some(if change.status == Status::Pending { crate::view::RECORD_CHANGED_PENDING } else { crate::view::RECORD_CHANGED });
+        view.record_changed = called_changed.then_some(if change.status == Status::Pending { crate::view::RECORD_CHANGED_PENDING } else { crate::view::RECORD_CHANGED });
         // An unknown change whose last recovery round could not ask the database (ruling G1): its
         // reason says so while that lasts; its record is unchanged. Not once a person closed it
         // (ruling R1): recovery no longer reads it.

@@ -11,6 +11,8 @@
 //   LISTS-R8-05  (control) a folder, a socket, and a file that is no record: the lists answer, and still
 //                name the change;
 //   LISTS-R8-06  (control) with such entries there, an edit of another change is still marked.
+//   LISTS-R8-07  serve started with a named pipe, or a link to one, in place of a record: it starts, and
+//                lists the other changes. Added with the fix.
 //
 // That a record which does not parse is read once and not at every load is in src/store.rs, where the reads
 // can be seen. The code is the same for both engines.
@@ -21,7 +23,7 @@ import { closeSync, constants, mkdirSync, openSync, renameSync, rmSync, symlinkS
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { sleep } from './helpers/chopmark.ts';
+import { sleep, startServer } from './helpers/chopmark.ts';
 import { edit, listItem, marked, propose, readRecord, recordFile, type Ground } from './helpers/edited-record.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
@@ -182,5 +184,24 @@ test('LISTS-R8-06 (control): with a folder in place of one record, an edit of an
       const html = await load(list);
       assert.deepEqual(ids.slice(1).map((id) => marked(listItem(html, id))), [true, false], list);
     });
+  }
+});
+
+test('LISTS-R8-07: serve starts with a named pipe, or a link to one, in place of a record, and lists the other changes', async () => {
+  const other = await waiting();
+  const id = await waiting();
+  const pipe = join(s.projectDir, 'start.pipe');
+  for (const linked of [false, true]) {
+    await s.server.stop();
+    if (linked) mkfifo(pipe);
+    await inPlace(id, linked ? (path) => symlinkSync(pipe, path) : mkfifo, async () => {
+      s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
+      await s.browser.unlock(PASSPHRASE);
+      assert.ok(listItem(await load('/'), other), 'the Inbox lists the other change');
+      await s.server.stop();
+    }, linked ? pipe : recordFile(s.dataDir, id));
+    s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
+    await s.browser.unlock(PASSPHRASE);
+    assert.ok(listItem(await load('/'), id), 'and with the record back, this one too');
   }
 });

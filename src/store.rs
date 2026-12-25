@@ -9,7 +9,7 @@
 // on pending changes are counted without reading any. Only one serve uses a data
 // directory at a time (it holds a lock), so the index sees every change that is made.
 
-use crate::config::{changes_dir, ensure_data_dir, json_place, write_atomic};
+use crate::config::{Found, changes_dir, ensure_data_dir, json_place, read_plain, write_atomic};
 use crate::flags::FlagCount;
 use crate::model::{Action, Change, HistoryEntry, Status, TableName};
 use crate::util::{is_change_id, ms_from_iso};
@@ -59,12 +59,12 @@ pub struct ChangeSummary {
     pub agent_name: Option<String>,
     /// For a change waiting for review: what the Inbox says of its flags.
     pub flags: Option<FlagCount>,
-    /// Its record was changed after it was made (`Change::edited`), and holds no mark of the earlier
-    /// rules, when it was last looked at (`look_again`).
+    /// Its record is called changed (`Change::called_changed`), when it was last looked at
+    /// (`look_again`).
     pub edited: bool,
     /// Its record holds a mark of the rules before release 0.1 (`Change::earlier_rules`).
     pub earlier: bool,
-    /// The record's file when `edited` was found from it; None before that.
+    /// The record's file when it was last read, for `edited`; None before that.
     seen: Option<FileStamp>,
     /// Absent in a record release 0.2 wrote: an update.
     pub action: Option<Action>,
@@ -89,13 +89,24 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    /// None when no plain file is there: a link is not followed (ruling R8-LIST-1).
     fn of(path: &Path) -> Option<FileStamp> {
-        let m = fs::metadata(path).ok()?;
+        let m = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
         #[cfg(unix)]
         let place = (std::os::unix::fs::MetadataExt::ino(&m), std::os::unix::fs::MetadataExt::ctime(&m), std::os::unix::fs::MetadataExt::ctime_nsec(&m));
         #[cfg(not(unix))]
         let place = (0, 0, 0);
         Some(FileStamp { bytes: m.len(), modified: m.modified().ok(), place })
+    }
+}
+
+/// A record's text; None when nothing is there. Only a plain file is read, never through a link and
+/// without waiting on a named pipe (ruling R8-LIST-1): every read of a record goes through here.
+fn read_record(path: &Path) -> std::io::Result<Option<String>> {
+    match read_plain(path)? {
+        Found::Missing => Ok(None),
+        Found::Odd(what) => Err(std::io::Error::other(format!("it is {what}, and Chopmark reads its records from plain files only"))),
+        Found::Plain { content, .. } => String::from_utf8(content).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
     }
 }
 
@@ -128,8 +139,8 @@ impl ChangeSummary {
             readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
-            edited: change.status == Status::Pending && change.edited() && change.earlier_rules().is_none(),
-            earlier: change.earlier_rules().is_some(),
+            edited: change.status == Status::Pending && change.called_changed(),
+            earlier: change.earlier_marks().is_some(),
             seen: None,
             action: change.action,
             engine: change.engine.clone(),
@@ -397,7 +408,7 @@ impl ChangeStore {
             }
             // Taken before the read, as `look_again` does.
             let stamp = FileStamp::of(&entry.path());
-            let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+            let Ok(Some(text)) = read_record(&entry.path()) else { continue };
             let Ok(record) = serde_json::from_str::<Record>(&text) else { continue };
             if record.id != id {
                 continue;
@@ -413,7 +424,7 @@ impl ChangeStore {
             };
             // Only a change waiting for review is read whole, for its flags and its digest.
             let whole = if record.status == Status::Pending { parse_change(&text).ok() } else { None };
-            let (flags, edited, earlier) = whole.as_ref().map_or((None, false, false), |c| (flags_of(c), c.edited(), c.earlier_rules().is_some()));
+            let (flags, edited, earlier) = whole.as_ref().map_or((None, false, false), |c| (flags_of(c), c.called_changed(), c.earlier_marks().is_some()));
             index.insert(ChangeSummary {
                 decided_at: decided_at(record.status, &record.history),
                 id: record.id,
@@ -434,7 +445,7 @@ impl ChangeStore {
                 readable,
                 agent_name: record.agent_name,
                 flags,
-                edited: edited && !earlier,
+                edited,
                 earlier,
                 seen: whole.and(stamp),
                 action: record.action,
@@ -483,9 +494,9 @@ impl ChangeStore {
         let Some(path) = self.path(id) else { return Ok(None) };
         #[cfg(test)]
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        let text = match read_record(&path) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(None),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
         // Unit tests only (ruling P1-1, seam S1): a record that holds this text panics here.
@@ -542,11 +553,11 @@ impl ChangeStore {
         self.index.lock().expect("index").entries.get(id).cloned()
     }
 
-    /// Keeps in the index what was found when a record was read: whether it was changed since the
-    /// change was made, and whether it holds a mark of the earlier rules.
+    /// Keeps in the index what was found when a record was read: whether it is called changed, and
+    /// whether it holds a mark of the earlier rules.
     pub fn note_edited(&self, id: &str, edited: bool, earlier: bool) {
         if let Some(entry) = self.index.lock().expect("index").entries.get_mut(id) {
-            entry.edited = edited && !earlier;
+            entry.edited = edited;
             entry.earlier = earlier;
         }
     }
@@ -554,8 +565,9 @@ impl ChangeStore {
     /// Brings `edited` and `earlier` up to date for the items a list is about to show (ruling
     /// R7-LISTS-1): a record can be changed while serve runs, and one of a decided change is not read
     /// whole at start. A record is read only when its file is not the one last looked at, so a list
-    /// shown again costs one look at each file's metadata. A file that cannot be read is left as it
-    /// is: its own page says so.
+    /// shown again costs one look at each file's metadata. One that does not parse is not read again
+    /// either until it is another (ruling R8-LIST-1). What cannot be read, or is no plain file, is
+    /// left as it is: its own page says so.
     pub fn look_again<'a>(&self, items: impl Iterator<Item = &'a mut ChangeSummary>) {
         for item in items.filter(|i| i.readable) {
             let Some(path) = self.path(&item.id) else { continue };
@@ -564,9 +576,14 @@ impl ChangeStore {
             if now.is_none() || now == item.seen {
                 continue;
             }
-            let Some(change) = fs::read_to_string(&path).ok().and_then(|text| parse_change(&text).ok()) else { continue };
-            item.earlier = change.earlier_rules().is_some();
-            item.edited = change.edited() && !item.earlier;
+            let parsed = match read_record(&path) {
+                Ok(Some(text)) => parse_change(&text).ok(),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+                _ => continue,
+            };
+            if let Some(change) = parsed {
+                (item.edited, item.earlier) = (change.called_changed(), change.earlier_marks().is_some());
+            }
             item.seen = now;
             if let Some(entry) = self.index.lock().expect("index").entries.get_mut(&item.id) {
                 (entry.edited, entry.earlier, entry.seen) = (item.edited, item.earlier, item.seen);
