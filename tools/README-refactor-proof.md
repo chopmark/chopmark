@@ -27,6 +27,10 @@ It takes about three minutes (163 s on this machine on 18 December: the conforma
 
 Useful options: `--cases REF-4,REF-7` (only those; `REF-6` alone needs no lock and takes a second), `--skip REF-8b` (before plan step R4, see below; the skip is printed), `--suite-files e2e,stale` (REF-1 and REF-3 from those test files only, for a quick look; the line then says PARTIAL, and it is never the proof), `--work <dir>` (keep the run's captures there, raw ones included; without it the run goes to a new folder in the system's temporary folder and its raw captures, about 200 MB, are removed after the comparison, `--keep-raw` to keep them), `--from <dir>` (compare a run kept earlier without running again; with `--renormalize`, normalise its raw files again first), `--diffs <n>`, `--audit` (REF-6 also runs `tools/audit.sh`). If one capture step fails (a binary that cannot do what the scenario asks), its error is kept as `<work>/<step>.error.txt` and the cases it serves say `not run`, which fails the command.
 
+## Which build it covers
+
+The last recorded full pass compared a build of 0.4.0's source, made before the release was tagged (commit `65fb5c4`), with the baseline taken before the refactor. The fixtures and the proof's own tests name 0.4.0 and the `Cargo.lock` of that release, and they are not kept in step with later releases. So on a later build the proof reports differences that say nothing about the refactor. Only the list of test files it leaves out was extended after 0.4.0. CI does not run the proof or its tests.
+
 ## What each case compares
 
 | Case | Tool | What it compares | What it proves | What it cannot prove |
