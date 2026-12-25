@@ -57,3 +57,13 @@ export async function watched(folder: string, name: RegExp, scratch: string, wor
   });
   return { seen, withEntry: [...withEntry] };
 }
+
+/** Gives a file or folder this entry of its own, in chmod's words. */
+export function giveEntry(path: string, entry: string): void {
+  execFileSync('/bin/chmod', ['+a', entry, path]);
+}
+
+/** Takes every entry off a folder of the test's own and all it holds: some deny their own removal. */
+export function takeAllOff(folder: string): void {
+  if (!NOT_MACOS) execFileSync('/bin/chmod', ['-RN', folder]);
+}

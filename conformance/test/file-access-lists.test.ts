@@ -24,14 +24,24 @@
 //   ACL-L7-10  (control, on every system) nothing is inherited: nothing is said, the modes are as
 //              they were.
 //
-// All but the last need macOS. The unit tests in src/acl_tests.rs and src/replace.rs look at each
+// Round six (rulings R6-ACL-1 and R6-ACL-2), on entries that only deny:
+//
+//   ACL-R6-01  the project's .gitignore cannot be replaced: no temporary file of it is left behind;
+//   ACL-R6-02  a data directory whose entries all deny: init says that it had entries and that it took
+//              them off, and not that they can let other users in;
+//   ACL-R6-03  an inherited entry that denies: the same of the sentence on what init left out;
+//   ACL-R6-04  (control) one entry that denies and one that allows: the sentence still says it;
+//   ACL-R6-05  (control) an inherited entry that denies reading stops init after its SQL: init says
+//              that the passwords were changed and that init --replace is next.
+//
+// All but ACL-L7-10 need macOS. The unit tests in src/acl_tests.rs and src/replace.rs look at each
 // temporary file at a fixed moment; ACL-L7-05 and -06 look from outside, again and again.
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test, type TestContext } from 'node:test';
-import { entriesOf, giveInherited, letNobodyRead, NOT_MACOS, watched } from './helpers/access-lists.ts';
+import { entriesOf, giveEntry, giveInherited, letNobodyRead, NOT_MACOS, takeAllOff, watched } from './helpers/access-lists.ts';
 import { Browser, connectAgent, runCli, startServer, type Agent, type CliResult, type RunningServer } from './helpers/chopmark.ts';
 import { createAppDatabase, freePort, startCluster, type Cluster } from './helpers/cluster.ts';
 import { PASSPHRASE, tokenFrom, unwrapped } from './helpers/scenario.ts';
@@ -239,4 +249,91 @@ test('ACL-L7-10 (control): where nothing is inherited, init and serve say nothin
     assert.deepEqual(carrying(g, [g.dir, join(g.dir, 'changes'), join(g.dir, 'config.json'), g.client, record]), []);
     assert.deepEqual(linesAboutLists([stdout, stderr, server.output()].join('\n')), []);
   });
+});
+
+// ---- round six: entries that only deny ------------------------------------------------------
+
+const INHERITED = 'file_inherit,directory_inherit';
+/** Says that an entry can let another user in. */
+const LETS_IN = /\blets?\b[^.]*\b(other|another)\b[^.]*\busers?\b/i;
+
+test('ACL-R6-01: when the project\'s .gitignore cannot be replaced, no temporary file of it is left behind, and it is as it was', { skip: NOT_MACOS }, async () => {
+  const g = await ground('ignorestays', false);
+  // A folder that git takes for a repository, so init adds to its .gitignore.
+  mkdirSync(join(g.project, '.git', 'objects'), { recursive: true });
+  mkdirSync(join(g.project, '.git', 'refs'));
+  writeFileSync(join(g.project, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const ignore = join(g.project, '.gitignore');
+  writeFileSync(ignore, 'mine\n');
+  giveEntry(ignore, 'everyone deny delete');
+  const was = entriesOf(ignore);
+  try {
+    await init(g);
+    assert.equal(readFileSync(ignore, 'utf8'), 'mine\n', 'the premise: it could not be replaced');
+    assert.deepEqual(entriesOf(ignore), was);
+    assert.deepEqual(readdirSync(g.project).filter((name) => name.startsWith('.gitignore.')), []);
+  } finally {
+    takeAllOff(g.root);
+  }
+});
+
+test('ACL-R6-02: a data directory whose entries all deny: init says that Chopmark took them off, and not that they can let other users in', { skip: NOT_MACOS }, async () => {
+  const g = await ground('denies', false);
+  mkdirSync(g.dir, { mode: 0o700 });
+  giveEntry(g.dir, 'everyone deny delete');
+  try {
+    const { stdout, stderr } = await init(g);
+    const text = unwrapped(`${stdout}\n${stderr}`);
+    const said = /The data directory [^;]*access-control list entries[^;]*/.exec(text)?.[0] ?? '';
+    assert.match(said, /\b(took them off|removed them|took off|removed)\b/, `what init says: ${linesAboutLists(text).join(' / ')}`);
+    assert.doesNotMatch(said, LETS_IN);
+    assert.deepEqual(entriesOf(g.dir), []);
+  } finally {
+    takeAllOff(g.root);
+  }
+});
+
+test('ACL-R6-03: below a folder whose inherited entry only denies, init does not say that it can let other users read', { skip: NOT_MACOS }, async () => {
+  const g = await ground('deniesbelow', false);
+  giveEntry(g.project, `everyone deny writesecurity,${INHERITED}`);
+  try {
+    const { stdout, stderr } = await init(g);
+    const lines = linesAboutLists(`${stdout}\n${stderr}`);
+    assert.equal(lines.length, 1, `lines about inherited entries: ${JSON.stringify(lines)}`);
+    assert.match(lines[0]!, /What is made here inherits access-control list entries/);
+    assert.doesNotMatch(lines[0]!.slice(lines[0]!.indexOf('What is made here')), LETS_IN);
+  } finally {
+    takeAllOff(g.root);
+  }
+});
+
+test('ACL-R6-04 (control): a data directory with an entry that denies and one that allows: init still says that they can let other users in', { skip: NOT_MACOS }, async () => {
+  const g = await ground('both', false);
+  mkdirSync(g.dir, { mode: 0o700 });
+  letNobodyRead(g.dir, true);
+  giveEntry(g.dir, 'everyone deny delete');
+  try {
+    const { stdout, stderr } = await init(g);
+    assert.match(linesAboutLists(`${stdout}\n${stderr}`).join('\n'), LETS_IN);
+    assert.deepEqual(entriesOf(g.dir), []);
+  } finally {
+    takeAllOff(g.root);
+  }
+});
+
+test('ACL-R6-05 (control): an inherited entry that denies reading stops init after its SQL, and init says that the passwords were changed and what to run', { skip: NOT_MACOS }, async () => {
+  const g = await ground('unreadable', false);
+  giveEntry(g.project, `everyone deny read,list,readattr,readextattr,${INHERITED},only_inherit`);
+  try {
+    const result = await runCli(['init', '--tables', 'public.t', '--role-prefix', g.prefix, '--port', String(g.port), '--client', 'claude', '--apply'], {
+      cwd: g.project,
+      env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE },
+    });
+    assert.notEqual(result.code, 0, result.stdout);
+    const said = unwrapped(result.stderr);
+    assert.match(said, /The roles' passwords were already changed in the database/);
+    assert.match(said, /run init --replace again/);
+  } finally {
+    takeAllOff(g.root);
+  }
 });
