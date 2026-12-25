@@ -12,8 +12,8 @@
 // role. It is a report, not a refusal: init finishes. Once the right is gone, no route works.
 //
 //   EMIT-L8-01  read refuses the plain call, with the reason, in each way to write the name;
-//   EMIT-L8-02  (control) the name in a string or a comment is not refused, an ordinary read works,
-//               and the advisory locks' refusal is unchanged;
+//   EMIT-L8-02  the name in a string or a comment is refused too (ruling R6-NAME-CHECK-1); (control)
+//               an ordinary read works, and the advisory locks' refusal is unchanged;
 //   EMIT-L8-03  (control) the transactional form, true, leaves nothing after the read;
 //   EMIT-L8-04  init finishes and its report says all of it;
 //   EMIT-L8-05  serve's start says it;
@@ -169,8 +169,8 @@ test('EMIT-L8-01: read refuses a statement that names pg_logical_emit_message, a
   assert.deepEqual(problems, []);
 });
 
-test('EMIT-L8-02 (control): the name in a string or a comment is not refused, an ordinary read works, and advisory locks are refused as before', async () => {
-  assert.deepEqual((await main.agent.call('read', { sql: `SELECT '${NAME}' AS name -- ${NAME}(false, 'a', 'b')` })).rows, [[NAME]]);
+test('EMIT-L8-02: the name in a string or a comment is refused too; an ordinary read works, and advisory locks are refused as before', async () => {
+  assert.match(await main.agent.refusal('read', { sql: `SELECT '${NAME}' AS name -- ${NAME}(false, 'a', 'b')` }), new RegExp(`^Chopmark refused the read: it calls ${NAME}, `));
   assert.deepEqual((await main.agent.call('read', { sql: 'SELECT id, owner FROM public.accounts ORDER BY id' })).rows, [['1', 'one'], ['2', 'two']]);
   assert.equal(
     await main.agent.refusal('read', { sql: 'SELECT pg_catalog.pg_advisory_lock(1)' }),

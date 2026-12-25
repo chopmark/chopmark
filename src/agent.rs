@@ -93,7 +93,7 @@ pub const DATABASE_TEXT: [&str; 6] = ["The database refused", "The query failed:
 /// Every kind of refusal serve itself makes, and Chopmark's own short words for it (rulings U8 and
 /// X6 of the page states): the first entry whose words the refusal holds, outside its quoted
 /// parts, names the kind. The order matters where one refusal holds the words of two kinds.
-pub const KINDS: [(&[&str], &str); 42] = [
+pub const KINDS: [(&[&str], &str); 43] = [
     // Any tool: Chopmark's own limits.
     (&["Chopmark is already doing"], "Chopmark was already doing as much for the agent as it does at once"),
     (&["changes are waiting for review, the most Chopmark keeps"], "as many changes are waiting as Chopmark keeps"),
@@ -177,6 +177,7 @@ pub const KINDS: [(&[&str], &str); 42] = [
     // read.
     (&["advisory lock function"], "the read calls an advisory lock function"),
     (&["it calls pg_logical_emit_message"], "the read calls a function that sends a message"),
+    (&["it calls pg_terminate_backend", "it calls pg_cancel_backend"], "the read calls a function that ends or stops another session"),
     (&["The read takes one statement of this form", "the read takes only the tables themselves", "Give one SELECT statement.", "The query is longer than", "The query holds a NUL character"], "the read was not of a form Chopmark takes"),
 ];
 

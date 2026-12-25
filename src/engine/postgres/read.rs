@@ -49,70 +49,79 @@ pub fn trim_query(sql: &str) -> &str {
     }
 }
 
-/// The text with comments and string literals blanked out, byte for byte, so positions stay the same.
-fn blank_comments_and_strings(source: &str) -> String {
-    let b = source.as_bytes();
-    let mut out = b.to_vec();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
-                out[i] = b' ';
-                i += 1;
-            }
-            for _ in 0..2 {
-                if i < b.len() {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-        } else if b[i] == b'\'' {
-            out[i] = b' ';
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                } else if b[i] == b'\'' {
-                    out[i] = b' ';
-                    i += 1;
-                    break;
-                } else {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
+/// The functions read refuses by name, beside the advisory locks: Postgres takes none of what they
+/// do back with a rollback (rulings R-EMIT-1 and R6-NAME-CHECK-3).
+const REFUSED: [&str; 3] = [crate::privileges::EMIT_MESSAGE, "pg_terminate_backend", "pg_cancel_backend"];
 
-/// Whether the query names one of Postgres's advisory lock functions
-/// (pg_advisory_lock, pg_try_advisory_xact_lock, ...), outside comments and
-/// string literals, in any case, quoted or not. A courtesy, not a boundary
-/// (design section 17): what keeps the agent from delaying an apply is that
-/// apply's lock key is derived with a secret from the configuration, which the
-/// agent never sees when Chopmark runs as another operating-system user or on
-/// another machine (an agent running as the same user can read it; ruling P1-3).
-pub fn calls_advisory_lock(sql: &str) -> bool {
-    let text = blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase();
-    text.contains("pg_advisory_") || text.contains("pg_try_advisory_")
-}
+/// How the names of Postgres's advisory lock functions begin.
+const ADVISORY: [&str; 2] = ["pg_advisory_", "pg_try_advisory_"];
 
-/// Whether the query names pg_logical_emit_message, by the same rules (ruling R-EMIT-1). A first
-/// check, not a complete one: it does not see a name written with Unicode escapes, or one inside a
-/// text that a function runs as SQL. What holds is the right itself, taken from everyone in the
+/// Whether `sql` holds `name` anywhere in its text, in any letter case, or as a `U&"..."`
+/// identifier with escapes that begins with it. Nothing is left out of the look (ruling
+/// R6-NAME-CHECK-1): a rule for where a string or a comment ends would have to be Postgres's own,
+/// in every form, or the rest of a statement counts as a string. So a statement that only mentions
+/// the name is refused too.
+///
+/// A first check, not a complete one: a name put together while the statement runs is not in its
+/// text. For pg_logical_emit_message what holds is the right itself, taken from everyone in the
 /// database; init, serve and describe report it while the reader has it (`Access::messages`).
-pub fn calls_emit_message(sql: &str) -> bool {
-    blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase().contains(crate::privileges::EMIT_MESSAGE)
+fn names(sql: &str, name: &str) -> bool {
+    let b = sql.as_bytes();
+    b.windows(name.len()).any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+        || b.windows(3).enumerate().any(|(i, w)| w.eq_ignore_ascii_case(b"u&\"") && escaped_name(&b[i + 3..], name.as_bytes()))
+}
+
+/// Whether the text after `U&"` begins with `name` once its Unicode escapes are read. The escape
+/// character is a backslash, or the one UESCAPE names after the identifier: any character Postgres
+/// takes there is tried, whatever follows, so nothing between the two can hide it.
+fn escaped_name(body: &[u8], name: &[u8]) -> bool {
+    (0x21..0x7f_u8).filter(|c| !c.is_ascii_hexdigit() && !b"+'\"".contains(c)).any(|escape| {
+        let mut at = 0;
+        name.iter().all(|wanted| {
+            let Some(&c) = body.get(at) else { return false };
+            let (found, taken) = if c != escape {
+                (u32::from(c), 1)
+            } else {
+                let (from, digits) = if body.get(at + 1) == Some(&b'+') { (at + 2, 6) } else { (at + 1, 4) };
+                let code = body.get(from..from + digits).and_then(|d| std::str::from_utf8(d).ok()).and_then(|d| u32::from_str_radix(d, 16).ok());
+                let Some(code) = code else { return false };
+                (code, from + digits - at)
+            };
+            at += taken;
+            u8::try_from(found).is_ok_and(|f| f.eq_ignore_ascii_case(wanted))
+        })
+    })
+}
+
+/// Whether the statement names one of Postgres's advisory lock functions (pg_advisory_lock,
+/// pg_try_advisory_xact_lock, ...). A courtesy, not a boundary (design section 17): what keeps the
+/// agent from delaying an apply is that apply's lock key is derived with a secret from the
+/// configuration, which the agent never sees when Chopmark runs as another operating-system user or
+/// on another machine (an agent running as the same user can read it; ruling P1-3).
+pub fn calls_advisory_lock(sql: &str) -> bool {
+    ADVISORY.iter().any(|name| names(sql, name))
+}
+
+/// Whether the statement names pg_logical_emit_message (ruling R-EMIT-1).
+#[cfg(test)]
+fn calls_emit_message(sql: &str) -> bool {
+    names(sql, crate::privileges::EMIT_MESSAGE)
+}
+
+/// Why read refuses the statement for a name in it, or None.
+fn refused_name(sql: &str) -> Option<String> {
+    if calls_advisory_lock(sql) {
+        return Some(
+            "Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.".into(),
+        );
+    }
+    let name = REFUSED.into_iter().find(|name| names(sql, name))?;
+    let why = match name {
+        "pg_terminate_backend" => "which ends another session of the same role. Chopmark rolls every read back, but a rollback does not bring that session back",
+        "pg_cancel_backend" => "which stops the statement another session of the same role is running. Chopmark rolls every read back, but a rollback does not undo that",
+        _ => "which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back",
+    };
+    Some(format!("Chopmark refused the read: it calls {name}, {why}. Chopmark looks for the name in the whole statement, strings and comments too."))
 }
 
 /// Said after a refusal for a name that was not found.
@@ -144,15 +153,8 @@ pub async fn run_read(
     if sql.contains('\0') {
         return Err(Refusal("The query holds a NUL character, which Postgres cannot take.".into()));
     }
-    if calls_advisory_lock(sql) {
-        return Err(Refusal(
-            "Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.".into(),
-        ));
-    }
-    if calls_emit_message(sql) {
-        return Err(Refusal(
-            "Chopmark refused the read: it calls pg_logical_emit_message, which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back.".into(),
-        ));
+    if let Some(why) = refused_name(sql) {
+        return Err(Refusal(why));
     }
     let query = trim_query(sql);
     let mut conn =
@@ -342,7 +344,11 @@ mod tests {
         ] {
             assert!(calls_advisory_lock(sql), "{sql}");
         }
-        for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT 1 -- pg_advisory_lock(1)", "SELECT advisory_note FROM public.notes", "SELECT 'pg_advisory notes'"] {
+        // Named in a string or a comment only: refused too (ruling R6-NAME-CHECK-1).
+        for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT 1 -- pg_advisory_lock(1)"] {
+            assert!(calls_advisory_lock(sql), "{sql}");
+        }
+        for sql in ["SELECT advisory_note FROM public.notes", "SELECT 'pg_advisory notes'"] {
             assert!(!calls_advisory_lock(sql), "{sql}");
         }
     }
@@ -357,22 +363,33 @@ mod tests {
         ] {
             assert!(calls_emit_message(sql), "{sql}");
         }
-        for sql in ["SELECT 'pg_logical_emit_message(false)'", "SELECT 1 -- pg_logical_emit_message", "SELECT message FROM public.notes"] {
-            assert!(!calls_emit_message(sql), "{sql}");
+        // Named in a string or a comment only: refused too (ruling R6-NAME-CHECK-1).
+        for sql in [
+            "SELECT 'pg_logical_emit_message(false)'",
+            "SELECT 1 -- pg_logical_emit_message",
+            "SELECT U&\"pg_logical_emit_messag\\0065\"(false, 'p', 'm')",
+            "SELECT query_to_xml('SELECT pg_logical_emit_message(false, ''p'', ''m'')', true, false, '')",
+        ] {
+            assert!(calls_emit_message(sql), "{sql}");
         }
-        // A first check, not a complete one: these two pass it (docs/NOTES.md says so).
-        assert!(!calls_emit_message("SELECT U&\"pg_logical_emit_messag\\0065\"(false, 'p', 'm')"));
-        assert!(!calls_emit_message("SELECT query_to_xml('SELECT pg_logical_emit_message(false, ''p'', ''m'')', true, false, '')"));
+        assert!(!calls_emit_message("SELECT message FROM public.notes"));
+        // A first check, not a complete one: a name put together while the statement runs passes it.
+        assert!(!calls_emit_message("SELECT query_to_xml('SELECT pg_logical_emit_' || 'message(false, ''p'', ''m'')', true, false, '')"));
     }
 
     #[test]
-    fn comments_and_string_literals_are_blanked_byte_for_byte() {
-        let sql = "SELECT 'it''s' /* pg_advisory_lock(1) */ , x -- note\nFROM t";
-        let blanked = blank_comments_and_strings(sql);
-        assert_eq!(blanked.len(), sql.len(), "positions stay the same");
-        assert_eq!(blanked, format!("SELECT {} {} , x {}\nFROM t", " ".repeat(7), " ".repeat(25), " ".repeat(7)));
-        assert!(!calls_advisory_lock("SELECT 1 /* pg_advisory_lock(1) */"));
-        assert!(calls_advisory_lock("SELECT 'a''b', pg_advisory_lock(1)"));
+    fn r6_name_check_a_name_in_unicode_escapes_is_seen_whatever_the_escape_character() {
+        for sql in [
+            r#"SELECT U&"pg_cancel\005Fbackend"(0)"#,
+            r#"SELECT pg_catalog.u&"\+000070g_cancel_backen\0064"(0)"#,
+            r#"SELECT U&"pg!005Fcancel_backend" /* a note */ UESCAPE '!'(0)"#,
+            r#"SELECT U&"pgz005Fcancel_backend" UESCAPE 'z'(0)"#,
+        ] {
+            assert!(refused_name(sql).is_some_and(|why| why.contains("it calls pg_cancel_backend")), "{sql}");
+        }
+        for sql in [r#"SELECT U&"own\0065r" FROM t"#, r#"SELECT U&"pg_cancel\00"#, r#"SELECT U&"pg_cancel\+00005"#, r#"SELECT U&""#, "SELECT U&\"größe\\0065\""] {
+            assert_eq!(refused_name(sql), None, "{sql}");
+        }
     }
 
     #[test]
