@@ -3219,3 +3219,22 @@ lets the first look through and holds the next command of the connection while t
 | MY-LOCK-13 | lock-second-look | the lock is free before the first look (control) | R-LOCK-1 |
 | MY-LOCK-04 | once | changed: the process that did not get the lock says one of the two true sentences, never "another account" | R-LOCK-1 |
 | unit | src/engine/mysql/apply.rs | `r_lock_1_...`: every pair of looks, and that the sentence says to try again | R-LOCK-1 |
+
+### An undo the value limit would refuse (R-UNDO)
+
+One change names at most 20,000 values, and so does its undo. The undo of a delete inserts every column of every deleted
+row that the database does not compute, so a delete of 500 rows of 41 columns could be applied, promised an undo, and
+then not be undone.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| UNDO-L10-01 | ../undo-limit.test.ts | 500 rows x 41 columns: propose's answer, status and the change's JSON say Chopmark cannot undo it, with 20,500 and 20,000 in one sentence | R-UNDO-1 |
+| UNDO-L10-02 | ../undo-limit.test.ts | its page before approval says it where it says how rows come back, and in the bar; no undo is promised | R-UNDO-1 |
+| UNDO-L10-03 | ../undo-limit.test.ts | its receipt and status after the apply say it; `propose_undo` is refused with the same numbers | R-UNDO-1 |
+| UNDO-L10-04 | ../undo-limit.test.ts | nulls count, as `propose_undo` counts them | R-UNDO-1 |
+| UNDO-L10-05 | ../undo-limit.test.ts | exactly 20,000: the undo is promised and puts every row back (control) | R-UNDO-2 |
+| UNDO-L10-06 | ../undo-limit.test.ts | 500 x 40 and a generated column, which does not count: promised, and works (control) | R-UNDO-1 |
+| UNDO-L10-07 | ../undo-limit.test.ts | 19,967 values: the page's words as before (control) | R-UNDO-1 |
+| UNDO-L10-08 | ../undo-limit.test.ts | 500 x 41 and a generated column: the number said is 20,500, not 21,000 | R-UNDO-1 |
+| UNDO-L10-20 | undo-limit | MySQL: an update of exactly 20,000 values, and its undo, which names as many (control) | R-UNDO-3 |
+| UNDO-L10-21 | undo-limit | MySQL: a delete is refused, so none is promised an undo (control) | R-UNDO-3 |
