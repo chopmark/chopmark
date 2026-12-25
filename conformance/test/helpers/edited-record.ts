@@ -78,7 +78,8 @@ export const EDITS: { what: string; change: (record: any) => void }[] = [
 ];
 
 /** A text as a person reads it: no markup, one space at a time. */
-export const plain = (html: string): string => decodeHtml(html.replace(/<(style|script)[\s\S]*?<\/\1>/g, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+export const plain = (html: string): string =>
+  decodeHtml(html.replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ').replace(/<style\b[^>]*>[\s\S]*?<\/style\b[^>]*>/gi, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
 
 /** One sentence says that the record was changed after it was made. */
 const CHANGED = /\brecord\b[^.]*\bchanged after it was made\b[^.]*/i;

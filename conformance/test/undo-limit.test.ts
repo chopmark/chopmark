@@ -27,7 +27,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { decodeHtml } from './helpers/chopmark.ts';
+import { plain as words } from './helpers/edited-record.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
 /** `columns` text columns besides the key. */
@@ -79,11 +79,6 @@ function blocked(where: string, text: string, values: number): string[] {
 }
 
 const PROMISE = /<div class="fact"><div class="fact-l">If you need them back<\/div><div class="fact-v plain">Undo puts them back as shown: your agent proposes it from (the|this) receipt, and you approve it\. Not once their keys are used again, or after \d+ days?\.<\/div><\/div>/;
-
-/** The visible words of a page, without scripts and styles. */
-function words(html: string): string {
-  return decodeHtml(html.replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<style[\s\S]*?<\/style>/g, ' ').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ');
-}
 
 /** What is wrong with a page of a delete that cannot be undone. */
 function pageBlocked(where: string, html: string, values: number): string[] {
