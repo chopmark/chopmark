@@ -625,6 +625,14 @@ fn holder_of(row: Option<&Vec<Option<String>>>, writer: &str) -> Holder {
     }
 }
 
+/// What two looks at the lock's holder show together (pure, for tests; ruling R-LOCK-1). The
+/// tests of `r_lock_1_...` below hold it to the ruling. Until the fix it is the first look alone,
+/// as `take_lock` does today, and `take_lock` does not call it.
+#[cfg(test)]
+fn settled(first: Holder, _second: Holder) -> Holder {
+    first
+}
+
 /// GET_LOCK(name, 0) on this connection; when it does not give the lock, who holds it.
 async fn take_lock(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Result<(), NoLock> {
     let answer = match send::rows(conn, &sql::get_lock(name)).await {
@@ -1596,6 +1604,39 @@ mod tests {
         assert_eq!(holder_of(Some(&row(Some("1234"), Some("chopmark_writer2"))), w), Holder::Other(1234));
         assert_eq!(holder_of(Some(&row(None, None)), w), Holder::Released);
         assert!(matches!(holder_of(None, w), Holder::Unread(_)));
+    }
+
+    #[test]
+    fn r_lock_1_another_account_is_said_only_when_two_looks_agree() {
+        let unread = || Holder::Unread("no answer".into());
+        // The same id, with no user Chopmark can see, both times: another account's session.
+        assert_eq!(settled(Holder::Other(41), Holder::Other(41)), Holder::Other(41));
+        // Gone at the second look: held a moment ago, not held now.
+        assert_eq!(settled(Holder::Other(41), Holder::Released), Holder::Released, "the holder had left: its id says nothing about its account");
+        // A holder it can name at the second look is named.
+        assert_eq!(settled(Holder::Other(41), Holder::Writer(52)), Holder::Writer(52));
+        assert_eq!(settled(Holder::Other(41), Holder::Writer(41)), Holder::Writer(41));
+        // Two ids, neither with a user it can see: the looks do not agree, so no account is named.
+        let two = settled(Holder::Other(41), Holder::Other(52));
+        assert!(!matches!(two, Holder::Other(_) | Holder::Writer(_)), "{two:?}");
+        // A second look that could not be read does not make the first one true.
+        assert!(!matches!(settled(Holder::Other(41), unread()), Holder::Other(_) | Holder::Writer(_)));
+    }
+
+    #[test]
+    fn r_lock_1_a_first_look_that_names_or_finds_none_stands() {
+        // Controls: no id without a user, so nothing to look at twice.
+        assert_eq!(settled(Holder::Writer(57), Holder::Released), Holder::Writer(57));
+        assert_eq!(settled(Holder::Released, Holder::Released), Holder::Released);
+    }
+
+    #[test]
+    fn r_lock_1_a_lock_that_is_free_again_says_to_try_again() {
+        let said = busy_in_apply(&NoLock::Held(Holder::Released), "chopmark_writer");
+        assert!(said.contains("held") && !said.contains("another account"), "{said}");
+        assert!(said.to_lowercase().contains("try again"), "the person is not told to try again: {said}");
+        let recovery = busy_in_recovery(&NoLock::Held(Holder::Released), "chopmark_writer", None);
+        assert!(recovery.contains("Chopmark will try again") && !recovery.contains("another account"), "{recovery}");
     }
 
     #[test]

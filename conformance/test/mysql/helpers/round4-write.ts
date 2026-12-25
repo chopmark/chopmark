@@ -13,6 +13,8 @@
 //   writerThread    the writer connection that holds an open InnoDB transaction now;
 //   sessionVariable one session variable of a connection, read from outside (performance_schema);
 //   alive           whether a connection id is listed now;
+//   HELD_THEN_FREE  the sentence of ruling R-LOCK-1: the lock was held a moment ago, is not held
+//                   now, and the person can try again (its facts, not its exact words);
 //   beyondTheLockLook  what a connection sent after a GET_LOCK it did not get, beyond the look at
 //                   the lock's holder (eighth round).
 //
@@ -26,6 +28,9 @@ import { openTransactions, type LogEntry } from './inspect.ts';
 import type { TextConnection } from './mysql-server.ts';
 import { MysqlProxy } from './proxy.ts';
 import { freePort, PASSPHRASE, WRITER, type MysqlScenario } from './scenario.ts';
+
+/** Held a moment ago, held by none now, and the person can try again (ruling R-LOCK-1). */
+export const HELD_THEN_FREE = /\block\b[\s\S]{0,200}\b(a moment ago|held)\b[\s\S]{0,200}\b(none held it any more|none holds it now|not held now|no longer held|is free now)\b[\s\S]{0,300}\b(try again|you can approve (it|the change) again)\b/i;
 
 /** The visible text of a page (tags and scripts removed, entities decoded, spaces folded). */
 export function visible(html: string): string {

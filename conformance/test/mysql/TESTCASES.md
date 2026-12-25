@@ -3198,3 +3198,24 @@ could not tell which the statement used.
 
 Runs after the fix, on the same machine: all 26 cases pass on Postgres 15, 17 and 18. PG-RLS-15 names the table. PG-RLS-26
 gives the broader note. In PG-RLS-25 a read asks three questions after its statement, one more than before.
+
+## The fixes after 0.4.1 (written before the fixes)
+
+Five items: the MySQL lock race that MY-LOCK-04 met in CI, and four findings of a review of 0.4.1. Both engines. The
+wanted behaviour is in rulings R-LOCK, R-UNDO, R-NAME, R-COUNT, R-EMIT and R-ACL. A row marked "control" passes before
+the fixes and must still pass after them.
+
+### Who holds the lock (R-LOCK)
+
+Chopmark asks who holds a change's lock in one statement: the holder's id, then its user in the process list. The holder
+can leave between the two, and Chopmark then called it "a session of another account". The proxy forces that moment: it
+lets the first look through and holds the next command of the connection while the test changes who holds the lock.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| MY-LOCK-10 | lock-second-look | the holder leaves between the two looks: the approval says the lock was held a moment ago, is not held now, and to try again; never "another account"; approved again, the change is applied once | R-LOCK-1 |
+| MY-LOCK-11 | lock-second-look | a session of Chopmark's own account takes the lock between the two looks: it is named, with its id | R-LOCK-1 |
+| MY-LOCK-12 | lock-second-look | MY-LOCK-10 in a recovery round; no verdict in that round, a true one in a later round | R-LOCK-2 |
+| MY-LOCK-13 | lock-second-look | the lock is free before the first look (control) | R-LOCK-1 |
+| MY-LOCK-04 | once | changed: the process that did not get the lock says one of the two true sentences, never "another account" | R-LOCK-1 |
+| unit | src/engine/mysql/apply.rs | `r_lock_1_...`: every pair of looks, and that the sentence says to try again | R-LOCK-1 |
