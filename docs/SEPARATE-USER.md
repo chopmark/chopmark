@@ -48,7 +48,7 @@ If you already ran `init` as yourself:
 
 What an agent did with the old passwords before the move stays done. The move cannot undo it.
 
-In the commands below, `<version>` is the release (for example `0.4.0`), and `<target>` is your machine's archive:
+In the commands below, `<version>` is the release (for example `0.4.1`), and `<target>` is your machine's archive:
 
 | Machine | `<target>` |
 |:--|:--|

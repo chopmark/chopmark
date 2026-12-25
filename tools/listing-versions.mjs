@@ -8,11 +8,15 @@
 // That version can only be locked once it is public on npm, so a lock that still names the
 // version before is said, not failed.
 //
+// The entries people copy from README.md and docs/INTERFACE.md, and the README's install links, must
+// name that version too, and start npx only through /bin/sh from / (tools/doc-entries.mjs).
+//
 // It reads files only. docs/RELEASING.md says when to change these files.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { wrongEntries } from './doc-entries.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
@@ -45,6 +49,7 @@ const found = [
 ];
 
 const wrong = found.filter(([, v]) => v !== version).map(([where, v]) => `${where} is ${JSON.stringify(v)}`);
+for (const path of ['README.md', 'docs/INTERFACE.md']) wrong.push(...wrongEntries(read(path), version).map((w) => `${path}, ${w}`));
 const mcpName = json('npm/chopmark/package.json').mcpName;
 if (mcpName !== server.name) wrong.push(`npm/chopmark/package.json, mcpName is ${JSON.stringify(mcpName)}, and server.json names ${JSON.stringify(server.name)}`);
 
@@ -76,6 +81,6 @@ if (wrong.length > 0) {
   console.error(`tools/listing-versions.mjs: Cargo.toml says ${version}, but:\n  ${wrong.join('\n  ')}`);
   process.exit(1);
 }
-console.log(`The listing files name ${version}, and mcpName is ${mcpName}.`);
+console.log(`The listing files and the documents' client entries name ${version}, and mcpName is ${mcpName}.`);
 for (const note of lockNotes) console.log(`Note: ${note}`);
 if (lockNotes.length === 0) console.log(`plugins/claude/package-lock.json locks chopmark ${version} and its platform packages.`);

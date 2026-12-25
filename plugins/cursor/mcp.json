@@ -3,7 +3,7 @@
     "chopmark": {
       "type": "stdio",
       "command": "/bin/sh",
-      "args": ["-c", "cd / && exec npx -y chopmark@0.4.0 mcp"],
+      "args": ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"],
       "env": {
         "CHOPMARK_AGENT_TOKEN": "${CHOPMARK_AGENT_TOKEN}"
       }

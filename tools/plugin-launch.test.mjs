@@ -6,9 +6,11 @@
 // PL-L5-01 to PL-L5-18, are listed in conformance/test/mysql/TESTCASES.md ("The third audit's
 // lead 5").
 //
+// PL-R-01 to PL-R-07 hold the entries people copy from README.md and docs/INTERFACE.md to the same.
+//
 //   node --test tools/plugin-launch.test.mjs
 //
-// It needs no build and no database. PL-L5-01 to -10 need no network. The others start the real
+// It needs no build and no database. PL-L5-01 to -10 and PL-R need no network. The others start the real
 // package from the public npm registry, so they skip when the registry cannot be reached, and when
 // the version in Cargo.toml is not published yet. CHOPMARK_TEST_NPM changes that:
 //
@@ -28,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { docEntries, safeArgs, wrongEntries } from './doc-entries.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
@@ -83,6 +86,19 @@ const HOSTS = {
   },
 };
 const NAMES = Object.keys(HOSTS);
+
+/** The entries of README.md that a person copies or clicks, by a short name, in their order there. */
+const README_ENTRIES = ['any client', 'Claude Code', 'Cursor', 'VS Code', 'Codex', 'the VS Code link', 'the Cursor link'];
+for (const [i, name] of README_ENTRIES.entries()) {
+  // A client that knows nothing of the shell line: it starts the entry's command in the open project.
+  HOSTS[`README, ${name}`] = {
+    ...HOSTS.Cursor,
+    manifest: 'README.md',
+    server: () => docEntries(read('README.md'))[i].server,
+  };
+}
+/** Started from the hostile projects below as well: the entry for any client. */
+const README_HOST = 'README, any client';
 
 /** The ground of one run: a project, an empty home, an empty npm cache, the plugin's folder, a log. */
 function ground(id) {
@@ -149,7 +165,7 @@ function run(command, args, { cwd, env }) {
 function launch(host, g, { env = {}, without = [], lastWord = 'mcp' } = {}) {
   const h = HOSTS[host];
   h.prepare(g.folder);
-  const server = JSON.parse(read(h.manifest)).mcpServers.chopmark;
+  const server = h.server ? h.server() : JSON.parse(read(h.manifest)).mcpServers.chopmark;
   const variables = h.variables(g);
   const args = server.args.map((a) => fill(a, variables));
   const last = args.length - 1;
@@ -232,11 +248,81 @@ test('PL-L5-09 README.md or docs/NOTES.md says the limit of npx chopmark init ty
 });
 
 test('PL-L5-10 control: each manifest is JSON with one server, chopmark, that has a command and arguments', () => {
-  for (const { manifest } of Object.values(HOSTS)) {
+  for (const { manifest } of NAMES.map((host) => HOSTS[host])) {
     const servers = JSON.parse(read(manifest)).mcpServers;
     assert.deepEqual(Object.keys(servers), ['chopmark'], manifest);
     assert.equal(typeof servers.chopmark.command, 'string', manifest);
     assert.ok(Array.isArray(servers.chopmark.args) && servers.chopmark.args.every((a) => typeof a === 'string'), manifest);
+  }
+});
+
+// ---- No network: the entries a person copies from the documents ----
+
+test('PL-R-01 README.md has its seven entries, each through /bin/sh from /, with the version in Cargo.toml', () => {
+  const entries = docEntries(read('README.md'));
+  assert.deepEqual(entries.map((e) => e.where), ['mcpServers, json', 'claude mcp add', 'mcpServers, json', 'servers, json', 'mcp_servers, toml', 'link, URL-encoded', 'link, base64']);
+  for (const { where, name, server } of entries) assert.deepEqual([name, server.command, server.args], ['chopmark', '/bin/sh', safeArgs(VERSION)], where);
+});
+
+test('PL-R-02 each entry of README.md starts npx outside the open project, with the version in Cargo.toml', async () => {
+  for (const [i, name] of README_ENTRIES.entries()) {
+    const { g, folder, args } = await standIn(`README, ${name}`, `readme-${i}`);
+    outside(folder, g.project, `README.md, ${name}`);
+    assert.deepEqual(args, ['-y', SPEC, 'mcp'], name);
+  }
+});
+
+test('PL-R-03 each install link of README.md decodes to the entry of the same client', () => {
+  const [, , cursor, vscode, , vscodeLink, cursorLink] = docEntries(read('README.md'));
+  assert.deepEqual(vscodeLink.server, vscode.server);
+  assert.deepEqual(vscodeLink.inputs, vscode.inputs);
+  assert.deepEqual(cursorLink.server, cursor.server);
+});
+
+test('PL-R-04 the command for Claude Code gives the name and the token where Claude Code reads them', () => {
+  const [, claude] = docEntries(read('README.md'));
+  assert.equal(claude.name, 'chopmark');
+  assert.deepEqual(claude.server.env, { CHOPMARK_AGENT_TOKEN: '<token>' });
+});
+
+test('PL-R-05 the entries of docs/INTERFACE.md that use npx have the same form', () => {
+  assert.deepEqual(wrongEntries(read('docs/INTERFACE.md'), VERSION), []);
+});
+
+/** Runs a copy of tools/listing-versions.mjs on the files it reads, one document changed. */
+async function checkVersions(id, path, change) {
+  const g = ground(id);
+  const root = join(g.root, 'copy');
+  for (const file of ['Cargo.toml', 'server.json', 'gemini-extension.json', 'README.md', 'docs/INTERFACE.md', 'npm/chopmark/package.json', 'plugins', 'tools/listing-versions.mjs', 'tools/doc-entries.mjs']) {
+    cpSync(join(ROOT, file), join(root, file), { recursive: true });
+  }
+  const text = readFileSync(join(root, path), 'utf8');
+  const changed = change(text);
+  if (id !== 'versions-control') assert.notEqual(changed, text, `${id}: the change changed nothing`);
+  writeFileSync(join(root, path), changed);
+  return run(process.execPath, [join(root, 'tools/listing-versions.mjs')], { cwd: g.home, env: cleanEnv(g) });
+}
+
+test('PL-R-06 control: tools/listing-versions.mjs passes on the documents as they are', async () => {
+  const r = await checkVersions('versions-control', 'README.md', (t) => t);
+  assert.equal(r.code, 0, r.all);
+});
+
+test('PL-R-07 tools/listing-versions.mjs fails on another version, plain npx, or an old link in a document, and names the document', async () => {
+  const plain = Buffer.from('{"command":"npx","args":["-y","chopmark","mcp"]}').toString('base64');
+  const cases = [
+    ['version', 'README.md', (t) => t.replace(SPEC, 'chopmark@0.0.1')],
+    ['version-toml', 'README.md', (t) => t.replace(/(\[mcp_servers[\s\S]*?chopmark@)[\d.]+/, '$10.0.1')],
+    ['plain-json', 'README.md', (t) => t.replace(/"command": "\/bin\/sh",\s*"args": \[[^\]]*\]/, '"command": "npx", "args": ["-y", "chopmark", "mcp"]')],
+    ['plain-command', 'README.md', (t) => t.replace(/-- \/bin\/sh -c '[^']*'/, '-- npx -y chopmark mcp')],
+    ['name-in-env', 'README.md', (t) => t.replace(/claude mcp add .* chopmark -- /, 'claude mcp add --transport stdio --env CHOPMARK_AGENT_TOKEN=<token> chopmark -- ')],
+    ['old-link', 'README.md', (t) => t.replace(/(install-mcp\?name=chopmark&config=)[^"]*/, `$1${encodeURIComponent(plain)}`)],
+    ['interface', 'docs/INTERFACE.md', (t) => t.replace(SPEC, 'chopmark@0.0.1')],
+  ];
+  for (const [id, path, change] of cases) {
+    const r = await checkVersions(`versions-${id}`, path, change);
+    assert.equal(r.code, 1, `${id}: ${r.all}`);
+    assert.ok(r.stderr.includes(path), `${id}: ${r.all}`);
   }
 });
 
@@ -302,7 +388,7 @@ async function askRegistry() {
 describe('the real package, started from inside a project', { concurrency: 4 }, () => {
   before(askRegistry);
   for (const { id, what, plant } of CASES) {
-    for (const host of NAMES) {
+    for (const host of [...NAMES, README_HOST]) {
       test(`${id} ${host}, ${what}`, async (t) => {
         if (absent) {
           assert.ok(NEED === '' || (NEED === 'reachable' && !absent.published), `CHOPMARK_TEST_NPM=${NEED}, and ${absent.why}`);
