@@ -1,4 +1,5 @@
-// The agent's tools over MCP, streamable HTTP, stateless (interface section 3).
+// The agent's tools over MCP, streamable HTTP (interface section 3).
+// serve keeps nothing about a session between requests.
 // Read and propose only: there is no tool that changes a table.
 //
 // Both protocol eras are served on one endpoint, per request:
@@ -7,7 +8,12 @@
 //     is served by revision 2026-07-28: headers mirrored from the body are
 //     checked, results carry `resultType` and the server's identity;
 //   - anything else is served by the 2025 revisions: `initialize`, then plain
-//     requests. No session is ever created; Mcp-Session-Id is ignored.
+//     requests. The answer to `initialize` carries an Mcp-Session-Id that holds the name the
+//     client gave (`session_id`). The client sends it back on its later requests, and serve
+//     reads from it who proposed a change. It is not a credential: a request with no id, or
+//     with one serve cannot read, is served the same, unnamed.
+// A change is recorded under the name its own client gave, or under none: never under the name of
+// the client heard last (design section 38).
 // Every answer is a single JSON object (never an SSE stream).
 
 use crate::service::ChangeService;
@@ -61,10 +67,12 @@ pub struct Reply {
     /// A JSON body, or nothing (202).
     pub body: Option<Value>,
     pub allow_post: bool,
+    /// The Mcp-Session-Id header, on the answer to `initialize` alone.
+    pub session: Option<String>,
 }
 
 fn reply(status: u16, body: Value) -> Reply {
-    Reply { status, body: Some(body), allow_post: false }
+    Reply { status, body: Some(body), allow_post: false, session: None }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -87,6 +95,31 @@ pub struct Headers {
     pub protocol_version: Option<String>,
     pub method: Option<String>,
     pub name: Option<String>,
+    /// Mcp-Session-Id: text the client chose, like any other header.
+    pub session: Option<String>,
+}
+
+/// What a session id begins with. The number is the form's version: an id of another form is one
+/// serve cannot read, which means no name.
+const SESSION_FORM: &str = "name-v1.";
+
+/// The session id for a client that gave this name on `initialize`: SESSION_FORM, then the kept
+/// name's UTF-8 in base64url without padding (nothing for a client that gave no name).
+///
+/// The client carries its own name, so serve stores nothing and a restart loses nothing. The id is
+/// not a credential and not a secret: it is not signed, two clients of one name get the same one,
+/// and anyone can write one. That gives nobody anything, since the name decides nothing and a
+/// client can call itself anything on `initialize`. The agent token alone gives access.
+fn session_id(name: Option<&str>) -> String {
+    let kept = name.and_then(crate::agent::kept_name).unwrap_or_default();
+    format!("{SESSION_FORM}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kept))
+}
+
+/// The name in a session id, held to `kept_name`'s limits as a name on `initialize` is, or None
+/// for an id that holds no name or that serve cannot read. Never an error.
+fn session_name(id: &str) -> Option<String> {
+    let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.strip_prefix(SESSION_FORM)?).ok()?;
+    crate::agent::kept_name(std::str::from_utf8(&name).ok()?)
 }
 
 fn accepts_both(accept: Option<&str>) -> bool {
@@ -139,10 +172,14 @@ pub async fn handle_post(service: &ChangeService, headers: &Headers, body: &[u8]
     } else {
         service.agent.heard(named);
     }
-    let agent = named.and_then(crate::agent::kept_name).or_else(|| service.agent.name());
+    // Whose request this is: the name in the request itself, else the one in its session id, else
+    // none. Never the name heard last, which can be another client's. `initialize` begins a new
+    // session, so an id sent with it says nothing.
+    let session = headers.session.as_deref().filter(|_| method != "initialize");
+    let agent = named.and_then(crate::agent::kept_name).or_else(|| session.and_then(session_name));
     let Some(id) = message.get("id").cloned() else {
         // A notification: accepted, never answered.
-        return Reply { status: 202, body: None, allow_post: false };
+        return Reply { status: 202, body: None, allow_post: false, session: None };
     };
     if !(id.is_string() || id.is_i64() || id.is_u64()) {
         return reply(400, rpc_error(Value::Null, -32600, "Invalid Request: the id must be a string or an integer", None));
@@ -175,7 +212,7 @@ fn is_after_legacy(version: &str) -> bool {
 }
 
 pub fn method_not_allowed() -> Reply {
-    Reply { status: 405, body: Some(rpc_error(Value::Null, -32600, "Method not allowed: send JSON-RPC messages with POST", None)), allow_post: true }
+    Reply { status: 405, body: Some(rpc_error(Value::Null, -32600, "Method not allowed: send JSON-RPC messages with POST", None)), allow_post: true, session: None }
 }
 
 async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str, id: Value, params: &Map<String, Value>, agent: Option<String>) -> Reply {
@@ -188,7 +225,8 @@ async fn legacy_request(service: &ChangeService, headers: &Headers, method: &str
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(LEGACY_LATEST);
             let version = if LEGACY_VERSIONS.contains(&asked) { asked } else { LEGACY_LATEST };
-            json!({ "protocolVersion": version, "capabilities": { "tools": {} }, "serverInfo": server_info(), "instructions": instructions(service.words()) })
+            let result = json!({ "protocolVersion": version, "capabilities": { "tools": {} }, "serverInfo": server_info(), "instructions": instructions(service.words()) });
+            return Reply { session: Some(session_id(agent.as_deref())), ..reply(200, rpc_result(id, result)) };
         }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools(service.words()) }),
@@ -699,6 +737,51 @@ mod tests {
             let reply = handle_post(&service, &headers, &discover).await;
             connect_words_are_true(reply.body.expect("a body")["result"]["instructions"].as_str().expect("instructions"), &format!("{engine}, server/discover"));
         }
+    }
+
+    #[test]
+    fn a_session_id_carries_the_kept_name_and_nothing_else_is_read_as_one() {
+        for name in ["claude-code", "x", "na\u{ef}ve \u{5ba2}\u{6237} \u{1f916}", "one\r\nMcp-Session-Id: two\r\n\r\n", "\u{7}\0"] {
+            let id = session_id(Some(name));
+            assert!(id.bytes().all(|b| (0x21..=0x7e).contains(&b)), "visible ASCII alone: {id}");
+            assert_eq!(session_name(&id).as_deref(), Some(name));
+        }
+        assert_eq!(session_id(Some("claude-code")), "name-v1.Y2xhdWRlLWNvZGU");
+        assert_eq!((session_id(None), session_id(Some(""))), ("name-v1.".into(), "name-v1.".into()));
+        // An id a client wrote itself is held to the limit of a name on `initialize`.
+        let encoded = |b: &[u8]| format!("name-v1.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b));
+        let long = "\u{1f916}".repeat(500);
+        assert_eq!(session_name(&encoded(long.as_bytes())), crate::agent::kept_name(&long));
+        assert_eq!(session_id(Some(&long)), encoded("\u{1f916}".repeat(crate::agent::NAME_KEPT).as_bytes()));
+        // Unreadable: no name.
+        let not_utf8 = encoded(b"\xff\xfe");
+        for id in ["", "name-v1.", "name-v1", "name-v1.*", "name-v1.Y2xhdWRlLWNvZGU=", "name-v2.Y2xhdWRlLWNvZGU", "Y2xhdWRlLWNvZGU", "00000000-0000-4000-8000-000000000000", &not_utf8] {
+            assert_eq!(session_name(id), None, "{id}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_answer_to_initialize_carries_a_session_id_and_it_is_that_requests_own_name() {
+        let service = panicking_service();
+        let send = |method: &str, id: Option<u64>, params: Value, session: Option<String>| {
+            let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+            if let Some(id) = id {
+                message["id"] = json!(id);
+            }
+            let (service, headers) = (service.clone(), Headers { session, ..mcp_headers() });
+            async move { handle_post(&service, &headers, &serde_json::to_vec(&message).unwrap()).await }
+        };
+        let named = send("initialize", Some(1), json!({ "clientInfo": { "name": "first" } }), None).await;
+        assert_eq!((named.status, named.session.clone()), (200, Some(session_id(Some("first")))));
+        // A new `initialize` without a name does not take the name of the id sent with it.
+        assert_eq!(send("initialize", Some(2), json!({}), named.session.clone()).await.session, Some(session_id(None)));
+        for session in [named.session.clone(), Some("made-up".into()), None] {
+            let ping = send("ping", Some(3), json!({}), session.clone()).await;
+            assert_eq!((ping.status, ping.session), (200, None));
+            let said = send("notifications/initialized", None, json!({}), session).await;
+            assert_eq!((said.status, said.session), (202, None));
+        }
+        assert_eq!(method_not_allowed().session, None);
     }
 
     #[test]

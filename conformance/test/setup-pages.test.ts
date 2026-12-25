@@ -22,6 +22,9 @@ const EVIL = '<script>alert(1)</script>\u0007agent';
 let s: Scenario;
 let browser: Browser;
 
+/** The session id serve gave on the last `initialize`: a client sends it back on its later requests. */
+let session: string | undefined;
+
 /** One MCP request as a client sends it, with the agent token (or another). */
 async function mcp(token: string, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; json: any }> {
   const text = JSON.stringify(body);
@@ -29,9 +32,11 @@ async function mcp(token: string, body: unknown, headers: Record<string, string>
     s.port,
     'POST',
     '/mcp',
-    { Host: `localhost:${s.port}`, Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(text)), ...headers },
+    { Host: `localhost:${s.port}`, Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(text)), ...(session === undefined ? {} : { 'Mcp-Session-Id': session }), ...headers },
     text,
   );
+  const given = r.headers['mcp-session-id'];
+  if (typeof given === 'string') session = given;
   return { status: r.status, json: r.text ? JSON.parse(r.text) : null };
 }
 
