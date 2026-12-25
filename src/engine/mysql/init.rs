@@ -45,6 +45,29 @@ struct Statement {
     end_sessions: bool,
 }
 
+impl Statement {
+    /// The statement as it is shown and as "Already done" lists it.
+    fn text(&self) -> String {
+        if self.end_sessions { self.show.clone() } else { format!("{};", self.show) }
+    }
+}
+
+/// One of init's statements, or an account or a grant as MySQL holds it, on lines of its own
+/// (ruling R-NAME-1). Only the two CREATE TABLE statements hold line breaks of Chopmark's own; any
+/// other line break is in a name, so the text stays one line and the break is written as its token.
+fn sql_lines(indent: &str, sql: &str) -> Vec<Line> {
+    let own = |made: &str| sql.strip_suffix(';').unwrap_or(sql) == made;
+    let text = format!("{indent}{sql}");
+    if own(super::marker::CREATE_APPLIED) || own(super::marker::CREATE_INSTALLATION) { crate::term::plain_lines(&text) } else { vec![Line::plain(text)] }
+}
+
+/// The line below shown SQL when a name in it was written with a token (ruling R-NAME-2); none
+/// otherwise. `real`: what is said of the real name.
+fn token_line(shown: &[Line], real: &str) -> Vec<Line> {
+    let token = shown.iter().flat_map(|l| &l.pieces).flat_map(|(_, text)| text.chars()).find(|c| crate::term::needs_token(*c));
+    token.map_or_else(Vec::new, |c| wrap(&format!("{} stands for a character in a name. {real}", crate::term::visible(&c.to_string())), 2, 2))
+}
+
 /// One chosen table as init reports it.
 struct Entry {
     schema: String,
@@ -504,9 +527,10 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         for (shown, grants) in &replaced {
             lines.extend(wrap(&format!("{shown} holds:"), 2, 4));
             for g in grants {
-                lines.extend(crate::term::plain_lines(&format!("    {g}")));
+                lines.extend(sql_lines("    ", g));
             }
         }
+        lines.extend(token_line(&lines, "MySQL holds the real name."));
         out.lines(&lines);
     }
 
@@ -741,7 +765,10 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     }
     plain(&mut statements, format!("GRANT SELECT, INSERT, TRIGGER ON `chopmark`.`applied` TO {writer_account}"));
     plain(&mut statements, format!("GRANT SELECT, TRIGGER ON `chopmark`.`installation` TO {writer_account}"));
-    let count = crate::term::count(statements.iter().filter(|s| !s.end_sessions).count(), "statement", "statements");
+    // The step that ends sessions is no statement: it is said below on its own, and not counted,
+    // here or in the question (ruling R-COUNT-1).
+    let number = statements.iter().filter(|s| !s.end_sessions).count();
+    let count = crate::term::count(number, "statement", "statements");
     let mut lines = vec![Line::blank(), Line::heading("SQL")];
     lines.extend(wrap(&format!("{count} as {current} on this server. No column or row of your tables changes."), 2, 2));
     lines.extend(wrap(
@@ -770,9 +797,10 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     lines.extend(wrap("- grant the accounts what they need on those tables", 2, 4));
     lines.extend(wrap("MySQL commits each statement as it runs: none can be rolled back, so init checked everything it could first.", 2, 2));
     lines.push(Line::blank());
-    for s in &statements {
-        lines.extend(crate::term::plain_lines(&if s.end_sessions { format!("  {}", s.show) } else { format!("  {};", s.show) }));
-    }
+    let shown: Vec<Line> = statements.iter().flat_map(|s| sql_lines("  ", &s.text())).collect();
+    let tokens = token_line(&shown, "The SQL that runs uses the real name.");
+    lines.extend(shown);
+    lines.extend(tokens);
     out.lines(&lines);
     if options.replace || !options.apply {
         out.line(Line::blank());
@@ -786,7 +814,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
     }
     if !options.apply {
         out.text("Nothing has changed yet.");
-        let answer = io.ask(&format!("Type apply to run these {} statements, anything else to stop: ", statements.len())).map_err(|_| {
+        let answer = io.ask(&format!("Type apply to run these {number} statements, anything else to stop: ")).map_err(|_| {
             Refusal(crate::term::error("Nothing was changed: no answer was typed.", "To run the SQL without being asked, pass --apply."))
         })?;
         if answer != "apply" {
@@ -802,9 +830,18 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
             run_checked(admin, &s.run).await
         };
         if let Err(e) = result {
-            let done: Vec<String> = statements[..i].iter().map(|d| if d.end_sessions { d.show.clone() } else { format!("{};", d.show) }).collect();
+            let done: Vec<Line> = statements[..i].iter().flat_map(|d| sql_lines("    ", &d.text())).collect();
             let mut said = crate::term::error(&format!("A statement of init failed: {e}"), "");
-            said.extend(wrap(&format!("It was: {};", s.show), 2, 4));
+            // Prose wraps at the spaces of a name too, so a statement with a token is shown on its own line.
+            let failed = sql_lines("    ", &s.text());
+            let tokens = token_line(&failed, "The SQL that ran used the real name.");
+            if tokens.is_empty() {
+                said.extend(wrap(&format!("It was: {};", s.show), 2, 4));
+            } else {
+                said.push(Line::plain("  It was:"));
+                said.extend(failed);
+                said.extend(tokens);
+            }
             if s.end_sessions {
                 // Audit M6-57: a session opened after init's check (a running serve reconnects).
                 said.extend(wrap(
@@ -818,9 +855,9 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
                 said.extend(wrap("Nothing: it was the first statement.", 2, 2));
             } else {
                 said.extend(wrap("MySQL committed each of these as it ran, so they stay:", 2, 2));
-                for d in &done {
-                    said.extend(crate::term::plain_lines(&format!("    {d}")));
-                }
+                let tokens = token_line(&done, "The SQL that ran used the real name.");
+                said.extend(done);
+                said.extend(tokens);
             }
             said.extend(crate::term::fix(&[(
                 "To remove what was done, an administrator can run (DROP DATABASE only if nothing else is in chopmark):".into(),
@@ -1043,8 +1080,9 @@ async fn writers_lines(admin: &mut super::wire::Conn, reader: &str, writer: &str
         out.extend(wrap("No other account that can log in, as far as init's account can see.", 2, 2));
     }
     for a in &accounts {
-        out.extend(crate::term::plain_lines(&format!("  {a}")));
+        out.extend(sql_lines("  ", a));
     }
+    out.extend(token_line(&out, "MySQL holds the real name."));
     out.extend(wrap(
         "These accounts can write in chopmark.applied, where Chopmark records each change it applies. A marker row there is evidence, not proof: Chopmark also checks the change's rows, and anything it cannot match stays unknown. On MySQL a marker row is never proof that a change was written, as the next part says. One case Chopmark cannot see: an account that can delete a change's marker row and put the rows' before values back makes Chopmark say a change it did commit was not applied. The mark catches only an accident: an account that can empty or replace the table can copy the mark back. This is what init's account can read in mysql.user, mysql.db, mysql.tables_priv, mysql.columns_priv, mysql.role_edges and mysql.proxies_priv now: an account given such a right later is not in it, and an administrator of the server can always do this.",
         2,
@@ -1423,6 +1461,20 @@ async fn table_privileges(admin: &mut super::wire::Conn, schema: &str, name: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_name_1_no_name_starts_a_line_in_the_sql_shown_and_one_line_says_what_a_token_is() {
+        let shown = |sql: &str| crate::term::render(&sql_lines("  ", sql), crate::term::Style::PLAIN);
+        let sql = "GRANT SELECT (`a\n  DROP TABLE x;`) ON `app`.`t` TO `r`@`h`;";
+        assert_eq!(shown(sql).trim_end(), "  GRANT SELECT (`a<U+000A>  DROP TABLE x;`) ON `app`.`t` TO `r`@`h`;");
+        let said = crate::term::render(&token_line(&sql_lines("  ", sql), "The SQL that runs uses the real name."), crate::term::Style::PLAIN);
+        assert_eq!(said.split_whitespace().collect::<Vec<_>>().join(" "), "<U+000A> stands for a character in a name. The SQL that runs uses the real name.");
+        // An ordinary statement is as it was, and Chopmark's own tables keep their lines.
+        assert_eq!(shown("GRANT SELECT ON `app`.`t` TO `r`@`h`;").trim_end(), "  GRANT SELECT ON `app`.`t` TO `r`@`h`;");
+        let table = format!("{};", super::super::marker::CREATE_APPLIED);
+        assert_eq!(sql_lines("  ", &table).len(), table.lines().count());
+        assert!(token_line(&sql_lines("  ", &table), "").is_empty());
+    }
 
     /// The checks after the SQL that no conformance test can make fail are held to it here: the
     /// reads of the installation id and of the mark.
