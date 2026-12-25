@@ -9,7 +9,8 @@
 // version before is said, not failed.
 //
 // The entries people copy from README.md and docs/INTERFACE.md, and the README's install links, must
-// name that version too, and start npx only through /bin/sh from / (tools/doc-entries.mjs).
+// name that version too, and start npx only through /bin/sh from / (tools/doc-entries.mjs). The one
+// other line is `npx -y chopmark demo`, exactly, which a person types.
 //
 // It reads files only. docs/RELEASING.md says when to change these files.
 

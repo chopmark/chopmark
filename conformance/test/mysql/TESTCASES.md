@@ -2932,6 +2932,7 @@ the version in `Cargo.toml` is not published yet. `CHOPMARK_TEST_NPM=reachable` 
 | PL-R-04 | tools/plugin-launch.test.mjs | In the command for Claude Code, the name is not read as one more variable of `--env` |
 | PL-R-05 | tools/plugin-launch.test.mjs | The npm entry of `docs/INTERFACE.md` has the same form |
 | PL-R-06, -07 | tools/plugin-launch.test.mjs | `tools/listing-versions.mjs` passes on the documents as they are, and fails on another version, plain npx or an old link in one |
+| PL-R-08 | tools/plugin-launch.test.mjs | The line `npx -y chopmark demo`, alone in a shell block, is allowed; `mcp` in its place, an option or a version after it, and the same words in a client entry are reported |
 
 `tools/listing-versions.mjs`, which CI runs, compares the version in each launch line with `Cargo.toml`. It now
 also finds the version inside a command line given to a shell.
