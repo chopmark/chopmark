@@ -3486,3 +3486,37 @@ The `REVOKE` run after `SET ROLE <that role>` works. The cases do not pin the fo
 - `read-name-check` and `message-right` gave the same on Postgres 15 to 18, but for UPG-R7-01, which is skipped on 17 and
   18. Postgres 17 and 18 do not take 0x0b as an escape character; 15 and 16 do.
 - UNDO-R7-07 and -27 pass with release 0.4.0.
+
+## Round eight of the fixes after 0.4.1 (rulings R8), written before the fixes
+
+What was left, or new, when the second reviewer looked at round seven's fixes. "Control" marks a case that passed before
+the fixes. The Postgres files are named with `../`; the others are in this folder.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| LISTS-R8-01 | ../record-files.test.ts | a named pipe in place of a waiting change's record: the Inbox and the page of another change answer | R8-LIST-1 |
+| LISTS-R8-02 | ../record-files.test.ts | one in place of a decided change's record: the same for History | R8-LIST-1 |
+| LISTS-R8-03 | ../record-files.test.ts | a link to a named pipe is not followed | R8-LIST-1 |
+| LISTS-R8-04 | ../record-files.test.ts | a link to a large file: the file is not read | R8-LIST-1 |
+| LISTS-R8-05 | ../record-files.test.ts | a folder, a socket, a file that is no record: both lists answer and name the change (control) | R8-LIST-1 |
+| LISTS-R8-06 | ../record-files.test.ts | with a folder in place of one record, an edit of another is still marked (control) | R8-LIST-1 |
+| unit | src/store.rs | a record that does not parse is read once, and again only when its file changes | R8-LIST-1 |
+| MARK-R8-01, -21 | ../record-undo.test.ts, record-undo | a decided change, edited, with each mark of the earlier rules, applied, rejected, stale, unknown and closed: the page, History and `status` call the record changed | R8-MARK-1 |
+| MARK-R8-02, -22 | ../record-undo.test.ts, record-undo | the mark alone: nothing is said of an edit (control) | R8-MARK-1 |
+| STATUS-R8-01 | ../record-undo.test.ts | a waiting change whose status was set to applied: not called changed, and its undo writes only covered values (control, a known limit) | documents |
+| REVOKE-R8-01 | ../message-right.test.ts | everyone has the right from a role that is a superuser now: Chopmark says so, and what it gives works, or it gives no statement | R8-GRANTOR-1 |
+| REVOKE-R8-02 | ../message-right.test.ts | the reader has it from such a role | R8-GRANTOR-1 |
+| REVOKE-R8-03 | ../message-right.test.ts | run by that role itself, what is given leaves it a superuser | R8-GRANTOR-1 |
+| REVOKE-R8-04 | ../message-right.test.ts | serve's start and `init` say it too, with the same statements | R8-GRANTOR-1 |
+| unit | src/record_docs_tests.rs | what the documents leave out of these limits, and the Agent page's short reasons for a refused read | documents |
+
+On Postgres 15 to 18 these take back a grant of a role that is a superuser now: the `REVOKE` as that role while it is no
+superuser (`ALTER ROLE ... NOSUPERUSER`, and `SUPERUSER` after); the `REVOKE` as a new role that is a member of it, which
+is dropped again; and giving the function to that role and back. These do not: a plain `REVOKE` of a superuser,
+`SET ROLE <that role>` first, `GRANTED BY`, also run as that role, and a `REVOKE ... CASCADE` from that role. Run by that
+role itself, the first way leaves it no superuser, and in a transaction it fails; the second works.
+
+### Runs of round eight (before the fixes, on macOS with Postgres 15 to 18 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `message-right` gave the same for these cases on Postgres 15 to 18.

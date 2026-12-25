@@ -229,7 +229,8 @@ run_suite() {
     NAME-R6-01 NAME-R6-02 NAME-R6-03 NAME-R6-04 PROSE-R6-01 PROSE-R6-02 PROSE-R6-03 PROSE-R6-04 PROSE-R6-05 PROSE-R6-06 \
     DIGEST-R6-21 DIGEST-R6-23 DIGEST-R6-24 DIGEST-R6-25 DIGEST-R6-26 \
     UNDO-R7-22 UNDO-R7-23 UNDO-R7-24 UNDO-R7-25 EARLIER-R7-21 EARLIER-R7-22 RECEIPT-R7-21 LISTS-R7-21 \
-    PROSE-R7-01 PROSE-R7-02 PROSE-R7-03 NAME-R7-01 NAME-R7-02 NAME-R7-03; do
+    PROSE-R7-01 PROSE-R7-02 PROSE-R7-03 NAME-R7-01 NAME-R7-02 NAME-R7-03 \
+    MARK-R8-21 MARK-R8-22; do
     if ! grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ]" "$LOGS/rest.log" || grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ].*# SKIP" "$LOGS/rest.log"; then
       failed+=("$id did not run and pass")
     fi
