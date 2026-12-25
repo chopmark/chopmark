@@ -11,6 +11,8 @@ use std::path::Path;
 
 /// How many folders a removal holds open, one in the other; a deeper one is moved up first.
 const DEEPEST: usize = 32;
+/// The name such a folder gets: this, then 16 hexadecimal digits.
+pub const DEEP: &str = "deep-";
 /// After how many entries a removal lets a signal in.
 const BREATH: usize = 64;
 
@@ -222,7 +224,7 @@ impl HeldFolder {
     /// Moves a folder of `from` into this one, under a new name.
     fn take(&self, from: &HeldFolder, name: &OsStr) -> Result<()> {
         let name = name_of(name)?;
-        let new = name_of(OsStr::new(&format!("deep-{}", crate::util::hex(&crate::util::random_bytes::<8>()))))?;
+        let new = name_of(OsStr::new(&format!("{DEEP}{}", crate::util::hex(&crate::util::random_bytes::<8>()))))?;
         // SAFETY: both descriptors are open, and both names end with a zero and outlive the call.
         done(unsafe { libc::renameat(from.fd.as_raw_fd(), name.as_ptr(), self.fd.as_raw_fd(), new.as_ptr()) })
     }

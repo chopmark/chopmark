@@ -61,8 +61,10 @@ const DATA: &str = "data";
 /// lines, the longest a path.
 const PID_FILE: &str = "postmaster.pid";
 const PID_FILE_MOST: u64 = 16 * 1024;
-/// What else a demo has directly in its folder. A link in place of one was not made by a demo.
-const OTHERS: [&str; 10] = ["owner-password", "agent-token", "mcp.json", "initdb.log", "postgres.log", "init.log", "serve.log", "stop.log", ".s.PGSQL.5432", ".s.PGSQL.5432.lock"];
+/// What else a demo has directly in its folder, the `.gitignore` from init. A link in place of one
+/// was not made by a demo. With an entry that is not in this list, the lock, the marker, the cluster
+/// and the data directory, a folder is not removed (`demo_makes`): a file made here belongs in it.
+const OTHERS: [&str; 11] = [".gitignore", "owner-password", "agent-token", "mcp.json", "initdb.log", "postgres.log", "init.log", "serve.log", "stop.log", ".s.PGSQL.5432", ".s.PGSQL.5432.lock"];
 /// How old a folder without a marker must be before it counts as left: a demo makes its folder a
 /// moment before the marker.
 const YOUNG_SECONDS: i64 = 60;
@@ -71,6 +73,31 @@ const YOUNG_SECONDS: i64 = 60;
 const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// How long a `postgres` has to say its version.
 const PROBE_SECONDS: u64 = 5;
+
+/// How long each part of the end may take, in seconds, before the next, harder one. `most_seconds`
+/// adds them up, and docs/INTERFACE.md gives the sums.
+const STEP_ENDS: u64 = 20;
+const STEP_TERM: u64 = 5;
+const SERVE_TERM: u64 = 10;
+const SHUTDOWN: u64 = 25;
+const PG_CTL_ENDS: u64 = 2;
+const POSTGRES_INT: u64 = 10;
+const POSTGRES_QUIT: u64 = 5;
+/// After SIGKILL, for the system to collect what was killed.
+const KILLED: u64 = 5;
+const MEMORY_FREE: u64 = 10;
+const REMOVAL_AGAIN: u64 = 2;
+/// After this long the demo says that it is still stopping.
+const STILL_AFTER: Duration = Duration::from_secs(2);
+
+/// The longest the end can take, by what runs: the limits above, one after the other.
+const fn most_seconds(step: bool, serve: bool, server: bool) -> u64 {
+    let step = if step { STEP_ENDS + STEP_TERM + KILLED } else { 0 };
+    let serve = if serve { SERVE_TERM + KILLED } else { 0 };
+    // pg_ctl that does not end is killed too.
+    let server = if server { SHUTDOWN + PG_CTL_ENDS + KILLED + POSTGRES_INT + POSTGRES_QUIT + KILLED } else { 0 };
+    step + serve + server + MEMORY_FREE + REMOVAL_AGAIN
+}
 
 /// The socket's name in the folder, and the longest path a socket can have on macOS and Linux.
 const SOCKET: &str = "/.s.PGSQL.5432";
@@ -262,7 +289,7 @@ async fn version_of(folder: &Path) -> Answer {
     command.arg("--version").current_dir("/").stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
     let Ok(mut probe) = command.spawn().map(Probe) else { return Answer::Nothing };
     let mut status = None;
-    if !until(Duration::from_secs(PROBE_SECONDS), || {
+    if !until(PROBE_SECONDS, || {
         status = probe.0.try_wait().transpose();
         status.is_some()
     })
@@ -276,7 +303,16 @@ async fn version_of(folder: &Path) -> Answer {
     unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     let mut text = Vec::new();
     let _ = out.take(4096).read_to_end(&mut text);
-    Answer::Text(String::from_utf8_lossy(&text).into_owned())
+    if text.is_empty() { Answer::Nothing } else { Answer::Text(String::from_utf8_lossy(&text).into_owned()) }
+}
+
+/// What to say of programs that ran and gave no version: as a rule they are a version manager's
+/// scripts, which call a program that only the person's own PATH leads to (ruling R3-SHIM).
+fn no_answer(folder: &Path) -> String {
+    format!(
+        "The programs in {} did not answer when asked for their version. That happens with the shims of a version manager, since the demo runs programs without your PATH. --pg-bin needs the folder of the real programs; `pg_config --bindir` prints it, where that program exists",
+        shown(folder)
+    )
 }
 
 fn silent(folder: &Path) -> String {
@@ -289,19 +325,7 @@ async fn find(named: Option<&Path>) -> Result<(Found, Vec<String>), String> {
     let Some(folder) = named.map(crate::config::absolute) else {
         let mut places = usual_places(Path::new("/"));
         places.extend(path_places(&std::env::var_os("PATH").unwrap_or_default()));
-        let (mut answers, mut passed) = (Vec::new(), Vec::new());
-        for place in places.iter().filter(|p| missing(p).is_empty()) {
-            match version_of(place).await {
-                Answer::Text(text) => answers.push((place, text)),
-                Answer::Nothing => {}
-                Answer::Silent => passed.push(format!("{}. That folder is passed over.", silent(place))),
-            }
-        }
-        let found = choose(&places, &|folder| answers.iter().find(|(place, _)| *place == folder).map(|(_, text)| text.clone()));
-        return match found {
-            Ok(found) => Ok((found, passed)),
-            Err(why) => Err(passed.into_iter().chain([why]).collect::<Vec<_>>().join(" ")),
-        };
+        return search(&places).await;
     };
     let missing = missing(&folder);
     if !missing.is_empty() {
@@ -309,13 +333,31 @@ async fn find(named: Option<&Path>) -> Result<(Found, Vec<String>), String> {
     }
     let major = match version_of(&folder).await {
         Answer::Text(text) => major_in(&text),
-        Answer::Nothing => None,
+        Answer::Nothing => return Err(format!("{}. {INSTALL}", no_answer(&folder))),
         Answer::Silent => return Err(format!("{}. {INSTALL}", silent(&folder))),
     };
     match major {
         Some(major) if (OLDEST..=NEWEST).contains(&major) => Ok((Found { folder, major }, Vec::new())),
         Some(major) => Err(wrong_version(major, &folder)),
         None => Err(format!("The postgres in {} did not say which version it is. {INSTALL}", shown(&folder))),
+    }
+}
+
+/// The best Postgres in these folders, asking each that holds the programs for its version.
+async fn search(places: &[PathBuf]) -> Result<(Found, Vec<String>), String> {
+    let (mut answers, mut passed) = (Vec::new(), Vec::new());
+    for place in places.iter().filter(|p| missing(p).is_empty()) {
+        match version_of(place).await {
+            Answer::Text(text) => answers.push((place, text)),
+            Answer::Nothing => passed.push(format!("{}. That folder is passed over.", no_answer(place))),
+            Answer::Silent => passed.push(format!("{}. That folder is passed over.", silent(place))),
+        }
+    }
+    match choose(places, &|folder| answers.iter().find(|(place, _)| *place == folder).map(|(_, text)| text.clone())) {
+        Ok(found) => Ok((found, passed)),
+        // Programs were found, and none answered: not the refusal that says there are none.
+        Err(_) if answers.is_empty() && !passed.is_empty() => Err(format!("{} {INSTALL}", passed.join(" "))),
+        Err(why) => Err(passed.into_iter().chain([why]).collect::<Vec<_>>().join(" ")),
     }
 }
 
@@ -410,7 +452,7 @@ impl Folder {
     async fn remove(&self) -> Removal {
         let mut result = self.base.remove(&self.name, &self.held, &[MARKER, LOCK]).await;
         // A process that has just ended can leave a last file behind.
-        for _ in 0..20 {
+        for _ in 0..REMOVAL_AGAIN * 10 {
             if !matches!(result, Removal::Failed(_)) {
                 break;
             }
@@ -446,9 +488,9 @@ async fn pause(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
-/// Waits until `done`, at most `limit`; whether it was.
-async fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + limit;
+/// Waits until `done`, at most so many seconds; whether it was.
+async fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(seconds);
     loop {
         if done() {
             return true;
@@ -508,6 +550,7 @@ enum Left {
 
 const NOT_WHOLE: &str = "an earlier demo's folder, which could not be removed whole";
 const SWAPPED: &str = "since it is no longer the folder that was checked";
+const MORE: &str = "since it holds something that a demo does not make";
 const NOT_A_DEMOS: &str = "which does not hold what a demo puts in its folder";
 
 /// Looks at every folder with a demo's name in these places, and says what it did with each.
@@ -563,11 +606,19 @@ async fn clear_leftover(real: &Path, name: OsString) -> Left {
         Err(_) => return Left::Stays("whose lock could not be taken"),
     }
     let folder = Folder { path: real.join(&name), name, base, held, _lock: file };
+    let only_ours = || folder.held.names().is_ok_and(|names| names.iter().all(|n| demo_makes(n)));
+    if !only_ours() {
+        return Left::Stays(MORE);
+    }
     if !is_real(&folder.held) {
         return Left::Stays("since something in it is a link, or not what a demo makes");
     }
     if let Err(why) = stop_leftover(&folder).await {
         return Left::Stays(why);
+    }
+    // Once more, since the wait can have been long.
+    if !only_ours() {
+        return Left::Stays(MORE);
     }
     // Read again: the Postgres that was just stopped has removed its own.
     let memory = match clear_segments(folder.segment()).await {
@@ -611,6 +662,23 @@ fn own_file(held: &HeldFolder, name: &str) -> Option<File> {
     (entry.owner == processes::effective_user()).then(|| held.file(OsStr::new(name)).ok())?
 }
 
+/// Whether a demo makes an entry of this name directly in its folder (ruling R3-NAMES). Two forms are
+/// there for a moment only: init writes a file under a name of its own first (`config::write_atomic`),
+/// and a removal moves a deep folder up (`HeldFolder::take`). A demo killed then leaves one.
+fn demo_makes(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    let hex = |text: &str, length: usize| text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let half_written = |file: &str| {
+        let own = name.strip_prefix(file).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp")).and_then(|n| n.split_once('.'));
+        own.is_some_and(|(pid, random)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && hex(random, 12))
+    };
+    [LOCK, MARKER, CLUSTER, DATA].contains(&name)
+        || OTHERS.contains(&name)
+        || half_written("mcp.json")
+        || half_written(".gitignore")
+        || name.strip_prefix(crate::held_folder::DEEP).is_some_and(|random| hex(random, 16))
+}
+
 /// Whether what a demo makes in its folder is what a demo makes: the cluster and the data directory
 /// are folders of this user when they are there, and nothing else of a demo's is a link or a folder.
 fn is_real(held: &HeldFolder) -> bool {
@@ -644,7 +712,7 @@ async fn stop_leftover(folder: &Folder) -> Result<(), &'static str> {
             for signal in signals {
                 if there() && processes::one(pid).and_then(|p| role_of(&p.args?)) == Some(which) {
                     processes::signal(pid, signal);
-                    until(Duration::from_secs(10), || !there()).await;
+                    until(10, || !there()).await;
                 }
             }
             if there() {
@@ -670,9 +738,11 @@ enum Memory {
 /// for that, and signals none of them.
 async fn clear_segments(named: impl IntoIterator<Item = Segment>) -> Memory {
     let mut result = Memory::Clear;
+    let start = Instant::now();
     for segment in named {
         let mut state = segment.remove();
-        until(Duration::from_secs(10), || {
+        // The limit is for all of them together.
+        until(MEMORY_FREE.saturating_sub(start.elapsed().as_secs()), || {
             if matches!(state, State::Used(_)) {
                 state = segment.remove();
             }
@@ -1110,35 +1180,35 @@ impl Demo {
             code = 1;
         }
         out.text("Stopping.");
-        self.held.clear();
+        let most = most_seconds(self.step.is_some(), self.serve.is_some(), self.server.is_some());
         let ran = self.serve.is_some() || self.server.is_some();
-        // Read now, since initdb removes what it made when it is stopped.
-        let mut segments: Vec<Segment> = self.folder.iter().filter_map(Folder::segment).collect();
-        if let Some(step) = self.step.take() {
-            end_step(step).await;
-        }
-        if let Some(serve) = self.serve.take() {
-            end_child(serve, &[(libc::SIGTERM, 10)]).await;
-        }
-        self.stop_postgres().await;
-        segments.extend(self.folder.iter().filter_map(Folder::segment).filter(|s| !segments.contains(s)).collect::<Vec<_>>());
-        if let Memory::InUse(why) | Memory::Left(why) = clear_segments(segments).await {
+        let (memory, removal) = {
+            let mut stopping = std::pin::pin!(self.stop_all());
+            match tokio::time::timeout(STILL_AFTER, &mut stopping).await {
+                Ok(done) => done,
+                Err(_) => {
+                    out.lines(&wrap(&format!("Still stopping. It can take up to {most} seconds in all."), 0, 0));
+                    stopping.await
+                }
+            }
+        };
+        if let Memory::InUse(why) | Memory::Left(why) = memory {
             out.lines(&wrap(&why, 0, 2));
         }
         if ran {
             out.line(Line::done("Chopmark and the database are stopped."));
         }
-        if let Some(folder) = self.folder.take() {
-            match folder.remove().await {
-                Removal::Done => out.line(Line::done(format!("{} is removed.", folder.path.display()))),
-                Removal::Swapped => {
-                    Printer::err().error(&format!("Another folder stands where the demo's folder was, so it was not removed: {}", folder.path.display()));
-                    code = 1;
-                }
-                Removal::Failed(e) => {
-                    Printer::err().error(&format!("The demo's folder could not be removed: {e}. Remove it yourself: {}", folder.path.display()));
-                    code = 1;
-                }
+        let path = self.folder.as_ref().map(|f| f.path.display().to_string()).unwrap_or_default();
+        match removal {
+            None => {}
+            Some(Removal::Done) => out.line(Line::done(format!("{path} is removed."))),
+            Some(Removal::Swapped) => {
+                Printer::err().error(&format!("Another folder stands where the demo's folder was, so it was not removed: {path}"));
+                code = 1;
+            }
+            Some(Removal::Failed(e)) => {
+                Printer::err().error(&format!("The demo's folder could not be removed: {e}. Remove it yourself: {path}"));
+                code = 1;
             }
         }
         if self.showed {
@@ -1155,6 +1225,27 @@ impl Demo {
         code
     }
 
+    /// Everything the end does, without a word: what became of the shared memory, and of the folder
+    /// when one was made.
+    async fn stop_all(&mut self) -> (Memory, Option<Removal>) {
+        self.held.clear();
+        // Read now, since initdb removes what it made when it is stopped.
+        let mut segments: Vec<Segment> = self.folder.iter().filter_map(Folder::segment).collect();
+        if let Some(step) = self.step.take() {
+            end_step(step).await;
+        }
+        if let Some(serve) = self.serve.take() {
+            end_child(serve, &[(libc::SIGTERM, SERVE_TERM)]).await;
+        }
+        self.stop_postgres().await;
+        segments.extend(self.folder.iter().filter_map(Folder::segment).filter(|s| !segments.contains(s)).collect::<Vec<_>>());
+        let memory = clear_segments(segments).await;
+        match &self.folder {
+            Some(folder) => (memory, Some(folder.remove().await)),
+            None => (memory, None),
+        }
+    }
+
     async fn stop_postgres(&mut self) {
         let Some(mut server) = self.server.take() else { return };
         let cluster = self.path(CLUSTER);
@@ -1165,14 +1256,14 @@ impl Demo {
             command.args(["stop", "-m", "fast", "-w", "-t", "20", "-D"]).arg(&cluster);
             if let Ok(mut asked) = self.spawn(command, "stop.log") {
                 // The server is this process's child, so it is collected here while pg_ctl waits.
-                until(Duration::from_secs(25), || !matches!(server.try_wait(), Ok(None))).await;
-                if !until(Duration::from_secs(2), || !matches!(asked.try_wait(), Ok(None))).await {
+                until(SHUTDOWN, || !matches!(server.try_wait(), Ok(None))).await;
+                if !until(PG_CTL_ENDS, || !matches!(asked.try_wait(), Ok(None))).await {
                     end_child(asked, &[]).await;
                 }
             }
         }
         // Interrupt and quit are Postgres's own fast and immediate stops.
-        end_child(server, &[(libc::SIGINT, 10), (libc::SIGQUIT, 5)]).await;
+        end_child(server, &[(libc::SIGINT, POSTGRES_INT), (libc::SIGQUIT, POSTGRES_QUIT)]).await;
     }
 }
 
@@ -1189,12 +1280,12 @@ async fn end_step(mut step: Child) {
     if matches!(step.try_wait(), Ok(None)) {
         processes::signal(-group, libc::SIGTERM);
     }
-    until(Duration::from_secs(20), || {
+    until(STEP_ENDS, || {
         let left = processes::signal(group, libc::SIGCONT);
         !left && !matches!(step.try_wait(), Ok(None))
     })
     .await;
-    end_child(step, &[(libc::SIGTERM, 5)]).await;
+    end_child(step, &[(libc::SIGTERM, STEP_TERM)]).await;
 }
 
 /// Ends a child and what is in its process group: each signal with the seconds it is given, then
@@ -1205,10 +1296,10 @@ async fn end_child(mut child: Child, signals: &[(i32, u64)]) {
         // Not yet collected, so its number is still its own.
         if matches!(child.try_wait(), Ok(None)) {
             processes::signal(group, *signal);
-            until(Duration::from_secs(*seconds), || !matches!(child.try_wait(), Ok(None))).await;
+            until(*seconds, || !matches!(child.try_wait(), Ok(None))).await;
         }
     }
-    until(Duration::from_secs(5), || {
+    until(KILLED, || {
         let left = processes::signal(group, libc::SIGKILL);
         !left && !matches!(child.try_wait(), Ok(None))
     })
@@ -1607,6 +1698,63 @@ mod tests {
         }
         std::fs::remove_dir_all(&real).unwrap();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_demo_knows_every_name_it_makes_in_its_folder() {
+        for own in ["lock", MARKER, "cluster", "data", ".gitignore", "mcp.json", ".s.PGSQL.5432", "mcp.json.123.0123456789ab.tmp", ".gitignore.7.0123456789ab.tmp", "deep-0123456789abcdef"] {
+            assert!(demo_makes(OsStr::new(own)), "{own}");
+        }
+        for other in ["mydb", "Cluster", "data ", "mcp.json.bak", "mcp.json..0123456789ab.tmp", "mcp.json.x.0123456789ab.tmp", "mcp.json.1.0123.tmp", "lock.1.0123456789ab.tmp", "deep-", "deep-mydb"] {
+            assert!(!demo_makes(OsStr::new(other)), "{other}");
+        }
+        assert!(!demo_makes(OsStr::from_bytes(b"\xff")));
+        // Every name this file gives an entry of the folder is known.
+        let source = include_str!("demo.rs");
+        let source = &source[..source.find("\nmod tests {").unwrap()];
+        for start in ["self.path(\"", ", \""] {
+            for (at, _) in source.match_indices(start) {
+                let name = source[at + start.len()..].split('"').next().unwrap();
+                if start == "self.path(\"" || (name.ends_with(".log") && !name.contains(' ')) {
+                    assert!(demo_makes(OsStr::new(name)), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_end_is_the_sum_the_interface_gives() {
+        let interface = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/INTERFACE.md")).unwrap();
+        // While initdb runs; while init runs beside Postgres; while the demo waits.
+        for (step, serve, server) in [(true, false, false), (true, false, true), (false, true, true)] {
+            let said = format!("{} seconds", most_seconds(step, serve, server));
+            assert!(interface.contains(&said), "docs/INTERFACE.md does not say {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn programs_that_need_another_path_are_passed_over_with_what_to_do() {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("chopmark-demo-unit-{}", hex(&random_bytes::<8>())));
+        let program = |folder: &str, name: &str, script: &str| {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(root.join(folder).join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for name in PROGRAMS {
+            program("shims", name, "exec chopmark-unit-helper \"$@\"");
+            program("real", name, "echo 'postgres (PostgreSQL) 16.1'");
+        }
+        let (shims, real) = (root.join("shims"), root.join("real"));
+        let alone = search(std::slice::from_ref(&shims)).await;
+        let both = search(&[shims.clone(), real.clone()]).await;
+        let named = find(Some(&shims)).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        for refusal in [alone.unwrap_err(), named.unwrap_err()] {
+            assert!(refusal.contains(&no_answer(&shims)) && !refusal.contains("found no folder"), "{refusal}");
+        }
+        let (found, passed) = both.unwrap();
+        assert_eq!(found, Found { folder: real, major: 16 });
+        assert!(passed.len() == 1 && passed[0].contains("version manager") && passed[0].contains("pg_config --bindir") && passed[0].contains("passed over"), "{passed:?}");
     }
 
     #[test]
