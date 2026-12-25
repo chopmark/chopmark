@@ -3238,3 +3238,21 @@ then not be undone.
 | UNDO-L10-08 | ../undo-limit.test.ts | 500 x 41 and a generated column: the number said is 20,500, not 21,000 | R-UNDO-1 |
 | UNDO-L10-20 | undo-limit | MySQL: an update of exactly 20,000 values, and its undo, which names as many (control) | R-UNDO-3 |
 | UNDO-L10-21 | undo-limit | MySQL: a delete is refused, so none is promised an undo (control) | R-UNDO-3 |
+
+### Line breaks in names, in the SQL init shows (R-NAME, R-COUNT)
+
+MySQL init printed a name with a line break as it is, in four places, so the rest of the name began a line of its own
+above the question. Postgres init writes such a name as `U&"...\000A..."`, which is also what it runs.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| NAME-L9-01 | init-names | ordinary names: the SQL shown is what 0.4.1 showed, line for line (control) | R-NAME-3 |
+| NAME-L9-02 | init-names | a column's name, above the question: on one line with `<U+000A>`; a line below the SQL says what a token is and that the SQL that runs uses the real name | R-NAME-1, R-NAME-2 |
+| NAME-L9-03 | init-names | a table's name; a carriage return and an escape in a column's | R-NAME-1, R-NAME-2 |
+| NAME-L9-04 | init-names | with `--apply` the grants are on the real names | R-NAME-3 |
+| NAME-L9-05 | init-names | "Accounts init replaces" | R-NAME-1 |
+| NAME-L9-06 | init-names | "Already done", after a statement of init failed | R-NAME-1 |
+| NAME-L9-07 | init-names | "Who else can write chopmark.applied": an account's name | R-NAME-1 |
+| NAME-L9-08 | init-names | the section's number of statements and the question's agree, or the text says what the extra one is | R-COUNT-1 |
+| NAME-L9-20 | ../init-names.test.ts | Postgres: a table's and a column's name, above the question (control) | R-NAME-4 |
+| NAME-L9-21 | ../init-names.test.ts | Postgres: with `--apply` the grants are on the real names (control) | R-NAME-4 |
