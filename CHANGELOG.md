@@ -25,6 +25,7 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 - **On MySQL, `init` could say "Nothing was changed" after its SQL had run.** MySQL commits each statement, so the accounts were there. `init` now says so, and to run it again with `--replace`.
 - **On both engines, when `init` could not save its configuration after the SQL, it did not say that the passwords were already changed.** It now says so, that the data directory does not hold them, and to run `init --replace` again.
 - **A project's files could choose what the Claude plugin, the Cursor plugin and the Gemini extension ran.** They started npx in the folder the client chose. When that was the open project, its `node_modules` or `.npmrc` could put another program in Chopmark's place. Now they start npx outside the project. Your own npm settings still apply. `npx chopmark init` or `npx chopmark serve`, typed inside a project, still reads that project's `.npmrc` and `node_modules`: run them only in a project you trust.
+- **The client entries in the README had the same weakness.** The settings to copy, the command for Claude Code and the two install links started plain `npx` in whatever folder the client chose, so an open project could put another program in Chopmark's place, with the agent token. Now each goes to `/` first and names the exact version. Your own npm settings still apply. An entry you added before does not change by itself: replace it.
 
 ### Added
 
@@ -33,6 +34,10 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 ### Changed
 
 - On Postgres, every connection now turns `jit` off. Chopmark's questions about a table's catalogs are long and return little, and compiling them could take longer than running them. A long `read` by the agent runs without it too.
+
+### Fixed
+
+- The README's command that adds Chopmark to Claude Code by hand failed with "Invalid environment variable format": Claude Code read the name `chopmark` as one more variable. The options are now in an order it accepts.
 
 ### Upgrading from 0.4.0
 
@@ -43,13 +48,13 @@ npx chopmark@0.4.1 version
 npx chopmark@0.4.1 serve
 ```
 
-Your data directory stays as it is: the upgrade alone needs no `init --replace`. If you use the Claude plugin, the Cursor plugin or the Gemini extension, update it too, because its own files name the version it starts.
+Your data directory stays as it is: the upgrade alone needs no `init --replace`. If you use the Claude plugin, the Cursor plugin or the Gemini extension, update it too, because its own files name the version it starts. If you added Chopmark to a client by hand from the README or with one of its install links, replace that entry with the new one: the old one can let an open project's files choose what runs, with the agent token.
 
-**When to change a password or a token.** Three of the fixes above close a way for a password or the agent token to end up where it should not. Upgrading does not change either. Look at these three cases:
+**When to change a password or a token.** The fixes above close three ways for a password or the agent token to end up where it should not. Upgrading does not change either. Look at these three cases:
 
 - **You ran `init` or `serve` in a repository someone else wrote.** It could hold links or files, in `.chopmark` or beside it, that made `init` write the roles' passwords or the agent token outside the project, or let git record them. If you find such an entry, or cannot rule it out, run `init --replace`.
 - **On MySQL, you gave `init` a socket in a folder another user of the machine can write to, such as `/tmp`, without `socket-peer-uid`.** If that user listened there while MySQL was stopped, `init` sent them the password in your connection string. That is the database owner's own password. Chopmark does not store it and cannot change it: change it in MySQL yourself. Then run `init --replace`, because Chopmark's two accounts log in over the same socket.
-- **A plugin or the extension started Chopmark's bridge inside a project someone else wrote.** The project's `node_modules` or `.npmrc` could choose what ran in its place, with the agent token. Run `init --replace` to make a new token. What ran there ran as you, so it could also read what you can read; a new token does not undo that.
+- **A plugin, the extension or an entry from the README started Chopmark's bridge inside a project someone else wrote.** The project's `node_modules` or `.npmrc` could choose what ran in its place, with the agent token. Run `init --replace` to make a new token. What ran there ran as you, so it could also read what you can read; a new token does not undo that.
 
 `chopmark init --replace` (with the same `--dir`) gives both roles new passwords, asks for the passphrase again and makes a new agent token. Stop `serve` first. Afterwards start it again, and give your agent, plugin or extension the new token. Do not run `npx chopmark` inside a project you do not trust, since npx reads that project's `.npmrc` and `node_modules`: run it from a folder of your own, and pass `--dir` with a data directory outside that project.
 
