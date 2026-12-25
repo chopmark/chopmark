@@ -150,7 +150,10 @@ fn demo_d9_the_interface_says_when_a_folder_is_left_and_what_is_never_followed()
         ("a folder with a link on the way to its cluster or data directory is named and left", &[&["link"][..], &["cluster", "data directory"], &["left", "leave"]][..]),
         ("what it reads there is a plain file of a limited size", &[&["plain file"], &["size", "large", "larger", "bytes", "kib", "mib"]]),
         ("an empty folder with a demo's name is removed", &[&["empty"], &["remove"]]),
-        ("the folder that is removed is the one that was checked", &[&["remove"], &["same folder", "the one it checked", "the one that was checked", "another folder", "is no longer the one"]]),
+        ("the folder that is removed is the one that was checked", &[&["removes the folder it checked"], &["holds open"]]),
+        ("the look comes before each entry directly in it", &[&["before each entry directly in it"], &["still stands"]]),
+        ("a subfolder that was begun is finished", &[&["subfolder"], &["begun"], &["finished"]]),
+        ("a folder with something a demo does not make is named and left, whole", &[&["name that a demo does not make"], &["named and left"], &["nothing in it is removed"]]),
     ] {
         assert!(says(&part, groups), "the part about the demo does not say: {what}");
     }
@@ -170,6 +173,11 @@ fn demo_d11_the_design_says_how_a_folder_is_removed() {
     let text = design();
     assert!(says(&text, &[&["inode"], &["device"]]), "section 37 does not say that the folder removed is the one checked, by device and inode");
     assert!(says(&text, &[&["link"], &["never follow", "not follow", "follows no", "without following"]]), "section 37 does not say that a removal follows no link");
+    // Round three: not before every entry, and not every link leaves the folder.
+    assert!(says(&text, &[&["before each entry directly in the folder"], &["device"], &["inode"]]), "section 37 does not say before which entries it looks");
+    assert!(says(&text, &[&["subfolder"], &["begun"], &["finished"]]), "section 37 does not say that a subfolder already begun is finished");
+    assert!(says(&text, &[&["link deeper down"], &["removed as a link"]]), "section 37 does not say what becomes of a link deeper down");
+    assert!(says(&text, &[&["link in place of one of them"], &["named and left"], &["another name"]]), "section 37 does not say when a folder is left");
 }
 
 #[test]
@@ -185,6 +193,13 @@ fn demo_d13_the_documents_say_what_becomes_of_shared_memory() {
     let notes = read("docs/NOTES.md");
     let about: Vec<&str> = notes.lines().filter(|l| l.contains("chopmark demo")).collect();
     assert!(says(&about.join("\n"), &[&["shared memory"], &["killed", "sigkill"]]), "docs/NOTES.md does not say what a killed demo leaves in shared memory");
+}
+
+#[test]
+fn demo_d15_the_documents_say_what_to_do_with_a_version_managers_shims() {
+    for (path, text) in [("docs/INTERFACE.md", interface()), ("docs/NOTES.md", read("docs/NOTES.md"))] {
+        assert!(text.contains("shims of a version manager") && text.contains("`pg_config --bindir`"), "{path} does not say it");
+    }
 }
 
 #[test]
