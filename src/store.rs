@@ -395,6 +395,8 @@ impl ChangeStore {
             if !is_change_id(id) {
                 continue;
             }
+            // Taken before the read, as `look_again` does.
+            let stamp = FileStamp::of(&entry.path());
             let Ok(text) = fs::read_to_string(entry.path()) else { continue };
             let Ok(record) = serde_json::from_str::<Record>(&text) else { continue };
             if record.id != id {
@@ -434,7 +436,7 @@ impl ChangeStore {
                 flags,
                 edited: edited && !earlier,
                 earlier,
-                seen: None,
+                seen: whole.and(stamp),
                 action: record.action,
                 row_count: count,
                 engine: record.engine,
@@ -500,8 +502,19 @@ impl ChangeStore {
     pub fn save(&self, change: &Change) -> Result<(), String> {
         let path = self.path(&change.id).ok_or("Not a change id.")?;
         let text = record_text(change)?;
+        let replaced = FileStamp::of(&path);
         write_atomic(&path, text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-        self.index.lock().expect("index").insert(ChangeSummary::of(change, text.len() as u64));
+        let mut entry = ChangeSummary::of(change, text.len() as u64);
+        let mut index = self.index.lock().expect("index");
+        // A list need not read back what Chopmark wrote itself: what was found of the file this one
+        // replaces still holds, since Chopmark changes no field the digest covers. A waiting change
+        // was looked at just now, in `ChangeSummary::of`.
+        match index.entries.get(&change.id).filter(|was| was.seen.is_some() && was.seen == replaced) {
+            Some(was) => (entry.edited, entry.earlier, entry.seen) = (was.edited, was.earlier, FileStamp::of(&path)),
+            None if change.status == Status::Pending => entry.seen = FileStamp::of(&path),
+            None => {}
+        }
+        index.insert(entry);
         Ok(())
     }
 
@@ -887,6 +900,37 @@ pub mod tests {
         let (total, page) = store.history(Listing::All, 1, 50, crate::util::now_ms()).unwrap();
         assert_eq!((total, page.len()), (1, 1));
         assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the Inbox and History read whole records");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn r7_a_list_looks_at_a_record_again_only_when_its_file_is_another() {
+        // Ruling R7-LISTS-1. A record Chopmark wrote itself is not read back for a list.
+        let dir = temp_dir();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let mut change = sample(id, Status::Pending, "2026-12-12T00:00:00.000Z");
+        change.digest = crate::model::change_digest(&change);
+        let store = ChangeStore::new(&dir).unwrap();
+        let listed = |store: &ChangeStore| {
+            let (_, mut page) = store.history(Listing::All, 1, 50, crate::util::now_ms()).unwrap();
+            let known = page[0].seen.is_some() && page[0].seen == FileStamp::of(&store.path(id).unwrap());
+            store.look_again(page.iter_mut());
+            (known, page[0].edited)
+        };
+        store.save(&change).unwrap();
+        assert_eq!(listed(&store), (true, false));
+        change.status = Status::Rejected;
+        store.save(&change).unwrap();
+        assert_eq!(listed(&store), (true, false), "what was known of the file it replaced still holds");
+        // Edited by something else, then saved again by Chopmark: the mark stays.
+        change.reason = "another".into();
+        std::fs::write(store.path(id).unwrap(), record_text(&change).unwrap()).unwrap();
+        assert_eq!(listed(&store), (false, true));
+        store.save(&change).unwrap();
+        assert_eq!(listed(&store), (true, true));
+        // After a start: a decided record is looked at when a list first shows it, and then known.
+        let store = ChangeStore::new(&dir).unwrap();
+        assert_eq!((listed(&store), listed(&store)), ((false, true), (true, true)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
