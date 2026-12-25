@@ -177,9 +177,9 @@ pub const KINDS: [(&[&str], &str); 45] = [
         "the preview did not pass Chopmark's checks",
     ),
     // read.
-    (&["advisory lock function"], "the read calls an advisory lock function"),
-    (&["it names pg_logical_emit_message"], "the read calls a function that sends a message"),
-    (&["it names pg_terminate_backend", "it names pg_cancel_backend"], "the read calls a function that ends or stops another session"),
+    (&["advisory lock function"], "the read names an advisory lock function"),
+    (&["it names pg_logical_emit_message"], "the read names a function that sends a message"),
+    (&["it names pg_terminate_backend", "it names pg_cancel_backend"], "the read names a function that ends or stops another session"),
     (&["The read takes one statement of this form", "the read takes only the tables themselves", "Give one SELECT statement.", "The query is longer than", "The query holds a NUL character"], "the read was not of a form Chopmark takes"),
 ];
 
