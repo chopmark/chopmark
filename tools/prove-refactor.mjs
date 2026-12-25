@@ -136,6 +136,15 @@ const AFTER_BASELINE = [
   { file: 'record-undo.test.ts', ruling: 'R7-UNDO-1' },
   { file: 'privilege-prose.test.ts', ruling: 'R7-PROSE-1' },
   { file: 'record-files.test.ts', ruling: 'R8-LIST-1' },
+  // The one-command trial, `chopmark demo`: a command B0 does not have.
+  { file: 'demo.test.ts', ruling: 'R-DEMO-8' },
+  { file: 'demo-environment.test.ts', ruling: 'R-DEMO-2' },
+  { file: 'demo-ports.test.ts', ruling: 'R-DEMO-7' },
+  { file: 'demo-ending.test.ts', ruling: 'R-DEMO-10' },
+  { file: 'demo-ending-early.test.ts', ruling: 'R-DEMO-10' },
+  { file: 'demo-leftovers.test.ts', ruling: 'R-DEMO-11' },
+  { file: 'demo-leftovers-live.test.ts', ruling: 'R-DEMO-11' },
+  { file: 'demo-refusals.test.ts', ruling: 'R-DEMO-12' },
 ];
 
 function arg(name) {

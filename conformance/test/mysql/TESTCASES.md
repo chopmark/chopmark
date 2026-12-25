@@ -3524,3 +3524,89 @@ role itself, the first way leaves it no superuser, and in a transaction it fails
 
 - Every case fails for its ruling's reason, and every control passes.
 - `message-right` gave the same for these cases on Postgres 15 to 18.
+
+## The one-command trial, `chopmark demo` (rulings R-DEMO-1 to R-DEMO-14), written before the command
+
+The command starts a throwaway Postgres on a Unix socket, runs the real `init` and `serve`, sends one sample change, and
+removes everything when it ends. The files are Postgres files, named with `../`. The cases need `python3`, which gives the
+demo a terminal (`../helpers/demo.ts`). Only `demo-ports` uses the ports 7421 to 7430, and its cases skip when another
+program has one of them.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| DEMO-01 | ../demo.test.ts | the screen: a trial on a throwaway database that uses none of the person's databases, projects or agent settings | R-DEMO-8 |
+| DEMO-02 | ../demo.test.ts | the version found, the Unix socket only, both tables, and that init ran | R-DEMO-8 |
+| DEMO-03 | ../demo.test.ts | a sample change waits, the demo sent it and not an agent, nothing is written until the person approves | R-DEMO-8 |
+| DEMO-04 | ../demo.test.ts | the address and the passphrase alone on their lines; the passphrase unlocks and approves | R-DEMO-8 |
+| DEMO-05 | ../demo.test.ts | how to stop, and that everything is then removed | R-DEMO-8 |
+| DEMO-06 | ../demo.test.ts | the line for an agent, as a shell reads it: a token file, the safe launch form with this version, `--env` before `--transport` | R-DEMO-8 |
+| DEMO-07 | ../demo.test.ts | `chopmark mcp` with that file and address reaches the demo; its agent sees both tables | R-DEMO-8 |
+| DEMO-08 | ../demo.test.ts | the token is not on the screen; the passphrase is in no file, the token in no log, neither in a command line | R-DEMO-8 |
+| DEMO-09 | ../demo.test.ts | one folder of mode 0700 holds everything; the current and the home folder stay empty | R-DEMO-3 |
+| DEMO-10 | ../demo.test.ts | no TCP listener but the review port, on loopback; Postgres has no listen address | R-DEMO-4 |
+| DEMO-11 | ../demo.test.ts | init and serve are seen as child processes of the demo, of the same program | R-DEMO-5 |
+| DEMO-12 | ../demo.test.ts | init's whole output is in a log in the folder | R-DEMO-5 |
+| DEMO-13 | ../demo.test.ts | the owner of the database and its tables is no superuser, and is the role init connected as | R-DEMO-5 |
+| DEMO-14 | ../demo.test.ts | the sample change's record: its client name, table, values and reason; nothing is written yet | R-DEMO-6 |
+| DEMO-15 | ../demo.test.ts | `u` before the approval proposes nothing | R-DEMO-9 |
+| DEMO-16 | ../demo.test.ts | approved on the page: applied, 1 row, the undo is offered | R-DEMO-9 |
+| DEMO-17 | ../demo.test.ts | `u` and Enter: an undo that waits, and its address | R-DEMO-9 |
+| DEMO-18 | ../demo.test.ts | the undo is approved, and the row is as it was | R-DEMO-9 |
+| DEMO-19 | ../demo.test.ts | the sample is rejected: the demo says so and goes on | R-DEMO-9 |
+| DEMO-20 | ../demo.test.ts | serve started by hand on the demo's data directory accepts it | R-DEMO-5 |
+| DEMO-21 | ../demo-environment.test.ts | 21 hostile variables: the same screen, no connection to the canary Postgres or listener, no canary file touched, no child given a canary's value | R-DEMO-2 |
+| DEMO-22 | ../demo-environment.test.ts | a git repository with `.chopmark`, `.gitignore` and `.mcp.json` as the current folder: nothing changes | R-DEMO-3 |
+| DEMO-23 | ../demo-environment.test.ts | programs planted in `./node_modules/.bin`, first on `PATH`, never run | R-DEMO-13 |
+| DEMO-24 | ../demo-environment.test.ts | a temporary folder with a space and a quote in its path | R-DEMO-3, R-DEMO-8 |
+| DEMO-25 | ../demo-environment.test.ts | one whose path is too long for a socket: a private folder under `/tmp`, removed at the end | R-DEMO-3 |
+| DEMO-26 | ../demo-environment.test.ts | macOS: an inherited access-control list entry is on nothing the demo makes | R-DEMO-3 |
+| DEMO-31 | ../demo-ports.test.ts | all ten ports free: 7421 | R-DEMO-7 |
+| DEMO-32 | ../demo-ports.test.ts | 7421 busy, and 7422 busy on `::1` alone: 7423 | R-DEMO-7 |
+| DEMO-33 | ../demo-ports.test.ts | 7421 to 7429 busy: 7430 | R-DEMO-7 |
+| DEMO-34 | ../demo-ports.test.ts | all ten busy: a refusal that offers `--port` | R-DEMO-7, R-DEMO-12 |
+| DEMO-35 | ../demo-ports.test.ts | `--port` with all ten busy | R-DEMO-7 |
+| DEMO-36 | ../demo-ports.test.ts | `--port` with a busy port: a refusal, and no other port is taken | R-DEMO-7 |
+| DEMO-41 | ../demo-ending.test.ts | SIGINT: serve ends before Postgres, the folder goes last; exit 0, nothing left, the last lines | R-DEMO-10 |
+| DEMO-42 | ../demo-ending.test.ts | SIGTERM | R-DEMO-10 |
+| DEMO-43 | ../demo-ending.test.ts | SIGHUP | R-DEMO-10 |
+| DEMO-44 | ../demo-ending.test.ts | Ctrl+C typed in the terminal, which reaches the children too | R-DEMO-10 |
+| DEMO-45 | ../demo-ending.test.ts | more signals during the cleanup | R-DEMO-10 |
+| DEMO-46 | ../demo-ending-early.test.ts | SIGINT as soon as the folder is there | R-DEMO-10 |
+| DEMO-47 | ../demo-ending-early.test.ts | SIGINT while the cluster is made | R-DEMO-10 |
+| DEMO-48 | ../demo-ending-early.test.ts | SIGINT as Postgres starts | R-DEMO-10 |
+| DEMO-49 | ../demo-ending-early.test.ts | the terminal is closed | R-DEMO-10 |
+| DEMO-51 | ../demo-leftovers.test.ts | a true leftover is removed, and nothing through a link in it | R-DEMO-11 |
+| DEMO-52 | ../demo-leftovers.test.ts | its Postgres is stopped | R-DEMO-11 |
+| DEMO-53 | ../demo-leftovers.test.ts | its serve, still running too, is stopped | R-DEMO-11 |
+| DEMO-54 | ../demo-leftovers.test.ts | a link of the right name to a true leftover: both left, and named | R-DEMO-11 |
+| DEMO-55 | ../demo-leftovers.test.ts | the right name without the marker: left and named; the marker under another name: left | R-DEMO-11 |
+| DEMO-56 | ../demo-leftovers-live.test.ts | two demos side by side, each with its own folder and port | R-DEMO-11 |
+| DEMO-57 | ../demo-leftovers-live.test.ts | a leftover's postmaster.pid with the process id of another Postgres: that one is not stopped | R-DEMO-11 |
+| DEMO-58 | ../demo-leftovers-live.test.ts | the other Postgres's whole postmaster.pid in the leftover: the same | R-DEMO-11 |
+| DEMO-61 | ../demo-refusals.test.ts | every other option, and a connection string: a usage error that names it | R-DEMO-1 |
+| DEMO-62 | ../demo-refusals.test.ts | the help lists the command and its two options | R-DEMO-1 |
+| DEMO-63 | ../demo-refusals.test.ts | no terminal, or standard input or output elsewhere | R-DEMO-12 |
+| DEMO-64 | ../demo-refusals.test.ts | a temporary folder in a git repository | R-DEMO-12 |
+| DEMO-65 | ../demo-refusals.test.ts | `--pg-bin` with an empty folder, an incomplete one, or none | R-DEMO-12 |
+| DEMO-66 | ../demo-refusals.test.ts | `--pg-bin` with Postgres 13, which is never used | R-DEMO-12 |
+| DEMO-67 | ../demo-refusals.test.ts | an option without a value, given twice, or with a port that is none | R-DEMO-1 |
+| DEMO-68 | ../demo-refusals.test.ts | init and serve take neither `--pg-bin` nor a demo option | R-DEMO-1, R-DEMO-5 |
+| unit demo_u1 | src/demo.rs | root is refused, nobody else is | R-DEMO-12 |
+| unit demo_u2 | src/demo.rs | which variables a child is not given | R-DEMO-2 |
+| unit demo_u3 | src/demo.rs | the usual places, below a root of the test's | R-DEMO-13 |
+| unit demo_u4, _u5 | src/demo.rs | PATH without relative entries and `node_modules`, also through a link or `..` | R-DEMO-13 |
+| unit demo_u6, _u7, _u8 | src/demo.rs | the newest of 14 to 18, read from each package's words, and only from a folder with all three programs | R-DEMO-13 |
+| unit demo_u9, _u10 | src/demo.rs | the refusals without Postgres, and with only an older one | R-DEMO-12 |
+| unit demo_d1 to _d8 | src/demo_docs_tests.rs | README's "Try it", INTERFACE, NOTES and the CHANGELOG | R-DEMO-14 |
+
+DEMO-19, -53, -57 and -58 go a little further than the rulings' words: a rejected sample, a serve that outlives a killed
+demo, and a leftover that names a process that is not its own. A folder of another user is not tested: it needs one.
+
+### Runs (before the command, on macOS with Postgres 16)
+
+- All 57 cases fail because the command and its options do not exist (`Unknown option --pg-bin.`, `Unknown command "demo".`);
+  the 18 unit tests fail because the functions answer nothing and the documents do not name the command.
+- Against a stand-in for the command, which is not in the repository, all 57 pass, in 25 s, and no file takes over 25 s. Eight faults put into it one at a time
+  were each found by the case meant for it: variables passed on (-21), a TCP port (-10), an inherited entry (-26), Postgres
+  stopped first (-41), `node_modules` searched (-23), a leftover stopped by its postmaster.pid alone (-57 and -58), a link
+  followed (-54), and no marker asked for (-55).
