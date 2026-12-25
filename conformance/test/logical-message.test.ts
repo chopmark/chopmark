@@ -161,7 +161,7 @@ test('EMIT-L8-01: read refuses a statement that names pg_logical_emit_message, a
   for (const [what, sql] of ways) {
     const result = await main.agent.raw('read', { sql });
     const said = JSON.stringify(result);
-    if (!/Chopmark refused the read: it calls [^"]*pg_logical_emit_message/.test(said)) problems.push(`${what}: not refused for the function's name: ${said.slice(0, 200)}`);
+    if (!/Chopmark refused the read: it names [^"]*pg_logical_emit_message/.test(said)) problems.push(`${what}: not refused for the function's name: ${said.slice(0, 200)}`);
     else if (!/\bmessage\b/.test(said) || !/roll(ed|s)? ?back|rollback/i.test(said)) problems.push(`${what}: the refusal does not say why: ${said.slice(0, 400)}`);
   }
   const sent = await messages(main, 'plain-');
@@ -170,11 +170,11 @@ test('EMIT-L8-01: read refuses a statement that names pg_logical_emit_message, a
 });
 
 test('EMIT-L8-02: the name in a string or a comment is refused too; an ordinary read works, and advisory locks are refused as before', async () => {
-  assert.match(await main.agent.refusal('read', { sql: `SELECT '${NAME}' AS name -- ${NAME}(false, 'a', 'b')` }), new RegExp(`^Chopmark refused the read: it calls ${NAME}, `));
+  assert.match(await main.agent.refusal('read', { sql: `SELECT '${NAME}' AS name -- ${NAME}(false, 'a', 'b')` }), new RegExp(`^Chopmark refused the read: it names ${NAME}, `));
   assert.deepEqual((await main.agent.call('read', { sql: 'SELECT id, owner FROM public.accounts ORDER BY id' })).rows, [['1', 'one'], ['2', 'two']]);
   assert.equal(
     await main.agent.refusal('read', { sql: 'SELECT pg_catalog.pg_advisory_lock(1)' }),
-    'Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.',
+    'Chopmark refused the read: it names an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.',
   );
 });
 

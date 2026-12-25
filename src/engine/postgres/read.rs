@@ -68,27 +68,35 @@ const ADVISORY: [&str; 2] = ["pg_advisory_", "pg_try_advisory_"];
 fn names(sql: &str, name: &str) -> bool {
     let b = sql.as_bytes();
     b.windows(name.len()).any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
-        || b.windows(3).enumerate().any(|(i, w)| w.eq_ignore_ascii_case(b"u&\"") && escaped_name(&b[i + 3..], name.as_bytes()))
+        || b.windows(3).enumerate().any(|(i, w)| w.eq_ignore_ascii_case(b"u&\"") && escaped_name(&sql[i + 3..], name))
 }
 
 /// Whether the text after `U&"` begins with `name` once its Unicode escapes are read. The escape
-/// character is a backslash, or the one UESCAPE names after the identifier: any character Postgres
-/// takes there is tried, whatever follows, so nothing between the two can hide it.
-fn escaped_name(body: &[u8], name: &[u8]) -> bool {
-    (0x21..0x7f_u8).filter(|c| !c.is_ascii_hexdigit() && !b"+'\"".contains(c)).any(|escape| {
+/// character is a backslash, or the one UESCAPE names after the identifier. Each character that
+/// stands in the text where the name would be is tried, whatever follows, but for those Postgres
+/// never takes (a hexadecimal digit, a plus sign, a quote mark, white space), so nothing between the
+/// two can hide it. Control characters are among them, U+000B too, which Postgres 15 takes (ruling
+/// R7-UESCAPE-1), and so are letters beyond ASCII, which are one byte in some encodings of a database.
+fn escaped_name(body: &str, name: &str) -> bool {
+    // The longest form of a character is \+XXXXXX, eight characters.
+    let body: Vec<char> = body.chars().take(8 * name.len()).collect();
+    let mut tried: Vec<char> = body.iter().take(name.len()).copied().filter(|c| !c.is_ascii_hexdigit() && !"+'\" \t\n\r\x0c".contains(*c)).collect();
+    tried.sort_unstable();
+    tried.dedup();
+    tried.into_iter().any(|escape| {
         let mut at = 0;
-        name.iter().all(|wanted| {
+        name.bytes().all(|wanted| {
             let Some(&c) = body.get(at) else { return false };
             let (found, taken) = if c != escape {
                 (u32::from(c), 1)
             } else {
-                let (from, digits) = if body.get(at + 1) == Some(&b'+') { (at + 2, 6) } else { (at + 1, 4) };
-                let code = body.get(from..from + digits).and_then(|d| std::str::from_utf8(d).ok()).and_then(|d| u32::from_str_radix(d, 16).ok());
+                let (from, digits) = if body.get(at + 1) == Some(&'+') { (at + 2, 6) } else { (at + 1, 4) };
+                let code = body.get(from..from + digits).and_then(|d| d.iter().try_fold(0, |n, c| Some(n * 16 + c.to_digit(16)?)));
                 let Some(code) = code else { return false };
                 (code, from + digits - at)
             };
             at += taken;
-            u8::try_from(found).is_ok_and(|f| f.eq_ignore_ascii_case(wanted))
+            u8::try_from(found).is_ok_and(|f| f.eq_ignore_ascii_case(&wanted))
         })
     })
 }
@@ -112,7 +120,7 @@ fn calls_emit_message(sql: &str) -> bool {
 fn refused_name(sql: &str) -> Option<String> {
     if calls_advisory_lock(sql) {
         return Some(
-            "Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.".into(),
+            "Chopmark refused the read: it names an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.".into(),
         );
     }
     let name = REFUSED.into_iter().find(|name| names(sql, name))?;
@@ -121,7 +129,7 @@ fn refused_name(sql: &str) -> Option<String> {
         "pg_cancel_backend" => "which stops the statement another session of the same role is running. Chopmark rolls every read back, but a rollback does not undo that",
         _ => "which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back",
     };
-    Some(format!("Chopmark refused the read: it calls {name}, {why}. Chopmark looks for the name in the whole statement, strings and comments too."))
+    Some(format!("Chopmark refused the read: it names {name}, {why}. Chopmark looks for the name in the whole statement, strings and comments too."))
 }
 
 /// Said after a refusal for a name that was not found.
@@ -384,8 +392,12 @@ mod tests {
             r#"SELECT pg_catalog.u&"\+000070g_cancel_backen\0064"(0)"#,
             r#"SELECT U&"pg!005Fcancel_backend" /* a note */ UESCAPE '!'(0)"#,
             r#"SELECT U&"pgz005Fcancel_backend" UESCAPE 'z'(0)"#,
+            "SELECT U&\"pg\u{1}005Fcancel_backend\" UESCAPE '\u{1}'(0)",
+            "SELECT U&\"pg\u{b}005Fcancel_backend\" UESCAPE '\u{b}'(0)",
+            "SELECT U&\"pg\u{7f}+00005Fcancel_backend\" UESCAPE '\u{7f}'(0)",
+            "SELECT U&\"pgé005Fcancel_backend\" UESCAPE 'é'(0)",
         ] {
-            assert!(refused_name(sql).is_some_and(|why| why.contains("it calls pg_cancel_backend")), "{sql}");
+            assert!(refused_name(sql).is_some_and(|why| why.contains("it names pg_cancel_backend")), "{sql}");
         }
         for sql in [r#"SELECT U&"own\0065r" FROM t"#, r#"SELECT U&"pg_cancel\00"#, r#"SELECT U&"pg_cancel\+00005"#, r#"SELECT U&""#, "SELECT U&\"größe\\0065\""] {
             assert_eq!(refused_name(sql), None, "{sql}");
