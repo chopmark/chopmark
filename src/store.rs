@@ -935,6 +935,37 @@ pub mod tests {
     }
 
     #[test]
+    fn r8_a_record_that_does_not_parse_is_read_once_until_its_file_changes() {
+        // Ruling R8-LIST-1. What a list knows of a file is its stamp: a file whose stamp is kept is not
+        // opened again, and one that did not parse kept none, so every load read it.
+        let dir = temp_dir();
+        let store = ChangeStore::new(&dir).unwrap();
+        let ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
+        for (id, status) in ids.into_iter().zip([Status::Pending, Status::Rejected]) {
+            let change = sample(id, status, "2026-12-12T00:00:00.000Z");
+            store.save(&change).unwrap();
+            let path = store.path(id).unwrap();
+            // Whether the list knew the file before it looked, and marks it as edited after.
+            let listed = || {
+                let mut item = store.summary(id).unwrap();
+                let known = item.seen.is_some() && item.seen == FileStamp::of(&path);
+                store.look_again(std::iter::once(&mut item));
+                (known, item.edited)
+            };
+            std::fs::write(&path, "{ not a record").unwrap();
+            assert_eq!(listed(), (false, false));
+            assert_eq!(listed(), (true, false), "{status:?}: a file that did not parse is read again at the next load");
+            // Another file: looked at again, whatever the last one was.
+            let mut edited = change.clone();
+            edited.reason = "another".into();
+            std::fs::write(&path, record_text(&edited).unwrap()).unwrap();
+            assert_eq!(listed(), (false, true));
+            assert_eq!(listed(), (true, true));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_listing_of_several_statuses_merges_them_newest_first_and_counts_them_all() {
         // Design section 26.5: History's "All" and "Not applied" filters.
         let dir = std::env::temp_dir().join(format!("chopmark-any-{}", crate::util::random_token()));
