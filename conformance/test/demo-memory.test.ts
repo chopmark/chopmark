@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { waitFor } from './helpers/chopmark.ts';
-import { alive, clusterOf, commandOf, flat, killedDemo, kill, NO_TERMINAL, postmaster, startDemo, stillAlive, usual, withGround, type DemoRun, type Ground } from './helpers/demo.ts';
+import { alive, clusterOf, commandOf, flat, killedDemo, kill, NO_TERMINAL, postmaster, processTree, startDemo, stillAlive, usual, withGround, type DemoRun, type Ground } from './helpers/demo.ts';
 import { deadPid, holdSegment, kitOf, pastLeftovers, pidFileWith, plant, removeOwnSegments, segmentKey, segments, segmentsOf } from './helpers/demo-planted.ts';
 
 const skip = NO_TERMINAL;
@@ -83,7 +83,7 @@ async function endedDuringInitdb(end: (run: DemoRun) => Promise<void>, over: (ru
       if (held && made) kill(made.creator, 'SIGSTOP');
       await end(run);
       await over(run);
-      assert.deepEqual(await stillAlive([pid], 15_000), []);
+      assert.deepEqual(await stillAlive([pid], 15_000), [], `try ${i + 1}: the demo (these are process ids) still runs after 15 s. It showed:\n${run.shown()}\n${processTree(g.root, pid)}`);
       for (const s of segmentsOf(key)) left.push(`try ${i + 1}, ${wait} ms after ${single ? 'postgres --single' : 'the first Postgres'} was there${held ? ', held' : ''}: ${JSON.stringify(s)}`);
       assert.deepEqual(readdirSync(g.tmp), [], `try ${i + 1}`);
     }

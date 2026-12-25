@@ -185,7 +185,7 @@ function start(g: Ground, args: string[], options: DemoOptions): DemoRun {
     },
     closeTerminal: () => void child.kill('SIGUSR1'),
     finish: async (timeoutMs = 45_000) => {
-      if (!(await closed(timeoutMs))) throw new Error(`The demo did not end in ${timeoutMs / 1000} s. It showed:\n${output}`);
+      if (!(await closed(timeoutMs))) throw new Error(`The demo did not end in ${timeoutMs / 1000} s. It showed:\n${output}\n${processTree(g.root, await pid())}`);
       const code = /^exit (\d+)$/m.exec(said)?.[1];
       const signal = /^signal (\d+)$/m.exec(said)?.[1];
       return { code: code === undefined ? null : Number(code), signal: signal === undefined ? null : Number(signal) };
@@ -338,6 +338,13 @@ export interface Process {
 export function processes(): Process[] {
   const out = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout ?? '';
   return [...out.matchAll(/^\s*(\d+)\s+(\d+)\s+(.*)$/gm)].map((m) => ({ pid: Number(m[1]), parent: Number(m[2]), command: m[3]! }));
+}
+
+/** For a failure's message: a demo and what is of its folder, with parent, group, session, state and age. */
+export function processTree(folder: string, demo: number): string {
+  const pids = processesOf(demo, folder).map((p) => p.pid);
+  if (pids.length === 0) return 'No process of it is left.';
+  return spawnSync('ps', ['-ww', '-o', 'pid,ppid,pgid,sess,stat,etime,command', '-p', pids.join(',')], { encoding: 'utf8' }).stdout ?? '';
 }
 
 /** Every process whose command line names `folder` (macOS: /tmp is /private/tmp, and both end alike). */
