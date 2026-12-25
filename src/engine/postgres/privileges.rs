@@ -38,7 +38,8 @@
 //   - pg_logical_emit_message, which everyone may execute by default: a read can
 //     send a message with it that a rollback does not take back. It is reported
 //     while the reader may execute any function of that name in pg_catalog, with
-//     the statements that take it from everyone (ruling R-EMIT-2).
+//     the statements that take it from whom it comes from: everyone, or a role
+//     (rulings R-EMIT-2 and R6-DESCRIBE-2).
 //
 // init runs this inside its transaction, after its own grants, and rolls back
 // on any problem; serve runs it at every start, before each propose and each
@@ -120,6 +121,16 @@ pub struct CreateSchema {
     pub line: String,
 }
 
+/// The reader's right to execute pg_logical_emit_message (rulings R-EMIT-2 and R6-DESCRIBE-2).
+#[derive(Clone, Debug, Default)]
+pub struct Messages {
+    /// Each function's argument types, with who has the right the reader uses: None for everyone.
+    pub rights: Vec<(String, Option<String>)>,
+    /// Whether the server is one whose upgrade to Postgres 17 or later the REVOKE makes fail: the
+    /// function has other arguments from 17 on, and the dump names the old ones.
+    pub before_17: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Access {
     /// Chopmark's two roles, as the check was asked of them.
@@ -142,9 +153,9 @@ pub struct Access {
     pub settings: Vec<String>,
     /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3).
     pub create_schemas: Vec<CreateSchema>,
-    /// The statements that take pg_logical_emit_message from everyone, one for each function of that
-    /// name in pg_catalog the reader may execute (ruling R-EMIT-2).
-    pub messages: Vec<String>,
+    /// Where the reader's right to execute pg_logical_emit_message comes from, for each function of
+    /// that name in pg_catalog (ruling R-EMIT-2).
+    pub messages: Messages,
     /// The roles of Chopmark's two that the role which ran init (the operator) is a member of:
     /// allowed, and said once by init on Postgres 14 and 15 (ruling C10 of round P3).
     pub operator_member_of: Vec<String>,
@@ -407,11 +418,7 @@ SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident
  CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x
  WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'
 UNION ALL
-SELECT 'message function', NULL, pg_catalog.oidvectortypes(p.proargtypes), NULL, NULL, NULL, NULL
-  FROM pg_catalog.pg_proc p
-  JOIN roles r ON r.name = $1 AND r.oid IS NOT NULL
- WHERE p.proname = 'pg_logical_emit_message' AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace AND p.prokind <> 'p'
-   AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')
+@messages
 UNION ALL
 SELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL
   FROM pg_catalog.pg_db_role_setting s
@@ -443,9 +450,27 @@ impl Expected {
     }
 }
 
+/// Every function named pg_logical_emit_message in pg_catalog that the role $1 may execute, once
+/// for each grantee the right comes from (ruling R6-DESCRIBE-2): everyone (NULL), the role itself, or
+/// a role whose rights it has as a member.
+const MESSAGES: &str = "SELECT DISTINCT 'message function', NULL, pg_catalog.oidvectortypes(p.proargtypes),
+       CASE WHEN x.grantee = 0 THEN NULL ELSE pg_catalog.pg_get_userbyid(x.grantee)::pg_catalog.text END, NULL, NULL, NULL
+  FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_roles a ON a.rolname = $1::pg_catalog.text
+ CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) x
+ WHERE p.proname = 'pg_logical_emit_message' AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace AND p.prokind <> 'p'
+   AND x.privilege_type = 'EXECUTE' AND CASE WHEN x.grantee = 0 THEN true ELSE pg_catalog.pg_has_role(a.oid, x.grantee, 'USAGE') END";
+
+/// Asks now which of these functions the reader may execute, on a connection of any role: for
+/// describe, whose answer is true when it is given (ruling R6-DESCRIBE-1).
+pub async fn messages_now(conn: &mut Conn, reader: &str) -> Result<Messages, PgError> {
+    let rows = conn.catalog_query(&format!("{MESSAGES} ORDER BY 3, 4"), &[Some(reader)]).await?.rows;
+    Ok(Messages { rights: rows.iter().map(|r| (s(&r[2]), r[3].clone())).collect(), before_17: conn.server_major() < 17 })
+}
+
 /// The query for a server of this major version.
 pub fn query_for(major: u32) -> String {
-    QUERY.replace("@parameters", if major >= 15 { PARAMETERS } else { "" })
+    QUERY.replace("@messages", MESSAGES).replace("@parameters", if major >= 15 { PARAMETERS } else { "" })
 }
 
 /// Asks Postgres, in one query, what the reader and the writer can reach, and
@@ -453,7 +478,9 @@ pub fn query_for(major: u32) -> String {
 pub async fn check(conn: &mut Conn, reader: &str, writer: &str, operator: &str, tables: &[TableSettings]) -> Result<Access, PgError> {
     let sql = query_for(conn.server_major());
     let rows = conn.catalog_query(&sql, &[Some(reader), Some(writer)]).await?.rows;
-    Ok(classify(&rows, (reader, writer), operator, tables))
+    let mut access = classify(&rows, (reader, writer), operator, tables);
+    access.messages.before_17 = conn.server_major() < 17;
+    Ok(access)
 }
 
 /// Column grants to a role on one table: the columns, the privileges held
@@ -672,7 +699,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 }
             }
             // Ruling R-EMIT-2: whatever its arguments (Postgres 17 added one).
-            "message function" => access.messages.push(format!("REVOKE EXECUTE ON FUNCTION pg_catalog.{EMIT_MESSAGE}({}) FROM PUBLIC;", cell(2))),
+            "message function" => access.messages.rights.push((cell(2), r[3].clone())),
             // Ruling C3 of round P3: a setting either role carries, for every database or this one.
             "role setting" => access.problems.push(setting_problem(&role, r[2].as_deref(), &cell(3))),
             "descendant" => {
@@ -946,10 +973,10 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
     }
     // Ruling R-EMIT-2: under a heading of its own, so that the sentence above about functions
     // (ruling C9) stays with the functions it is about.
-    if !access.messages.is_empty() {
+    if !access.messages.rights.is_empty() {
         out.extend([Line::blank(), Line::heading(MESSAGE_HEADING)]);
-        out.extend(crate::term::wrap(MESSAGE_NOTE, 2, 2));
-        out.extend(access.messages.iter().map(|m| Line::command(4, m.clone())));
+        out.extend(crate::term::wrap(&access.messages.note(&access.reader), 2, 2));
+        out.extend(access.messages.statements().into_iter().map(|m| Line::command(4, m)));
     }
     out
 }
@@ -960,9 +987,56 @@ pub const EMIT_MESSAGE: &str = "pg_logical_emit_message";
 /// The heading of what init and serve say of it (ruling R-EMIT-2).
 pub const MESSAGE_HEADING: &str = "Messages a read can send";
 
-/// What init, serve and describe say while the reader may execute it (ruling R-EMIT-2): what it
-/// lets a read do, where the right comes from, and whom taking it away affects.
-pub const MESSAGE_NOTE: &str = "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which everyone (PUBLIC) may execute. read refuses a statement that names it, but that is a first check, not a complete one. A superuser can take the right from everyone with the SQL below, in this database. That affects every role, not only Chopmark's:";
+impl Messages {
+    /// What init, serve and describe say while the reader may execute it (ruling R-EMIT-2): what it
+    /// lets a read do, where the right comes from, whom taking it away affects, and, before Postgres
+    /// 17, what to do before an upgrade (ruling R6-UPGRADE-1).
+    pub fn note(&self, reader: &str) -> String {
+        let reader = named(reader);
+        let mut who: Vec<Option<&str>> = Vec::new();
+        for (_, grantee) in &self.rights {
+            if !who.contains(&grantee.as_deref()) {
+                who.push(grantee.as_deref());
+            }
+        }
+        let everyone = who.contains(&None);
+        let sources: Vec<String> = who
+            .iter()
+            .map(|grantee| match grantee {
+                None => "everyone (PUBLIC) may execute".to_string(),
+                Some(role) if named(role) == reader => format!("{reader} itself was granted"),
+                Some(role) => format!("{} may execute, a role {reader} is a member of", named(role)),
+            })
+            .collect();
+        let (from, affects) = if everyone {
+            ("from everyone", " That affects every role, not only Chopmark's.")
+        } else if who.iter().flatten().any(|role| named(role) != reader) {
+            ("away", " That affects every role that has it in the same way, not only Chopmark's.")
+        } else {
+            ("away", "")
+        };
+        let upgrade = if self.before_17 {
+            " Before an upgrade to Postgres 17 or later, grant the right back to everyone, upgrade, then take it away again in its new form: the upgrade fails otherwise."
+        } else {
+            ""
+        };
+        format!(
+            "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which {}. read refuses a statement that names it, but that is a first check, not a complete one. A superuser can take the right {from} with the SQL below, in this database.{affects}{upgrade}",
+            sources.join(", and which ")
+        )
+    }
+
+    /// One statement for each function and each grantee: it takes the right from whom it comes from.
+    pub fn statements(&self) -> Vec<String> {
+        self.rights
+            .iter()
+            .map(|(arguments, grantee)| {
+                let from = grantee.as_ref().map_or("PUBLIC".to_string(), |role| crate::sql::quote_unseen(&ident(role.clone())));
+                format!("REVOKE EXECUTE ON FUNCTION pg_catalog.{EMIT_MESSAGE}({arguments}) FROM {from};")
+            })
+            .collect()
+    }
+}
 
 /// The heading of the schemas everyone may create objects in (ruling C1 of round P3).
 pub const CREATE_HEADING: &str = "Schemas anyone may create in";
@@ -1529,6 +1603,21 @@ mod tests {
         }
         let (_, text) = create_report(&[]);
         assert!(!text.contains("Messages a read can send"), "{text}");
+    }
+
+    #[test]
+    fn r6_the_note_on_messages_names_whom_the_right_comes_from_and_the_upgrade_only_before_17() {
+        let right = |grantee: Option<&str>| ("boolean, text, text".to_string(), grantee.map(str::to_string));
+        let of = |rights: Vec<(String, Option<String>)>, before_17| Messages { rights, before_17 };
+        let everyone = of(vec![right(None)], true);
+        assert!(everyone.note("r").contains("which everyone (PUBLIC) may execute.") && everyone.note("r").contains("grant the right back to everyone"), "{}", everyone.note("r"));
+        assert!(!of(vec![right(None)], false).note("r").contains("upgrade"));
+        let itself = of(vec![right(Some("r"))], false);
+        assert!(itself.note("r").contains("which r itself was granted.") && !itself.note("r").contains("everyone"), "{}", itself.note("r"));
+        assert_eq!(itself.statements(), ["REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean, text, text) FROM \"r\";"]);
+        let member = of(vec![right(Some("a role"))], false);
+        assert!(member.note("r").contains("which \"a role\" may execute, a role r is a member of."), "{}", member.note("r"));
+        assert!(member.statements()[0].ends_with(" FROM \"a role\";"));
     }
 
     #[test]
