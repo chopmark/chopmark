@@ -1,6 +1,7 @@
 // What the programs `chopmark demo` starts can reach through PATH (ruling R2-PATH-1), and a Postgres
 // that does not say its version (R2-PROBE-1, R2-SIGNAL-1). A reviewer saw initdb run a `locale` that
-// a project had put in its node_modules/.bin. Cases DEMO-88 to DEMO-94.
+// a project had put in its node_modules/.bin. Cases DEMO-88 to DEMO-94, and
+// DEMO-102, -103 and -106 (rulings R3-SHIM and R3-STOP).
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -131,6 +132,64 @@ for (const [id, where, signal] of [['DEMO-92', '--pg-bin', 'SIGTERM'], ['DEMO-93
     });
   });
 }
+
+/** A version manager's shims: programs that call a helper which only the person's PATH leads to, and which runs the real ones. */
+function shims(g: Ground): { bin: string; path: string } {
+  const bin = join(g.root, 'shims');
+  const helper = join(g.root, 'manager');
+  for (const name of ['initdb', 'pg_ctl', 'postgres']) program(bin, name, `exec chopmark-test-manager ${name} "$@"`);
+  program(helper, 'chopmark-test-manager', `name="$1"; shift; exec '${PG_BIN}'/"$name" "$@"`);
+  const path = [bin, helper, PG_BIN, process.env.PATH].join(delimiter);
+  // With the person's PATH they work.
+  assert.match(spawnSync(join(bin, 'postgres'), ['--version'], { encoding: 'utf8', env: { ...process.env, PATH: path } }).stdout, /PostgreSQL/);
+  return { bin, path };
+}
+
+function saysShims(shown: string): void {
+  const text = flat(shown);
+  assert.match(text, /\/shims\b/, 'the folder is not named');
+  assert.match(text, /did not answer/);
+  assert.match(text, /version manager/);
+  assert.match(text, /--pg-bin needs the folder of the real programs/);
+  assert.match(text, /pg_config --bindir/);
+}
+
+test('DEMO-102: a version manager\'s shims first on PATH: passed over with a sentence that says what to do, and the demo goes on with another Postgres', { skip }, async () => {
+  await withGround(async (g) => {
+    const { path } = shims(g);
+    const run = g.start(['--port', String(await freePort())], { env: { PATH: path } });
+    await screenOf(run, 40_000);
+    saysShims(run.shown());
+    assert.match(flat(run.shown()), /passed over/);
+  });
+});
+
+test('DEMO-103: the shims as the only programs, given with --pg-bin: a refusal that says the same, and nothing is made', { skip }, async () => {
+  await withGround(async (g) => {
+    const { bin, path } = shims(g);
+    const run = g.start(['--pg-bin', bin, '--port', String(await freePort())], { env: { PATH: path } });
+    assert.deepEqual(await run.finish(20_000), { code: 1, signal: null });
+    saysShims(run.shown());
+    assert.deepEqual(readdirSync(g.tmp), []);
+  });
+});
+
+test('DEMO-106: an initdb that ignores SIGTERM for some seconds: the demo says that it is still stopping and how long that can take, and ends with exit 0', { skip }, async () => {
+  await withGround(async (g) => {
+    const bin = join(g.root, 'slow');
+    const started = join(g.root, 'started.txt');
+    program(bin, 'pg_ctl', 'exit 1');
+    program(bin, 'postgres', `exec '${join(PG_BIN, 'postgres')}' "$@"`);
+    program(bin, 'initdb', `trap '' TERM\necho started > '${started}'\n/bin/sleep 5`);
+    const run = g.start(['--pg-bin', bin, '--port', String(await freePort())]);
+    await waitFor('initdb to run', async () => existsSync(started), 20_000, 10);
+    await run.signal('SIGINT');
+    assert.deepEqual(await run.finish(20_000), { code: 0, signal: null }, run.shown());
+    assert.match(flat(run.shown()), /Still stopping\. It can take up to 42 seconds in all\./);
+    assert.deepEqual(naming(bin), []);
+    assert.deepEqual(readdirSync(g.tmp), []);
+  });
+});
 
 test('DEMO-94: python3 and ps, which these cases rely on, see a process by its folder (control)', { skip }, async () => {
   await withGround(async (g) => {

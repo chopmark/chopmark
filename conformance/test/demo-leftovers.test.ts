@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
-import { alive, endGround, flat, killedDemo, newGround, NO_TERMINAL, snapshot, startDemo, stillAlive, stopRest, withGround, type Ground, type Leftover } from './helpers/demo.ts';
+import { alive, clusterOf, endGround, flat, killedDemo, newGround, NO_TERMINAL, snapshot, startDemo, stillAlive, stopRest, withGround, type Ground, type Leftover } from './helpers/demo.ts';
 
 const skip = NO_TERMINAL;
 
@@ -36,8 +36,9 @@ function afterAKill(): Promise<Shared> {
     mkdirSync(canary);
     writeFileSync(join(canary, 'canary.txt'), 'a file of the person\n');
     const left = await killedDemo(g);
-    // A link inside it, which removing the folder must not follow.
-    symlinkSync(canary, join(left.folder, 'link'));
+    // A link inside it, which removing the folder must not follow. It is in the cluster: directly in
+    // the folder it is a name no demo makes, and the folder would be left (DEMO-104).
+    symlinkSync(canary, join(clusterOf(left.folder), 'link'));
     const before = snapshot(canary);
     const running = left.processes.map((p) => p.pid).filter(alive);
     const { run, screen } = await startDemo(g);

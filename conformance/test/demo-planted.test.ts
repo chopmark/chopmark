@@ -3,7 +3,7 @@
 // directory of another Postgres: the demo shut that Postgres down. Cases DEMO-71 to DEMO-84.
 //
 // Up to DEMO-82 the folders are planted side by side and one demo meets them all; each case then
-// looks at its own. helpers/demo-planted.ts says how a folder is planted.
+// looks at its own; so does DEMO-104. helpers/demo-planted.ts says how a folder is planted.
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
@@ -11,12 +11,12 @@ import { execFileSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
 import { startCluster, type Cluster } from './helpers/cluster.ts';
-import { alive, endGround, flat, newGround, NO_TERMINAL, usual, withGround, type Ground } from './helpers/demo.ts';
+import { alive, endGround, flat, killedDemo, newGround, NO_TERMINAL, usual, withGround, type Ground } from './helpers/demo.ts';
 import { deadPid, decoy, demoName, kitOf, listing, pastLeftovers, pidFileWith, plant, victimFolder, type Decoy, type Kit } from './helpers/demo-planted.ts';
 
 const skip = NO_TERMINAL;
 
-type Name = 'clusterOfCanary' | 'clusterEmpty' | 'dataLink' | 'pidLink' | 'pidBig' | 'pidLinkBig' | 'marker' | 'lock' | 'workingFolder' | 'linksInside' | 'plain' | 'empty' | 'emptyNew' | 'noMarker';
+type Name = 'clusterOfCanary' | 'clusterEmpty' | 'dataLink' | 'pidLink' | 'pidBig' | 'pidLinkBig' | 'marker' | 'lock' | 'workingFolder' | 'linksInside' | 'plain' | 'empty' | 'emptyNew' | 'noMarker' | 'extra';
 
 interface Shared {
   canary: Cluster;
@@ -99,10 +99,11 @@ function theDemo(): Promise<Shared> {
     const workDecoy = await decoy(g, 'postgres', 'stub', ['-D', join(outside, 'other-cluster')], join(folders.workingFolder, kit.cluster));
     folders.linksInside = withCluster();
     writeFileSync(join(folders.linksInside, kit.cluster, 'postmaster.pid'), stale(folders.linksInside));
-    symlinkSync(victim, join(folders.linksInside, 'out'));
-    symlinkSync(join(victim, 'keep.txt'), join(folders.linksInside, 'out.txt'));
-    mkdirSync(join(folders.linksInside, 'more', 'deep'), { recursive: true });
-    symlinkSync(victim, join(folders.linksInside, 'more', 'deep', 'out'));
+    // In the cluster: directly in the folder, any name a demo does not make leaves it (DEMO-104).
+    symlinkSync(victim, join(folders.linksInside, kit.cluster, 'out'));
+    symlinkSync(join(victim, 'keep.txt'), join(folders.linksInside, kit.cluster, 'out.txt'));
+    mkdirSync(join(folders.linksInside, kit.cluster, 'more', 'deep'), { recursive: true });
+    symlinkSync(victim, join(folders.linksInside, kit.cluster, 'more', 'deep', 'out'));
     folders.plain = withCluster();
     writeFileSync(join(folders.plain, kit.cluster, 'postmaster.pid'), stale(folders.plain));
     folders.empty = join(g.tmp, demoName(kit));
@@ -114,6 +115,11 @@ function theDemo(): Promise<Shared> {
     folders.emptyNew = join(g.tmp, demoName(kit));
     mkdirSync(folders.emptyNew, { mode: 0o700 });
     folders.noMarker = plant(g, kit, (one) => one === marker);
+    // A true leftover but for one folder more.
+    folders.extra = withCluster();
+    writeFileSync(join(folders.extra, kit.cluster, 'postmaster.pid'), stale(folders.extra));
+    mkdirSync(join(folders.extra, 'mydb'), { mode: 0o700 });
+    writeFileSync(join(folders.extra, 'mydb', 'canary.txt'), 'a file of the person\n');
 
     const before = Object.fromEntries(Object.entries(folders).map(([name, folder]) => [name, listing(folder)])) as Record<Name, string>;
     const victimBefore = listing(victim);
@@ -214,6 +220,25 @@ test('DEMO-81: an empty folder with a demo\'s name is removed once it is older t
 
 test('DEMO-82: one with content and without the marker is named and left', { skip }, async () => {
   leftAndNamed(await theDemo(), 'noMarker');
+});
+
+test('DEMO-104: a marked folder with one more top-level folder, which a demo never makes: named and left, with everything in it (R3-NAMES)', { skip }, async () => {
+  const s = await theDemo();
+  leftAndNamed(s, 'extra');
+  assert.equal(readFileSync(join(s.folders.extra, 'mydb', 'canary.txt'), 'utf8'), 'a file of the person\n');
+});
+
+test('DEMO-105: a true leftover, with every name a demo makes in it, is still removed (control)', { skip }, async () => {
+  await withGround(async (g) => {
+    const left = await killedDemo(g);
+    const names = readdirSync(left.folder);
+    for (const name of ['.gitignore', 'mcp.json', 'agent-token', 'init.log', 'serve.log', '.s.PGSQL.5432']) assert.ok(names.includes(name), `${name} is not among ${names.join(', ')}`);
+    // As when the demo was killed while init wrote a file.
+    writeFileSync(join(left.folder, 'mcp.json.4242.0123456789ab.tmp'), '{}', { mode: 0o600 });
+    const run = g.start(await usual());
+    await pastLeftovers(run);
+    assert.ok(!existsSync(left.folder), run.shown());
+  });
 });
 
 // ---- a named pipe as postmaster.pid (R2-READ-1, R2-SIGNAL-1) --------------------------------------------

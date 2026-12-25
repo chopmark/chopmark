@@ -3652,6 +3652,19 @@ leftover that a killed demo made (`../helpers/demo-planted.ts`).
 | DEMO-101 | ../demo-memory.test.ts | one that nothing is attached to, whose maker still runs: left, and said | R2-SHM-2 | fails |
 | unit demo_d9 to _d14 | src/demo_docs_tests.rs | links, limits, empty folders, how a process is known, how a folder is removed, `PATH`, shared memory, a silent `postgres` | documents | fails |
 
+Round three (rulings R3), after the reviewer looked again:
+
+| Id | File | What it checks | Ruling | Before |
+|---|---|---|---|---|
+| DEMO-102 | ../demo-children.test.ts | a version manager's shims on `PATH`: passed over with a sentence that says what to do | R3-SHIM | fails |
+| DEMO-103 | ../demo-children.test.ts | the shims with `--pg-bin`: a refusal that says the same | R3-SHIM | fails |
+| DEMO-104 | ../demo-planted.test.ts | a marked folder with a top-level folder a demo never makes: named and left, its file untouched | R3-NAMES | fails |
+| DEMO-105 | ../demo-planted.test.ts | a true leftover with every name a demo makes is removed | R3-NAMES | control |
+| DEMO-106 | ../demo-children.test.ts | an initdb that ignores SIGTERM for five seconds: the line that the demo is still stopping, exit 0 | R3-STOP | fails |
+| unit demo_d9, _d11, _d15 | src/demo_docs_tests.rs | before which entries a removal looks, which links and names leave a folder, shims | documents | fails |
+
+The links of DEMO-80 and the one of DEMO-51 stand in the cluster since this round. Directly in the folder they are names a demo does not make.
+
 Runs on macOS with Postgres 16. In DEMO-95 and -96 three of the eight tries hold initdb's Postgres still (SIGSTOP) before the
 demo is ended; without a fix those always leave a segment, and of the other five some do, by chance. In DEMO-100 and -101
 the segment itself was left before the fix as well; what is missing is that the demo says so.
