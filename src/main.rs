@@ -8,6 +8,9 @@ mod bridge;
 mod canonical;
 mod cli;
 mod config;
+// Only its first functions and their tests so far; the command itself is not built yet.
+#[cfg(test)]
+mod demo;
 mod detail;
 mod engine;
 mod flags;
@@ -58,6 +61,8 @@ mod message_docs_tests;
 mod r7_docs_tests;
 #[cfg(test)]
 mod record_docs_tests;
+#[cfg(test)]
+mod demo_docs_tests;
 #[cfg(test)]
 mod record_digest_tests;
 #[cfg(all(test, target_os = "macos"))]
