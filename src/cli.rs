@@ -20,6 +20,7 @@ pub fn help(version: &str, name: &str) -> Vec<Line> {
         (format!("{name} init [options]"), "set Chopmark up: roles, schema, passphrase".to_string()),
         (format!("{name} serve [options]"), "serve the MCP endpoint and the review page".to_string()),
         (format!("{name} mcp [options]"), "connect an agent over stdio to a running serve".to_string()),
+        (format!("{name} demo [options]"), "try it on a throwaway database".to_string()),
         (format!("{name} help"), "this help (also --help, -h)".to_string()),
         (format!("{name} version"), "the version (also --version)".to_string()),
     ];
@@ -48,6 +49,12 @@ pub fn help(version: &str, name: &str) -> Vec<Line> {
     // The stdio bridge (ruling S1-10). It takes this one option, parsed apart (bridge.rs).
     out.extend([Line::blank(), Line::heading("Options for mcp")]);
     out.extend(rows(&[("--url <address>", "serve's MCP address (default: CHOPMARK_MCP_URL)")]));
+    // The demo's two options are read apart too (`demo_options`).
+    out.extend([Line::blank(), Line::heading("Options for demo")]);
+    out.extend(rows(&[
+        ("--pg-bin <folder>", "folder of the Postgres programs (default: searched)"),
+        ("--port <n>", "port (default: the first free one, 7421 to 7430)"),
+    ]));
     out.extend([Line::blank(), Line::heading("Environment")]);
     out.extend(rows(&[
         ("CHOPMARK_DATABASE_URL", "connection string for init (else asked, hidden)"),
@@ -133,6 +140,35 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         i += 1;
     }
     Ok(parsed)
+}
+
+/// The arguments of `chopmark demo` (ruling R-DEMO-1): `--pg-bin <folder>` and `--port <n>`, each at
+/// most once. Anything else is refused by name, so that nobody thinks the demo used a data
+/// directory or a database of theirs. A connection string that names a user is not repeated.
+pub fn demo_options(args: &[String]) -> Result<(Option<String>, Option<u16>), UsageError> {
+    let mut given = Parsed::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) if arg.starts_with("--") => (n, Some(v.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let Some(option) = name.strip_prefix("--").filter(|n| ["pg-bin", "port"].contains(n)) else {
+            let shown = if name.starts_with("--") {
+                name.to_string()
+            } else if name.contains("://") && name.contains('@') {
+                "a connection string".to_string()
+            } else {
+                crate::refusal::json_string(name)
+            };
+            return Err(UsageError(format!(
+                "chopmark demo does not take {shown}. It only makes a new throwaway folder with a database of its own, and takes only --pg-bin <folder> and --port <n>."
+            )));
+        };
+        let value = inline.or_else(|| rest.next().cloned()).filter(|v| !v.is_empty());
+        given.values.push((option.to_string(), value.ok_or_else(|| UsageError(format!("{name} needs a value.")))?));
+    }
+    Ok((given.single("pg-bin")?, port(given.single("port")?, "--port")?))
 }
 
 impl Parsed {
@@ -228,6 +264,19 @@ mod tests {
         assert_eq!(parse(&args(&["init", "stray"])).unwrap_err().0, "Unexpected argument \"stray\".");
         let twice = parse(&args(&["serve", "--port", "1", "--port", "2"])).unwrap();
         assert_eq!(twice.single("port").unwrap_err().0, "--port was given more than once.");
+    }
+
+    #[test]
+    fn the_demo_takes_its_two_options_and_refuses_any_other_by_name() {
+        assert_eq!(demo_options(&[]).unwrap(), (None, None));
+        assert_eq!(demo_options(&args(&["--port=7500", "--pg-bin", "/a b"])).unwrap(), (Some("/a b".into()), Some(7500)));
+        let refused = |list: &[&str]| demo_options(&args(list)).unwrap_err().0;
+        assert!(refused(&["--dir=/secret/place"]).starts_with("chopmark demo does not take --dir. It only makes a new throwaway folder"));
+        assert_eq!(refused(&["--port"]), "--port needs a value.");
+        assert_eq!(refused(&["--pg-bin="]), "--pg-bin needs a value.");
+        // A connection string can hold a password.
+        let said = refused(&["postgres://me:secret@localhost/x"]);
+        assert!(said.contains("a connection string") && !said.contains("secret"), "{said}");
     }
 
     #[test]
