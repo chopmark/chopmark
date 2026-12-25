@@ -3500,6 +3500,7 @@ the fixes. The Postgres files are named with `../`; the others are in this folde
 | LISTS-R8-04 | ../record-files.test.ts | a link to a large file: the file is not read | R8-LIST-1 |
 | LISTS-R8-05 | ../record-files.test.ts | a folder, a socket, a file that is no record: both lists answer and name the change (control) | R8-LIST-1 |
 | LISTS-R8-06 | ../record-files.test.ts | with a folder in place of one record, an edit of another is still marked (control) | R8-LIST-1 |
+| LISTS-R8-07 | ../record-files.test.ts | serve starts with a named pipe, or a link to one, in place of a record, and lists the other changes (added with the fix) | R8-LIST-1 |
 | unit | src/store.rs | a record that does not parse is read once, and again only when its file changes | R8-LIST-1 |
 | MARK-R8-01, -21 | ../record-undo.test.ts, record-undo | a decided change, edited, with each mark of the earlier rules, applied, rejected, stale, unknown and closed: the page, History and `status` call the record changed | R8-MARK-1 |
 | MARK-R8-02, -22 | ../record-undo.test.ts, record-undo | the mark alone: nothing is said of an edit (control) | R8-MARK-1 |
@@ -3508,6 +3509,9 @@ the fixes. The Postgres files are named with `../`; the others are in this folde
 | REVOKE-R8-02 | ../message-right.test.ts | the reader has it from such a role | R8-GRANTOR-1 |
 | REVOKE-R8-03 | ../message-right.test.ts | run by that role itself, what is given leaves it a superuser | R8-GRANTOR-1 |
 | REVOKE-R8-04 | ../message-right.test.ts | serve's start and `init` say it too, with the same statements | R8-GRANTOR-1 |
+| REVOKE-R8-05 | ../message-right.test.ts | the role that gave the right has lost its grant option: Chopmark names it and gives no statement; with the option back, or as a member of the function's owner too, what is given works (added with the fix) | R8-GRANTOR-1 |
+| unit | src/engine/postgres/privileges.rs | the printed transaction, and the sentence without SQL | R8-GRANTOR-1 |
+| unit | src/model.rs | a record made before release 0.1 is told from a later one that was given its marks | R8-MARK-1 |
 | unit | src/record_docs_tests.rs | what the documents leave out of these limits, and the Agent page's short reasons for a refused read | documents |
 
 On Postgres 15 to 18 these take back a grant of a role that is a superuser now: the `REVOKE` as that role while it is no

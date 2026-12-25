@@ -80,7 +80,7 @@ node conformance/run.mjs record-undo read-name-check message-right privilege-pro
 CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-undo privilege-prose init-names
 ```
 
-Round eight (rulings R8) was written before its fixes too. `record-files.test.ts` puts a named pipe, a link, a folder and a socket in place of a change's record, and asks for the lists; it lets go of whatever waits on a pipe before it ends. `record-undo.test.ts` and its MySQL file have edited records with a mark of the earlier rules; `message-right.test.ts` has a role that gave the right on and is a superuser now, and runs what Chopmark prints with `psql`. `src/record_docs_tests.rs` reads the documents.
+Round eight (rulings R8) was written before its fixes too. `record-files.test.ts` puts a named pipe, a link, a folder and a socket in place of a change's record, and asks for the lists, and starts serve with them there; it lets go of whatever waits on a pipe before it ends. `record-undo.test.ts` and its MySQL file have edited records with a mark of the earlier rules; `message-right.test.ts` has a role that gave the right on and is a superuser now, and runs what Chopmark prints with `psql`. `src/record_docs_tests.rs` reads the documents.
 
 ```sh
 node conformance/run.mjs record-files record-undo message-right
