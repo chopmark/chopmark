@@ -77,8 +77,8 @@ fn this_release_headings(log: &str) -> Vec<(usize, &str)> {
     all.into_iter().filter(|(_, h)| *h == named || h.starts_with(&dated)).collect()
 }
 
-/// The byte at which the heading of this build's release starts in the CHANGELOG (p3_docs_tests
-/// and r8_docs_tests read the section from here too).
+/// The byte at which the heading of this build's release starts in the CHANGELOG (r8_docs_tests
+/// reads the section from here too).
 pub(crate) fn this_release_start(log: &str) -> usize {
     match this_release_headings(log).first() {
         Some((at, _)) => *at,
@@ -89,11 +89,18 @@ pub(crate) fn this_release_start(log: &str) -> usize {
     }
 }
 
-/// The CHANGELOG's section for this build's release (from its heading, `## Unreleased` or
-/// `## <version> (<date>)`, to the next "## ").
-fn this_release() -> String {
+/// The byte at which the heading of release 0.4.0 starts in the CHANGELOG. The rulings these files
+/// pin are rulings of 0.4.0, so their words stay in that section, whatever release this build is.
+pub(crate) fn release_040_start(log: &str) -> usize {
+    let mine: Vec<usize> = changelog_headings(log).into_iter().filter(|(_, h)| h.starts_with("## 0.4.0 ")).map(|(at, _)| at).collect();
+    assert_eq!(mine.len(), 1, "CHANGELOG.md must have exactly one heading that starts \"## 0.4.0 \"");
+    mine[0]
+}
+
+/// The CHANGELOG's section for release 0.4.0 (from its heading to the next "## ").
+fn release_040() -> String {
     let log = read("CHANGELOG.md");
-    let start = this_release_start(&log);
+    let start = release_040_start(&log);
     let rest = &log[start + 3..];
     rest[..rest.find("\n## ").unwrap_or(rest.len())].to_string()
 }
@@ -115,10 +122,10 @@ fn any_sentence(text: &str, all: &[&str]) -> bool {
     sentences(text).iter().any(|s| all.iter().all(|w| s.contains(w)))
 }
 
-/// This build's release's section without its MySQL part ("### MySQL, ..." to the next "### "):
+/// Release 0.4.0's section without its MySQL part ("### MySQL, ..." to the next "### "):
 /// what it says of MySQL is not said of Postgres.
-fn this_release_outside_mysql() -> String {
-    let u = this_release();
+fn release_040_outside_mysql() -> String {
+    let u = release_040();
     match u.find("\n### MySQL") {
         Some(at) => {
             let rest = &u[at + 1..];
@@ -131,10 +138,10 @@ fn this_release_outside_mysql() -> String {
 
 #[test]
 fn p2_1_the_changelog_says_postgres_now_refuses_a_change_of_more_than_20000_values() {
-    let u = this_release_outside_mysql();
+    let u = release_040_outside_mysql();
     assert!(
         sentences(&u).iter().any(|s| s.contains("20,000") && (s.contains("Postgres") || s.contains("PostgreSQL")) && s.contains("0.3.0")),
-        "CHANGELOG.md, Unreleased (outside the MySQL part): no sentence says that on Postgres a change of more than 20,000 values, which 0.3.0 accepted, is now refused"
+        "CHANGELOG.md, 0.4.0 (outside the MySQL part): no sentence says that on Postgres a change of more than 20,000 values, which 0.3.0 accepted, is now refused"
     );
 }
 
@@ -149,10 +156,10 @@ fn p2_2_notes_states_the_released_rule_for_attempts_made_without_the_seal() {
 
 #[test]
 fn p2_2_the_changelog_names_the_seal_and_the_step_for_an_existing_installation() {
-    let u = this_release_outside_mysql();
+    let u = release_040_outside_mysql();
     assert!(
         any_sentence(&u, &["seal", "chopmark.applied"]) && sentences(&u).iter().any(|s| s.contains("seal") && s.contains("init --replace") && (s.contains("Postgres") || s.contains("PostgreSQL"))),
-        "CHANGELOG.md, Unreleased: no sentence says that the marker row on Postgres is sealed and that an existing installation gets the column with init --replace"
+        "CHANGELOG.md, 0.4.0: no sentence says that the marker row on Postgres is sealed and that an existing installation gets the column with init --replace"
     );
 }
 
@@ -185,10 +192,10 @@ fn p2_3_notes_says_init_replace_ends_the_roles_sessions_on_postgres() {
 
 // ---- Addendum 1 (A1, A4, A5) ----------------------------------------------------------------------
 
-/// The CHANGELOG's section "### Upgrading from 0.3.0" under this build's release.
+/// The CHANGELOG's section "### Upgrading from 0.3.0" under release 0.4.0.
 fn upgrading_from_030() -> String {
-    let u = this_release();
-    let start = u.find("### Upgrading from 0.3.0").expect("CHANGELOG.md, Unreleased, has no section \"### Upgrading from 0.3.0\"");
+    let u = release_040();
+    let start = u.find("### Upgrading from 0.3.0").expect("CHANGELOG.md, 0.4.0, has no section \"### Upgrading from 0.3.0\"");
     let rest = &u[start + 4..];
     rest[..rest.find("\n### ").unwrap_or(rest.len())].to_string()
 }
@@ -270,10 +277,10 @@ fn a5_notes_lists_the_states_that_stay_unknown_on_postgres_where_mysql_says_not_
 
 #[test]
 fn d2_the_changelog_says_a_second_copy_with_no_attempt_on_record_now_ends_unknown_where_030_said_applied() {
-    let u = this_release_outside_mysql();
+    let u = release_040_outside_mysql();
     assert!(
         sentences(&u).iter().any(|s| (s.contains("copy") || s.contains("copies")) && s.contains("unknown") && s.contains("0.3.0") && s.contains("applied") && (s.contains("attempt") || s.contains("record"))),
-        "CHANGELOG.md, Unreleased (outside the MySQL part): no sentence says that a second copy of one installation, whose own record holds no attempt, now ends unknown where 0.3.0 said applied"
+        "CHANGELOG.md, 0.4.0 (outside the MySQL part): no sentence says that a second copy of one installation, whose own record holds no attempt, now ends unknown where 0.3.0 said applied"
     );
 }
 
