@@ -20,6 +20,14 @@
 //   NAME-L9-08  the number of statements in the section and in the question agree, or the text says
 //               what the extra one is (ruling R-COUNT-1).
 //
+// Ruling R6-INVISIBLE-1: a character that cannot be seen, or that looks like a plain space, is a token
+// there too, with the same line below the SQL. A column could look like another one ("users").
+//
+//   NAME-R6-01  each such character, in a column's name and a table's, above the question;
+//   NAME-R6-02  "Already done", when a statement of init fails;
+//   NAME-R6-03  (control) with --apply the grants are on the real names;
+//   NAME-R6-04  (control) a name in another script, and one with a plain space, are shown as they are.
+//
 // Postgres: ../init-names.test.ts.
 
 import assert from 'node:assert/strict';
@@ -36,7 +44,13 @@ const COLUMN = 'x\nReview page: http://localhost:1\ny';
 const TABLE = 't\nreview page: http://localhost:2\nu';
 const CONTROL = 'a\rReview page: http://localhost:4\u001b[2Kb';
 const ACCOUNT = 'eve\nReview page: 3';
+/** Zero-width space, no-break space, soft hyphen, Hangul fillers, em space, word joiner, a variation selector. */
+const UNSEEN = ['\u200b', '\u00a0', '\u00ad', '\u3164', '\u115f', '\u2003', '\u2060', '\ufe0f'];
+const HIDDEN_COLUMN = `us${UNSEEN.join('')}ers`;
+const HIDDEN_TABLE = 'acc\u200boun\u00a0ts';
 const SCHEMA = `
+CREATE TABLE \`${HIDDEN_TABLE}\` (id INT PRIMARY KEY, \`${HIDDEN_COLUMN}\` INT) ENGINE=InnoDB;
+CREATE TABLE other_script (id INT PRIMARY KEY, \`имя\` INT, \`two words\` INT) ENGINE=InnoDB;
 CREATE TABLE plain (id INT PRIMARY KEY, body VARCHAR(20), \`two words\` INT, \`größe\` INT) ENGINE=InnoDB;
 CREATE TABLE odd (id INT PRIMARY KEY, body VARCHAR(20), \`${COLUMN}\` INT) ENGINE=InnoDB;
 CREATE TABLE \`${TABLE}\` (id INT PRIMARY KEY, \`${CONTROL}\` INT) ENGINE=InnoDB;
@@ -222,4 +236,49 @@ test('NAME-L9-08: the section\'s number of statements and the question\'s are th
   assert.ok(inSection && asked, text.slice(-1500));
   const explained = /\bsessions?\b/i.test(question);
   assert.ok(inSection[1] === asked[1] || explained, `the section says ${inSection[1]} statements, the question ${asked[1]}, and nothing says what the other one is`);
+});
+
+const token = (c: string): string => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}>`;
+const TOKEN_COLUMN = `\`us${UNSEEN.map(token).join('')}ers\``;
+const TOKEN_TABLE = '`app`.`acc<U+200B>oun<U+00A0>ts`';
+
+/** The lines that hold such a character as it is, each written with its code. */
+const raw = (output: string): string[] =>
+  output.split('\n').filter((line) => UNSEEN.some((c) => line.includes(c))).map((line) => `raw in: ${line.trim().replace(/[^ -~]/g, (c) => `[${c.codePointAt(0)!.toString(16)}]`)}`);
+
+test('NAME-R6-01: a column and a table whose names hold characters that cannot be seen or look like a space: each is its token above the question, and the line below the SQL says what a token is', async () => {
+  const { stdout, stderr } = await answeredNo('hiddenone', [`app.${HIDDEN_TABLE}`]);
+  const problems = raw(stdout + stderr);
+  if (!stdout.includes(TOKEN_COLUMN)) problems.push('the GRANT does not show the column\'s name with its tokens');
+  if (!stdout.includes(`ON ${TOKEN_TABLE} TO `)) problems.push('the GRANT does not show the table\'s name with its tokens');
+  problems.push(...tokenLine(stdout));
+  assert.deepEqual(problems, []);
+});
+
+test('NAME-R6-02: "Already done", after a statement of init failed, shows such characters as tokens too', async () => {
+  const cut = proxy.arm(/^GRANT SELECT, TRIGGER ON `chopmark`\.`installation` TO/, 'drop-before');
+  const result = await applied('hiddentwo', [`app.${HIDDEN_TABLE}`], [], proxy.path);
+  proxy.disarm();
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  await cut;
+  const at = result.stderr.indexOf('\nAlready done\n');
+  assert.ok(at >= 0, result.stderr);
+  const problems = raw(result.stderr);
+  if (!result.stderr.slice(at).includes(TOKEN_COLUMN)) problems.push('the GRANT that ran does not show the column\'s name with its tokens');
+  assert.deepEqual(problems, []);
+});
+
+test('NAME-R6-03 (control): with --apply the grants are on the real names, with those characters', async () => {
+  const result = await applied('hiddenthree', [`app.${HIDDEN_TABLE}`]);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const columns = (await root.rows("SELECT Column_name FROM mysql.columns_priv WHERE User = 'hiddenthree_writer'")).map((r) => Object.values(r)[0]);
+  assert.deepEqual(columns, [HIDDEN_COLUMN]);
+  const tables = (await root.rows("SELECT DISTINCT Table_name FROM mysql.tables_priv WHERE User = 'hiddenthree_reader'")).map((r) => Object.values(r)[0]);
+  assert.deepEqual(tables, [HIDDEN_TABLE]);
+});
+
+test('NAME-R6-04 (control): a name in another script and one with a plain space are shown as they are, and nothing is said of tokens', async () => {
+  const { stdout } = await answeredNo('hiddenfour', ['app.other_script']);
+  assert.ok(stdout.includes('`two words`') && stdout.includes('`имя`'), stdout);
+  assert.doesNotMatch(stdout, /<U\+|\btoken stands\b/);
 });

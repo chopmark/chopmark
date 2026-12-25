@@ -7,6 +7,16 @@
 //
 //   NAME-L9-20 (control)  a table's name and a column's, above the question; the person answers no;
 //   NAME-L9-21 (control)  with --apply, the grants are on the real names.
+//
+// Ruling R6-INVISIBLE-1: a character that cannot be seen, or that looks like a plain space, reached the
+// shown SQL as it is, so a column could look like another one ("users"). Wanted: the escape, as for a
+// line break. Other letters stay as they are.
+//
+//   NAME-R6-21  a column's name and a table's with such characters: none is raw in what init shows,
+//               and the SQL has the table's as escapes;
+//   NAME-R6-22  (control) with --apply, the grants are on the real names;
+//   NAME-R6-23  (control) a name with an accent, one in another script and one with a plain space are
+//               shown as they are.
 
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
@@ -18,7 +28,15 @@ import { PASSPHRASE } from './helpers/scenario.ts';
 
 const TABLE = 't\nReview page: http://localhost:2\nu';
 const COLUMN = 'x\nReview page: http://localhost:1\ny';
-const SCHEMA = `CREATE TABLE "${TABLE}" (id integer PRIMARY KEY, body text, "${COLUMN}" integer);`;
+/** Zero-width space, no-break space, soft hyphen, Hangul fillers, em space, word joiner, a variation selector. */
+const UNSEEN = ['\u200b', '\u00a0', '\u00ad', '\u3164', '\u115f', '\u2003', '\u2060', '\ufe0f'];
+const HIDDEN_COLUMN = `us${UNSEEN.join('')}ers`;
+const HIDDEN_TABLE = 'acc\u200boun\u00a0ts';
+const SCHEMA = `CREATE TABLE "${TABLE}" (id integer PRIMARY KEY, body text, "${COLUMN}" integer);
+CREATE TABLE "${HIDDEN_TABLE}" (id integer PRIMARY KEY, "${HIDDEN_COLUMN}" integer REFERENCES "${TABLE}" (id));
+CREATE TABLE "größe" (id integer PRIMARY KEY);
+CREATE TABLE "имя" (id integer PRIMARY KEY);
+CREATE TABLE "two words" (id integer PRIMARY KEY);`;
 /** The name as Chopmark's arguments and messages take it. */
 const NAMED = `public.${TABLE}`;
 
@@ -32,10 +50,10 @@ before(async () => {
 
 after(() => cluster?.stop());
 
-async function init(name: string, args: string[], input?: string): Promise<CliResult> {
+async function init(name: string, args: string[], input?: string, tables = NAMED): Promise<CliResult> {
   const project = join(cluster.dir, name);
   mkdirSync(project, { recursive: true });
-  return runCli(['init', '--dir', join(project, '.chopmark'), '--tables', NAMED, '--port', String(await freePort()), '--approver', 'test reviewer', '--role-prefix', name, ...args], {
+  return runCli(['init', '--dir', join(project, '.chopmark'), '--tables', tables, '--port', String(await freePort()), '--approver', 'test reviewer', '--role-prefix', name, ...args], {
     cwd: project,
     env: { CHOPMARK_DATABASE_URL: url, CHOPMARK_PASSPHRASE: PASSPHRASE },
     input,
@@ -72,4 +90,37 @@ test('NAME-L9-21 (control): with --apply the grants are on the real names, the c
   } finally {
     await db.end();
   }
+});
+
+test('NAME-R6-21: a column and a table whose names hold characters that cannot be seen or look like a space: init shows none as it is, and the SQL has an escape for each', async () => {
+  const { code, stdout, stderr } = await init('pghidden', [], 'no\n', `public.${HIDDEN_TABLE}`);
+  assert.equal(code, 1, stdout + stderr);
+  const raw = (stdout + stderr).split('\n').filter((line) => UNSEEN.some((c) => line.includes(c)));
+  assert.deepEqual(raw.map((line) => JSON.stringify(line.trim()).replace(/[^ -~]/g, (c) => `[${c.codePointAt(0)!.toString(16)}]`)), []);
+  const sql = stdout.slice(stdout.indexOf('\nSQL\n'));
+  assert.match(sql, /GRANT SELECT ON [^\n]*U&"acc\\200Boun\\00A0ts"[^\n]* TO /);
+});
+
+test('NAME-R6-22 (control): with --apply the grants are on the real names, with those characters', async () => {
+  const { code, stdout, stderr } = await init('pghiddenyes', ['--apply'], undefined, `public.${HIDDEN_TABLE}`);
+  assert.equal(code, 0, stdout + stderr);
+  const db = await cluster.connect('app');
+  try {
+    const { rows } = await db.query(
+      `SELECT pg_catalog.has_table_privilege('pghiddenyes_reader', c.oid, 'SELECT') AS reads,
+              pg_catalog.has_column_privilege('pghiddenyes_writer', c.oid, a.attnum, 'UPDATE') AS updates
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+        WHERE c.relname = $1 AND a.attname = $2`,
+      [HIDDEN_TABLE, HIDDEN_COLUMN],
+    );
+    assert.deepEqual(rows, [{ reads: 't', updates: 't' }]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('NAME-R6-23 (control): a name with an accent, one in another script and one with a plain space are shown as they are', async () => {
+  const { stdout, stderr } = await init('pgordinary', [], 'no\n', 'public.größe,public.имя,public.two words');
+  for (const name of ['"größe"', '"имя"', '"two words"']) assert.ok(stdout.includes(name), `${name} in ${stdout}${stderr}`);
+  assert.doesNotMatch(stdout, /U&"|<U\+/);
 });
