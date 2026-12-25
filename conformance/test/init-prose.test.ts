@@ -10,10 +10,13 @@
 //   PROSE-R6-22  "Connected as", and "N statements as <user> on <database>";
 //   PROSE-R6-23  (control) the notes on tables: generated column, trigger, foreign key, no key;
 //   PROSE-R6-24  (control) "Earlier records", after init --replace on another database;
-//   PROSE-R6-25  (Postgres 14 and 15) the other roles that can change Chopmark's roles.
+//   PROSE-R6-25  (Postgres 14 and 15) the other roles that can change Chopmark's roles;
+//   PROSE-R6-26  "Already done", after a role of Chopmark's could not log in: the database, there and in
+//                the line for pg_hba.conf;
+//   PROSE-R6-27  "Could not connect to <database> on ... as <user>".
 
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { connectAgent, runCli, startServer, type CliResult } from './helpers/chopmark.ts';
@@ -129,4 +132,37 @@ test('PROSE-R6-25: on Postgres 14 and 15 the other roles that can change Chopmar
   assert.match(stdout, /these other roles can change/);
   assert.deepEqual(broken('init', stdout + stderr, 'o'), []);
   assert.ok(whole(stdout, 'o') > 0, stdout);
+});
+
+test('PROSE-R6-26: when a role cannot log in after the SQL ran, "Already done" and the line for pg_hba.conf name the database whole', async () => {
+  const hba = join(cluster.dir, 'data', 'pg_hba.conf');
+  const original = readFileSync(hba, 'utf8');
+  const reload = async (text: string): Promise<void> => {
+    writeFileSync(hba, text);
+    const db = await cluster.connect('app');
+    await db.query('SELECT pg_catalog.pg_reload_conf()').finally(() => db.end());
+  };
+  await reload(`host all proselogin_reader 127.0.0.1/32 reject\n${original}`);
+  try {
+    const { code, stdout, stderr } = await init('proselogin', spacedUrl(spaced('o')), 'public.plain', ['--apply']);
+    assert.equal(code, 1, stdout + stderr);
+    assert.match(stderr, /The role proselogin_reader cannot log in/);
+    assert.deepEqual(broken('init', stdout + stderr, 'oe'), []);
+    const at = stderr.indexOf('\nAlready done\n');
+    assert.ok(at >= 0 && whole(stderr.slice(at), 'e') >= 2, stderr);
+    // pg_hba.conf takes a name with a space in double quotes.
+    assert.ok(stderr.includes(`host  "${spaced('e')}"  proselogin_reader,proselogin_writer  127.0.0.1/32  scram-sha-256`), stderr);
+  } finally {
+    await reload(original);
+  }
+});
+
+test('PROSE-R6-27: "Could not connect to" prints the database\'s name and the user\'s whole', async () => {
+  const wrong = new URL(spacedUrl(spaced('w')));
+  wrong.password = 'another';
+  const { code, stdout, stderr } = await init('proseaway', wrong.href, 'public.plain');
+  assert.equal(code, 1, stdout + stderr);
+  assert.match(stderr, /Could not connect to/);
+  assert.deepEqual(broken('init', stdout + stderr, 'we'), []);
+  assert.ok(whole(stderr, 'w') >= 2 && whole(stderr, 'e') > 0, stderr);
 });

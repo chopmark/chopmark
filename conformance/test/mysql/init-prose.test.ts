@@ -8,10 +8,14 @@
 //   PROSE-R6-03  a note that names another table, which a foreign key points to;
 //   PROSE-R6-04  "... was not found, so init grants nothing on it";
 //   PROSE-R6-05  "Tables with expressions of their owner": the table, columns and constraint;
-//   PROSE-R6-06  "Connected as", and "N statements as <account>".
+//   PROSE-R6-06  "Connected as", and "N statements as <account>";
+//   PROSE-R6-07  "Earlier records", after init --replace on another database;
+//   PROSE-R6-08  "Could not connect to <database> ... as <user>", and MySQL's own message, which
+//                has the user's name in single quotes.
+// The sessions init lists as open are of Chopmark's own accounts, whose names hold no space.
 
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { runCli, type CliResult } from '../helpers/chopmark.ts';
@@ -111,6 +115,41 @@ test('PROSE-R6-06: "Connected as" and the number of statements print the account
     const split = (stdout + stderr).split('\n').filter((line) => /\bz[uvwxy]zz\b/.test(line.split(ACCOUNT).join('')));
     assert.deepEqual(split.map((line) => line.trim()), [], 'lines that hold a part of the name, or a folded one');
     assert.ok(stdout.split(ACCOUNT).length - 1 >= 2, stdout.slice(0, 1500));
+  } finally {
+    await root.exec(`DROP USER '${ACCOUNT}'@'localhost'`);
+  }
+});
+
+test('PROSE-R6-07: "Earlier records" prints the name of the database they were for whole', async () => {
+  const first = await init('proseseven', 't', { args: ['--apply'] });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  // The records of a database with such a name: only config.json says whose they are.
+  const dir = join(my.dir, 'proseseven', '.chopmark');
+  const config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+  config.database.database = spaced('h');
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(config));
+  writeFileSync(join(dir, 'changes', 'x.json'), '{}\n');
+  const { code, stdout, stderr } = await init('proseseven', 't', { args: ['--apply', '--replace'] });
+  assert.equal(code, 0, stdout + stderr);
+  const at = stdout.indexOf('\nEarlier records\n');
+  assert.ok(at >= 0, stdout);
+  assert.deepEqual(broken('init', stdout.slice(at), 'h'), []);
+  assert.ok(whole(stdout.slice(at), 'h') > 0, stdout.slice(at, at + 600));
+});
+
+test('PROSE-R6-08: "Could not connect to" and MySQL\'s own message print the names whole', async () => {
+  await root.exec(`CREATE USER '${ACCOUNT}'@'localhost' IDENTIFIED BY 'dummy'`);
+  try {
+    const url = ownerUrl(my, { database: spaced('h'), user: ACCOUNT, password: 'another' });
+    const { code, stdout, stderr } = await init('proseeight', 't', { url });
+    assert.equal(code, 1, stdout + stderr);
+    assert.match(stderr, /Could not connect to/);
+    assert.match(stderr, /MySQL said: Access denied/);
+    assert.deepEqual(broken('init', stdout + stderr, 'h'), []);
+    assert.ok(whole(stderr, 'h') > 0, stderr);
+    const split = stderr.split('\n').filter((line) => /\bz[uvwxy]zz\b/.test(line.split(ACCOUNT).join('')));
+    assert.deepEqual(split, [], 'lines that hold a part of the account\'s name, or a folded one');
+    assert.ok(stderr.split(ACCOUNT).length - 1 >= 2, stderr);
   } finally {
     await root.exec(`DROP USER '${ACCOUNT}'@'localhost'`);
   }

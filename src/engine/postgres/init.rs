@@ -21,7 +21,7 @@ use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::pg::{Conn, ConnInfo, Login, PgError, role_url};
 use crate::privileges::{problem_parts, public_lines};
 use crate::prompt::Io;
-use crate::sql::{Ident, qualified_visible, quote_literal, quote_own_name, quote_visible};
+use crate::sql::{Ident, quote_literal, quote_own_name, quote_unseen, quote_visible};
 use crate::init_common::*;
 use crate::term::{Line, Printer, Refusal, and_list, label, value, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word};
@@ -49,7 +49,8 @@ type Entry = (TableSettings, Option<TableInfo>, Compatibility);
 /// run next.
 fn login_failure(role: &str, error: &str, roles: &Roles, info: &ConnInfo, options: &InitOptions, tables: &[TableSettings]) -> Vec<Line> {
     let both = format!("{},{}", roles.reader, roles.writer);
-    let db = &info.database;
+    // In double quotes where it needs them, which is how pg_hba.conf reads such a name too.
+    let db = crate::term::name(&info.database);
     let hba: Vec<String> = if info.host.starts_with('/') {
         vec![format!("local  {db}  {both}  scram-sha-256")]
     } else if ["localhost", "127.0.0.1", "::1"].contains(&info.host.as_str()) {
@@ -334,7 +335,7 @@ fn could_not_connect(info: &ConnInfo, e: &PgError) -> Refusal {
     }
     let why = match e {
         PgError::Db(db) if db.code == "28P01" => {
-            format!("The server said: {server} Check the password for {} in the connection string. Nothing was changed.", info.user)
+            format!("The server said: {server} Check the password for {} in the connection string. Nothing was changed.", crate::term::name(&info.user))
         }
         PgError::Db(_) => format!("The server said: {server} Nothing was changed."),
         _ => match said.strip_prefix(&prefix) {
@@ -463,12 +464,12 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     }
     // A standby cannot take init's SQL, and is never the judge of a change (design section 22.6).
     if standby {
-        return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&database.label)).into());
+        return Err(format!("{}. Run init against the primary. Nothing was changed.", crate::catalog::standby_sentence(&label(&database.label))).into());
     }
     if !DATABASE_HEADING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         out.lines(&[Line::blank(), Line::heading("Database")]);
     }
-    out.line(Line::plain(format!("  {}, Postgres {}", database.label, database.server_version)));
+    out.line(Line::plain(format!("  {}, Postgres {}", crate::term::visible(&database.label), database.server_version)));
 
     // The roles' connection strings, built now and read back as serve will read them:
     // one that Chopmark would refuse stops init here, before any SQL runs (design
@@ -490,8 +491,10 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     let me = one_row(admin, "SELECT CURRENT_USER, r.rolsuper, r.rolcreaterole FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER", &[]).await?;
     let me_name = me[0].clone().unwrap_or_default();
     // Rulings F5 and G2 of round P3: the name in a sentence, each character that does not show as
-    // its token; `me_name` itself is what is compared and stored.
-    let me_shown = crate::page::unseen_tokens(&me_name);
+    // its token; `me_name` itself is what is compared and stored. A name with a space is in quotes,
+    // so that no sentence is broken inside it (design section 35).
+    let me_shown = crate::term::name(&crate::page::unseen_tokens(&me_name));
+    let database_shown = crate::term::name(&database.database);
     let superuser = t(&me[1]);
     if me_name == roles.reader || me_name == roles.writer {
         return Err(Refusal(crate::term::error(&format!("init cannot run as {me_shown}, one of Chopmark's own roles."), "Connect as the database owner or an administrator.")));
@@ -564,7 +567,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     if schema[0].is_none() {
         if !t(&schema[2]) {
-            problems.push((format!("{me_shown} cannot create the schema \"chopmark\" (it needs CREATE on database {}).", database.database), None));
+            problems.push((format!("{me_shown} cannot create the schema \"chopmark\" (it needs CREATE on database {database_shown})."), None));
         } else {
             checks.push("create the schema \"chopmark\"".into());
         }
@@ -622,7 +625,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         }
     }
     if !problems.is_empty() {
-        let first = format!("{me_shown} cannot set Chopmark up in {}.", database.database);
+        let first = format!("{me_shown} cannot set Chopmark up in {database_shown}.");
         // Rulings G1 and G5 of round P3: a schema "chopmark" this user may not use is fixed only by
         // its owner, so "To fix" says that first; the rest follows as what remains once it is gone.
         if let Some(owner) = &schema_owner {
@@ -701,7 +704,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
             if visible.is_empty() {
                 return Err("This user can see no tables.".into());
             }
-            out.lines(&[Line::blank(), Line::heading(format!("Tables in {}", database.database))]);
+            out.lines(&[Line::blank(), Line::heading(format!("Tables in {}", crate::term::visible(&database.database)))]);
             let digits = visible.len().to_string().len();
             for (i, tb) in visible.iter().enumerate() {
                 let kind = match tb.relkind.as_str() {
@@ -711,7 +714,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     "f" => " (foreign)",
                     _ => " (materialized view)",
                 };
-                out.text(&format!("  {:>digits$}. {}{kind}", i + 1, table_label(&tb.schema, &tb.name)));
+                out.text(&format!("  {:>digits$}. {}{kind}", i + 1, crate::term::visible(&table_label(&tb.schema, &tb.name))));
             }
             // A wrong answer is asked again, in place, up to three tries (design section 25).
             let mut tries = 0;
@@ -785,7 +788,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                 )
                 .await?;
                 if !t(&q[0]) {
-                    grant_problems.push((format!("{me_shown} cannot grant {} on the sequence {}.{}.", grant.privilege, grant.schema, grant.name), None));
+                    grant_problems.push((format!("{me_shown} cannot grant {} on the sequence {}.", grant.privilege, table_label(&grant.schema, &grant.name)), None));
                 }
             }
         }
@@ -799,7 +802,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         .await?;
         if !t(&usage[0]) {
             if !t(&usage[1]) {
-                grant_problems.push((format!("{me_shown} cannot grant USAGE on schema {}.", settings.schema), None));
+                grant_problems.push((format!("{me_shown} cannot grant USAGE on schema {}.", crate::sql::shown_name(&settings.schema)), None));
             }
             schemas_needing_usage.insert(settings.schema.clone(), info.schema.clone());
         }
@@ -814,7 +817,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     .await?;
     let grant_connect = !t(&connect[0]);
     if grant_connect && !t(&connect[1]) {
-        grant_problems.push((format!("{me_shown} cannot grant CONNECT on database {}.", database.database), None));
+        grant_problems.push((format!("{me_shown} cannot grant CONNECT on database {database_shown}."), None));
     }
     if !grant_problems.is_empty() {
         return Err(Refusal(stops(
@@ -878,7 +881,8 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
 
     // 5. The SQL, shown in full and run only after "apply". What is shown is what runs:
     // each statement as it is sent, after two spaces, with its semicolon (design
-    // section 25); only the password verifier is shown as a placeholder.
+    // section 25); only the password verifier is shown as a placeholder, and a character of a
+    // name that cannot be seen as its escape, which names the same thing (section 35).
     let tables: Vec<(&TableInfo, Vec<crate::model::Action>)> =
         entries.iter().filter_map(|(_, info, report)| info.as_ref().map(|i| (i, granted_actions(report, &options.actions)))).collect();
     let statements = build_statements(
@@ -894,7 +898,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     )
     .await?;
     let lead = SqlLead {
-        database: database.database.clone(),
+        database: database_shown.clone(),
         me: me_shown.clone(),
         roles: roles.clone(),
         new_roles: [&roles.reader, &roles.writer].iter().filter(|r| !existing_roles.contains(r)).count(),
@@ -1600,6 +1604,12 @@ async fn build_statements(
 ) -> Result<Vec<Statement>, String> {
     let mut out = Vec::new();
     let plain = |out: &mut Vec<Statement>, sql: String| out.push(Statement { show: sql.clone(), run: sql });
+    // A statement that names something of the database: shown with every character that cannot be
+    // seen, or that looks like a plain space, as its escape (design section 35), and run with only
+    // the characters the terminal cannot take escaped, as before. Both texts name the same thing.
+    type Quote = fn(&Ident) -> String;
+    let naming = |out: &mut Vec<Statement>, sql: &dyn Fn(Quote) -> String| out.push(Statement { show: sql(quote_unseen), run: sql(quote_visible) });
+    let object = |quote: Quote, schema: &Ident, name: &Ident| format!("{}.{}", quote(schema), quote(name));
     let reader = quote_own_name(&roles.reader)?;
     let writer = quote_own_name(&roles.writer)?;
     let attributes = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS";
@@ -1624,7 +1634,7 @@ async fn build_statements(
             // databases or for this one. A setting the role running init may not reset stays, and
             // the check of what the roles can reach, in this transaction, refuses it.
             plain(&mut out, format!("ALTER ROLE {name} RESET ALL"));
-            plain(&mut out, format!("ALTER ROLE {name} IN DATABASE {} RESET ALL", quote_visible(database)));
+            naming(&mut out, &|quote| format!("ALTER ROLE {name} IN DATABASE {} RESET ALL", quote(database)));
             let granted = admin
                 .query(
                     "SELECT DISTINCT n.nspname, c.relname
@@ -1640,32 +1650,32 @@ async fn build_statements(
                 .map_err(|e| e.to_string())?;
             for g in &granted.rows {
                 let (schema, table) = (Ident::from_catalog(g[0].clone().unwrap_or_default()), Ident::from_catalog(g[1].clone().unwrap_or_default()));
-                plain(&mut out, format!("REVOKE ALL ON TABLE {} FROM {name}", qualified_visible(&schema, &table)));
+                naming(&mut out, &|quote| format!("REVOKE ALL ON TABLE {} FROM {name}", object(quote, &schema, &table)));
             }
         }
     }
     if grant_connect {
-        plain(&mut out, format!("GRANT CONNECT ON DATABASE {} TO {reader}, {writer}", quote_visible(database)));
+        naming(&mut out, &|quote| format!("GRANT CONNECT ON DATABASE {} TO {reader}, {writer}", quote(database)));
     }
     if grant_control {
         // pg_control_system() is not granted to everyone here; the writer reads the system identifier with it.
         plain(&mut out, format!("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {writer}"));
     }
     for schema in schemas {
-        plain(&mut out, format!("GRANT USAGE ON SCHEMA {} TO {reader}, {writer}", quote_visible(schema)));
+        naming(&mut out, &|quote| format!("GRANT USAGE ON SCHEMA {} TO {reader}, {writer}", quote(schema)));
     }
     for (info, actions) in tables {
-        let table = qualified_visible(&info.schema, &info.name);
-        plain(&mut out, format!("GRANT SELECT ON TABLE {table} TO {reader}"));
+        let table = |quote: Quote| object(quote, &info.schema, &info.name);
+        naming(&mut out, &|quote| format!("GRANT SELECT ON TABLE {} TO {reader}", table(quote)));
         // Each action only where the table supports it and --actions names it (design section 23, D2).
         if !actions.is_empty() {
             let privileges: Vec<&str> = std::iter::once("SELECT").chain(actions.iter().map(|a| a.privilege())).collect();
-            plain(&mut out, format!("GRANT {} ON TABLE {table} TO {writer}", privileges.join(", ")));
+            naming(&mut out, &|quote| format!("GRANT {} ON TABLE {} TO {writer}", privileges.join(", "), table(quote)));
         }
         if actions.contains(&crate::model::Action::Insert) {
             for grant in sequence_grants(info) {
-                let sequence = qualified_visible(&Ident::from_catalog(grant.schema.clone()), &Ident::from_catalog(grant.name.clone()));
-                plain(&mut out, format!("GRANT {} ON SEQUENCE {sequence} TO {writer}", grant.privilege));
+                let (schema, name) = (Ident::from_catalog(grant.schema.clone()), Ident::from_catalog(grant.name.clone()));
+                naming(&mut out, &|quote| format!("GRANT {} ON SEQUENCE {} TO {writer}", grant.privilege, object(quote, &schema, &name)));
             }
         }
     }

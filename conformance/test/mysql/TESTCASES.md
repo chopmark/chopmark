@@ -3377,11 +3377,15 @@ The edits are in `../helpers/edited-record.ts`. The digest has no key: whoever c
 | PROSE-R6-04 | init-prose | a table that was not found | R6-PROSE-1 |
 | PROSE-R6-05 | init-prose | "Tables with expressions of their owner" | R6-PROSE-1 |
 | PROSE-R6-06 | init-prose | "Connected as", and the number of statements | R6-PROSE-1 |
+| PROSE-R6-07 | init-prose | "Earlier records" | R6-PROSE-1 |
+| PROSE-R6-08 | init-prose | "Could not connect to", and MySQL's own message | R6-PROSE-1 |
 | PROSE-R6-21 | ../init-prose.test.ts | a refusal's user and database | R6-PROSE-1 |
 | PROSE-R6-22 | ../init-prose.test.ts | "Connected as", and the number of statements | R6-PROSE-1 |
 | PROSE-R6-23 | ../init-prose.test.ts | the notes on tables, whose names are in double quotes (control) | R6-PROSE-1 |
 | PROSE-R6-24 | ../init-prose.test.ts | "Earlier records" (control) | R6-PROSE-1 |
 | PROSE-R6-25 | ../init-prose.test.ts | Postgres 14 and 15: the other roles that can change Chopmark's | R6-PROSE-1 |
+| PROSE-R6-26 | ../init-prose.test.ts | a role that cannot log in: "Already done", and the line for `pg_hba.conf` | R6-PROSE-1 |
+| PROSE-R6-27 | ../init-prose.test.ts | "Could not connect to" | R6-PROSE-1 |
 | NAME-R6-01 | init-names | eight characters that cannot be seen or look like a space, in the SQL: tokens, and the line below it | R6-INVISIBLE-1 |
 | NAME-R6-02 | init-names | the same in "Already done" | R6-INVISIBLE-1 |
 | NAME-R6-03 | init-names | with `--apply` the grants are on the real names (control) | R6-INVISIBLE-1 |

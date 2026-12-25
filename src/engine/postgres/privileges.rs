@@ -48,7 +48,7 @@
 
 use crate::catalog::TableSettings;
 use crate::pg::{Cell, Conn, PgError};
-use crate::sql::{Ident, has_control, qualified_visible, quote_visible};
+use crate::sql::{Ident, has_control, qualified_unseen, quote_unseen};
 use crate::term::quoted;
 use crate::term::Line;
 use serde::Serialize;
@@ -506,7 +506,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
     for r in rows {
         let cell = |i: usize| s(&r[i]);
         let (kind, role) = (cell(0), cell(1));
-        let role_name = || quote_visible(&ident(role.clone()));
+        let role_name = || quote_unseen(&ident(role.clone()));
         match kind.as_str() {
             "attributes" => match cell(2).as_str() {
                 "missing" => access.problems.push(Problem { text: format!("the role {role} does not exist"), fix: None, setting: false, superuser_fix: false }),
@@ -523,7 +523,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     text: format!(
                         "{role} is a member of {granted}: it can take on that role's rights (SET ROLE), whatever NOINHERIT says, and so reach what Chopmark was not given"
                     ),
-                    fix: Some(format!("REVOKE {} FROM {};", quote_visible(&ident(granted)), role_name())),
+                    fix: Some(format!("REVOKE {} FROM {};", quote_unseen(&ident(granted)), role_name())),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -545,7 +545,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                         "{shown_member} is a member of {shown_role}, so it can act as {shown_role} (SET ROLE) and reach or write what only Chopmark should. Only the role that ran init ({}) may be a member. Revoke the membership, or drop {shown_role} and run init again, or run init with another --role-prefix",
                         quoted(operator)
                     ),
-                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_visible(&ident(role.clone())), quote_visible(&ident(member.clone())))),
+                    fix: (!has_control(&member) && !has_control(&role)).then(|| format!("REVOKE {} FROM {};", quote_unseen(&ident(role.clone())), quote_unseen(&ident(member.clone())))),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -577,7 +577,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let (extra, options) = beyond(&held, &allowed);
                 let label = format!("{schema}.{table}");
                 let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
-                let target = qualified_visible(&ident(schema.clone()), &ident(table.clone()));
+                let target = qualified_unseen(&ident(schema.clone()), &ident(table.clone()));
                 match column {
                     Some(column) => {
                         if !extra.is_empty() || !options.is_empty() {
@@ -618,7 +618,7 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                 let owner_rights = if flags.ends_with("definer") { ", which runs with its owner's rights," } else { "" };
                 access.problems.push(Problem {
                     text: format!("{role} can run {schema}.{name}({arguments}){owner_rights} through a grant Chopmark did not make"),
-                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_visible(&ident(schema.clone()), &ident(name.clone())), role_name())),
+                    fix: Some(format!("REVOKE ALL ON {what} {}({arguments}) FROM {};", qualified_unseen(&ident(schema.clone()), &ident(name.clone())), role_name())),
                     setting: false, superuser_fix: false,
                 });
             }
@@ -637,9 +637,9 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     access.problems.push(Problem {
                         text: format!("{role} holds {} on {kind} {name} through a grant Chopmark did not make", all.join(", ")),
                         fix: Some(if extra.is_empty() {
-                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_visible(&ident(name.clone())), role_name())
+                            format!("REVOKE GRANT OPTION FOR {} ON {what} {} FROM {};", options.join(", "), quote_unseen(&ident(name.clone())), role_name())
                         } else {
-                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_visible(&ident(name.clone())), role_name())
+                            format!("REVOKE {} ON {what} {} FROM {};", extra.join(", "), quote_unseen(&ident(name.clone())), role_name())
                         }),
                         setting: false, superuser_fix: false,
                     });
@@ -714,15 +714,15 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
         let label = format!("{schema}.{table}");
         let what = if relkind == "S" { "SEQUENCE" } else { "TABLE" };
         let held: Vec<String> = held.into_iter().collect();
-        let quoted: Vec<String> = names.iter().map(|c| quote_visible(&ident(c.clone()))).collect();
+        let quoted: Vec<String> = names.iter().map(|c| quote_unseen(&ident(c.clone()))).collect();
         let revoke = if table_allowed { held.join(", ") } else { "ALL".into() };
         access.problems.push(Problem {
             text: format!("{role} holds a column grant on {label} ({}: {}), which Chopmark did not make", names.join(", "), held.join(", ")),
             fix: Some(format!(
                 "REVOKE {revoke} ({}) ON {what} {} FROM {};",
                 quoted.join(", "),
-                qualified_visible(&ident(schema.clone()), &ident(table.clone())),
-                quote_visible(&ident(role.clone()))
+                qualified_unseen(&ident(schema.clone()), &ident(table.clone())),
+                quote_unseen(&ident(role.clone()))
             )),
             setting: false, superuser_fix: false,
         });

@@ -140,7 +140,13 @@ pub fn shown_name_unseen(name: &str) -> String {
     crate::term::visible(&crate::page::unseen_tokens(&shown_name(name)))
 }
 
+/// `schema.name`, each part by `quote_unseen`: for a statement shown to a person.
+pub fn qualified_unseen(schema: &Ident, name: &Ident) -> String {
+    format!("{}.{}", quote_unseen(schema), quote_unseen(name))
+}
+
 /// `schema.name`, each part by `quote_visible`.
+#[cfg(test)]
 pub fn qualified_visible(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_visible(schema), quote_visible(name))
 }

@@ -392,7 +392,7 @@ impl ConnInfo {
     /// "<database> on <host>:<port> as <user>" (design section 18, finding 6).
     pub fn describe(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        format!("{} on {host}:{} as {}", self.database, self.port, self.user)
+        format!("{} on {host}:{} as {}", crate::term::name(&self.database), self.port, crate::term::name(&self.user))
     }
 }
 
