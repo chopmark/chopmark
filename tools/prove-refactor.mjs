@@ -116,6 +116,9 @@ const AFTER_BASELINE = [
   { file: 'foreign-key-cast.test.ts', ruling: 'PG-L4' },
   { file: 'primary-key-cast.test.ts', ruling: 'PG-L4' },
   { file: 'cast-through-built-in.test.ts', ruling: 'PG-L4' },
+  // Its lead 6: links and other odd entries in the data directory.
+  { file: 'data-dir-links.test.ts', ruling: 'DD-L6' },
+  { file: 'project-files.test.ts', ruling: 'DD-L6' },
 ];
 
 function arg(name) {

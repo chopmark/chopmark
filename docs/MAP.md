@@ -77,6 +77,7 @@ A preview (`docs/NOTES.md` says what that means). The adapter adds no crate: the
 | `src/engine/mysql/apply.rs` | Apply and recovery: the write of an approved change, and what is decided after a lost reply. |
 | `src/engine/mysql/marker.rs` | The marker tables: whether a change was applied is read from `chopmark.applied`. |
 | `src/engine/mysql/grants.rs` | What Chopmark's two accounts may reach. Neither can read the other's grants, so each checks itself. |
+| `src/engine/mysql/peer.rs` | init's first contact with a MySQL socket: which user serves it, and whether to go on, ask or refuse before a login is sent. |
 | `src/engine/mysql/init.rs` | `chopmark init` on MySQL. MySQL commits each account, grant and table at once and none can be rolled back, so every check that can refuse comes before the first statement that changes anything. |
 
 `src/engine/documents/` and `src/engine/mongodb/` hold parts written ahead for a MongoDB engine: the change model, the value forms and the login's arithmetic, with their tests. No module names them, so no build compiles them, and no release has them.

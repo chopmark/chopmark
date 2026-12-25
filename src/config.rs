@@ -279,12 +279,12 @@ fn earlier_settings(raw: &serde_json::Value) -> Vec<String> {
             table.get("name").and_then(|v| v.as_str()).unwrap_or("?")
         );
         let names = |field: &str| -> Vec<String> {
-            table.get(field).and_then(|v| v.as_array()).into_iter().flatten().map(|n| format!("{label}.{}", n.as_str().unwrap_or("?"))).collect()
+            table.get(field).and_then(|v| v.as_array()).into_iter().flatten().map(|n| crate::term::value(&format!("{label}.{}", n.as_str().unwrap_or("?")))).collect()
         };
         automatic.extend(names("automaticColumns"));
         acknowledged.extend(names("acknowledgedTriggers"));
         if table.get("acceptUnseenEffects").and_then(|v| v.as_bool()) == Some(true) {
-            accepted.push(label);
+            accepted.push(crate::term::value(&label));
         }
     }
     if !acknowledged.is_empty() {
@@ -307,6 +307,101 @@ pub fn default_dir() -> PathBuf {
         Ok(d) if !d.is_empty() => absolute(Path::new(&d)),
         _ => absolute(Path::new(".chopmark")),
     }
+}
+
+/// Why `command` (init or serve) does not use the default data directory: `.chopmark` in the
+/// current folder is itself a link, which a cloned repository can hold. A directory the person
+/// names, with --dir or CHOPMARK_DIR, may be a link.
+pub fn default_dir_is_a_link(dir: &Path, command: &str) -> Option<String> {
+    let named = std::env::var("CHOPMARK_DIR").is_ok_and(|d| !d.is_empty());
+    let link = fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+    (!named && link).then(|| {
+        format!(
+            "{} is a link, so {command} will not use it as the data directory. It can come with a cloned repository, and Chopmark would keep its passwords in the folder it points to. If you made the link, run {command} again with --dir and the real path of that folder. If not, remove the link. Nothing was changed.",
+            dir.display()
+        )
+    })
+}
+
+/// The entry of `folder` that the disk takes for `name` though its name is another one, such as
+/// `CONFIG.JSON` for `config.json` (ruling R6-16): the folder is listed, and the entry is told by
+/// its device and inode. None when the entry has exactly this name, or there is none. A secret
+/// written there would be under a name that an ignore rule for the right one need not match.
+pub fn other_name(folder: &Path, name: &str) -> std::io::Result<Option<String>> {
+    let path = folder.join(name);
+    let there = || path.symlink_metadata().is_ok();
+    if !there() {
+        return Ok(None);
+    }
+    let mut same = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let held = entry?.file_name();
+        if held == name {
+            return Ok(None);
+        }
+        if same_file(&folder.join(&held), &path) {
+            same.push(held.to_string_lossy().into_owned());
+        }
+    }
+    // Another hard link to the file has the same inode: the name that folds to this one is meant.
+    if let Some(at) = same.iter().position(|held| folded(held) == folded(name)) {
+        return Ok(Some(same.swap_remove(at)));
+    }
+    match same.pop() {
+        Some(held) => Ok(Some(held)),
+        None if there() => Err(std::io::Error::other(format!("no entry of {} has the name {name}, and yet one is found under it", folder.display()))),
+        None => Ok(None),
+    }
+}
+
+/// A name without its letter case, as a disk may take it: `ſ` for `s` and `ﬁ` for `fi` as well.
+pub fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+/// Whether two paths name one entry of the disk, a link not followed.
+#[cfg(unix)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.symlink_metadata(), b.symlink_metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    folded(&a.to_string_lossy()) == folded(&b.to_string_lossy())
+}
+
+/// Why `command` (init or serve) does not use the default data directory: the disk finds another
+/// entry under the name `.chopmark`.
+pub fn default_dir_has_another_name(dir: &Path, command: &str) -> Option<String> {
+    if std::env::var("CHOPMARK_DIR").is_ok_and(|d| !d.is_empty()) {
+        return None;
+    }
+    let folder = parent_of(dir);
+    let name = dir.file_name()?.to_str()?;
+    Some(match other_name(folder, name) {
+        Ok(None) => return None,
+        Ok(Some(held)) => format!(
+            "{} is in the place of {name}: this disk takes the two names for one. So {command} will not use it as the data directory: git and other programs can tell the names apart, and what keeps {name} out of git need not keep the other out. It can come with a cloned repository. If you made it, rename it to {name}, or name it with --dir. If not, look at what is there, and remove it. Nothing was changed.",
+            folder.join(held).display()
+        ),
+        Err(e) => format!("Could not read the names in {}: {e}. Nothing was changed.", folder.display()),
+    })
+}
+
+/// Why init and serve do not use this data directory: the disk finds another entry under one of
+/// the names Chopmark uses in it. Asked before anything in the directory is opened.
+pub fn entry_has_another_name(dir: &Path) -> Option<String> {
+    ["config.json", "changes", "serve.lock", ".gitignore"].into_iter().find_map(|name| {
+        Some(match other_name(dir, name) {
+            Ok(None) => return None,
+            Ok(Some(held)) => format!(
+                "{} is in the place of {name}: this disk takes the two names for one. Chopmark uses only the exact name in its data directory: git and other programs can tell the names apart, and what keeps {name} out of git need not keep the other out. Look at what is there. Rename it to {name} if it is Chopmark's, and remove it if you did not put it there. Nothing was changed.",
+                dir.join(held).display()
+            ),
+            Err(e) => format!("Could not read the names in {}: {e}. Nothing was changed.", dir.display()),
+        })
+    })
 }
 
 pub fn absolute(path: &Path) -> PathBuf {
@@ -332,6 +427,22 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why the data directory cannot be used: `changes` in it is there and is not a real folder.
+/// Records are read, written and removed in it, so a link that came with a cloned repository
+/// would let all three happen elsewhere (design section 32).
+pub fn odd_changes(dir: &Path) -> Option<String> {
+    let path = changes_dir(dir);
+    let kind = fs::symlink_metadata(&path).ok()?.file_type();
+    if kind.is_dir() {
+        return None;
+    }
+    let what = if kind.is_symlink() { "a link, not a folder" } else { "not a folder" };
+    Some(format!(
+        "{} is {what}. Chopmark keeps its change records in a real folder of its own there, and reads, writes and removes nothing through anything else. Look at what is there, and remove it if you did not put it there. To keep the records on another disk, move the whole data directory and name it with --dir. Nothing was changed.",
+        path.display()
+    ))
+}
+
 /// Creates the data directory and its changes folder, and flushes both folders
 /// and the folder above, so that no record is ever written into a folder a
 /// crash could lose (design section 15.1, finding 7).
@@ -339,17 +450,93 @@ pub fn ensure_data_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     set_mode(dir, 0o700)?;
     let changes = changes_dir(dir);
-    if !changes.exists() {
-        fs::create_dir_all(&changes)?;
-        set_mode(&changes, 0o700)?;
+    match fs::symlink_metadata(&changes) {
+        Ok(found) if found.is_dir() => {}
+        // Looked at before (`odd_changes`); it is not followed when it appears since.
+        Ok(_) => return Err(std::io::Error::other(format!("{} is not a folder", changes.display()))),
+        Err(_) => {
+            fs::create_dir(&changes)?;
+            set_mode(&changes, 0o700)?;
+        }
     }
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        write_new_private(&ignore, b"# Chopmark data: connection strings and row images. Never commit.\n*\n")?;
+    let ignore = own_gitignore(dir);
+    // Any entry of that name is left alone, a link to nothing included; init replaces a plain
+    // file that is not its own (`renew_own_gitignore`).
+    if fs::symlink_metadata(&ignore).is_err() {
+        write_new_private(&ignore, OWN_GITIGNORE)?;
     }
     sync_dir(parent_of(dir))?;
     sync_dir(dir)?;
     sync_dir(&changes)
+}
+
+/// What the data directory's own .gitignore holds: git takes nothing in the directory.
+const OWN_GITIGNORE: &[u8] = b"# Chopmark data: connection strings and row images. Never commit.\n*\n";
+
+pub fn own_gitignore(dir: &Path) -> PathBuf {
+    dir.join(".gitignore")
+}
+
+/// Puts Chopmark's own text in the data directory's .gitignore when another plain file is there,
+/// such as one of a cloned repository that ignores nothing. True when it was replaced. A
+/// directory without one gets it from `ensure_data_dir`, which init calls first on every path.
+pub fn renew_own_gitignore(dir: &Path) -> Result<bool, String> {
+    let path = own_gitignore(dir);
+    match read_plain(&path).map_err(|e| format!("Could not read {}: {e}.", path.display()))? {
+        Found::Missing => Ok(false),
+        Found::Plain { content, .. } if content == OWN_GITIGNORE => Ok(false),
+        Found::Plain { .. } => write_atomic(&path, OWN_GITIGNORE).map(|_| true).map_err(|e| format!("Could not write {}: {e}.", path.display())),
+        Found::Odd(what) => Err(format!("{} is {what}.", path.display())),
+    }
+}
+
+/// What is at a path, a link not followed.
+pub enum Found {
+    Missing,
+    /// Not a plain file: what it is, for a sentence. It was not read.
+    Odd(&'static str),
+    Plain {
+        content: Vec<u8>,
+        mode: u32,
+    },
+}
+
+/// Reads a plain file, never through a link and without waiting on a named pipe. What was
+/// opened is what is checked.
+pub fn read_plain(path: &Path) -> std::io::Result<Found> {
+    use std::io::Read;
+    let odd = || fs::symlink_metadata(path).ok().and_then(|m| not_a_plain_file(m.file_type()));
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Missing),
+        // Not opened; the path is looked at only for the words.
+        Err(e) => return odd().map(Found::Odd).ok_or(e),
+    };
+    let found = file.metadata()?;
+    if let Some(what) = not_a_plain_file(found.file_type()) {
+        return Ok(Found::Odd(what));
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    Ok(Found::Plain { content, mode: mode_of(&found) })
+}
+
+#[cfg(unix)]
+fn mode_of(found: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    found.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_found: &fs::Metadata) -> u32 {
+    0
 }
 
 /// The folder a path is in; "." for a bare name, whose parent is the empty path
@@ -361,19 +548,32 @@ pub fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Creates (or truncates) a file readable only by its owner.
+/// Creates a file readable only by its owner. The file is always a new one: an entry that has
+/// the name already, a link included, is an error, and nothing is written through it. A file
+/// that could not be written whole is removed again.
 pub fn write_new_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    Ok(())
+    file.write_all(content).and_then(|_| file.sync_all()).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// What an entry that is not a plain file is, for a sentence; None for a plain file.
+pub fn not_a_plain_file(kind: fs::FileType) -> Option<&'static str> {
+    if kind.is_symlink() {
+        return Some("a link");
+    }
+    if kind.is_file() {
+        return None;
+    }
+    Some(if kind.is_dir() { "a folder, not a plain file" } else { "not a plain file" })
 }
 
 /// The file-system steps a durable write is made of, so that their order can
@@ -403,6 +603,30 @@ impl Steps for Disk {
     fn remove(&mut self, path: &Path) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// The real file system, for a file that keeps the mode it had.
+struct Keeping(u32);
+
+impl Steps for Keeping {
+    fn write_file(&mut self, path: &Path, content: &[u8]) -> std::io::Result<()> {
+        write_new_private(path, content)?;
+        set_mode(path, self.0).inspect_err(|_| self.remove(path))
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        Disk.rename(from, to)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        sync_dir(dir)
+    }
+    fn remove(&mut self, path: &Path) {
+        Disk.remove(path);
+    }
+}
+
+/// `write_atomic`, with the mode the file had.
+pub fn write_atomic_keeping(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    write_atomic_with(&mut Keeping(mode), path, content)
 }
 
 /// Flushes a folder's entries to the disk.
@@ -439,13 +663,24 @@ pub fn save_config(dir: &Path, config: &Config) -> Result<(), String> {
     write_atomic(&config_path(dir), text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", config_path(dir).display()))
 }
 
+fn not_a_configuration(path: &Path, e: &serde_json::Error) -> String {
+    format!("{} is not a Chopmark configuration{}.", path.display(), json_place(e))
+}
+
+/// Where in a file a parse failed, for a message: the parser's own words can hold the file's text
+/// (`invalid type: string "..."`), which can have come with a cloned repository, so they are
+/// never printed (ruling R6-13). Empty where the parser gives no place.
+pub fn json_place(e: &serde_json::Error) -> String {
+    if e.line() == 0 { String::new() } else { format!(" (line {}, column {})", e.line(), e.column()) }
+}
+
 pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
     let path = config_path(dir);
     if !path.exists() {
         return Err(format!("No Chopmark configuration at {}. Run \"chopmark init\" first, or pass --dir.", path.display()));
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| not_a_configuration(&path, &e))?;
     let held = earlier_settings(&raw);
     if !held.is_empty() {
         return Err(format!(
@@ -455,7 +690,8 @@ pub fn load_config(dir: &Path) -> Result<(Config, Limits), String> {
             held.join("; ")
         ));
     }
-    let config: Config = serde_json::from_value(raw).map_err(|e| format!("{} is not a Chopmark configuration: {e}", path.display()))?;
+    // Only the text knows the line, so a refused value is read from it again.
+    let config: Config = serde_json::from_value(raw).map_err(|e| not_a_configuration(&path, &serde_json::from_str::<Config>(&text).err().unwrap_or(e)))?;
     // Version 1 names no engine (Postgres); version 2 names one (plan 3.3).
     if !matches!((config.version, &config.engine), (1, None) | (2, Some(_))) {
         return Err(format!("Unknown configuration version in {}.", path.display()));
@@ -525,6 +761,18 @@ mod tests {
         write(3, None);
         assert_eq!(load_config(&dir).err(), Some(unknown));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_configuration_that_does_not_parse_is_refused_with_its_place_and_none_of_its_text() {
+        let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::random_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = config_path(&dir);
+        for (text, place) in [("{ planted", "(line 1, column 3)"), ("{\n \"version\": \"planted words\"}", "(line 2, column 27)"), ("\"planted words\"", "(line 1, column 15)")] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(load_config(&dir).err(), Some(format!("{} is not a Chopmark configuration {place}.", path.display())));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Records each step and does it on the real disk.

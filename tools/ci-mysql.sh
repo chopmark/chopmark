@@ -218,10 +218,12 @@ run_suite() {
   done
   one_run rest "" "${rest[@]}"
 
-  # The two cases that need the other builds ran, and passed, rather than skipped.
+  # The two cases that need the other builds, and the ten that need a second
+  # user on the machine, ran and passed, rather than skipped.
   local id
-  for id in MY-INIT-05 MY-INIT-06; do
-    if ! grep -Eq "^[[:space:]]*ok [0-9]+ - $id:" "$LOGS/rest.log" || grep -Eq "^[[:space:]]*ok [0-9]+ - $id:.*# SKIP" "$LOGS/rest.log"; then
+  for id in MY-INIT-05 MY-INIT-06 MY-L4-03 MY-L4-04 MY-L4-05 \
+    MY-L4-11 MY-L4-12 MY-L4-13 MY-L4-14 MY-L4-15 MY-L4-16 MY-L4-17; do
+    if ! grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ]" "$LOGS/rest.log" || grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ].*# SKIP" "$LOGS/rest.log"; then
       failed+=("$id did not run and pass")
     fi
   done

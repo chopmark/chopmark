@@ -23,7 +23,7 @@ use crate::privileges::{problem_parts, public_lines};
 use crate::prompt::Io;
 use crate::sql::{Ident, qualified_visible, quote_literal, quote_own_name, quote_visible};
 use crate::init_common::*;
-use crate::term::{Line, Printer, Refusal, and_list, columns, wrap};
+use crate::term::{Line, Printer, Refusal, and_list, label, value, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -424,8 +424,9 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     // init --replace must not change what a running serve uses (design section 16.1):
     // it takes the same lock, for as long as it runs.
     let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
-    // A move of another database's records left half-finished is settled first (design section 17).
-    if let Some(why) = crate::replace::pending(&options.dir) {
+    // A move of another database's records left half-finished is settled first (design section 17),
+    // and a link at one of the names init writes stops it here, before it connects (section 32).
+    if let Some(why) = crate::replace::before_init(&options.dir) {
         return Err(Refusal(crate::term::error_with_lines(&why)));
     }
     // Said from the parsed fields that are not secret; the connection string itself is
@@ -1150,39 +1151,21 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     };
     // The last two steps on the data directory: the records of another database are
     // moved aside and the new configuration saved, together (replace.rs).
-    match &plan {
-        Some(plan) => {
-            let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-            text.push('\n');
-            crate::replace::finish(&options.dir, plan, &database.label, text.as_bytes())?;
-        }
-        None => save_config(&options.dir, &config)?,
-    }
+    let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let renewed = crate::init_common::save_setup(&options.dir, plan.as_ref(), &database.label, &text, "roles")?;
     let cwd = &options.cwd;
-    let mut written = vec![(shown_path(&config_path(&options.dir), cwd), "the roles' passwords; keep it private and out of git".to_string())];
-    let mut after: Vec<Line> = Vec::new();
 
     // 9. The MCP client configuration, kept out of git.
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let client_path = options.client.as_deref().filter(|c| *c == "claude").map(|_| options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json")));
-    if let Some(path) = &client_path {
-        write_client_config(path, &mcp_url, &token)?;
-        written.push((shown_path(path, cwd), "settings with the agent token; keep it out of git".into()));
-        let git = ignore_in_git(path)?;
-        let (value, lines) = git_lines(&git, path, cwd);
-        written.push((shown_path(&git.file, cwd), value));
-        after = lines;
-    }
-    let mut lines = vec![Line::blank(), Line::heading("Files")];
-    lines.extend(columns(2, &written, 32));
-    lines.extend(after);
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "roles", renewed, &mcp_url, &token);
     if let Some(plan) = &plan {
         let (records, from, from_database, why, folder) = plan.moved();
         // Which database they were for, as briefly as tells the two apart.
         let what = if !from_database.is_empty() && from_database != database.database {
-            format!("database {from_database}, not {}", database.database)
+            format!("database {}, not {}", value(from_database), value(&database.database))
         } else if from != database.label {
-            format!("{from}, not {}", database.label)
+            format!("{}, not {}", label(from), label(&database.label))
         } else {
             format!("another database named like this one ({why})")
         };
@@ -1198,7 +1181,9 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
         ));
         lines.push(Line::plain(format!("    {}", shown_path(folder, cwd))));
     }
-    if client_path.is_none() {
+    if let Some(entry) = by_hand {
+        lines.extend(entry);
+    } else if client.is_none() {
         // Two values to paste, each alone on its line; the agent token only inside the header.
         lines.extend([
             Line::blank(),
@@ -1215,7 +1200,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
 
     // 10. What to do next, as commands that work as printed; then where the passwords are
     // kept, and the fix (ruling P1-3).
-    lines.extend(next_steps(options, &entries, client_path.as_deref()));
+    lines.extend(next_steps(options, &entries, client.as_deref()));
     lines.extend(separate_user_lines());
     out.lines(&lines);
     Ok(0)
@@ -2200,13 +2185,13 @@ To fix
         let dir = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".mcp.json");
-        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Created);
-        assert_eq!(ignore_in_git(&file).unwrap().did, Did::Listed);
+        assert_eq!(ignore_in_git(&file).did, Did::Created);
+        assert_eq!(ignore_in_git(&file).did, Did::Listed);
         std::fs::write(dir.join(".gitignore"), "node_modules/").unwrap();
-        let added = ignore_in_git(&file).unwrap();
+        let added = ignore_in_git(&file);
         assert_eq!((added.did, added.file.clone()), (Did::Added, dir.join(".gitignore")));
         // Outside a repository, the row says so in a few words, and nothing follows.
-        let (value, after) = git_lines(&ignore_in_git(&file).unwrap(), &file, &dir);
+        let (value, after) = git_lines(&ignore_in_git(&file), &file, &dir);
         assert_eq!(value, "unchanged; no git repository");
         assert!(after.is_empty(), "{after:?}");
         assert_eq!(

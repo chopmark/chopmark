@@ -1124,16 +1124,16 @@ impl Io {
 }
 
 /// The user id of the process serving a Unix socket, read without sending or reading
-/// anything, for init to record (and show) before the first login.
+/// anything, for init to judge and show before the first login (peer.rs), and to record.
 #[cfg(unix)]
 pub async fn socket_peer_uid(path: &str, timeout: Duration) -> Result<u32, WireError> {
     let stream = match tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(WireError::Lost(format!("Could not connect to the socket {path}: {e}"))),
-        Err(_) => return Err(WireError::Lost(format!("Could not connect to the socket {path} within {} seconds.", timeout.as_secs()))),
+        Ok(Err(e)) => return Err(WireError::Lost(format!("Could not connect to the socket {}: {e}", crate::term::value(path)))),
+        Err(_) => return Err(WireError::Lost(format!("Could not connect to the socket {} within {} seconds.", crate::term::value(path), timeout.as_secs()))),
     };
     let cred =
-        stream.peer_cred().map_err(|e| WireError::Refused(format!("Chopmark could not learn which user serves the socket {path}: {e}. It sent nothing.")))?;
+        stream.peer_cred().map_err(|e| WireError::Refused(format!("Chopmark could not learn which user serves the socket {}: {e}. It sent nothing.", crate::term::value(path))))?;
     Ok(cred.uid())
 }
 
@@ -1336,10 +1336,10 @@ impl Conn {
                     )));
                 };
                 let stream =
-                    tokio::net::UnixStream::connect(path).await.map_err(|e| WireError::Lost(format!("Could not connect to the socket {path}: {e}")))?;
+                    tokio::net::UnixStream::connect(path).await.map_err(|e| WireError::Lost(format!("Could not connect to the socket {}: {e}", crate::term::value(path))))?;
                 // Before anything is read or sent (PLAN 6.4).
                 let cred = stream.peer_cred().map_err(|e| {
-                    WireError::Refused(format!("Chopmark could not learn which user serves the socket {path}: {e}. It sent nothing and closed it."))
+                    WireError::Refused(format!("Chopmark could not learn which user serves the socket {}: {e}. It sent nothing and closed it.", crate::term::value(path)))
                 })?;
                 if cred.uid() != expected {
                     return Err(WireError::Refused(format!(

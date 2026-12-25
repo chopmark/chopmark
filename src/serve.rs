@@ -38,13 +38,14 @@ fn ready_lines(
     let (port, init_port) = ports;
     let mut out = vec![Line::heading(format!("Chopmark {}", env!("CARGO_PKG_VERSION"))), Line::blank()];
     out.extend(note);
-    out.extend([Line::heading("Database"), Line::plain(format!("  {label}, {server}")), Line::blank(), Line::heading("Tables for the agent")]);
+    out.extend([Line::heading("Database"), Line::plain(format!("  {}, {server}", crate::term::label(label))), Line::blank(), Line::heading("Tables for the agent")]);
     if tables.is_empty() {
         out.push(Line::plain("  none"));
     }
-    let labels: Vec<String> = tables.iter().map(|t| t.label.clone()).collect();
+    // Names from the configuration: shown whole on their line, a character that does not show as its token.
+    let labels: Vec<String> = tables.iter().map(|t| crate::term::visible(&t.label)).collect();
     let left = crate::term::column_width(&labels, crate::init_common::TABLE_COLUMN_CAP);
-    for t in tables {
+    for (t, label) in tables.iter().zip(&labels) {
         let value = if !t.can.is_empty() {
             t.can.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
         } else if t.found {
@@ -52,7 +53,7 @@ fn ready_lines(
         } else {
             "nothing".to_string()
         };
-        out.extend(crate::term::row(2, &t.label, &value, left));
+        out.extend(crate::term::row(2, label, &value, left));
         for (actions, reason) in &t.why {
             out.extend(crate::init_common::note(&format!("{}: {reason}", crate::init_common::stopped(actions)), left));
         }
@@ -119,6 +120,10 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // From here on, a panic's message reaches serve's log only filtered (ruling B7).
     // A log line that cannot be written is dropped: it never ends serve (ruling P1A-17).
     std::panic::set_hook(panic_hook(crate::util::log_line));
+    // No name of Chopmark's in the directory is another entry's (ruling R6-16).
+    if let Some(why) = crate::config::entry_has_another_name(dir) {
+        return Err(why.into());
+    }
     // An install of an engine this build was made without is refused before any file is
     // touched, serve.lock included (audit R1-1); engine ids are matched exactly (R1-7).
     if let Some(why) = engine_not_built_in(&load_config(dir)?.0) {
@@ -127,6 +132,11 @@ pub async fn serve(dir: &Path, port: Option<u16>, program: &crate::term::Program
     // One serve per data directory: a second one would mark the first one's
     // in-flight change as interrupted and could report a wrong outcome.
     let _lock = lock_data_dir(dir)?;
+    // Records are read, written and removed in the changes folder: never through a link
+    // (design section 32).
+    if let Some(why) = crate::config::odd_changes(dir) {
+        return Err(why.into());
+    }
     // init --replace stopped while moving another database's records aside: settle that
     // first, or this directory's configuration and records may not belong together
     // (design section 17, finding 2).
@@ -282,22 +292,58 @@ fn stop_signals() -> impl std::future::Future<Output = ()> {
     }
 }
 
+/// Opens the lock file, or makes it, never through a link: the data directory can have come
+/// with a cloned repository, and the lock's holder writes into the file. What was opened is
+/// what is checked, not the path again. Nothing is written here.
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const WAY_ON: &str = "Chopmark's lock file is a plain file of its own, and Chopmark does not write into anything else. Look at what is there, and remove it if you did not put it there. Nothing was changed.";
+    let refused = |what: &str| format!("{} is {what}. {WAY_ON}", path.display());
+    // O_NONBLOCK: a named pipe is not waited on.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    // The file can appear or go between the two opens, when another chopmark starts.
+    let mut tries = 0;
+    let file = loop {
+        tries += 1;
+        let opened = match options.clone().open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => options.clone().create_new(true).open(path),
+            other => other,
+        };
+        match opened {
+            Ok(file) => break file,
+            Err(e) if tries < 10 && matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound) => continue,
+            // Refused already; the path is looked at only for the words.
+            Err(e) => {
+                let what = std::fs::symlink_metadata(path).ok().and_then(|m| crate::config::not_a_plain_file(m.file_type()));
+                return Err(what.map_or_else(|| format!("Could not open {}: {e}. Nothing was changed.", path.display()), refused));
+            }
+        }
+    };
+    let found = file.metadata().map_err(|e| format!("Could not look at {}: {e}. Nothing was changed.", path.display()))?;
+    if let Some(what) = crate::config::not_a_plain_file(found.file_type()) {
+        return Err(refused(what));
+    }
+    if found.nlink() > 1 {
+        return Err(refused("a hard link: the same file has another name too"));
+    }
+    // SAFETY: geteuid only reads the process's user id; it cannot fail.
+    let own = unsafe { libc::geteuid() };
+    if found.uid() != own {
+        return Err(refused(&format!("a file of another user (user id {}, and Chopmark runs as {own})", found.uid())));
+    }
+    Ok(file)
+}
+
 /// Holds an exclusive lock on `<dir>/serve.lock` for as long as the returned file is open.
 /// The operating system releases it when the process ends, however it ends.
 #[cfg(unix)]
 pub fn lock_data_dir(dir: &Path) -> Result<std::fs::File, String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     let path = dir.join("serve.lock");
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let mut file = open_lock_file(&path)?;
     // SAFETY: flock on a descriptor this function owns; it only takes or refuses an advisory lock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
@@ -371,6 +417,46 @@ mod tests {
         assert_eq!(platform_refusal(true), None);
         // On this machine (Unix), serve has its lock and starts.
         assert_eq!(platform_refusal(cfg!(unix)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_taken_on_a_plain_file_of_its_own_and_nothing_else() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = std::env::temp_dir().join(format!("chopmark-unit-{}", crate::util::hex(&crate::util::random_bytes::<6>())));
+        let outside = root.join("outside.txt");
+        let lock = root.join("data/serve.lock");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(&outside, "canary").unwrap();
+        let refused = |words: &str| {
+            let said = lock_data_dir(&root.join("data")).unwrap_err();
+            // No message here: the refusal names a file's owner, and a scanner
+            // reads a printed user id as a secret written to a log.
+            assert!(said.starts_with(&format!("{} is {words}", lock.display())));
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "canary");
+        };
+        symlink(&outside, &lock).unwrap();
+        refused("a link.");
+        std::fs::remove_file(&lock).unwrap();
+        symlink(root.join("nothing"), &lock).unwrap();
+        refused("a link.");
+        assert!(!root.join("nothing").exists());
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::hard_link(&outside, &lock).unwrap();
+        refused("a hard link: ");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        refused("a folder, not a plain file.");
+        std::fs::remove_dir(&lock).unwrap();
+        // Made new, private; then held; then, left behind, taken again.
+        let held = lock_data_dir(&root.join("data")).unwrap();
+        assert_eq!(std::fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
+        assert!(lock_data_dir(&root.join("data")).unwrap_err().starts_with("Another chopmark serve"));
+        drop(held);
+        std::fs::write(&lock, "a longer text than a process id\n").unwrap();
+        drop(lock_data_dir(&root.join("data")).unwrap());
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), format!("{}\n", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// serve's refusal of a configuration naming `engine`, and whether serve.lock was made.

@@ -2833,3 +2833,311 @@ Runs before the build, on Postgres 16, 17 and 18: PG-L4-13 to -15 fail (the func
 owner, in the preview and in the apply), PG-L4-16 fails (it ran as `chopmark_writer`, and the proposal was
 then refused for want of the row), PG-L4-17 fails (it ran as the tables' owner in the apply), and PG-L4-18
 passes and must keep passing.
+
+## The third audit's leads 4 and 6 (written before the fix)
+
+Lead 6: init in a cloned repository followed a link named `.chopmark/serve.lock` and wrote its process
+id over the file the link points to. Lead 4: MySQL init, given a socket and no `socket-peer-uid`, took
+the expected user from whoever listens there and then sent that listener the owner's login. (PG-L4 above is
+another lead, of the fixes' own review.) The wanted behaviour is the owner's. DD-L6-01 to -18 are in
+`../data-dir-links.test.ts` (Postgres), DD-L6-19 to -21 in `data-dir-links.test.ts` and MY-L4 in
+`socket-first-contact.test.ts`. New helpers: `../helpers/links.ts` and `helpers/other-user.ts`.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| DD-L6-01 | ../data-dir-links.test.ts | init in a git clone whose `.chopmark/serve.lock` is a link, with nothing listening at the address: refused, naming `serve.lock` as a link; the target keeps its content, mode and modification time | 6 |
+| DD-L6-02 | ../data-dir-links.test.ts | The same with a database that answers: nothing is made in the directory or the database | 6 |
+| DD-L6-03 | ../data-dir-links.test.ts | A link to a file that does not exist: refused, and the file is not made | 6 |
+| DD-L6-04 | ../data-dir-links.test.ts | A `serve.lock` with a second hard link: refused, and the file keeps its content | 6 |
+| DD-L6-05, -06 | ../data-dir-links.test.ts | A `serve.lock` that is a folder, or a named pipe: refused as not a plain file | 6 |
+| DD-L6-07 | ../data-dir-links.test.ts | `init --replace` with a linked `serve.lock`: refused; the directory and the roles' passwords stay | 6 |
+| DD-L6-08 | ../data-dir-links.test.ts | serve with a linked `serve.lock`: refused | 6 |
+| DD-L6-09 | ../data-dir-links.test.ts | `config.json.next` as a link, when `init --replace` moves records aside: refused, naming it; nothing is written through it, and the directory and the roles' passwords stay | 6 |
+| DD-L6-10, -11 | ../data-dir-links.test.ts | The same for a folder, and for a named pipe | 6 |
+| DD-L6-12 | ../data-dir-links.test.ts | `moving-aside.json` as a link to a file that does not exist: the same, and the file is not made | 6 |
+| DD-L6-13 | ../data-dir-links.test.ts | `moving-aside.json` as a named pipe: refused, naming it, with no wait on it | 6 |
+| DD-L6-14 | ../data-dir-links.test.ts | A plain `config.json.next` left by an interrupted run: `init --replace` goes on, and the left file is replaced, not written into | 6 |
+| DD-L6-15 | ../data-dir-links.test.ts | Control: a plain `moving-aside.json` left by an interrupted run still stops `init --replace` | 6 |
+| DD-L6-16 | ../data-dir-links.test.ts | No `--dir` and no `CHOPMARK_DIR`, and `.chopmark` is a link (to a folder; to nothing): refused, saying to pass `--dir`; nothing is written | 6 |
+| DD-L6-17 | ../data-dir-links.test.ts | Control: `--dir` or `CHOPMARK_DIR` that names a link to a folder works | 6 |
+| DD-L6-18 | ../data-dir-links.test.ts | Control: a first init, an init after a failed one that left a plain `serve.lock`, `init --replace` and serve | 6 |
+| DD-L6-19 | data-dir-links.test.ts | DD-L6-01 for the MySQL init over a socket; no login is sent | 6 |
+| DD-L6-20 | data-dir-links.test.ts | The same over TLS to a port where nothing listens | 6 |
+| DD-L6-21 | data-dir-links.test.ts | The same for a socket that does not exist and no `socket-peer-uid`: the link is what init names | 6 |
+| MY-L4-01 | socket-first-contact.test.ts | A socket served by init's own user, no `socket-peer-uid`: init goes on to the login and names the user and the uid | 4 |
+| MY-L4-02 | socket-first-contact.test.ts | The same with a real server: set up, the uid recorded, the user named | 4 |
+| MY-L4-03 | socket-first-contact.test.ts | A socket served by another user and no terminal (also with "yes" waiting in a pipe): no login bytes, not 0, and `socket-peer-uid=<uid>` named | 4 |
+| MY-L4-04 | socket-first-contact.test.ts | The same in a terminal: init asks before it sends anything, showing the socket, the user and the uid; "no" or an empty answer sends nothing | 4 |
+| MY-L4-05 | socket-first-contact.test.ts | The same, confirmed: init goes on to the login | 4 |
+| MY-L4-06 | socket-first-contact.test.ts | `init --replace`, no `socket-peer-uid`, another uid recorded: refused, naming the recorded uid; no login bytes; config.json stays | 4 |
+| MY-L4-07 | socket-first-contact.test.ts | Control: the same with an explicit `socket-peer-uid`: goes on | 4 |
+| MY-L4-08 | socket-first-contact.test.ts | Control: `init --replace` where the recorded uid is the socket's user | 4 |
+| MY-L4-09, -10 | socket-first-contact.test.ts | Controls: the right `socket-peer-uid` sets Chopmark up; a wrong one is refused with no login bytes | 4 |
+
+MY-L4-03 to -05 run the listener as `nobody` through `sudo -n`, and skip where that does not work.
+
+### Runs (leads 4 and 6, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-01, -02, -04, -07, -08, -19 and -20 fail: the file outside held only a process id. DD-L6-03 fails:
+  the link's target was made.
+- DD-L6-05 and -06 fail on the message alone: init refused already, with the system's error ("Is a
+  directory", "Operation not supported"). DD-L6-21 fails on the message alone: init names the socket, as it
+  looks at the socket before it takes the lock, and the file outside is not touched.
+- DD-L6-09 fails: the new configuration, with both roles' passwords, was in the file outside. DD-L6-10
+  fails: init ran its SQL, gave the roles new passwords, and only then failed, without naming the entry.
+  DD-L6-11 fails: after its SQL, init waited on the pipe until the test ended it. DD-L6-12 fails: the
+  link's target was made. DD-L6-13 fails: init waited on the pipe. DD-L6-14 fails: init wrote into the left
+  file. DD-L6-16 fails: init ended with 0 and set Chopmark up through the link.
+- MY-L4-01 and -02 fail: init went on and named no user. MY-L4-06 fails: the listener got the password.
+- MY-L4-03 to -05 skip on this machine, so they were not observed with a real second user. In a simulation
+  outside the repository (init was told that the listener is `nobody`), all three fail: the listener got the
+  password, and nothing was asked. Against a stand-in that asks as wanted, they pass.
+- The controls pass: DD-L6-15, -17 and -18, MY-L4-07 to -10.
+
+## The third audit's lead 5 (written before the fix)
+
+The Claude plugin, the Cursor plugin and the Gemini extension start the server with npx, in a folder the
+host chooses. When that is the open project, the project's files choose what runs. The wanted behaviour is
+the owner's: npm's working folder is never the open project. These are not conformance tests: they need no
+build and no database, so they live in `tools/plugin-launch.test.mjs`, and `AFTER_BASELINE` does not name them.
+
+```sh
+node --test tools/plugin-launch.test.mjs
+```
+
+PL-L5-11 to -18 start the real package from the public npm registry, once for each of the three, with an empty
+home and npm cache, and with `version` in the place of `mcp`. They skip when the registry cannot be reached or
+the version in `Cargo.toml` is not published yet. `CHOPMARK_TEST_NPM=reachable` makes the first a failure,
+`CHOPMARK_TEST_NPM=required` both. The other cases need no network.
+
+| Case | Where | What it pins |
+| --- | --- | --- |
+| PL-L5-01, -02, -03 | tools/plugin-launch.test.mjs | Claude, Cursor, Gemini: the launch line, started with a project open, starts npx in a folder outside that project (a stand-in for npx writes its folder down) |
+| PL-L5-04 | tools/plugin-launch.test.mjs | Claude, with no `CLAUDE_PLUGIN_ROOT`: the same |
+| PL-L5-05 | tools/plugin-launch.test.mjs | Control: each launch line gives npx the version in `Cargo.toml` once, and ends with `mcp` |
+| PL-L5-06, -07 | tools/plugin-launch.test.mjs | The Claude and the Cursor README say that npx starts outside the project, that your own npm settings still apply, and that `npx chopmark init` or `serve` typed in a project reads its `.npmrc` and `node_modules`, so only in a project you trust |
+| PL-L5-08 | tools/plugin-launch.test.mjs | The Claude README does not say that nothing is installed from `package-lock.json` |
+| PL-L5-09 | tools/plugin-launch.test.mjs | `README.md` or `docs/NOTES.md` says the limit of `npx chopmark init` and `serve` typed in a project |
+| PL-L5-10 | tools/plugin-launch.test.mjs | Control: each manifest has one server, chopmark, with a command and arguments |
+| PL-L5-11 | tools/plugin-launch.test.mjs | Control: from an empty project, the real package runs |
+| PL-L5-12 | tools/plugin-launch.test.mjs | Case A, the project has its own `node_modules/chopmark` of this version: the real package runs, not that one |
+| PL-L5-13 | tools/plugin-launch.test.mjs | Case A2, a file `node_modules/.bin/chopmark@<version>`: the same |
+| PL-L5-14 | tools/plugin-launch.test.mjs | Case B, `.npmrc` names another registry: npm does not ask it, and the real package runs |
+| PL-L5-15, -16 | tools/plugin-launch.test.mjs | Cases C and D, `.npmrc` sets `script-shell` or `node-options`: the project's program does not run, the real package does |
+| PL-L5-17, -18 | tools/plugin-launch.test.mjs | Cases E and F, `node_modules/.bin/sh` or `node_modules/.bin/node`: the same |
+
+`tools/listing-versions.mjs`, which CI runs, compares the version in each launch line with `Cargo.toml`. It now
+also finds the version inside a command line given to a shell.
+
+### Runs (lead 5, before the fix, on macOS with Node 22.23.3 and npm 10.9.9)
+
+- PL-L5-01 to -04 fail: npx started in the project's folder.
+- PL-L5-06, -07 and -09 fail: the sentences are not there. PL-L5-08 fails: the README says that the plugin
+  installs nothing from the lock file.
+- PL-L5-12, -13, -15, -16, -17 and -18 fail for all three: the project's file ran. In PL-L5-16 the real package
+  ran too. PL-L5-14 fails for all three: npm asked the project's registry, where nothing listens, and ended with 1.
+- The controls pass: PL-L5-05, -10 and -11.
+- On a copy with the launch lines and sentences as wanted, all pass.
+
+Runs after the fix (same machine, with `CHOPMARK_TEST_NPM=reachable`): 34 checks, 34 pass, none skipped, in 22 to 27 s (two runs).
+
+## The third audit's leads 4 and 6, second round (after an independent review; written before the build)
+
+The review found more of the same class. A repository could still bring a link at the project's `.gitignore`
+and `.mcp.json` or at `.chopmark/changes`, a `.chopmark/.gitignore` that ignores nothing, a
+`moving-aside.json` that names a folder elsewhere, and a `config.json` whose recorded user id answered init's
+question for the person. The question also took an answer typed before it was shown. And MySQL init said
+"Nothing was changed" after its SQL had run. The wanted behaviour is the owner's.
+
+| Case | Where | What it pins | Lead |
+| --- | --- | --- | --- |
+| DD-L6-22 | ../data-dir-links.test.ts | A first init with `.chopmark/changes` a link to a folder outside: refused, naming it, before any SQL; the folder stays as it was | 6 |
+| DD-L6-23 | ../data-dir-links.test.ts | The same for a link to nothing: no roles are made, and the folder is not made | 6 |
+| DD-L6-24, -25 | ../data-dir-links.test.ts | The same for a link to a file, and for a plain file | 6 |
+| DD-L6-26 | ../data-dir-links.test.ts | `init --replace` with a linked `changes`: refused; the configuration and the roles' passwords stay | 6 |
+| DD-L6-27 | ../data-dir-links.test.ts | serve with a `changes` that is a link to a folder, a link to nothing or a plain file: refused, and no old record outside is removed | 6 |
+| DD-L6-28 | ../data-dir-links.test.ts | Control: an ordinary `changes` folder with init, `init --replace` and serve | 6 |
+| DD-L6-29 | ../data-dir-links.test.ts | A planted `.chopmark/.gitignore` with `!*`: replaced, not written into, and init says so; `git add -A` stages neither the configuration nor the lock file | 6 |
+| DD-L6-30 | ../data-dir-links.test.ts | A `.chopmark/.gitignore` that is a link to a file, a link to nothing or a folder: init and `init --replace` refuse, naming it, before any SQL | 6 |
+| DD-L6-31 | ../data-dir-links.test.ts | git tracks `.chopmark/config.json`: `init --replace` warns, and says that it holds the roles' passwords | 6 |
+| DD-L6-32 | ../data-dir-links.test.ts | Control: git ignores it: no warning, and Chopmark's own `.gitignore` is left alone | 6 |
+| DD-L6-33 | ../data-dir-links.test.ts | A `moving-aside.json` whose folder is not one Chopmark makes (`..`, a separator, a whole path elsewhere, another name, empty): init refuses, says that Chopmark did not write it, and prints no command for it | 6 |
+| DD-L6-34 | ../data-dir-links.test.ts | Control: the folder as Chopmark writes it, a whole path in the data directory: the commands are given as before | 6 |
+| DD-L6-35 | ../data-dir-links.test.ts | No `--dir` and no `CHOPMARK_DIR`, and `.chopmark` is a link: serve refuses, saying to pass `--dir` | 6 |
+| DD-L6-36 | ../data-dir-links.test.ts | Control: serve with `--dir` or `CHOPMARK_DIR` that names a link to a folder | 6 |
+| DD-L6-37, -38 | ../project-files.test.ts | The project's `.gitignore` is a link to a file outside, or to nothing: the link and the target stay (the missing one is not made), init gives the line to add, writes `.mcp.json` and exits 0 | 6 |
+| DD-L6-39 | ../project-files.test.ts | `.mcp.json` is a link to a JSON file outside: the link and the file stay, nothing of the file is copied or shown, init gives the address and the token to add and exits 0 | 6 |
+| DD-L6-40 | ../project-files.test.ts | The same for a link to nothing: the file is not made | 6 |
+| DD-L6-41 | ../project-files.test.ts | Links to a named pipe and to a file that is not JSON: the targets are not opened | 6 |
+| DD-L6-42, -43 | ../project-files.test.ts | `.gitignore` or `.mcp.json` is itself a folder, or a named pipe: left as it is, init says what to add and exits 0 | 6 |
+| DD-L6-44 | ../project-files.test.ts | Plain files are replaced, not written into; their other content and the mode of `.gitignore` stay | 6 |
+| DD-L6-45 | ../project-files.test.ts | Control: neither file is there: both are written, and `init --replace` adds no second line | 6 |
+| DD-L6-46 | data-dir-links.test.ts | MySQL init and `init --replace` with a linked `changes`: refused, and no login is sent | 6 |
+| DD-L6-47 | data-dir-links.test.ts | DD-L6-37 and -39 together for MySQL init | 6 |
+| DD-L6-48 | data-dir-links.test.ts | DD-L6-29 and -31 for MySQL init | 6 |
+| DD-L6-49 | data-dir-links.test.ts | Control: MySQL init with ordinary files in a git repository | 6 |
+| MY-L4-11 | socket-first-contact.test.ts | `init --replace`, no terminal, and `config.json` records the other user who serves the socket: refused, naming `socket-peer-uid=<uid>` and that it is the recorded one; no login bytes | 4 |
+| MY-L4-12 | socket-first-contact.test.ts | The same in a terminal: init asks first and says that it is the recorded one; "no" sends nothing, a yes goes on | 4 |
+| MY-L4-13, -14 | socket-first-contact.test.ts | "yes", or "no", typed before the question is shown is thrown away; the answer after it counts | 4 |
+| MY-L4-15 | socket-first-contact.test.ts | Standard output in a file: the question is on the terminal, not in the file, and is answered there | 4 |
+| MY-L4-16 | socket-first-contact.test.ts | Standard input is a terminal but not the controlling one: refused as without a terminal | 4 |
+| MY-L4-17 | socket-first-contact.test.ts | Control: "yes" in a pipe while the person's terminal is there is no answer | 4 |
+| MY-MSG-01 to -06 | init-after-sql.test.ts | init's connection is lost after its last GRANT, at six different checks: init does not say "Nothing was changed", says that the accounts or grants are there, and says to run init again | |
+| MY-MSG-07 | init-after-sql.test.ts | Control: the connection is lost before the SQL: "Nothing was changed.", and no account is made | |
+
+MY-L4-11 to -17 need the listener of another user, as MY-L4-03 to -05 do, and skip without it. MY-L4-03 now runs
+init without a controlling terminal, so that it means the same on a person's machine as in CI. On every machine,
+the unit test `who_may_be_sent_the_owners_login` in `src/engine/mysql/peer.rs` pins the decision: its row for a
+recorded user that is not init's own said "go on" in round one, and now says "ask", or "refuse" with no terminal.
+
+### Runs (second round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-22 to -25 fail: init made the roles (and in -23 then failed after its COMMIT). DD-L6-26 fails: the roles
+  got new passwords. DD-L6-27 fails: serve removed the old record in the folder outside. DD-L6-46 fails: init
+  went on to the login.
+- DD-L6-29 fails: `git add -A` staged `config.json` and `serve.lock`. DD-L6-30 fails: init went on. DD-L6-31
+  fails: no warning. DD-L6-48 fails: the planted file stayed. DD-L6-33 fails: init printed `rm` and `rmdir` for
+  the folder outside. DD-L6-35 fails: serve started.
+- DD-L6-37 and -47 fail: init wrote the ignore line into the file outside. DD-L6-38 fails: init made the file
+  outside. DD-L6-39 fails: the JSON of the file outside was in the new `.mcp.json`. DD-L6-40 fails: the link was
+  replaced. DD-L6-41 and -43 fail: init waited on the pipe until the test ended it. DD-L6-42 fails: init ended
+  with 1 after its SQL. DD-L6-44 fails: `.gitignore` was written into.
+- MY-MSG-01 to -06 fail: "Nothing was changed.", with both accounts there. The unit test in `peer.rs` fails.
+- MY-L4-11 to -17 skip on this machine, so they were not observed with a real second user. In a simulation
+  outside the repository (init was told that the listener is `nobody`): -11, -12, -13 and -16 fail, as the
+  listener got the password; -14 fails, as init took the early "no"; -15 fails, as the question was in the file;
+  -17 passes. Against a stand-in that asks as wanted, all seven pass, and so do MY-L4-03 to -05.
+- The other controls pass: DD-L6-28, -32, -34, -36, -45 and -49, and MY-MSG-07. So do all cases of round one
+  that ran.
+
+Runs after the fix, on the same machine: DD-L6-22 to -49 and MY-MSG-01 to -07 pass, with round one's cases. MY-L4-03
+to -05 and -11 to -17 skip here, and pass in the simulation. The simulation first failed -16: its wrapper ran
+`/bin/sh`, which takes the terminal it is given as its controlling one. With a wrapper that does not, -16 passes.
+
+## The third audit's leads 4 and 6, third round (after a second independent review; written before the build)
+
+The second review found that the protections of the writes and of the login hold. But the warning that git could
+record a secret could be avoided, text of a planted `moving-aside.json` reached the terminal, and a failure after
+init's SQL did not say that the passwords were changed. The rulings are the owner's: R6-10 (init warns unless git
+clearly says that the file is ignored and not tracked), R6-11 (a project file init cannot use does not hide the
+outcome), R6-12 (the data directory always has Chopmark's own `.gitignore`), R6-13 (nothing of a
+`moving-aside.json` is printed unchecked) and R-MSG-2 (a failure after the SQL says what was changed).
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| DD-L6-50, -51 | ../data-dir-links.test.ts | git tracks `.chopmark/CONFIG.JSON`, or `.Chopmark/config.json`, on a disk that does not tell letter case apart: `init --replace` warns, and the command it gives works when pasted | R6-10 |
+| DD-L6-52 | ../data-dir-links.test.ts | init in a subfolder that looks like a bare repository, where the outer repository tracks the configuration: init warns, does not say "no git repository", and git runs no program the folder names | R6-10 |
+| DD-L6-53 | ../data-dir-links.test.ts | Records are moved aside and the data directory had no `.gitignore`: it has Chopmark's own afterwards, and `git add --all` stages nothing of the directory | R6-12 |
+| DD-L6-54 | ../data-dir-links.test.ts | A `moving-aside.json` that does not parse, in six ways: init and serve each give one fixed message that names the file, with no text of it and no parse error | R6-13 |
+| DD-L6-55 | ../data-dir-links.test.ts | `from` and `to` hold sentences, or names of the usual form that are not this directory's: neither init nor serve prints them | R6-13 |
+| DD-L6-56 | ../data-dir-links.test.ts | Format 2, a `startedAt` that is no time, or a field more: no commands, and nothing of the file is printed | R6-13 |
+| DD-L6-57 | ../data-dir-links.test.ts | Control: a move that truly stopped half-way gets the commands that finish and undo it, from init and serve | R6-13 |
+| DD-L6-58, -59, -60 | ../data-dir-links.test.ts | After init's COMMIT the configuration cannot be saved, the directory's `.gitignore` cannot be written, or the records cannot be moved: init says that the roles' passwords were already changed, that the data directory does not hold them, and to run `init --replace` again | R-MSG-2 |
+| DD-L6-61 | ../project-files.test.ts | git tracks `.MCP.JSON` on a disk that does not tell letter case apart: as DD-L6-50 | R6-10 |
+| DD-L6-62 | ../project-files.test.ts | As DD-L6-52, for `.mcp.json` | R6-10 |
+| DD-L6-63 | ../project-files.test.ts | The same folder with no repository around it: not "no git repository"; the cautious warning for both files, with what each holds and how to check | R6-10 |
+| DD-L6-64 | ../project-files.test.ts | The repository's `.gitignore` is a link, and the one in the subfolder lists `.mcp.json` and undoes that: init warns | R6-10 |
+| DD-L6-65 | ../project-files.test.ts | git cannot be run in a repository, or `.git` leads nowhere: the cautious warning for both files | R6-10 |
+| DD-L6-66 | ../project-files.test.ts | Control: init and `init --replace` in a fresh repository, in a folder of one, and outside any: no warning; "no git repository" only outside | R6-10 |
+| DD-L6-67 | ../project-files.test.ts | git tracks the configuration and `.mcp.json` holds `[]`: the file stays, init gives the entry, its closing lines and the warning, and exits 0 | R6-11 |
+| DD-L6-68 | ../project-files.test.ts | `.mcp.json` is not JSON, not UTF-8, has an `mcpServers` that is no object, or cannot be read: the same, and its content is not shown | R6-11 |
+| DD-L6-69 | ../project-files.test.ts | A Latin-1 `.gitignore` in an ordinary repository: it stays, init gives the line, warns about `.mcp.json` with the token, and exits 0 | R6-11 |
+| DD-L6-70 | ../project-files.test.ts | The same where git tracks the configuration: both warnings | R6-11 |
+| DD-L6-71 | ../project-files.test.ts | A `.gitignore` that cannot be read: as DD-L6-69 | R6-11 |
+| DD-L6-72 | ../project-files.test.ts | The project folder cannot be written: neither file is made, init gives both by hand and exits 0 | R6-11 |
+| DD-L6-73 | data-dir-links.test.ts | DD-L6-52 and -62 together for MySQL init | R6-10 |
+| DD-L6-74 | data-dir-links.test.ts | DD-L6-67 and -70 together for MySQL init | R6-11 |
+| DD-L6-75 | data-dir-links.test.ts | DD-L6-53 for MySQL init | R6-12 |
+| MY-MSG-08, -09, -10 | init-after-sql.test.ts | DD-L6-58 to -60 for MySQL init: the accounts' passwords | R-MSG-2 |
+
+DD-L6-50, -51 and -61 skip where the temporary folder tells letter case apart, as on Linux. DD-L6-71, -72 and one
+part of -68 need a user other than root. The cautious warning is looked for in the ruling's words, "could not
+confirm that `<file>` is kept out of git". Where a case accepts either form, a clear answer that git tracks the
+file, or does not ignore it, is as good.
+
+No case reaches two failures of a move that come after the new configuration is in place: the flush of the folder,
+and removing the marker. The data directory does hold the new passwords then, so the words of R-MSG-2 would not be
+true there. The unit tests in `src/replace.rs` cover those steps.
+
+### Runs (third round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-50 and -61 fail: no warning. DD-L6-51 fails: "pathspec '.chopmark/config.json' did not match any files".
+- DD-L6-52 fails: no warning about the configuration. DD-L6-62, -63 and -73 fail: "no git repository". DD-L6-64 and
+  -65 fail: no warning.
+- DD-L6-53 and -75 fail: no `.gitignore` in the data directory.
+- DD-L6-54 fails: the planted sentence is in the parse error. DD-L6-55 fails: the sentences in `from` and `to` are
+  printed. DD-L6-56 fails: the file is taken for Chopmark's own, and commands are given.
+- DD-L6-58 to -60 and MY-MSG-08 to -10 fail: the error names the file or the folder, and says nothing of the
+  passwords, which were changed.
+- DD-L6-67 to -72 and -74 fail: init exits 1 and names only the file it could not use.
+- The controls DD-L6-57 and -66 pass, and so do all cases of the first two rounds in these files.
+
+Runs after the fix, on the same machine: DD-L6-50 to -75 and MY-MSG-08 to -10 pass, with the cases of the first two
+rounds in these files. The cases of `socket-first-contact.test.ts` that need a listener of another user skip here.
+
+## The third audit's leads 4 and 6, fourth round (after a final check; written before the build)
+
+The final check found that the third round closes what it was for, and four things around it. Commands in the cautious
+warning ran a program that a cloned folder names, when a person pasted them. Only one of two tracked names of a file
+was named. The token could be written under a name that the ignore line does not match. Text of a planted
+`config.json` read as a sentence of Chopmark's own. The rulings are the owner's: R6-14 (the cautious warning gives no
+command), R6-15 (every tracked name is named), R6-16 (no secret is written under a name the disk treats as another
+entry's) and R6-17 (a value from `config.json` is shown as a value, and a command names exactly the path).
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| DD-L6-63, -65 | ../project-files.test.ts | Changed from the third round: the cautious warning had to say how to check; now init gives no git command and no setting for git's environment | R6-14 |
+| DD-L6-76 | ../data-dir-links.test.ts | git tracks `.chopmark/CONFIG.JSON` and `.chopmark/config.json`, one file on this disk: `init --replace` names both, each with its command; after both, `git add -u` and `git add -A` stage nothing secret | R6-15 |
+| DD-L6-77 | ../data-dir-links.test.ts | An entry that the disk takes for `config.json`, `changes`, `serve.lock` or `.gitignore` (letter case, a ligature, a long s): init refuses before any SQL, naming it, and changes nothing | R6-16 |
+| DD-L6-78 | ../data-dir-links.test.ts | `.Chopmark` under the default path: init, `init --replace` and serve refuse, naming it | R6-16 |
+| DD-L6-79 | ../data-dir-links.test.ts | serve refuses the entries of DD-L6-77 | R6-16 |
+| DD-L6-80 | ../data-dir-links.test.ts | Control: on a disk that keeps the names apart, all of them are other files; init, `init --replace` and serve work and leave them alone | R6-16 |
+| DD-L6-81 | ../data-dir-links.test.ts | Control: `--dir` that names `.Chopmark` as the disk holds it works | R6-16 |
+| DD-L6-82 | ../data-dir-links.test.ts | serve's error for an engine it does not know: the planted name is in double quotes, with U+2800 as a token | R6-17 |
+| DD-L6-83 | ../data-dir-links.test.ts | serve's error for settings of an earlier version: the same for trigger, column and table names | R6-17 |
+| DD-L6-84 | ../data-dir-links.test.ts | "Earlier records" of `init --replace`: the same for the old database name, label and server identifier | R6-17 |
+| DD-L6-85 | ../data-dir-links.test.ts | "it was set up for ..." after a move that stopped, from init and serve: a planted label is in double quotes, a blank character as its token; an ordinary label reads as before | R6-17 |
+| DD-L6-86 | ../data-dir-links.test.ts | serve that starts writes U+2800 in the label as a token. Whether the label there is in double quotes is not pinned | R6-17 |
+| DD-L6-87 | ../project-files.test.ts | A cloned subfolder looks like a bare repository and names a pager program: init says what it saw (`HEAD`, `objects`, `refs`), that git there would use the folder's own configuration, and what to do first; no command | R6-14 |
+| DD-L6-88 | ../project-files.test.ts | As DD-L6-76 for `.mcp.json` with `.MCP.JSON`, and with a name that has a long s | R6-15 |
+| DD-L6-89 | ../project-files.test.ts | An entry `.MCP.JSON`, or one with a long s, tracked or not: init leaves it, writes no token there, names it, gives the entry to add and exits 0 | R6-16 |
+| DD-L6-90 | ../project-files.test.ts | Control: on a disk that keeps the names apart, init writes `.mcp.json` and leaves `.MCP.JSON` | R6-16 |
+| DD-L6-91 | ../project-files.test.ts | Control: a folder name with quotes, spaces and shell syntax, or a dash first: each command, pasted, names exactly the file | R6-17 |
+| DD-L6-92 | ../project-files.test.ts | A folder name with a line break or a control character: no command, and init says to do it by hand | R6-17 |
+| DD-L6-93 | ../project-files.test.ts | A folder name with U+2800, U+00A0 or U+202E: a command that is given works; without one, init says to do it by hand | R6-17 |
+| DD-L6-94 | data-dir-links.test.ts | DD-L6-63 for MySQL init | R6-14 |
+| DD-L6-95 | data-dir-links.test.ts | MySQL init refuses `.chopmark/CONFIG.JSON` and `.Chopmark`, and sends no login | R6-16 |
+| DD-L6-96 | data-dir-links.test.ts | DD-L6-84 for MySQL init, for the database name | R6-17 |
+| DD-L6-97 | data-dir-links.test.ts | DD-L6-89 for MySQL init, for `.MCP.JSON` | R6-16 |
+
+A unit test in `src/term.rs` pins the characters that are written as tokens. DD-L6-76 to -79, -88, -89, -95 and -97
+skip, or leave out a name, where the disk takes the names for different files. DD-L6-80 and -90 run only there.
+
+DD-L6-50 and -51 of the third round still expect a warning and exit 0 where the disk itself holds `CONFIG.JSON` or
+`.Chopmark`. R6-16 says that init refuses there, so those two have to change with the fix. So do the expectations in
+`init.test.ts`, `init-replace-order.test.ts`, `identity.test.ts` and `mysql/identity-review.test.ts` that hold a name or
+a label without double quotes.
+
+### Runs (fourth round, before the fix, on macOS with Postgres 17 and MySQL 26.10)
+
+- DD-L6-63, -65, -87 and -94 fail: init prints `git ls-files` and `git check-ignore` to paste, in a folder that looks
+  like a repository with `GIT_CONFIG_COUNT=1 ...` before them.
+- DD-L6-76 and -88 fail: only one of the two names is in the warning, with one command.
+- DD-L6-77, -78 and -79 fail in every part: init ends with 0, and serve starts. DD-L6-95 fails: init goes on to the
+  login. DD-L6-89 and -97 fail: the token is in `.MCP.JSON`, or in the name with a long s.
+- DD-L6-82 fails for U+2800 only: ordinary spaces are in double quotes already. DD-L6-83, -84, -85 and -96 fail: the
+  values have no double quotes, and U+2800 is printed as it is. DD-L6-86 fails: so it is in serve's first lines.
+- DD-L6-92 fails: the command holds `<U+000A>`, `<U+001B>` or `<U+0007>`. DD-L6-93 fails for U+202E only, for the same
+  reason; its other two parts pass, and a command that shows the new tokens would break them.
+- The unit test in `src/term.rs` fails for each character that is new in the list. It was compiled and run apart from
+  the crate, with the functions it calls.
+- The controls DD-L6-81 and -91 pass, and so do all other cases in these files. DD-L6-80 and -90 were skipped: they
+  have not run yet, and need a disk that tells the names apart.
+- One of the two whole runs of `data-dir-links.test.ts` was ended by the runner's limit of 180 seconds, after the last
+  case. The other took 65 seconds.
+
+Runs after the fix, on the same machine: DD-L6-63, -65, -76 to -79, -81 to -84, -86 to -89 and -91 to -97 pass, with the
+cases of the rounds before. DD-L6-80 and -90 skip here. DD-L6-50 and -51 were changed as said above: git still tracks the
+other name, and the disk now holds the exact one. DD-L6-85 was written before R6-17 was narrowed to
+leave ordinary values as they were; its ordinary half was then changed to expect the label unquoted, as
+`init-replace-order.test.ts` also expects, and it passes. The older tests named above therefore did not have to change.

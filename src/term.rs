@@ -8,8 +8,10 @@
 // Every line goes out through a Printer. Its text is passed through `visible`
 // before it is written, so a name, a message or a path from the database or from a
 // file cannot move the cursor, clear the screen or start a line of its own: a
-// control character, or a character that reorders text, is written as a token such
-// as <U+001B>. Prose is wrapped when it is written, to the width of that stream.
+// control character, or a character that reorders text or does not show, is written as
+// a token such as <U+001B>. In a line that is not prose (a command, a path or SQL to
+// copy) a character that only does not show is kept, so that what is copied is what was
+// meant. Prose is wrapped when it is written, to the width of that stream.
 // Escape codes are added last, and only by this module.
 
 use std::io::{IsTerminal, Write};
@@ -42,6 +44,12 @@ impl Style {
     pub fn out() -> Style {
         static OUT: OnceLock<Style> = OnceLock::new();
         *OUT.get_or_init(|| for_stream(std::io::stdout().is_terminal(), 1))
+    }
+
+    /// The style of an open terminal that is neither.
+    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+    pub fn of_terminal(fd: i32) -> Style {
+        for_stream(true, fd)
     }
 
     /// The style of standard error, decided once, apart from standard output.
@@ -104,19 +112,31 @@ pub fn utf8_locale(lc_all: Option<&str>, lc_ctype: Option<&str>, lang: Option<&s
 
 /// Characters that are written as a token: every control character (line breaks,
 /// tabs and escapes included), the characters that reorder text on screen, and the
-/// Unicode line and paragraph separators.
+/// Unicode line and paragraph separators. The review page and the SQL quoting use this
+/// set; what the terminal shows of a name or a sentence uses the wider `hidden`.
 pub fn needs_token(c: char) -> bool {
     c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-/// The one function every text passes through on its way to the terminal: each
-/// character of `needs_token` becomes `<U+XXXX>`. A text that holds no such
-/// character is unchanged, so applying it twice is the same as once, and a message
-/// built with `quoted` (for the agent and for the terminal alike) passes as it is.
+/// Characters a person cannot see for what they are: those of `needs_token`, and those that
+/// show as blank or not at all (`page::is_unseen`). With them a name could read as a sentence
+/// with gaps, or as another name (ruling R6-17).
+pub fn hidden(c: char) -> bool {
+    needs_token(c) || crate::page::is_unseen(c)
+}
+
+/// The one function every text passes through on its way to the terminal: each character that
+/// is `hidden` becomes `<U+XXXX>`. A text that holds no such character is unchanged, so
+/// applying it twice is the same as once, and a message built with `quoted` (for the agent and
+/// for the terminal alike) passes as it is.
 pub fn visible(text: &str) -> String {
+    tokens(text, hidden)
+}
+
+fn tokens(text: &str, as_token: fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if needs_token(c) {
+        if as_token(c) {
             out.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
             out.push(c);
@@ -126,10 +146,29 @@ pub fn visible(text: &str) -> String {
 }
 
 /// A name from the database as a message shows it, to a person or to the agent: in
-/// double quotes, inner double quotes doubled, and every character of `needs_token`
-/// as its token.
+/// double quotes, inner double quotes doubled, and every `hidden` character as its token.
 pub fn quoted(name: &str) -> String {
     format!("\"{}\"", visible(name).replace('"', "\"\""))
+}
+
+/// Whether a value can stand in a sentence without quotes: it cannot read as more than one word.
+fn ordinary(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:/@".contains(&b))
+}
+
+/// A value from `config.json`, the marker or a record, in a sentence for the terminal: as it is
+/// when it is ordinary, else `quoted`. Such a file can come with a cloned repository, so its text
+/// is never shown as words of Chopmark's own (ruling R6-17).
+pub fn value(text: &str) -> String {
+    if ordinary(text) { text.to_string() } else { quoted(text) }
+}
+
+/// The label of a database, `<name> on <host>:<port>`, by the same rule: it stays without quotes
+/// when it has the form Chopmark gives it and each of its values is ordinary.
+pub fn label(text: &str) -> String {
+    let address = |place: &str| place.strip_prefix('[').and_then(|p| p.split_once("]:")).is_some_and(|(ip, port)| ordinary(ip) && ordinary(port));
+    let own_form = |(name, place): (&str, &str)| ordinary(name) && (ordinary(place) || address(place) || place == "localhost (socket)");
+    if text.split_once(" on ").is_some_and(own_form) { text.to_string() } else { value(text) }
 }
 
 /// How many columns a text takes once it is visible (one per character).
@@ -191,6 +230,9 @@ impl Line {
     /// The line as it is written, as one or more lines without their line breaks:
     /// wrapped when it is prose, every piece made visible, then styled.
     pub fn render_lines(&self, style: Style) -> Vec<String> {
+        // A line that is not prose can be there to be copied (a command, SQL, JSON): a character
+        // that only does not show stays in it, or the copy would name something else.
+        let visible = |text: &str| tokens(text, if self.hang.is_some() { hidden } else { needs_token });
         let lead = visible(&self.lead);
         let Some(hang) = self.hang.filter(|_| lead.chars().count() + 20 <= style.width) else {
             let mut out = lead;
@@ -638,6 +680,17 @@ mod tests {
         let stripped = styled.replace("\x1b[1m", "").replace("\x1b[32m", "").replace("\x1b[0m", "");
         assert_eq!(stripped, plain, "styling adds codes and nothing else");
         assert!(!styled.contains("\x1b[2m"), "no dim");
+    }
+
+    /// Ruling R6-17: a name made of these would read as a sentence with gaps, or as another name.
+    #[test]
+    fn a_character_that_shows_as_blank_or_not_at_all_is_a_token() {
+        let blank = ['\u{A0}', '\u{1680}', '\u{2800}', '\u{3000}', '\u{3164}', '\u{FEFF}', '\u{061C}'];
+        let ranges = ['\u{2000}'..='\u{200F}', '\u{2028}'..='\u{202F}', '\u{205F}'..='\u{2064}', '\u{2066}'..='\u{2069}'];
+        let missed: Vec<String> = blank.into_iter().chain(ranges.into_iter().flatten()).filter(|c| visible(&format!("a{c}b")) != format!("a<U+{:04X}>b", *c as u32)).map(|c| format!("U+{:04X}", c as u32)).collect();
+        assert!(missed.is_empty(), "written as they are: {}", missed.join(" "));
+        assert_eq!(quoted("run\u{2800}this"), "\"run<U+2800>this\"");
+        assert_eq!(visible("two words, \u{4f60}\u{597d}"), "two words, \u{4f60}\u{597d}", "an ordinary space and other letters are kept");
     }
 
     #[test]

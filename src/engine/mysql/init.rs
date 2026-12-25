@@ -21,22 +21,21 @@
 // After the SQL: the marker tables and the mark as made, the accounts as made, both accounts
 // log in over the same channel and pass their own checks of reach, and the configuration is
 // written (version 2, engine "mysql"), with the user id of the socket's peer when init
-// connected over a socket (it is learned here, the first time, and checked on every
+// connected over a socket (agreed on before the first login, in peer.rs, and checked on every
 // connection after).
 
 use super::catalog::{self, TableShape, read_table, support};
 use super::conn::{self, Account, rows};
 use super::sql::{qualified, table_label, text};
-use super::url::{MySqlUrl, Place};
+use super::url::MySqlUrl;
 use crate::config::{Config, Limits, Roles, TableSettings, config_path, process_env};
 use crate::init_common::*;
 use crate::model::Action;
 use crate::passphrase::{MIN_PASSPHRASE_LENGTH, hash_passphrase, long_enough};
 use crate::prompt::Io;
-use crate::term::{Line, Printer, Refusal, columns, wrap};
+use crate::term::{Line, Printer, Refusal, wrap};
 use crate::util::{now_iso, random_token, sha256_hex, shell_word, uuid_v4};
 use serde::Serialize;
-use std::path::Path;
 use std::time::Duration;
 
 struct Statement {
@@ -236,12 +235,6 @@ fn config_text(config: &Config) -> Result<String, String> {
     Ok(text)
 }
 
-fn save(dir: &Path, config: &Config) -> Result<(), String> {
-    crate::config::ensure_data_dir(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let text = config_text(config)?;
-    crate::config::write_atomic(&config_path(dir), text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", config_path(dir).display()))
-}
-
 fn could_not_connect(url: &MySqlUrl, e: &conn::OpenError) -> Refusal {
     let said = e.to_string();
     let detail = match e {
@@ -273,21 +266,20 @@ pub async fn init(options: &InitOptions, io: &Io) -> Result<i32, Refusal> {
     let url_text = options.database_url.clone().unwrap_or_default();
     // The address is read, and any form plan 6.4 does not allow refused, before anything
     // connects or is printed.
-    let mut url = MySqlUrl::parse(url_text.trim()).map_err(|e| Refusal(crate::term::error_text(&e)))?;
+    let url = MySqlUrl::parse(url_text.trim()).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let out = Printer::out();
     out.line(Line::heading(format!("Chopmark {} setup", env!("CARGO_PKG_VERSION"))));
     STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Over a socket, the user id of the process serving it, learned now and checked on every
-    // connection after (A10).
-    if let Place::Socket { path, peer_uid: None } = &url.place {
-        let uid = super::wire::socket_peer_uid(path, Duration::from_secs(10)).await.map_err(|e| Refusal(crate::term::error(&format!("Could not reach the socket {path}."), &format!("{e} Nothing was changed."))))?;
-        url = url.with_peer_uid(uid);
-    }
     let limits = Limits::default().with_environment(&process_env)?;
+    // The data directory first, before the socket is touched: its lock, and nothing odd at the
+    // names init writes there (design section 32).
     let _lock = if options.dir.exists() { Some(crate::serve::lock_data_dir(&options.dir)?) } else { None };
-    if let Some(why) = crate::replace::pending(&options.dir) {
+    if let Some(why) = crate::replace::before_init(&options.dir) {
         return Err(Refusal(crate::term::error_with_lines(&why)));
     }
+    // Over a socket, the user who serves it, agreed on now and checked on every connection
+    // after (A10).
+    let url = super::peer::agree(url, &options.dir).await?;
     let owner = Account::from_url(url.clone(), None).map_err(|e| Refusal(crate::term::error_text(&e)))?;
     let mut admin = conn::open(&owner, limits.lock_timeout_ms, Duration::from_secs(600)).await.map_err(|e| could_not_connect(&url, &e))?;
     admin.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));
@@ -309,6 +301,18 @@ static PREVIEW_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 fn wire(e: super::wire::WireError) -> Refusal {
     Refusal(crate::term::error("A statement init sent to read the server failed.", &format!("{e} Nothing was changed.")))
+}
+
+/// The same for a statement that failed after init's SQL ran. MySQL committed each statement of
+/// it, so something was changed, and init must run again.
+fn wire_after(e: super::wire::WireError, roles: &Roles) -> Refusal {
+    Refusal(crate::term::error(
+        "A statement init sent to read the server failed.",
+        &format!(
+            "{e} init's SQL had run by then: the accounts {} and {}, their grants and the database chopmark were already changed, and nothing was written to the data directory. Run init again with --replace.",
+            roles.reader, roles.writer
+        ),
+    ))
 }
 
 async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &InitOptions, roles: &mut Roles, limits: &Limits, io: &Io) -> Result<i32, Refusal> {
@@ -830,8 +834,10 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         let (n, were) = if ended.len() == 1 { ("1 session".to_string(), "was") } else { (format!("{} sessions", ended.len()), "were") };
         out.line(Line::done(format!("Ended {n} that {were} connected as {} or {}: {}.", roles.reader, roles.writer, ids.join(", "))));
     }
-    // 9. The marker tables as made, the installation id, and both accounts.
-    let marker = super::marker::check(admin).await.map_err(wire)?;
+    // 9. The marker tables as made, the installation id, and both accounts. From here on MySQL has
+    // committed the SQL, so no message says that nothing was changed.
+    let failed = |e| wire_after(e, roles);
+    let marker = super::marker::check(admin).await.map_err(failed)?;
     if !marker.is_empty() {
         // Something changed them while init ran: its statements are committed, so say what is there.
         return Err(Refusal(crate::term::error(
@@ -844,7 +850,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
             ),
         )));
     }
-    database.installation_id = catalog::read_installation_id(admin).await.map_err(wire)?;
+    database.installation_id = catalog::read_installation_id(admin).await.map_err(failed)?;
     let after_init = |what: String| {
         Refusal(crate::term::error(
             &format!("After init's statements ran, {what}"),
@@ -854,12 +860,12 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
             ),
         ))
     };
-    let mark = super::marker::read_mark(admin, &lock_secret, &database.installation_id.clone().unwrap_or_default(), false).await.map_err(wire)?;
+    let mark = super::marker::read_mark(admin, &lock_secret, &database.installation_id.clone().unwrap_or_default(), false).await.map_err(failed)?;
     if let Some(why) = super::marker::untrusted(&mark) {
         return Err(after_init(format!("{why}.")));
     }
     // No other account, privilege row, proxy, definer or role for these names (audit M4).
-    let others = foreign(admin, &roles.reader, &roles.writer, &host, name_resolution).await.map_err(wire)?;
+    let others = foreign(admin, &roles.reader, &roles.writer, &host, name_resolution).await.map_err(failed)?;
     if !others.is_empty() {
         let texts: Vec<String> = others.iter().map(|(t, _)| t.clone()).collect();
         return Err(after_init(format!("someone else could act as Chopmark's accounts: {}", texts.join(" "))));
@@ -875,7 +881,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
             ),
         )
         .await
-        .map_err(wire)?;
+        .map_err(failed)?;
         let [row] = found.as_slice() else {
             return Err(after_init(format!("MySQL shows {} accounts `{name}`@`{host}`, not one.", found.len())));
         };
@@ -892,7 +898,7 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
             ),
         )
         .await
-        .map_err(wire)?;
+        .map_err(failed)?;
         let edges: Vec<String> = roles_found.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect();
         if !edges.is_empty() {
             return Err(after_init(format!("the account `{name}`@`{host}` holds a role or is held as one: {}.", edges.join("; "))));
@@ -915,13 +921,13 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         c.set_budgets(conn::catalog_budgets(limits.catalog_max_bytes));
         let reach = super::grants::self_check(&mut c, name, &expected, &visible, &shapes).await;
         c.close().await;
-        let problems = reach.map_err(wire)?;
+        let problems = reach.map_err(failed)?;
         if !problems.is_empty() {
             return Err(Refusal(crate::term::error(&format!("Chopmark's account {name} can reach more or less than init granted it."), &super::grants::sentence(name, &problems))));
         }
     }
     // No session of these names that init did not open (audit M4-2: one opened while init ran).
-    let strangers: Vec<(u64, String, String)> = sessions(admin, &roles.reader, &roles.writer).await.map_err(wire)?.into_iter().filter(|s| !own_ids.contains(&s.0)).collect();
+    let strangers: Vec<(u64, String, String)> = sessions(admin, &roles.reader, &roles.writer).await.map_err(failed)?.into_iter().filter(|s| !own_ids.contains(&s.0)).collect();
     if let Some((id, user, from)) = strangers.first() {
         let _ = end_sessions(admin, &roles.reader, &roles.writer).await;
         return Err(Refusal(crate::term::error(
@@ -959,29 +965,13 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         marker_sealed: false,
         marker_lost_at: None,
     };
-    match &plan {
-        Some(plan) => crate::replace::finish(&options.dir, plan, &database.label, config_text(&config)?.as_bytes())?,
-        None => save(&options.dir, &config)?,
-    }
+    let renewed = crate::init_common::save_setup(&options.dir, plan.as_ref(), &database.label, &config_text(&config)?, "accounts")?;
     let cwd = &options.cwd;
-    let mut written = vec![(shown_path(&config_path(&options.dir), cwd), "the accounts' passwords; keep it private and out of git".to_string())];
-    let mut after: Vec<Line> = Vec::new();
     let mcp_url = format!("http://localhost:{}/mcp", options.port);
-    let client_path = options.client.as_deref().filter(|c| *c == "claude").map(|_| options.cwd.join(options.client_config.as_deref().unwrap_or(".mcp.json")));
-    if let Some(path) = &client_path {
-        write_client_config(path, &mcp_url, &token)?;
-        written.push((shown_path(path, cwd), "settings with the agent token; keep it out of git".into()));
-        let git = ignore_in_git(path)?;
-        let (value, lines) = git_lines(&git, path, cwd);
-        written.push((shown_path(&git.file, cwd), value));
-        after = lines;
-    }
-    let mut lines = vec![Line::blank(), Line::heading("Files")];
-    lines.extend(columns(2, &written, 32));
-    lines.extend(after);
+    let ProjectFiles { files: mut lines, by_hand, client } = project_files(options, "accounts", renewed, &mcp_url, &token);
     if let Some(plan) = &plan {
         let (records, from, from_database, _why, folder) = plan.moved();
-        let what = if !from_database.is_empty() && from_database != database.database { format!("database {from_database}, not {}", database.database) } else { format!("{from}, not {}", database.label) };
+        let what = if !from_database.is_empty() && from_database != database.database { format!("database {}, not {}", crate::term::value(from_database), crate::term::value(&database.database)) } else { format!("{}, not {}", crate::term::label(from), crate::term::label(&database.label)) };
         lines.extend([Line::blank(), Line::heading("Earlier records")]);
         lines.extend(wrap(
             &if records == 1 {
@@ -994,7 +984,9 @@ async fn init_with(admin: &mut super::wire::Conn, url: &MySqlUrl, options: &Init
         ));
         lines.push(Line::plain(format!("    {}", shown_path(folder, cwd))));
     }
-    if client_path.is_none() {
+    if let Some(entry) = by_hand {
+        lines.extend(entry);
+    } else if client.is_none() {
         lines.extend([
             Line::blank(),
             Line::heading("Agent"),
@@ -1431,6 +1423,27 @@ async fn table_privileges(admin: &mut super::wire::Conn, schema: &str, name: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checks after the SQL that no conformance test can make fail are held to it here: the
+    /// reads of the installation id and of the mark.
+    #[test]
+    fn no_failure_after_the_sql_says_that_nothing_was_changed() {
+        let source = include_str!("init.rs");
+        let after = &source[source.find("    // 9. The marker tables as made").unwrap()..source.find("/// The accounts other than Chopmark's own").unwrap()];
+        assert!(!after.contains("map_err(wire)"), "the message for before the SQL is used after it");
+        assert!(!after.contains("Nothing was changed"), "said after the SQL");
+        assert_eq!(after.matches("map_err(failed)").count(), 8);
+        for read in ["catalog::read_installation_id(admin)", "super::marker::read_mark(admin, "] {
+            let statement = after[after.find(read).unwrap()..].split(';').next().unwrap();
+            assert!(statement.ends_with(".map_err(failed)?"), "{statement}");
+        }
+        let roles = Roles { reader: "x_reader".into(), writer: "x_writer".into(), host: None };
+        let text = |refusal: Refusal| crate::term::render(&refusal.0, crate::term::Style::PLAIN).split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = text(wire_after(super::super::wire::WireError::Lost("The connection was lost.".into()), &roles));
+        assert!(said.contains("the accounts x_reader and x_writer, their grants and the database chopmark were already changed"), "{said}");
+        assert!(said.ends_with("Run init again with --replace.") && !said.contains("Nothing was changed"), "{said}");
+        assert!(text(wire(super::super::wire::WireError::Lost("The connection was lost.".into()))).ends_with("Nothing was changed."));
+    }
 
     #[test]
     fn m2_13_a_host_with_a_pattern_character_is_refused() {

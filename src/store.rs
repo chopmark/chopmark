@@ -9,7 +9,7 @@
 // on pending changes are counted without reading any. Only one serve uses a data
 // directory at a time (it holds a lock), so the index sees every change that is made.
 
-use crate::config::{changes_dir, ensure_data_dir, write_atomic};
+use crate::config::{changes_dir, ensure_data_dir, json_place, write_atomic};
 use crate::flags::FlagCount;
 use crate::model::{Action, Change, HistoryEntry, Status, TableName};
 use crate::util::{is_change_id, ms_from_iso};
@@ -454,7 +454,12 @@ impl ChangeStore {
         // Unit tests only (ruling P1-1, seam S1): a record that holds this text panics here.
         #[cfg(test)]
         assert!(!text.contains(crate::engine::fake::PANICS_WHEN_READ), "a scripted fault in the store");
-        parse_change(&text).map(Some).map_err(|e| format!("{} is not a Chopmark change record: {e}", path.display()))
+        // The parser gives a place, and its words can hold the record's text; what Chopmark itself
+        // says of a record (`Unreadable`) has none.
+        parse_change(&text).map(Some).map_err(|e| match json_place(&e) {
+            place if place.is_empty() => format!("{} is not a Chopmark change record: {e}", path.display()),
+            place => format!("{} is not a Chopmark change record{place}.", path.display()),
+        })
     }
 
     pub fn save(&self, change: &Change) -> Result<(), String> {

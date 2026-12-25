@@ -173,6 +173,11 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
             Ok(0)
         }
         "init" => {
+            if parsed.single("dir")?.is_none()
+                && let Some(why) = config::default_dir_has_another_name(&dir, "init").or_else(|| config::default_dir_is_a_link(&dir, "init"))
+            {
+                return Err(Failure::Error(why.into()));
+            }
             let client = parsed.single("client")?;
             if client.as_deref().is_some_and(|c| c != "claude") {
                 return Err(UsageError("--client supports only \"claude\" in this version.".into()).into());
@@ -200,6 +205,11 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
             Ok(init_common::run_init(options, &prompt::Io::console()).await)
         }
         "serve" => {
+            if parsed.single("dir")?.is_none()
+                && let Some(why) = config::default_dir_has_another_name(&dir, "serve").or_else(|| config::default_dir_is_a_link(&dir, "serve"))
+            {
+                return Err(Failure::Error(why.into()));
+            }
             let chosen = port(parsed.single("port")?.or_else(|| env_nonempty("CHOPMARK_PORT")), "--port")?;
             serve::serve(&dir, chosen, program, arenas).await?;
             Ok(0)

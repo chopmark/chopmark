@@ -656,7 +656,7 @@ pub fn engine_of_url(url: &str) -> Option<&'static str> {
 pub fn without(engine_id: &str) -> String {
     match engine_id {
         POSTGRESQL | MYSQL | MONGODB => format!("This build of Chopmark was made without {} support. Nothing was changed.", product(engine_id)),
-        other => format!("This build of Chopmark does not know the database engine {}. Nothing was changed.", crate::refusal::json_string(other)),
+        other => format!("This build of Chopmark does not know the database engine {}. Nothing was changed.", crate::term::quoted(other)),
     }
 }
 
