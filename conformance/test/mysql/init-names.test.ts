@@ -29,6 +29,14 @@
 //   NAME-R6-04  (control) a name in another script, and one with a plain space, are shown as they are.
 //
 // Postgres: ../init-names.test.ts.
+//
+// Ruling R7-TOKEN-1: a name that itself holds the text of a token must not look like a name with the
+// character the token stands for, and the line below the SQL must be true for it.
+//
+//   NAME-R7-01  one table with both, a column with a line break and one with the text <U+000A> there: the
+//               GRANT shows two different names;
+//   NAME-R7-02  a column with the text alone: not shown as a line break is in another table;
+//   NAME-R7-03  (control) with --apply the grants are on both.
 
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
@@ -50,6 +58,9 @@ const HIDDEN_COLUMN = `us${UNSEEN.join('')}ers`;
 const HIDDEN_TABLE = 'acc\u200boun\u00a0ts';
 const SCHEMA = `
 CREATE TABLE \`${HIDDEN_TABLE}\` (id INT PRIMARY KEY, \`${HIDDEN_COLUMN}\` INT) ENGINE=InnoDB;
+CREATE TABLE token_both (id INT PRIMARY KEY, \`same\nname\` INT, \`same<U+000A>name\` INT) ENGINE=InnoDB;
+CREATE TABLE token_text (id INT PRIMARY KEY, \`same<U+000A>name\` INT) ENGINE=InnoDB;
+CREATE TABLE token_break (id INT PRIMARY KEY, \`same\nname\` INT) ENGINE=InnoDB;
 CREATE TABLE other_script (id INT PRIMARY KEY, \`имя\` INT, \`two words\` INT) ENGINE=InnoDB;
 CREATE TABLE plain (id INT PRIMARY KEY, body VARCHAR(20), \`two words\` INT, \`größe\` INT) ENGINE=InnoDB;
 CREATE TABLE odd (id INT PRIMARY KEY, body VARCHAR(20), \`${COLUMN}\` INT) ENGINE=InnoDB;
@@ -281,4 +292,33 @@ test('NAME-R6-04 (control): a name in another script and one with a plain space 
   const { stdout } = await answeredNo('hiddenfour', ['app.other_script']);
   assert.ok(stdout.includes('`two words`') && stdout.includes('`имя`'), stdout);
   assert.doesNotMatch(stdout, /<U\+|\btoken stands\b/);
+});
+
+/** The columns that the writer's GRANT on a table shows, but for the key. */
+function shownColumns(stdout: string, table: string): string[] {
+  const line = stdout.split('\n').find((l) => l.startsWith('  GRANT ') && l.includes(` ON \`app\`.\`${table}\` `) && l.includes('UPDATE ('));
+  assert.ok(line, `no GRANT of UPDATE on ${table}: ${stdout}`);
+  return [...line.slice(line.indexOf('UPDATE (')).matchAll(/`(same[^`]*)`/g)].map((m) => m[1]!);
+}
+
+test('NAME-R7-01: a column with a line break in its name and one with the text of its token there are shown as two names', async () => {
+  const { stdout } = await answeredNo('nametokenone', ['app.token_both']);
+  const shown = shownColumns(stdout, 'token_both');
+  assert.equal(shown.length, 2);
+  assert.notEqual(shown[0], shown[1], `both columns are shown as ${shown[0]}`);
+  assert.deepEqual(tokenLine(stdout), []);
+});
+
+test('NAME-R7-02: a column whose name holds only the text of a token is not shown as a column with a line break', async () => {
+  const text = shownColumns((await answeredNo('nametokentwo', ['app.token_text'])).stdout, 'token_text');
+  const real = shownColumns((await answeredNo('nametokenthree', ['app.token_break'])).stdout, 'token_break');
+  assert.deepEqual([text.length, real.length], [1, 1]);
+  assert.notEqual(text[0], real[0], `both columns are shown as ${text[0]}`);
+});
+
+test('NAME-R7-03 (control): with --apply the grants are on the two real names', async () => {
+  const { code, stdout, stderr } = await applied('nametokenyes', ['app.token_both']);
+  assert.equal(code, 0, stdout + stderr);
+  const rows = await root.rows("SELECT Column_name FROM mysql.columns_priv WHERE User = 'nametokenyes_writer' AND Table_name = 'token_both' AND Column_name LIKE 'same%'");
+  assert.deepEqual(rows.map((r) => Object.values(r)[0]).sort(), ['same\nname', 'same<U+000A>name'].sort());
 });

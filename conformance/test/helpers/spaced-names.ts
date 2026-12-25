@@ -19,3 +19,20 @@ export function broken(where: string, output: string, letters: string): string[]
 
 /** How many times an output holds these names whole: a case where it is none shows nothing. */
 export const whole = (output: string, letter: string): number => output.split(spaced(letter)).length - 1;
+
+/**
+ * What is wrong with how a text names these: split, with its spaces folded, not named at all, or named
+ * without the mark its engine quotes a name with (ruling R7-PROSE-1).
+ */
+export function unquoted(where: string, output: string, letters: string, mark: string): string[] {
+  const out = broken(where, output, letters);
+  for (const letter of letters) {
+    const name = spaced(letter);
+    // Before "To fix": the statements there were quoted already.
+    const sentences = output.split('\nTo fix\n')[0]!;
+    if (!whole(sentences, letter)) out.push(`${where}: the sentences do not name ${letter} whole`);
+    const bare = sentences.split(`${mark}${name}${mark}`).join('');
+    if (bare.includes(name)) out.push(`${where}: the name ${letter} stands without its quotes: ${bare.split('\n').find((line) => line.includes(name))?.trim()}`);
+  }
+  return out;
+}
