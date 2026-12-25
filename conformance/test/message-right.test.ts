@@ -15,13 +15,29 @@
 //   DESC-R6-03  the right comes through a role the reader is a member of: the statement names it;
 //   DESC-R6-04  (control) in both, serve's start names the right grantee, and never everyone;
 //   DESC-R6-05  (control) in both, so does init --replace, or it takes the right away itself.
+//
+// Round seven (rulings R7-REVOKE-1 and R7-UPGRADE-1). A role that holds the right with grant option can
+// give it on, and a REVOKE that a superuser runs takes back only what the function's owner gave: it ran
+// without an error, and the right stayed. Postgres 15 to 18 all refuse "GRANTED BY <another role>" for a
+// superuser too ("grantor must be current user"); what takes such a grant back is the REVOKE run as the
+// role that gave it. So the cases run what Chopmark prints, in one session, and ask only for the result.
+//
+//   REVOKE-R7-01  everyone has the right from another role than the owner: run by a superuser, what
+//                 describe gives takes it away, and describe no longer reports it;
+//   REVOKE-R7-02  the reader has it from another role: the same;
+//   REVOKE-R7-03  several sources at once, from the owner and from others, one with an odd name: the same;
+//   REVOKE-R7-04  serve's start and init give the same statements as describe for such a grant;
+//   REVOKE-R7-05  (control) the owner's own grants: what is given works, and changes no other right;
+//   UPG-R7-01     (Postgres 16 and earlier) before an upgrade everyone gets the right back, and every
+//                 separate grant of the function goes: one left makes the upgrade fail too. No upgrade is
+//                 run here.
 
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { connectAgent, runCli, startServer } from './helpers/chopmark.ts';
 import { PG_MAJOR } from './helpers/cluster.ts';
-import { PASSPHRASE, startScenario, unwrapped, type Scenario } from './helpers/scenario.ts';
+import { PASSPHRASE, startScenario, tokenFrom, unwrapped, type Scenario } from './helpers/scenario.ts';
 
 const NAME = 'pg_logical_emit_message';
 const READER = 'chopmark_reader';
@@ -180,4 +196,149 @@ test('DESC-R6-05 (control): init --replace names where the right comes from, and
     });
   }
   assert.deepEqual(problems, []);
+});
+
+// DESC-R6-05 leaves serve stopped, and init --replace makes a new token.
+async function serving(): Promise<string> {
+  await s.agent.close().catch(() => {});
+  await s.server.stop();
+  s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
+  s.token = tokenFrom(s.projectDir);
+  s.agent = await connectAgent(s.server.base, s.token);
+  return s.server.output();
+}
+
+/** What describe gives to run, each as it stands. */
+async function given(): Promise<string[]> {
+  const find = (value: any): any => (value && typeof value === 'object' ? (value.messages_a_read_can_send ?? Object.values(value).map(find).find(Boolean)) : undefined);
+  return find(await s.agent.call('describe', {}))?.statements ?? [];
+}
+
+const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
+
+/** Gives `role` the right with grant option, and lets it give the right to `grantee`. */
+async function throughAnother(role: string, form: string, grantee: string): Promise<void> {
+  await s.db.query(`CREATE ROLE ${quoted(role)}`);
+  await s.db.query(`GRANT EXECUTE ON FUNCTION ${form} TO ${quoted(role)} WITH GRANT OPTION`);
+  await s.db.query(`SET ROLE ${quoted(role)}`);
+  try {
+    await s.db.query(`GRANT EXECUTE ON FUNCTION ${form} TO ${grantee}`);
+  } finally {
+    await s.db.query('RESET ROLE');
+  }
+}
+
+/** Runs `work` with the right given only as `give` says, and puts the server's own grants back. */
+async function only(give: () => Promise<void>, roles: string[], work: () => Promise<void>): Promise<void> {
+  await everyone('REVOKE');
+  try {
+    await give();
+    assert.equal(await may(), true, 'the premise: the reader has the right');
+    await work();
+  } finally {
+    await s.db.query('RESET ROLE');
+    for (const f of forms) {
+      for (const role of roles) await s.db.query(`REVOKE ALL ON FUNCTION ${f} FROM ${quoted(role)} CASCADE`);
+      await s.db.query(`REVOKE ALL ON FUNCTION ${f} FROM ${READER}`);
+    }
+    for (const role of roles) await s.db.query(`DROP ROLE ${quoted(role)}`);
+    await everyone('GRANT');
+  }
+}
+
+/** Runs what describe gives, in order, in one session of a superuser. What is wrong afterwards. */
+async function runWhatIsGiven(): Promise<string[]> {
+  const statements = await given();
+  if (!statements.length) return ['describe gives nothing to run'];
+  const problems: string[] = [];
+  const session = await s.cluster.connect('app');
+  try {
+    const user = async (): Promise<string> => (await session.query('SELECT current_user::text AS u')).rows[0].u;
+    const me = await user();
+    for (const sql of statements) await session.query(sql).catch((error: Error) => problems.push(`${sql} fails: ${error.message}`));
+    if ((await user()) !== me) problems.push('the session is left as another role');
+  } finally {
+    await session.end();
+  }
+  if (await may()) problems.push(`the reader still has the right after ${statements.join(' ')}`);
+  const left = await given();
+  if (left.length) problems.push(`describe still gives ${left.join(' ')}`);
+  return problems;
+}
+
+test('REVOKE-R7-01: everyone has the right from a role that is not the owner: what describe gives, run by a superuser, takes it away', async () => {
+  await serving();
+  await only(() => throughAnother('helper', forms[0]!, 'PUBLIC'), ['helper'], async () => assert.deepEqual(await runWhatIsGiven(), []));
+});
+
+test('REVOKE-R7-02: the reader has the right from a role that is not the owner: the same', async () => {
+  await only(() => throughAnother('helper', forms[0]!, READER), ['helper'], async () => assert.deepEqual(await runWhatIsGiven(), []));
+});
+
+test('REVOKE-R7-03: the right comes from several grants at once, the owner\'s and others\', one role with an odd name: every one is taken back', async () => {
+  const odd = 'odd  "helper"; x';
+  await only(
+    async () => {
+      await everyone('GRANT');
+      await throughAnother('helper', forms[0]!, 'PUBLIC');
+      await throughAnother(odd, forms[1]!, READER);
+      await s.db.query(`GRANT EXECUTE ON FUNCTION ${forms[0]} TO ${READER}`);
+    },
+    ['helper', odd],
+    async () => assert.deepEqual(await runWhatIsGiven(), []),
+  );
+});
+
+test('REVOKE-R7-04: serve\'s start and init give the statements that describe gives for a grant another role made', async () => {
+  const problems: string[] = [];
+  await only(() => throughAnother('helper', forms[0]!, 'PUBLIC'), ['helper'], async () => {
+    const served = await serving();
+    const statements = await given();
+    if (!statements.some((sql) => /helper/.test(sql))) problems.push(`describe names no other role: ${statements.join(' ')}`);
+    await s.agent.close().catch(() => {});
+    await s.server.stop();
+    const init = await runCli(['init', '--dir', s.dataDir, '--tables', 'public.accounts', '--port', String(s.port), '--approver', 'test reviewer', '--client', 'claude', '--client-config', join(s.projectDir, '.mcp.json'), '--apply', '--replace'], {
+      cwd: s.projectDir,
+      env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE },
+    });
+    assert.equal(init.code, 0, init.stdout + init.stderr);
+    const flat = (text: string): string => unwrapped(text).replace(/\s+/g, ' ');
+    for (const [where, text] of [['serve', served], ['init', init.stdout + init.stderr]] as const) {
+      for (const sql of statements) if (!flat(text).includes(flat(sql))) problems.push(`${where} does not give: ${sql}`);
+    }
+  });
+  await serving();
+  assert.deepEqual(problems, []);
+});
+
+test('REVOKE-R7-05 (control): for the owner\'s own grants what describe gives works, and another role keeps its grant', async () => {
+  await only(
+    async () => {
+      await everyone('GRANT');
+      await s.db.query('CREATE ROLE program');
+      await s.db.query(`GRANT EXECUTE ON FUNCTION ${forms[0]} TO program`);
+    },
+    ['program'],
+    async () => {
+      assert.deepEqual(await runWhatIsGiven(), []);
+      assert.equal((await s.db.query('SELECT pg_catalog.has_function_privilege($1, $2::pg_catalog.regprocedure, $3) AS has', ['program', forms[0], 'EXECUTE'])).rows[0].has, 't');
+    },
+  );
+});
+
+/** What a text lacks of the steps before an upgrade: the right back to everyone, and no other grant left. */
+function stepsLack(where: string, text: string): string[] {
+  const flat = unwrapped(text).replace(/\s+/g, ' ');
+  const at = flat.search(/\bupgrad/i);
+  if (at < 0) return [`${where} says nothing of an upgrade`];
+  const near = flat.slice(Math.max(0, at - 300), at + 700);
+  const out: string[] = [];
+  if (!/\b(grant|give)\b[^.]*\b(everyone|PUBLIC)\b[^.]*\bback\b|\b(grant|give)\b[^.]*\bback\b[^.]*\b(everyone|PUBLIC)\b/i.test(near)) out.push(`${where} does not say to give the right back to everyone`);
+  if (!/\b(take away|take back|remove|revoke)\b[^.]*\b(every|each|all|any)\b[^.]*\bgrants?\b/i.test(near)) out.push(`${where} does not say to take away every separate grant of the function`);
+  if (!/\b(run|take)\b[^.]*\bagain\b/i.test(near)) out.push(`${where} does not say to run what Chopmark gives again afterwards`);
+  return out;
+}
+
+test('UPG-R7-01: before an upgrade to Postgres 17, init, serve and describe say to give everyone the right back and to take away every separate grant', { skip: !OLD && `the sentence is for Postgres 16 and earlier; this is ${PG_MAJOR}` }, async () => {
+  assert.deepEqual([...stepsLack('init', s.initOutput), ...stepsLack('serve', s.server.output()), ...stepsLack('describe', await described())], []);
 });

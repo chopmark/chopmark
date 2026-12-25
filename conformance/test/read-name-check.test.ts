@@ -20,6 +20,20 @@
 //               the check. With the right taken from everyone, Postgres refuses it;
 //   READ-R6-07  (control) ordinary reads in all of these forms work.
 //
+// Round seven (rulings R7-UESCAPE-1, -2 and R7-WORDS-1). A U&"..." name declares its own escape character,
+// and the check tried only those that can be seen. Postgres takes nearly every single byte there, control
+// characters too (0x0b up to Postgres 16), so a name escaped with 0x01 passed, and the message was sent.
+//
+//   READ-R7-01  the message, with 0x01, 0x08, 0x0b, 0x1f and 0x7f as the escape character, and the
+//               backslash: refused, and nothing is in the write-ahead log;
+//   READ-R7-02  every one-byte character this server takes there: pg_cancel_backend and an advisory lock
+//               function are refused;
+//   READ-R7-03  (control) a character of more than one byte: Postgres itself refuses it;
+//   READ-R7-04  (control, a known limit) a name spelled with escapes in a string, or in two adjacent
+//               strings, that query_to_xml runs passes the check; without the right Postgres refuses it;
+//   READ-R7-05  the refusal says that the statement names the function, and does not say that it calls
+//               it: a column whose name holds one is refused too.
+//
 // EMIT-L8-01 in logical-message.test.ts has the plain ways to write the call.
 
 import assert from 'node:assert/strict';
@@ -163,4 +177,107 @@ test('READ-R6-07 (control): ordinary reads with E-strings, dollar quotes, nested
   ] as [string, string[][]][]) {
     assert.deepEqual((await s.agent.call('read', { sql })).rows, rows, sql);
   }
+});
+
+/** A name as a U&"..." identifier with this escape character: `code` stands for the character left out, and so does each character that is the escape character itself. */
+const escapedName = (start: string, code: string, rest: string, escape: string): string => {
+  const plainly = (text: string): string => text.replaceAll(escape, `${escape}${escape.codePointAt(0)!.toString(16).padStart(4, '0')}`);
+  return `U&"${plainly(start)}${escape}${code}${plainly(rest)}" UESCAPE '${escape}'`;
+};
+const hex = (c: string): string => `0x${c.codePointAt(0)!.toString(16).padStart(2, '0')}`;
+
+/** Whether this server takes a character after UESCAPE. */
+async function taken(escape: string): Promise<boolean> {
+  try {
+    return (await s.db.query(`SELECT ${escapedName('own', '0065', 'r', escape)} AS v FROM public.accounts WHERE id = 1`)).rows[0].v === 'one';
+  } catch {
+    return false;
+  }
+}
+
+test('READ-R7-01: pg_logical_emit_message is refused whatever escape character its U&"..." name declares, control characters too, and no message is sent', async () => {
+  const problems: string[] = [];
+  let tried = 0;
+  for (const escape of ['\\', '\u0001', '\u0008', '\u000b', '\u001f', '\u007f']) {
+    if (!(await taken(escape))) {
+      assert.equal(escape, '\u000b', `this server does not take ${hex(escape)}`);
+      continue;
+    }
+    tried += 1;
+    const tag = `uescape-${hex(escape)}-`;
+    problems.push(...notRefused(hex(escape), await said(`SELECT ${escapedName('pg_logical_emit_messag', '0065', '', escape)} (false, 'chopmark-test', '${tag}')::text`), new RegExp(EMIT)));
+    if ((await inTheLog(tag)) > 0) problems.push(`${hex(escape)}: the message is in the write-ahead log`);
+  }
+  // The same character, written as an escape of an E'' string.
+  const tag = 'uescape-e-string-';
+  problems.push(...notRefused("E'\\x01'", await said(`SELECT U&"pg_logical_emit_messag\u00010065" UESCAPE E'\\x01' (false, 'chopmark-test', '${tag}')::text`), new RegExp(EMIT)));
+  if ((await inTheLog(tag)) > 0) problems.push("E'\\x01': the message is in the write-ahead log");
+  assert.ok(tried >= 5);
+  assert.deepEqual(problems, []);
+});
+
+test('READ-R7-02: with every one-byte escape character this server takes, pg_cancel_backend and an advisory lock function are refused', async () => {
+  const passed: string[] = [];
+  let tried = 0;
+  for (let c = 1; c < 128; c += 1) {
+    const escape = String.fromCharCode(c);
+    if (!(await taken(escape))) continue;
+    tried += 1;
+    // Process 0 is no backend, and a lock ends with the read: neither does anything where it passes.
+    if (notRefused('', await said(`SELECT ${escapedName('pg_cancel', '005F', 'backend', escape)} (0)`), /pg_cancel_backend/).length) passed.push(`pg_cancel_backend with ${hex(escape)}`);
+    if (notRefused('', await said(`SELECT ${escapedName('pg_advisory', '005F', 'xact_lock', escape)} (4242)::text`), /advisory lock/).length) passed.push(`pg_advisory_xact_lock with ${hex(escape)}`);
+  }
+  assert.ok(tried > 90, `this server takes ${tried} characters`);
+  assert.deepEqual(passed, []);
+});
+
+test('READ-R7-03 (control): an escape character of more than one byte is refused by Postgres itself', async () => {
+  for (const escape of ['\u00e9', '\u20ac', '\u{1f600}']) {
+    assert.equal(await taken(escape), false, hex(escape));
+    const tag = `uescape-${hex(escape)}-`;
+    assert.match(await said(`SELECT ${escapedName('pg_logical_emit_messag', '0065', '', escape)} (false, 'chopmark-test', '${tag}')::text`), /refused/);
+    assert.equal(await inTheLog(tag), 0);
+  }
+});
+
+// The limit, kept on purpose: such a string is read as a name only by the function that runs it.
+test('READ-R7-04 (control, a known limit): a name spelled with escapes in a string, or in two adjacent strings, passes the check; with the right taken from everyone Postgres refuses it', async () => {
+  const spelled: [string, (tag: string) => string][] = [
+    ["an E'' string", (tag) => `E'SELECT pg_logical_emit_mess\\x61ge(false, ''chopmark-test'', ''${tag}'')'`],
+    ["a U&'' string", (tag) => `U&'SELECT pg_logical_emit_mess\\0061ge(false, ''chopmark-test'', ''${tag}'')'`],
+    ['adjacent strings', (tag) => `'SELECT pg_logical_emit_mess'\n'age(false, ''chopmark-test'', ''${tag}'')'`],
+  ];
+  const run = (text: string): Promise<string> => said(`SELECT pg_catalog.query_to_xml(${text}, true, true, '')`);
+  for (const [i, [what, text]] of spelled.entries()) {
+    const answer = await run(text(`spelled-${i}-`));
+    assert.doesNotMatch(answer, /Chopmark refused the read/, what);
+    assert.ok((await inTheLog(`spelled-${i}-`)) > 0, `${what}: the message was sent, as the docs say it can be: ${answer.slice(0, 300)}`);
+  }
+  const forms = (await s.db.query("SELECT p.oid::pg_catalog.regprocedure::text AS f FROM pg_catalog.pg_proc p WHERE p.proname = $1 AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace", [EMIT])).rows;
+  for (const { f } of forms) await s.db.query(`REVOKE EXECUTE ON FUNCTION ${f} FROM PUBLIC`);
+  try {
+    for (const [i, [what, text]] of spelled.entries()) {
+      assert.match(await run(text(`denied-${i}-`)), /permission denied for function pg_logical_emit_message/, what);
+      assert.equal(await inTheLog(`denied-${i}-`), 0, what);
+    }
+  } finally {
+    for (const { f } of forms) await s.db.query(`GRANT EXECUTE ON FUNCTION ${f} TO PUBLIC`);
+  }
+});
+
+test('READ-R7-05: the refusal says that the statement names the function, not that it calls it', async () => {
+  const problems: string[] = [];
+  for (const [what, sql, name] of [
+    ['a column whose name holds the function\'s', 'SELECT pg_cancel_backend_count FROM public.accounts', 'pg_cancel_backend'],
+    ['pg_terminate_backend in a comment', 'SELECT 1 /* pg_terminate_backend */', 'pg_terminate_backend'],
+    ['pg_logical_emit_message in a string', `SELECT '${EMIT}'`, EMIT],
+    ['an advisory lock function in a string', "SELECT 'pg_advisory_lock'", 'advisory lock function'],
+  ] as const) {
+    const answer = await said(sql);
+    problems.push(...notRefused(what, answer, new RegExp(name)));
+    const sentence = /Chopmark refused the read: [^.]*/.exec(answer)?.[0] ?? '';
+    if (/\bcalls?\b/.test(sentence)) problems.push(`${what}: the refusal says that it calls the function: ${sentence}`);
+    if (!/\bnames?\b|\bholds the name\b/.test(sentence)) problems.push(`${what}: the refusal does not say that it names the function: ${sentence}`);
+  }
+  assert.deepEqual(problems, []);
 });
