@@ -1,10 +1,9 @@
-// The processes of this user, for `chopmark demo` (ruling R-DEMO-11): what each was started with and
-// the folder it works in, as the system itself gives them. A process id written in a file proves
+// The processes of this user, for `chopmark demo` (ruling R-DEMO-11): what each was started with, as
+// the system itself gives it. A process id written in a file proves
 // nothing, since the system gives a number out again; what a process is, is read here each time.
 // On macOS from the kernel's process calls, on Linux from /proc. No program is run for it.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 /// A process that is alive and runs as this user.
 #[derive(Debug)]
@@ -25,9 +24,10 @@ pub fn one(pid: i32) -> Option<Process> {
     (pid > 0 && sys::owner(pid)? == effective_user()).then(|| Process { pid, args: sys::args(pid) })
 }
 
-/// The folder a process works in.
-pub fn folder(pid: i32) -> Option<PathBuf> {
-    sys::folder(pid)
+/// Whether there is a process of this id, of any user.
+pub fn is_there(pid: i32) -> bool {
+    // SAFETY: signal 0 is not sent; the call only says whether the process is there.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
 }
 
 pub fn effective_user() -> u32 {
@@ -48,9 +48,8 @@ pub fn signal(pid: i32, signal: i32) -> bool {
 
 #[cfg(target_os = "macos")]
 mod sys {
-    use std::ffi::{CStr, OsStr, OsString, c_void};
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::path::PathBuf;
+    use std::ffi::{OsString, c_void};
+    use std::os::unix::ffi::OsStringExt;
 
     pub fn all() -> Option<Vec<i32>> {
         // SAFETY: with no buffer the call only says how many processes there are.
@@ -95,16 +94,6 @@ mod sys {
         if failed { None } else { super::words(&buffer[..length.min(buffer.len())]) }
     }
 
-    pub fn folder(pid: i32) -> Option<PathBuf> {
-        // SAFETY: PROC_PIDVNODEPATHINFO stands for proc_vnodepathinfo, which is made of numbers.
-        let info: libc::proc_vnodepathinfo = unsafe { info(pid, libc::PROC_PIDVNODEPATHINFO) }?;
-        let path = info.pvi_cdir.vip_path.as_flattened();
-        // SAFETY: c_char and u8 have the same size and alignment, and the slice lives as long as `info`.
-        let path = unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), path.len()) };
-        let path = CStr::from_bytes_until_nul(path).ok()?.to_bytes();
-        (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(path)))
-    }
-
     pub fn word(bytes: &[u8]) -> OsString {
         OsString::from_vec(bytes.to_vec())
     }
@@ -127,7 +116,6 @@ mod sys {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
 
     pub fn all() -> Option<Vec<i32>> {
         Some(std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
@@ -151,10 +139,6 @@ mod sys {
         }
         Some(line.split(|b| *b == 0).map(|word| OsString::from_vec(word.to_vec())).collect())
     }
-
-    pub fn folder(pid: i32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    }
 }
 
 /// On other systems nothing is told, so a leftover is named and left.
@@ -171,10 +155,6 @@ mod sys {
     pub fn args(_pid: i32) -> Option<Vec<std::ffi::OsString>> {
         None
     }
-
-    pub fn folder(_pid: i32) -> Option<std::path::PathBuf> {
-        None
-    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -182,11 +162,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_is_seen_with_its_words_and_its_folder_until_it_ends() {
-        let folder_of_it = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    fn a_process_is_seen_with_its_words_until_it_ends() {
         // The shell stays, since the line has a second command, and keeps its own words.
         let words = ["-c", "read line; exit 0", "a name", "two  spaces", ""];
-        let mut child = std::process::Command::new("/bin/sh").args(words).current_dir(&folder_of_it).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/sh").args(words).stdin(std::process::Stdio::piped()).spawn().unwrap();
         let pid = child.id() as i32;
         // Until the shell has replaced the copy of this process, its words are this process's.
         let mut found = None;
@@ -199,7 +178,7 @@ mod tests {
         }
         let args = found.expect("the process is listed with its words");
         assert_eq!(args[1..], words.map(OsString::from));
-        assert_eq!(folder(pid).as_deref(), Some(folder_of_it.as_path()));
+        assert!(is_there(pid));
         assert!(mine().unwrap().iter().all(|p| p.pid != std::process::id() as i32));
         // Ended, and not yet collected: it is no longer alive.
         assert!(signal(pid, libc::SIGKILL));
@@ -211,9 +190,11 @@ mod tests {
         }
         assert!(one(pid).is_none(), "a process that ended counts as alive");
         child.wait().unwrap();
+        assert!(!is_there(pid) && !is_there(0) && !is_there(-1));
         // The first process runs as root.
         if effective_user() != 0 {
             assert!(one(1).is_none(), "another user's process is taken for this user's");
+            assert!(is_there(1), "another user's process is taken for gone");
         }
     }
 

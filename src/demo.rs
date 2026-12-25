@@ -12,19 +12,26 @@
 //   - each child is kept in `Demo` from the moment it runs, and has a process group of its own, so
 //     that the end finds every one, and Ctrl+C reaches the demo alone, which stops them in order;
 //   - only `Demo::end` stops what the demo started and removes its folder, whatever ended it.
+//
+// And one for what a killed demo left (`clear_leftover`): anyone may have made the folder. So it is
+// held open, nothing in it is followed when it is a link or read when it is not a small plain file,
+// and a process or a segment of shared memory counts as its own only by what the system says of it.
 
 use crate::bridge::{Bounds, Bridge};
 use crate::config::{make_private_dir, write_new_private};
+use crate::held_folder::{Entry, HeldFolder, Kind, Removal};
 use crate::pg::{Conn, ConnInfo};
 use crate::processes;
+use crate::shared_memory::{ATTACHED, Segment, State};
 use crate::term::{Line, Printer, Refusal, count, error_text, plain_lines, wrap};
 use crate::util::{hex, random_bytes, random_token, shell_word};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -50,6 +57,20 @@ const MARKER_TEXT: &str = "chopmark demo made this folder and removes it when it
 /// the cluster, and Chopmark's data directory.
 const CLUSTER: &str = "cluster";
 const DATA: &str = "data";
+/// Postgres's own file in the cluster, with its process id and its shared memory; it writes a few
+/// lines, the longest a path.
+const PID_FILE: &str = "postmaster.pid";
+const PID_FILE_MOST: u64 = 16 * 1024;
+/// What else a demo has directly in its folder. A link in place of one was not made by a demo.
+const OTHERS: [&str; 10] = ["owner-password", "agent-token", "mcp.json", "initdb.log", "postgres.log", "init.log", "serve.log", "stop.log", ".s.PGSQL.5432", ".s.PGSQL.5432.lock"];
+/// How old a folder without a marker must be before it counts as left: a demo makes its folder a
+/// moment before the marker.
+const YOUNG_SECONDS: i64 = 60;
+
+/// The folders on every child's PATH, after that of the Postgres programs.
+const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+/// How long a `postgres` has to say its version.
+const PROBE_SECONDS: u64 = 5;
 
 /// The socket's name in the folder, and the longest path a socket can have on macOS and Linux.
 const SOCKET: &str = "/.s.PGSQL.5432";
@@ -73,12 +94,21 @@ pub fn keeps_variable(name: &OsStr) -> bool {
     !name.starts_with(b"CHOPMARK_") && !name.starts_with(b"PG")
 }
 
-/// A command with this environment less Chopmark's and Postgres's variables. Every process the
-/// demo starts begins here.
-fn command_for(program: &Path) -> Command {
+/// A command with this environment less Chopmark's and Postgres's variables, and with a PATH of the
+/// Postgres folder and the system's own folders alone. Every process the demo starts begins here.
+/// Postgres's programs run others by name (initdb runs `locale`), and the person's PATH can hold a
+/// project's `node_modules/.bin`.
+fn command_for(program: &Path, postgres: &Path) -> Command {
     let mut command = Command::new(program);
-    command.env_clear().envs(std::env::vars_os().filter(|(name, _)| keeps_variable(name))).stdin(Stdio::null());
+    command.env_clear().envs(std::env::vars_os().filter(|(name, _)| keeps_variable(name))).env("PATH", child_path(postgres)).stdin(Stdio::null());
     command
+}
+
+fn child_path(postgres: &Path) -> OsString {
+    let system = || SYSTEM_PATH.iter().map(PathBuf::from);
+    // A folder with a colon in its name cannot stand on a PATH: its programs are then found only by
+    // their whole path, which is how the demo starts them.
+    std::env::join_paths(std::iter::once(postgres.to_path_buf()).chain(system())).unwrap_or_else(|_| SYSTEM_PATH.join(":").into())
 }
 
 // ---- refusals before anything is made (R-DEMO-12) ------------------------------------------------
@@ -208,25 +238,82 @@ pub fn choose(places: &[PathBuf], version: &dyn Fn(&Path) -> Option<String>) -> 
     }
 }
 
-/// What a folder's `postgres --version` writes.
-fn version_of(folder: &Path) -> Option<String> {
-    let out = command_for(&folder.join("postgres")).arg("--version").current_dir("/").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// What a folder's `postgres --version` gave.
+enum Answer {
+    Text(String),
+    Nothing,
+    /// It did not end in time, and was killed.
+    Silent,
 }
 
-/// The Postgres to use: the one in the folder the person named, or the best one found.
-fn find(named: Option<&Path>) -> Result<Found, String> {
+/// A program that only answers a question. It is killed, with what it started, when this is dropped:
+/// after its answer, when it takes too long, and when a signal ends the demo while it runs.
+struct Probe(Child);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        processes::signal(-(self.0.id() as i32), libc::SIGKILL);
+        let _ = self.0.wait();
+    }
+}
+
+async fn version_of(folder: &Path) -> Answer {
+    let mut command = command_for(&folder.join("postgres"), folder);
+    command.arg("--version").current_dir("/").stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    let Ok(mut probe) = command.spawn().map(Probe) else { return Answer::Nothing };
+    let mut status = None;
+    if !until(Duration::from_secs(PROBE_SECONDS), || {
+        status = probe.0.try_wait().transpose();
+        status.is_some()
+    })
+    .await
+    {
+        return Answer::Silent;
+    }
+    let Some(out) = probe.0.stdout.take().filter(|_| matches!(status, Some(Ok(s)) if s.success())) else { return Answer::Nothing };
+    // Something it started can still hold the pipe: read what is there, and wait for no more.
+    // SAFETY: the descriptor is open for as long as `out` is, and the call takes only numbers.
+    unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut text = Vec::new();
+    let _ = out.take(4096).read_to_end(&mut text);
+    Answer::Text(String::from_utf8_lossy(&text).into_owned())
+}
+
+fn silent(folder: &Path) -> String {
+    format!("The postgres in {} did not say its version within {PROBE_SECONDS} seconds, and was stopped", shown(folder))
+}
+
+/// The Postgres to use: the one in the folder the person named, or the best one found. With it, a
+/// sentence for each folder that was passed over because its `postgres` did not answer.
+async fn find(named: Option<&Path>) -> Result<(Found, Vec<String>), String> {
     let Some(folder) = named.map(crate::config::absolute) else {
         let mut places = usual_places(Path::new("/"));
         places.extend(path_places(&std::env::var_os("PATH").unwrap_or_default()));
-        return choose(&places, &version_of);
+        let (mut answers, mut passed) = (Vec::new(), Vec::new());
+        for place in places.iter().filter(|p| missing(p).is_empty()) {
+            match version_of(place).await {
+                Answer::Text(text) => answers.push((place, text)),
+                Answer::Nothing => {}
+                Answer::Silent => passed.push(format!("{}. That folder is passed over.", silent(place))),
+            }
+        }
+        let found = choose(&places, &|folder| answers.iter().find(|(place, _)| *place == folder).map(|(_, text)| text.clone()));
+        return match found {
+            Ok(found) => Ok((found, passed)),
+            Err(why) => Err(passed.into_iter().chain([why]).collect::<Vec<_>>().join(" ")),
+        };
     };
     let missing = missing(&folder);
     if !missing.is_empty() {
         return Err(format!("The folder given with --pg-bin, {}, does not hold {} as a program this user can run. {INSTALL}", shown(&folder), crate::term::and_list(&missing)));
     }
-    match version_of(&folder).as_deref().and_then(major_in) {
-        Some(major) if (OLDEST..=NEWEST).contains(&major) => Ok(Found { folder, major }),
+    let major = match version_of(&folder).await {
+        Answer::Text(text) => major_in(&text),
+        Answer::Nothing => None,
+        Answer::Silent => return Err(format!("{}. {INSTALL}", silent(&folder))),
+    };
+    match major {
+        Some(major) if (OLDEST..=NEWEST).contains(&major) => Ok((Found { folder, major }, Vec::new())),
         Some(major) => Err(wrong_version(major, &folder)),
         None => Err(format!("The postgres in {} did not say which version it is. {INSTALL}", shown(&folder))),
     }
@@ -254,9 +341,14 @@ async fn pick_port(named: Option<u16>) -> Result<(u16, Vec<tokio::net::TcpListen
 
 // ---- the folder (R-DEMO-3) -----------------------------------------------------------------------
 
-/// The demo's own folder. The lock is free again when this is dropped, or the demo ends in any way.
+/// A demo's folder, held open: this demo's own, or one an earlier demo left. The lock is free again
+/// when this is dropped, or the demo ends in any way.
 struct Folder {
     path: PathBuf,
+    name: OsString,
+    /// The folder it is in.
+    base: HeldFolder,
+    held: HeldFolder,
     _lock: File,
 }
 
@@ -273,67 +365,81 @@ fn lock(file: &File) -> std::io::Result<bool> {
     }
 }
 
-/// Opens a plain file of this user's in a demo's folder, never through a link.
-fn open_own(path: &Path) -> Option<File> {
-    let file = File::options().read(true).write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    let found = file.metadata().ok()?;
-    (found.is_file() && found.uid() == processes::effective_user()).then_some(file)
-}
-
 impl Folder {
     fn make(base: &Path) -> Result<Folder, String> {
-        let path = base.join(format!("{NAME}{}", hex(&random_bytes::<{ NAME_DIGITS / 2 }>())));
-        let failed = |e: std::io::Error| format!("Could not make the demo's folder {}: {e}.", shown(&path));
-        make_private_dir(&path).map_err(failed)?;
+        let once = || {
+            let name = format!("{NAME}{}", hex(&random_bytes::<{ NAME_DIGITS / 2 }>()));
+            let path = base.join(&name);
+            Folder::make_named(base, name.into()).map_err(|e| (e.kind(), format!("Could not make the demo's folder {}: {e}.", shown(&path))))
+        };
+        // Another demo that takes a new, still empty folder for a left one can have removed it.
+        once().or_else(|(kind, why)| if kind == std::io::ErrorKind::NotFound { once().map_err(|(_, why)| why) } else { Err(why) })
+    }
+
+    fn make_named(base: &Path, name: OsString) -> std::io::Result<Folder> {
+        let path = base.join(&name);
+        let base = HeldFolder::open(&std::fs::canonicalize(base)?)?;
+        make_private_dir(&path)?;
         // The lock is held before the marker is there: a demo that starts now and finds the marker
         // finds the lock taken too.
-        let held = || {
+        let filled = || {
+            let held = HeldFolder::open(&path)?;
             write_new_private(&path.join(LOCK), b"")?;
-            let file = File::options().read(true).write(true).open(path.join(LOCK))?;
+            let file = held.file(OsStr::new(LOCK))?;
             if !lock(&file)? {
                 return Err(std::io::Error::other("another program holds its lock"));
             }
             write_new_private(&path.join(MARKER), MARKER_TEXT.as_bytes())?;
-            Ok(file)
+            Ok((held, file))
         };
-        match held() {
-            Ok(file) => Ok(Folder { path: path.clone(), _lock: file }),
+        match filled() {
+            Ok((held, lock)) => Ok(Folder { path, name, base, held, _lock: lock }),
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&path);
-                Err(failed(e))
+                for own in [MARKER, LOCK] {
+                    let _ = std::fs::remove_file(path.join(own));
+                }
+                let _ = std::fs::remove_dir(&path);
+                Err(e)
             }
         }
     }
-}
 
-/// Removes a demo's folder, following no link in it. The marker and the lock go last, so that a
-/// folder whose removal was cut short is still one the next demo removes.
-async fn remove(folder: &Path) -> std::io::Result<()> {
-    let once = || {
-        let gone = |r: std::io::Result<()>| r.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            if entry.file_name() == MARKER || entry.file_name() == LOCK {
-                continue;
+    /// Removes the folder, following no link: the one that is held open and was checked, or none.
+    /// The marker and the lock go last, so that a folder whose removal was cut short is still one
+    /// the next demo removes.
+    async fn remove(&self) -> Removal {
+        let mut result = self.base.remove(&self.name, &self.held, &[MARKER, LOCK]).await;
+        // A process that has just ended can leave a last file behind.
+        for _ in 0..20 {
+            if !matches!(result, Removal::Failed(_)) {
+                break;
             }
-            gone(if entry.file_type()?.is_dir() { std::fs::remove_dir_all(entry.path()) } else { std::fs::remove_file(entry.path()) })?;
+            pause(100).await;
+            result = self.base.remove(&self.name, &self.held, &[MARKER, LOCK]).await;
         }
-        gone(std::fs::remove_file(folder.join(MARKER)))?;
-        gone(std::fs::remove_file(folder.join(LOCK)))?;
-        std::fs::remove_dir(folder)
-    };
-    // A process that has just ended can leave a last file behind.
-    let mut result = once();
-    for _ in 0..20 {
-        match &result {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                pause(100).await;
-                result = once();
-            }
-            _ => break,
-        }
+        result
     }
-    result.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+
+    /// What Postgres wrote in the cluster about itself, and the inode number of the cluster's folder;
+    /// None when there is none. An error when it is not what a Postgres writes: a link on the way, no
+    /// plain file, or a large one.
+    fn pid_file(&self) -> std::io::Result<Option<(String, u64)>> {
+        let cluster = OsStr::new(CLUSTER);
+        let Some(entry) = self.held.find(cluster)? else { return Ok(None) };
+        let held = self.held.folder(cluster, &entry)?;
+        let name = OsStr::new(PID_FILE);
+        if held.find(name)?.is_none() {
+            return Ok(None);
+        }
+        let text = held.read(name, PID_FILE_MOST)?;
+        Ok(Some((String::from_utf8_lossy(&text).into_owned(), entry.id.inode)))
+    }
+
+    /// The shared memory that file names.
+    fn segment(&self) -> Option<Segment> {
+        let (text, inode) = self.pid_file().ok()??;
+        Segment::named(&text, inode)
+    }
 }
 
 async fn pause(ms: u64) {
@@ -359,38 +465,31 @@ async fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// What a process is to a demo's folder.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
-    /// Its Postgres: a `postgres` whose data directory is in the folder.
+    /// Its Postgres: a `postgres` that was started with the folder's cluster as its data directory.
     Postgres,
-    /// Its serve: a `chopmark serve` whose `--dir` is in the folder.
+    /// Its serve: a `chopmark serve` that was started with the folder's data directory.
     Serve,
     /// A step of a demo that was killed while it started; it ends by itself.
     Step,
 }
 
-/// Whether a path is in the folder, `real` being the folder's real path. A relative one is not: it
-/// belongs to that process's folder, not to this one's, and a demo gives none.
-fn is_in(path: &Path, folder: &Path, real: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    match std::fs::canonicalize(path) {
-        Ok(found) => found.starts_with(real) && found != real,
-        // Gone since: as it is written, without a way up.
-        Err(_) => (path.starts_with(folder) || path.starts_with(real)) && !path.components().any(|c| c == Component::ParentDir),
-    }
-}
-
-fn role(args: &[OsString], folder: &Path, real: &Path) -> Option<Role> {
+/// What a process is to the folder of this name, by the words it was started with and by nothing
+/// else. `is_folder` says whether a path of that name is the folder itself.
+fn role(args: &[OsString], name: &OsStr, is_folder: &dyn Fn(&Path) -> bool) -> Option<Role> {
     let program = Path::new(args.first()?).file_name()?;
-    let after = |option: &str| args.iter().position(|a| a == option).and_then(|at| args.get(at + 1)).is_some_and(|value| is_in(Path::new(value), folder, real));
+    // A demo gives whole paths. A relative one belongs to the folder that process works in.
+    let after = |option: &str, inside: &str| {
+        let value = args.iter().position(|a| a == option).and_then(|at| args.get(at + 1)).map(Path::new);
+        value.is_some_and(|v| v.is_absolute() && v.file_name() == Some(OsStr::new(inside)) && v.parent().is_some_and(|p| p.file_name() == Some(name) && is_folder(p)))
+    };
     let own = std::env::current_exe().ok();
     let chopmark = program == "chopmark" || own.as_deref().and_then(Path::file_name) == Some(program);
     let word = args.get(1).and_then(|a| a.to_str()).unwrap_or_default();
-    if program == "postgres" && after("-D") {
+    if program == "postgres" && after("-D", CLUSTER) {
         Some(Role::Postgres)
-    } else if chopmark && word == "serve" && after("--dir") {
+    } else if chopmark && word == "serve" && after("--dir", DATA) {
         Some(Role::Serve)
-    } else if (matches!(program.to_str(), Some("initdb" | "pg_ctl")) && after("-D")) || (chopmark && word == "init" && after("--dir")) {
+    } else if (matches!(program.to_str(), Some("initdb" | "pg_ctl")) && after("-D", CLUSTER)) || (chopmark && word == "init" && after("--dir", DATA)) {
         Some(Role::Step)
     } else {
         None
@@ -399,119 +498,198 @@ fn role(args: &[OsString], folder: &Path, real: &Path) -> Option<Role> {
 
 /// What became of a folder that has a demo's name.
 enum Left {
-    Removed,
+    /// Removed; and why its shared memory was left, when it was.
+    Removed(Option<String>),
     /// Nothing is there any more.
     Gone,
     /// It stays, and why.
     Stays(&'static str),
 }
 
+const NOT_WHOLE: &str = "an earlier demo's folder, which could not be removed whole";
+const SWAPPED: &str = "since it is no longer the folder that was checked";
+const NOT_A_DEMOS: &str = "which does not hold what a demo puts in its folder";
+
 /// Looks at every folder with a demo's name in these places, and says what it did with each.
-async fn clear_leftovers(places: &[PathBuf]) -> Vec<Line> {
+async fn clear_leftovers(places: &[PathBuf], out: &Printer) {
     let mut seen = Vec::new();
-    let mut said = Vec::new();
     for place in places {
         let Ok(real) = std::fs::canonicalize(place) else { continue };
         if seen.contains(&real) {
             continue;
         }
-        let mut names: Vec<OsString> = std::fs::read_dir(&real).into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| is_demo_name(n)).collect();
+        let Ok(base) = HeldFolder::open(&real) else { continue };
+        let mut names: Vec<OsString> = base.names().unwrap_or_default().into_iter().filter(|n| is_demo_name(n)).collect();
         names.sort();
-        seen.push(real);
+        seen.push(real.clone());
         for name in names {
-            let folder = place.join(name);
-            match clear_leftover(&folder).await {
-                Left::Removed => said.push(Line::done(format!("Removed what an earlier demo left: {}", folder.display()))),
+            // A signal is let in between two folders, however many there are.
+            tokio::task::yield_now().await;
+            let folder = place.join(&name);
+            match clear_leftover(&real, name).await {
+                Left::Removed(memory) => {
+                    out.line(Line::done(format!("Removed what an earlier demo left: {}", folder.display())));
+                    out.lines(&memory.map(|why| wrap(&why, 0, 2)).unwrap_or_default());
+                }
                 Left::Gone => {}
-                Left::Stays(why) => said.extend(wrap(&format!("Left alone: {}, {why}.", shown(&folder)), 0, 2)),
+                Left::Stays(why) => out.lines(&wrap(&format!("Left alone: {}, {why}.", shown(&folder)), 0, 2)),
             }
         }
     }
-    said
 }
 
 /// Removes one folder, only when it is a real folder of this user with a demo's marker and a free
-/// lock, and after its own Postgres and serve have ended.
-async fn clear_leftover(folder: &Path) -> Left {
-    let Ok(found) = folder.symlink_metadata() else { return Left::Gone };
-    if !found.is_dir() {
+/// lock and nothing in it is a link that a demo would have made a file or a folder, and after its own
+/// Postgres and serve have ended. `real` is the real path of the folder it is in.
+async fn clear_leftover(real: &Path, name: OsString) -> Left {
+    let Ok(base) = HeldFolder::open(real) else { return Left::Gone };
+    let Ok(Some(found)) = base.find(&name) else { return Left::Gone };
+    if found.kind != Kind::Folder {
         return Left::Stays("which has a demo's name but is a link or a file, not a folder");
     }
-    if found.uid() != processes::effective_user() {
+    if found.owner != processes::effective_user() {
         return Left::Stays("a demo's folder of another user");
     }
-    let marked = open_own(&folder.join(MARKER)).is_some_and(|file| std::io::read_to_string(std::io::Read::take(file, 4096)).is_ok_and(|text| text == MARKER_TEXT));
-    let (true, Some(file)) = (marked, open_own(&folder.join(LOCK))) else {
-        return if folder.symlink_metadata().is_err() { Left::Gone } else { Left::Stays("which does not hold what a demo puts in its folder") };
-    };
+    let Ok(held) = base.folder(&name, &found) else { return Left::Stays("which could not be opened") };
+    let Ok(names) = held.names() else { return Left::Stays("which could not be opened") };
+    if names.iter().all(|n| n == LOCK) {
+        return clear_empty(&base, &name, &held, !names.is_empty());
+    }
+    let marked = own_file(&held, MARKER).is_some() && held.read(OsStr::new(MARKER), 4096).is_ok_and(|text| text == MARKER_TEXT.as_bytes());
+    let (true, Some(file)) = (marked, own_file(&held, LOCK)) else { return Left::Stays(NOT_A_DEMOS) };
     match lock(&file) {
         Ok(true) => {}
         Ok(false) => return Left::Stays("where another demo is running"),
         Err(_) => return Left::Stays("whose lock could not be taken"),
     }
-    let Ok(real) = std::fs::canonicalize(folder) else { return Left::Gone };
-    if let Err(why) = stop_leftover(folder, &real).await {
+    let folder = Folder { path: real.join(&name), name, base, held, _lock: file };
+    if !is_real(&folder.held) {
+        return Left::Stays("since something in it is a link, or not what a demo makes");
+    }
+    if let Err(why) = stop_leftover(&folder).await {
         return Left::Stays(why);
     }
-    match remove(folder).await {
-        Ok(()) => Left::Removed,
-        Err(_) => Left::Stays("an earlier demo's folder, which could not be removed whole"),
+    // Read again: the Postgres that was just stopped has removed its own.
+    let memory = match clear_segments(folder.segment()).await {
+        Memory::Clear => None,
+        Memory::InUse(_) if folder.segment().is_some_and(|s| matches!(s.state(), State::Used(ATTACHED))) => return Left::Stays(RUNS),
+        Memory::InUse(why) | Memory::Left(why) => Some(why),
+    };
+    match folder.remove().await {
+        Removal::Done => Left::Removed(memory),
+        Removal::Swapped => Left::Stays(SWAPPED),
+        Removal::Failed(_) => Left::Stays(NOT_WHOLE),
     }
 }
 
+/// A demo that was killed between making its folder and marking it leaves the folder empty, or with
+/// an empty lock file. Neither call here can remove any content.
+fn clear_empty(base: &HeldFolder, name: &OsStr, held: &HeldFolder, has_lock: bool) -> Left {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    if now.saturating_sub(held.entry.changed) <= YOUNG_SECONDS {
+        return Left::Stays("which is empty and new: a demo may be starting there");
+    }
+    if has_lock {
+        let empty = own_file(held, LOCK).filter(|file| file.metadata().is_ok_and(|m| m.len() == 0));
+        let Some(file) = empty else { return Left::Stays(NOT_A_DEMOS) };
+        if !lock(&file).unwrap_or(false) {
+            return Left::Stays("where another demo is running");
+        }
+        if held.remove_file(OsStr::new(LOCK)).is_err() {
+            return Left::Stays(NOT_WHOLE);
+        }
+    }
+    if !base.entry(name).is_ok_and(|e| e.id == held.entry.id) {
+        return Left::Stays(SWAPPED);
+    }
+    base.remove_empty(name).map_or(Left::Stays(NOT_WHOLE), |()| Left::Removed(None))
+}
+
+/// Opens a plain file of this user's in a demo's folder.
+fn own_file(held: &HeldFolder, name: &str) -> Option<File> {
+    let entry = held.entry(OsStr::new(name)).ok()?;
+    (entry.owner == processes::effective_user()).then(|| held.file(OsStr::new(name)).ok())?
+}
+
+/// Whether what a demo makes in its folder is what a demo makes: the cluster and the data directory
+/// are folders of this user when they are there, and nothing else of a demo's is a link or a folder.
+fn is_real(held: &HeldFolder) -> bool {
+    let fits = |name: &str, ok: &dyn Fn(&Entry) -> bool| held.find(OsStr::new(name)).is_ok_and(|e| e.is_none_or(|e| e.owner == processes::effective_user() && ok(&e)));
+    [CLUSTER, DATA].iter().all(|n| fits(n, &|e| e.kind == Kind::Folder)) && OTHERS.iter().all(|n| fits(n, &|e| matches!(e.kind, Kind::File | Kind::Other)))
+}
+
+const RUNS: &str = "an earlier demo's folder, since a program of it still runs";
+
 /// Stops the serve and the Postgres of a killed demo. What a process is, is read from the system
-/// before every signal; a process id in a file is never enough.
-async fn stop_leftover(folder: &Path, real: &Path) -> Result<(), &'static str> {
+/// before every signal; a process id in a file is never enough, nor the folder a process works in.
+async fn stop_leftover(folder: &Folder) -> Result<(), &'static str> {
     const UNSURE: &str = "an earlier demo's folder, since Chopmark cannot tell whether its programs still run";
-    const RUNS: &str = "an earlier demo's folder, since a program of it still runs";
-    let role_of = |pid: i32| processes::one(pid)?.args.and_then(|args| role(&args, folder, real));
+    let is_folder = |path: &Path| HeldFolder::open(path).is_ok_and(|f| f.entry.id == folder.held.entry.id);
+    let role_of = |args: &[OsString]| role(args, &folder.name, &is_folder);
     // Postgres itself wrote this number. It decides one thing: when that process is there and does
     // not tell what it is, neither does the demo guess.
-    let written = std::fs::read_to_string(folder.join(CLUSTER).join("postmaster.pid")).ok().and_then(|text| text.lines().next()?.trim().parse().ok());
+    let written = folder.pid_file().map_err(|_| "since its postmaster.pid is not a file that Postgres wrote")?;
+    let written = written.and_then(|(text, _)| text.lines().next()?.trim().trim_start_matches('-').parse().ok());
     if written.and_then(processes::one).is_some_and(|p| p.args.is_none()) {
         return Err(UNSURE);
     }
-    let found: Vec<(i32, Role)> = processes::mine().ok_or(UNSURE)?.iter().filter_map(|p| Some((p.pid, role(p.args.as_deref()?, folder, real)?))).collect();
+    let found: Vec<(i32, Role)> = processes::mine().ok_or(UNSURE)?.iter().filter_map(|p| Some((p.pid, role_of(p.args.as_deref()?)?))).collect();
     if found.iter().any(|(_, role)| *role == Role::Step) {
         return Err(RUNS);
     }
     for (which, signals) in [(Role::Serve, [libc::SIGTERM, libc::SIGKILL]), (Role::Postgres, [libc::SIGINT, libc::SIGQUIT])] {
         for pid in found.iter().filter(|(_, role)| *role == which).map(|(pid, _)| *pid) {
-            let there = || role_of(pid) == Some(which);
+            // By its words alone here: when the folder was moved meanwhile, it still is that process.
+            let there = || processes::one(pid).and_then(|p| p.args).is_some_and(|args| role(&args, &folder.name, &|_| true) == Some(which));
             for signal in signals {
-                if there() {
+                if there() && processes::one(pid).and_then(|p| role_of(&p.args?)) == Some(which) {
                     processes::signal(pid, signal);
                     until(Duration::from_secs(10), || !there()).await;
                 }
             }
             if there() {
-                return Err(RUNS);
+                return Err(if is_folder(&folder.path) { RUNS } else { SWAPPED });
             }
         }
     }
-    end_rest_of_postgres(real).await;
     Ok(())
 }
 
-/// Waits for the processes a Postgres leaves for a moment when it did not end in order, and ends
-/// those that stay: a `postgres` of this user that works in the cluster's folder, as all of one do.
-async fn end_rest_of_postgres(folder: &Path) {
-    let Ok(cluster) = std::fs::canonicalize(folder.join(CLUSTER)) else { return };
-    let rest = || -> Vec<i32> {
-        let named = |args: &[OsString]| args.first().is_some_and(|a| a.as_bytes().starts_with(b"postgres") || Path::new(a).file_name() == Some(OsStr::new("postgres")));
-        let mine = processes::mine().unwrap_or_default();
-        mine.iter().filter(|p| p.args.as_deref().is_some_and(named) && processes::folder(p.pid).as_deref() == Some(&cluster)).map(|p| p.pid).collect()
-    };
-    for signal in [None, Some(libc::SIGQUIT), Some(libc::SIGKILL)] {
-        let left = rest();
-        if left.is_empty() {
-            return;
+/// What became of the shared memory of a Postgres.
+enum Memory {
+    /// There is none any more.
+    Clear,
+    /// A program still has it after the wait: what to say.
+    InUse(String),
+    /// It is not the folder's own: what to say.
+    Left(String),
+}
+
+/// Removes the segments a folder's Postgres made and did not remove, since it was killed. Its child
+/// processes end by themselves then; they are attached to the segment until they do, so this waits
+/// for that, and signals none of them.
+async fn clear_segments(named: impl IntoIterator<Item = Segment>) -> Memory {
+    let mut result = Memory::Clear;
+    for segment in named {
+        let mut state = segment.remove();
+        until(Duration::from_secs(10), || {
+            if matches!(state, State::Used(_)) {
+                state = segment.remove();
+            }
+            !matches!(state, State::Used(_))
+        })
+        .await;
+        // A removal that was refused leaves it there.
+        let left = |why| format!("Left alone: the shared memory segment {} that the folder's postmaster.pid names, since {why}.", segment.id);
+        match state {
+            State::Gone => {}
+            State::Free if segment.state() == State::Gone => {}
+            State::Free => result = Memory::Left(left("it could not be removed")),
+            State::Used(why) => result = Memory::InUse(left(why)),
+            State::Foreign(why) => result = Memory::Left(left(why)),
         }
-        if let Some(signal) = signal {
-            left.iter().for_each(|pid| _ = processes::signal(*pid, signal));
-        }
-        until(Duration::from_secs(5), || rest().is_empty()).await;
     }
+    result
 }
 
 // ---- how a demo ends -----------------------------------------------------------------------------
@@ -589,6 +767,8 @@ pub struct Options {
 struct Demo {
     base: PathBuf,
     postgres: Found,
+    /// What to say of folders of programs that were passed over.
+    passed: Vec<String>,
     port: u16,
     /// serve's port, held until serve starts.
     held: Vec<tokio::net::TcpListener>,
@@ -611,10 +791,20 @@ pub async fn run(options: Options) -> Result<i32, Refusal> {
     }
     // From here on a signal ends the demo in order, also while it starts.
     let mut stop = Stop::new().map_err(|e| format!("Could not listen for signals: {e}. Nothing was changed."))?;
-    let base = base_folder()?;
-    let postgres = find(options.pg_bin.as_deref())?;
-    let (port, held) = pick_port(options.port).await?;
-    let mut demo = Demo { base, postgres, port, held, folder: None, step: None, server: None, serve: None, showed: false };
+    let prepare = async {
+        let base = base_folder()?;
+        let (postgres, passed) = find(options.pg_bin.as_deref()).await?;
+        let (port, held) = pick_port(options.port).await?;
+        Ok::<_, String>(Demo { base, postgres, passed, port, held, folder: None, step: None, server: None, serve: None, showed: false })
+    };
+    let mut demo = tokio::select! {
+        biased;
+        () = stop.asked() => {
+            Printer::out().lines(&[Line::blank(), Line::plain("Stopped. Nothing was made.")]);
+            return Ok(0);
+        }
+        demo = prepare => demo?,
+    };
     let mut ended = tokio::select! {
         biased;
         () = stop.asked() => Ended::Asked,
@@ -652,7 +842,10 @@ impl Demo {
         out.lines(&[Line::heading(format!("Chopmark {} demo", env!("CARGO_PKG_VERSION"))), Line::blank()]);
         out.lines(&wrap("A trial on a throwaway database. It does not use your databases, your projects or your agent's settings.", 2, 2));
         out.line(Line::blank());
-        out.lines(&clear_leftovers(&[self.base.clone(), PathBuf::from("/tmp")]).await);
+        for sentence in &self.passed {
+            out.lines(&wrap(sentence, 0, 2));
+        }
+        clear_leftovers(&[self.base.clone(), PathBuf::from("/tmp")], &out).await;
         out.line(Line::done(format!("Postgres {} found.", self.postgres.major)));
         self.folder = Some(Folder::make(&self.base).map_err(failed)?);
         let password = self.make_cluster().await?;
@@ -711,7 +904,7 @@ impl Demo {
     /// A program of Postgres. Its messages are in English, and on macOS a server needs a locale
     /// that is there.
     fn postgres_command(&self, program: &str) -> Command {
-        let mut command = command_for(&self.postgres.folder.join(program));
+        let mut command = command_for(&self.postgres.folder.join(program), &self.postgres.folder);
         command.env("LC_ALL", "C");
         command
     }
@@ -731,8 +924,10 @@ impl Demo {
     /// Starts Postgres as a child of the demo, with a socket in the folder and no TCP listener.
     async fn start_postgres(&mut self) -> Result<(), Ended> {
         let mut command = self.postgres_command("postgres");
-        command.arg("-D").arg(self.path(CLUSTER)).args(["-c", "listen_addresses=", "-c", "port=5432", "-c", "unix_socket_permissions=0700", "-c", "fsync=off", "-c"]);
-        // The setting is a list, so the one folder in it is quoted as a list's entry is.
+        command.arg("-D").arg(self.path(CLUSTER)).args(["-c", "listen_addresses=", "-c", "port=5432", "-c", "unix_socket_permissions=0700", "-c", "fsync=off", "-c", "dynamic_shared_memory_type=mmap", "-c"]);
+        // The memory its parallel workers share is in files of the cluster (mmap), so that a killed
+        // Postgres leaves none of it outside the folder.
+        // The setting below is a list, so the one folder in it is quoted as a list's entry is.
         command.arg(format!("unix_socket_directories=\"{}\"", self.folder().to_string_lossy().replace('"', "\"\"")));
         self.server = Some(self.spawn(command, "postgres.log")?);
         let pid_file = self.path(CLUSTER).join("postmaster.pid");
@@ -800,7 +995,7 @@ impl Demo {
     /// This same program, with a command, on the demo's data directory and port.
     fn chopmark(&self, word: &str) -> Result<Command, Ended> {
         let program = std::env::current_exe().map_err(|e| failed(format!("The demo could not find its own program: {e}.")))?;
-        let mut command = command_for(&program);
+        let mut command = command_for(&program, &self.postgres.folder);
         command.arg(word).arg("--dir").arg(self.path(DATA)).args(["--port", &self.port.to_string()]);
         Ok(command)
     }
@@ -917,20 +1112,30 @@ impl Demo {
         out.text("Stopping.");
         self.held.clear();
         let ran = self.serve.is_some() || self.server.is_some();
+        // Read now, since initdb removes what it made when it is stopped.
+        let mut segments: Vec<Segment> = self.folder.iter().filter_map(Folder::segment).collect();
         if let Some(step) = self.step.take() {
-            end_child(step, &[(libc::SIGTERM, 5)]).await;
+            end_step(step).await;
         }
         if let Some(serve) = self.serve.take() {
             end_child(serve, &[(libc::SIGTERM, 10)]).await;
         }
         self.stop_postgres().await;
+        segments.extend(self.folder.iter().filter_map(Folder::segment).filter(|s| !segments.contains(s)).collect::<Vec<_>>());
+        if let Memory::InUse(why) | Memory::Left(why) = clear_segments(segments).await {
+            out.lines(&wrap(&why, 0, 2));
+        }
         if ran {
             out.line(Line::done("Chopmark and the database are stopped."));
         }
         if let Some(folder) = self.folder.take() {
-            match remove(&folder.path).await {
-                Ok(()) => out.line(Line::done(format!("{} is removed.", folder.path.display()))),
-                Err(e) => {
+            match folder.remove().await {
+                Removal::Done => out.line(Line::done(format!("{} is removed.", folder.path.display()))),
+                Removal::Swapped => {
+                    Printer::err().error(&format!("Another folder stands where the demo's folder was, so it was not removed: {}", folder.path.display()));
+                    code = 1;
+                }
+                Removal::Failed(e) => {
                     Printer::err().error(&format!("The demo's folder could not be removed: {e}. Remove it yourself: {}", folder.path.display()));
                     code = 1;
                 }
@@ -968,13 +1173,28 @@ impl Demo {
         }
         // Interrupt and quit are Postgres's own fast and immediate stops.
         end_child(server, &[(libc::SIGINT, 10), (libc::SIGQUIT, 5)]).await;
-        end_rest_of_postgres(self.folder()).await;
     }
 }
 
 /// Whether a child that was started has ended.
 fn over(child: &mut Option<Child>) -> bool {
     child.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+}
+
+/// Ends a step in order. initdb stops when the Postgres it runs has ended, so the signal goes to it
+/// alone: that Postgres then ends by itself, and removes its shared memory, which it does not do when
+/// it is killed. The whole group is told to go on, since a stopped one would never end.
+async fn end_step(mut step: Child) {
+    let group = -(step.id() as i32);
+    if matches!(step.try_wait(), Ok(None)) {
+        processes::signal(-group, libc::SIGTERM);
+    }
+    until(Duration::from_secs(20), || {
+        let left = processes::signal(group, libc::SIGCONT);
+        !left && !matches!(step.try_wait(), Ok(None))
+    })
+    .await;
+    end_child(step, &[(libc::SIGTERM, 5)]).await;
 }
 
 /// Ends a child and what is in its process group: each signal with the seconds it is given, then
@@ -1325,7 +1545,8 @@ mod tests {
     #[test]
     fn a_process_is_a_demos_only_by_what_it_runs_and_the_folder_it_is_given() {
         let folder = Path::new("/nowhere/chopmark-demo-0123456789ab");
-        let role_of = |line: &[&str]| role(&line.iter().map(OsString::from).collect::<Vec<_>>(), folder, folder);
+        let name = folder.file_name().unwrap();
+        let role_of = |line: &[&str]| role(&line.iter().map(OsString::from).collect::<Vec<_>>(), name, &|path| path == folder);
         let (cluster, data) = ("/nowhere/chopmark-demo-0123456789ab/cluster", "/nowhere/chopmark-demo-0123456789ab/data");
         assert_eq!(role_of(&["/opt/pg/bin/postgres", "-D", cluster, "-c", "x"]), Some(Role::Postgres));
         assert_eq!(role_of(&["/x/chopmark", "serve", "--dir", data, "--port", "1"]), Some(Role::Serve));
@@ -1335,6 +1556,8 @@ mod tests {
             &["/opt/pg/bin/postgres", "-D", "/nowhere/other/cluster"][..],
             &["/opt/pg/bin/postgres", "-D", "/nowhere/chopmark-demo-0123456789abc/cluster"],
             &["/opt/pg/bin/postgres", "-D", "/nowhere/chopmark-demo-0123456789ab/../other"],
+            &["/opt/pg/bin/postgres", "-D", "/elsewhere/chopmark-demo-0123456789ab/cluster"],
+            &["/opt/pg/bin/postgres", "-D", "/nowhere/chopmark-demo-0123456789ab/other"],
             &["/opt/pg/bin/postgres", "-D"],
             &["/opt/pg/bin/postgres", "-D", "src"],
             &["/x/chopmark", "serve", "--dir", "/nowhere/other"],
@@ -1346,6 +1569,50 @@ mod tests {
         ] {
             assert_eq!(role_of(other), None, "{other:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_no_demo_marked_is_removed_only_when_it_is_old_and_holds_nothing() {
+        let real = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("chopmark-demo-unit-{}", hex(&random_bytes::<8>())));
+        std::fs::create_dir(&real).unwrap();
+        // Each: what is in the lock file, whether its lock is held, how old the folder is.
+        let mut wrong = Vec::new();
+        for (content, held, age, removed) in [
+            (None, false, 61 + 5, true),
+            (None, false, 0, false),
+            // In the future: its age is not known.
+            (None, false, -600, false),
+            (Some(""), false, 61 + 5, true),
+            (Some(""), false, 0, false),
+            (Some(""), true, 61 + 5, false),
+            (Some("x"), false, 61 + 5, false),
+        ] {
+            let name = format!("{NAME}{}", hex(&random_bytes::<6>()));
+            let folder = real.join(&name);
+            std::fs::create_dir(&folder).unwrap();
+            let file = content.map(|text| {
+                std::fs::write(folder.join(LOCK), text).unwrap();
+                File::open(folder.join(LOCK)).unwrap()
+            });
+            if held {
+                assert!(lock(file.as_ref().unwrap()).unwrap());
+            }
+            let at = std::time::SystemTime::now();
+            let at = if age < 0 { at + Duration::from_secs(600) } else { at - Duration::from_secs(age as u64) };
+            File::open(&folder).unwrap().set_modified(at).unwrap();
+            let left = clear_leftover(&real, name.into()).await;
+            if (matches!(left, Left::Removed(None)), folder.exists()) != (removed, !removed) {
+                wrong.push((content, held, age));
+            }
+        }
+        std::fs::remove_dir_all(&real).unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_child_finds_programs_in_the_postgres_folder_and_the_systems_only() {
+        assert_eq!(child_path(Path::new("/opt/pg/bin")), "/opt/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        assert_eq!(child_path(Path::new("/opt/a:b/bin")), "/usr/bin:/bin:/usr/sbin:/sbin");
     }
 
     #[test]

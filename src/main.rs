@@ -14,6 +14,8 @@ mod demo;
 mod detail;
 mod engine;
 mod flags;
+#[cfg(unix)]
+mod held_folder;
 mod init_common;
 mod mcp;
 mod model;
@@ -28,6 +30,8 @@ mod serve;
 mod service;
 mod setup;
 mod store;
+#[cfg(unix)]
+mod shared_memory;
 mod style;
 mod term;
 mod tls;
