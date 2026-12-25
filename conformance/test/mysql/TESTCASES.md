@@ -3611,3 +3611,47 @@ demo, and a leftover that names a process that is not its own. A folder of anoth
   were each found by the case meant for it: variables passed on (-21), a TCP port (-10), an inherited entry (-26), Postgres
   stopped first (-41), `node_modules` searched (-23), a leftover stopped by its postmaster.pid alone (-57 and -58), a link
   followed (-54), and no marker asked for (-55).
+
+### Round two: what a review of the command found (rulings R2), written before the fixes
+
+"Before" says whether the case failed on the command as it was, or passed (control). A planted folder has the top files of a
+leftover that a killed demo made (`../helpers/demo-planted.ts`).
+
+| Id | File | What it checks | Ruling | Before |
+|---|---|---|---|---|
+| DEMO-71 | ../demo-planted.test.ts | a planted `cluster` that is a link to a running Postgres's data directory: that Postgres gets no signal, and answers | R2-LEFT-1 | fails |
+| DEMO-72 | ../demo-planted.test.ts | that folder is named and left as it is | R2-LEFT-1 | fails |
+| DEMO-73 | ../demo-planted.test.ts | `cluster` as a link to an empty folder: named and left | R2-LEFT-1 | fails |
+| DEMO-74 | ../demo-planted.test.ts | the data directory as a link: named and left, and a serve that runs on it gets no signal | R2-LEFT-1, R2-LEFT-2 | fails |
+| DEMO-75 | ../demo-planted.test.ts | a link one level deeper, `postmaster.pid` in a real `cluster`: named and left | R2-LEFT-1, R2-READ-1 | fails |
+| DEMO-76 | ../demo-planted.test.ts | a `postgres` that only works in the leftover's cluster folder gets no signal | R2-LEFT-2 | fails |
+| DEMO-77 | ../demo-planted.test.ts | a `postmaster.pid` of 4 MB, and one that is a link to 200 MB: not read, named and left | R2-READ-1 | fails |
+| DEMO-78 | ../demo-planted.test.ts | a named pipe as the marker: named and left | R2-READ-1 | control |
+| DEMO-79 | ../demo-planted.test.ts | a named pipe as the lock: named and left | R2-READ-1 | control |
+| DEMO-80 | ../demo-planted.test.ts | a plain leftover is removed; one with links to a person's files too, and the files stay | R2-REMOVE-1 | control |
+| DEMO-81 | ../demo-planted.test.ts | an empty folder with a demo's name is removed | R2-EMPTY-1 | fails |
+| DEMO-82 | ../demo-planted.test.ts | one with content and no marker is named and left | R2-EMPTY-1 | control |
+| DEMO-83 | ../demo-planted.test.ts | a named pipe as `postmaster.pid`: the demo does not wait on it | R2-READ-1 | fails |
+| DEMO-84 | ../demo-planted.test.ts | SIGTERM and SIGINT in that moment: exit 0 | R2-SIGNAL-1 | fails |
+| DEMO-85 | ../demo-swap.test.ts | the leftover is swapped for a link to a person's folder while the demo waits: nothing is removed, and it is said | R2-REMOVE-1 | fails |
+| DEMO-86 | ../demo-swap.test.ts | swapped for another real folder with a marker and a lock: the same | R2-REMOVE-1 | fails |
+| DEMO-87 | ../demo-swap.test.ts | SIGTERM while the demo waits for a leftover's program: exit 0 at once | R2-SIGNAL-1 | control |
+| DEMO-88 | ../demo-children.test.ts | 14 planted programs in a `node_modules/.bin` and another folder, first on `PATH`: none runs | R2-PATH-1 | fails |
+| DEMO-89 | ../demo-children.test.ts | the `PATH` of the version probe, initdb, postgres, pg_ctl, init and serve | R2-PATH-1 | fails |
+| DEMO-90 | ../demo-children.test.ts | `--pg-bin` with a `postgres` that never says its version: stopped, and a refusal within seconds | R2-PROBE-1 | fails |
+| DEMO-91 | ../demo-children.test.ts | the same on `PATH`: stopped, named and passed over | R2-PROBE-1 | fails |
+| DEMO-92 | ../demo-children.test.ts | SIGTERM while the demo waits for it, from `--pg-bin` | R2-SIGNAL-1 | fails |
+| DEMO-93 | ../demo-children.test.ts | SIGINT while the demo waits for it, from `PATH` | R2-SIGNAL-1 | fails |
+| DEMO-94 | ../demo-children.test.ts | the case's own way of seeing such a program works | R2-PROBE-1 | control |
+| DEMO-95 | ../demo-memory.test.ts | Ctrl+C in eight moments of initdb, in three of them with its Postgres held still: no segment is left | R2-SHM-1 | fails |
+| DEMO-96 | ../demo-memory.test.ts | the terminal closed in the same moments | R2-SHM-1 | fails |
+| DEMO-97 | ../demo-memory.test.ts | a demo that ran and is stopped leaves none; the key names the segment | R2-SHM-1 | control |
+| DEMO-98 | ../demo-memory.test.ts | the demo's Postgres is killed outright: the demo removes its segment | R2-SHM-2 | fails |
+| DEMO-99 | ../demo-memory.test.ts | the demo and its Postgres are killed outright: the next demo removes folder and segment | R2-SHM-2 | fails |
+| DEMO-100 | ../demo-memory.test.ts | a planted `postmaster.pid` names a segment that is attached: left, and said | R2-SHM-2 | fails |
+| DEMO-101 | ../demo-memory.test.ts | one that nothing is attached to, whose maker still runs: left, and said | R2-SHM-2 | fails |
+| unit demo_d9 to _d14 | src/demo_docs_tests.rs | links, limits, empty folders, how a process is known, how a folder is removed, `PATH`, shared memory, a silent `postgres` | documents | fails |
+
+Runs on macOS with Postgres 16. In DEMO-95 and -96 three of the eight tries hold initdb's Postgres still (SIGSTOP) before the
+demo is ended; without a fix those always leave a segment, and of the other five some do, by chance. In DEMO-100 and -101
+the segment itself was left before the fix as well; what is missing is that the demo says so.
