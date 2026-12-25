@@ -6,7 +6,7 @@
 // looks at its own. helpers/demo-planted.ts says how a folder is planted.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -16,7 +16,7 @@ import { deadPid, decoy, demoName, kitOf, listing, pastLeftovers, pidFileWith, p
 
 const skip = NO_TERMINAL;
 
-type Name = 'clusterOfCanary' | 'clusterEmpty' | 'dataLink' | 'pidLink' | 'pidBig' | 'pidLinkBig' | 'marker' | 'lock' | 'workingFolder' | 'linksInside' | 'plain' | 'empty' | 'noMarker';
+type Name = 'clusterOfCanary' | 'clusterEmpty' | 'dataLink' | 'pidLink' | 'pidBig' | 'pidLinkBig' | 'marker' | 'lock' | 'workingFolder' | 'linksInside' | 'plain' | 'empty' | 'emptyNew' | 'noMarker';
 
 interface Shared {
   canary: Cluster;
@@ -107,6 +107,12 @@ function theDemo(): Promise<Shared> {
     writeFileSync(join(folders.plain, kit.cluster, 'postmaster.pid'), stale(folders.plain));
     folders.empty = join(g.tmp, demoName(kit));
     mkdirSync(folders.empty, { mode: 0o700 });
+    // An empty folder is removed only when it is older than 60 seconds, so that a demo that has just
+    // made its folder keeps it. This one is two minutes old; the next was made this moment.
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(folders.empty, old, old);
+    folders.emptyNew = join(g.tmp, demoName(kit));
+    mkdirSync(folders.emptyNew, { mode: 0o700 });
     folders.noMarker = plant(g, kit, (one) => one === marker);
 
     const before = Object.fromEntries(Object.entries(folders).map(([name, folder]) => [name, listing(folder)])) as Record<Name, string>;
@@ -200,9 +206,10 @@ test('DEMO-80: a leftover with nothing odd about it is removed; so is one with l
   assert.equal(listing(s.victim), s.victimBefore);
 });
 
-test('DEMO-81: an empty folder with a demo\'s name is removed (R2-EMPTY-1)', { skip }, async () => {
+test('DEMO-81: an empty folder with a demo\'s name is removed once it is older than 60 seconds, and one just made is kept (R2-EMPTY-1)', { skip }, async () => {
   const s = await theDemo();
-  assert.ok(!existsSync(s.folders.empty), `it is still there: ${s.shown}`);
+  assert.ok(!existsSync(s.folders.empty), `the old one is still there: ${s.shown}`);
+  assert.ok(existsSync(s.folders.emptyNew), `the one just made is gone: ${s.shown}`);
 });
 
 test('DEMO-82: one with content and without the marker is named and left', { skip }, async () => {
