@@ -94,3 +94,10 @@ Its second round (rulings R2; cases DEMO-71 to DEMO-101, after those) was writte
 ```sh
 node conformance/run.mjs demo
 ```
+
+Whose name a change carries when several clients share serve (rulings R-CN-1 to R-CN-4; cases NAME-CN-01 to NAME-CN-34 at the end of `conformance/test/mysql/TESTCASES.md`) was written before the fix. `client-name.test.ts` and its MySQL file have clients that connect and propose in turn, over HTTP and through `chopmark mcp`, and look at each change's record and page. A client in them sends the session id serve gives it, if serve gives one. NAME-CN-22 starts a demo, so it needs `python3`.
+
+```sh
+node conformance/run.mjs client-name
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs client-name
+```
