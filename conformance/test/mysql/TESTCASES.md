@@ -3719,3 +3719,13 @@ client (-14, -18, -19, -31) hold the name itself. "Before" says whether the case
   name on the record.
 - Against a stand-in for the fix, which is not in the repository, all 26 pass. In it, serve gives a session id on
   `initialize`, and `chopmark mcp` sends one with its later requests.
+
+### Runs (after the fix, on the same machine)
+
+- Postgres: all 22 cases pass. MySQL: all 4 pass.
+- With the bridge's files, `setup-pages` and all the demo files: 156 cases on Postgres and 6 on MySQL, none fails, none is
+  skipped.
+- The full runs were made just before the session id got its random part: Postgres 16, 1126 cases, 1113 pass, 13 skipped;
+  MySQL, 1439 cases, 1395 pass, 44 skipped. None fails.
+- `setup-pages.test.ts`: its raw client now sends back the session id it was given, as a client does. What it expects is
+  unchanged.
