@@ -103,6 +103,14 @@ test('PROSE-R6-23 (control): the notes on tables print each table\'s, column\'s,
   for (const letter of 'tmnrf') assert.ok(whole(stdout + stderr, letter) > 0, `the name ${letter} is printed: ${stdout}${stderr}`);
 });
 
+// Before PROSE-R6-24, which sets Chopmark up in app as another user: the owner is refused there after it.
+test('PROSE-R6-25: on Postgres 14 and 15 the other roles that can change Chopmark\'s roles are named whole', { skip: PG_MAJOR >= 16 && 'init names them on Postgres 14 and 15' }, async () => {
+  const { stdout, stderr } = await init('proseroles', url, 'public.plain');
+  assert.match(stdout, /these other roles can change/);
+  assert.deepEqual(broken('init', stdout + stderr, 'o'), []);
+  assert.ok(whole(stdout, 'o') > 0, stdout);
+});
+
 test('PROSE-R6-24 (control): "Earlier records" prints the name of the database they were for whole', async () => {
   const port = await freePort();
   const first = await init('prosemoved', spacedUrl(spaced('o')), 'public.plain', ['--apply'], port);
@@ -125,13 +133,6 @@ test('PROSE-R6-24 (control): "Earlier records" prints the name of the database t
   assert.ok(at >= 0, stdout);
   assert.deepEqual(broken('init', stdout.slice(at), 'e'), []);
   assert.ok(whole(stdout.slice(at), 'e') > 0, stdout.slice(at, at + 600));
-});
-
-test('PROSE-R6-25: on Postgres 14 and 15 the other roles that can change Chopmark\'s roles are named whole', { skip: PG_MAJOR >= 16 && 'init names them on Postgres 14 and 15' }, async () => {
-  const { stdout, stderr } = await init('proseroles', url, 'public.plain');
-  assert.match(stdout, /these other roles can change/);
-  assert.deepEqual(broken('init', stdout + stderr, 'o'), []);
-  assert.ok(whole(stdout, 'o') > 0, stdout);
 });
 
 test('PROSE-R6-26: when a role cannot log in after the SQL ran, "Already done" and the line for pg_hba.conf name the database whole', async () => {
