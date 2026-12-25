@@ -836,6 +836,11 @@ pub fn inbox_pane(shell: &Shell, list: &InboxList, selected: Option<&str>, now_m
                 let third = if c.status != Status::Pending {
                     // The change just decided keeps its place until the person moves on.
                     status_chip(c.status, c.cannot_decide)
+                } else if c.edited {
+                    // Ruling R6-DIGEST-1: one sentence, begun by the chip. Beside a change's own page
+                    // the chip stands alone, so that the sentence there is only ever that change's.
+                    let note = if selected.is_none() { " <span class=\"i-note\">after it was made; nothing was written</span>" } else { "" };
+                    format!("<span class=\"chip warn\">{}Record changed</span>{note}", icon::WARN_SM)
                 } else {
                     let mut parts = Vec::new();
                     if let Some(f) = c.flags {
@@ -1144,6 +1149,7 @@ mod tests {
         change.kind = if undo_of.is_some() { "undo" } else { "change" }.into();
         change.undo_of = undo_of.map(str::to_string);
         change.reason = format!("Reason of {id} <i>.");
+        change.digest = crate::model::change_digest(&change);
         ChangeSummary::of(&change, 0)
     }
 

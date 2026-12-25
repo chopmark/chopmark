@@ -59,6 +59,8 @@ pub struct ChangeSummary {
     pub agent_name: Option<String>,
     /// For a change waiting for review: what the Inbox says of its flags.
     pub flags: Option<FlagCount>,
+    /// It waits for review and its record was changed after it was made (`Change::edited`).
+    pub edited: bool,
     /// Absent in a record release 0.2 wrote: an update.
     pub action: Option<Action>,
     pub row_count: usize,
@@ -100,6 +102,7 @@ impl ChangeSummary {
             readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
+            edited: change.status == Status::Pending && change.edited(),
             action: change.action,
             engine: change.engine.clone(),
             row_count: if change.format == 2 { change.documents.as_ref().and_then(serde_json::Value::as_array).map_or(0, Vec::len) } else { change.rows.len() },
@@ -378,8 +381,9 @@ impl ChangeStore {
                 (_, Some(rows), _) => (rows, true),
                 (_, None, _) => continue,
             };
-            // Only a change waiting for review is read whole, for its flags.
-            let flags = if record.status == Status::Pending { parse_change(&text).ok().and_then(|c| flags_of(&c)) } else { None };
+            // Only a change waiting for review is read whole, for its flags and its digest.
+            let whole = if record.status == Status::Pending { parse_change(&text).ok() } else { None };
+            let (flags, edited) = whole.as_ref().map_or((None, false), |c| (flags_of(c), c.edited()));
             index.insert(ChangeSummary {
                 decided_at: decided_at(record.status, &record.history),
                 id: record.id,
@@ -400,6 +404,7 @@ impl ChangeStore {
                 readable,
                 agent_name: record.agent_name,
                 flags,
+                edited,
                 action: record.action,
                 row_count: count,
                 engine: record.engine,
@@ -492,6 +497,14 @@ impl ChangeStore {
     /// One change's summary from the index, without reading its record.
     pub fn summary(&self, id: &str) -> Option<ChangeSummary> {
         self.index.lock().expect("index").entries.get(id).cloned()
+    }
+
+    /// Keeps in the index what was found when a record was read: whether a change that waits had its
+    /// record changed since it was made.
+    pub fn note_edited(&self, id: &str, edited: bool) {
+        if let Some(entry) = self.index.lock().expect("index").entries.get_mut(id) {
+            entry.edited = edited && entry.status == Status::Pending;
+        }
     }
 
     /// How many records the data directory holds, of any status, from the index.
@@ -670,7 +683,7 @@ pub mod tests {
     use crate::model::{OrderedMap, RowImages};
 
     pub fn sample(id: &str, status: Status, created_at: &str) -> Change {
-        Change {
+        let mut change = Change {
             format: 1,
             engine: None,
             id: id.into(),
@@ -735,7 +748,10 @@ pub mod tests {
             table_rows_estimate: None,
             agent_name: None,
             closed: None,
-        }
+        };
+        // The digest of what it holds, as every record has it.
+        change.digest = crate::model::change_digest(&change);
+        change
     }
 
     fn temp_dir() -> PathBuf {

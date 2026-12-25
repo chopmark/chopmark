@@ -720,6 +720,15 @@ impl Change {
         self.engine.as_deref().unwrap_or(crate::engine::POSTGRESQL)
     }
 
+    /// Whether the record no longer holds what it held when the change was made: its digest, computed
+    /// again, is not the one it carries (ruling R6-DIGEST-1). A record from before release 0.1, whose
+    /// digest covered fields this build does not keep, is refused by `earlier_rules` and is never
+    /// called changed. The digest has no key: whoever changes a record can compute a new digest for
+    /// it, and this does not see that (design section 35).
+    pub fn edited(&self) -> bool {
+        change_digest(self) != self.digest && self.earlier_rules().is_none()
+    }
+
     /// What a build before release 0.1 recorded for this change that this release does
     /// not support (design section 21.2), as a sentence; None for any other change.
     pub fn earlier_rules(&self) -> Option<String> {

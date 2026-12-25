@@ -442,8 +442,7 @@ mod tests {
     const APPLIED: &str = include_str!("../tests/fixtures/records/0.3.0-update-applied.json");
 
     /// The applied record under a new id, with `reason` as its reason when given: its id and its
-    /// file's text. Its digest no longer matches its content; neither status nor propose_undo
-    /// checks that before the store and the engine are reached.
+    /// file's text, with the digest of what it holds.
     fn applied_record(reason: Option<&str>) -> (String, String) {
         let mut record: Value = serde_json::from_str(APPLIED).expect("the fixture");
         let id = crate::util::uuid_v4();
@@ -451,6 +450,8 @@ mod tests {
         if let Some(reason) = reason {
             record["reason"] = json!(reason);
         }
+        let change: crate::model::Change = serde_json::from_value(record.clone()).expect("a record");
+        record["digest"] = json!(crate::model::change_digest(&change));
         (id, serde_json::to_string_pretty(&record).expect("JSON"))
     }
 

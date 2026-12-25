@@ -1151,6 +1151,18 @@ fn elsewhere(view: &ChangeView, cx: &DetailContext) -> String {
     format!("<section class=\"banner info\" aria-labelledby=\"elH\" data-elsewhere=\"true\">{}<div><h3 id=\"elH\">{head}</h3><p>{body}</p></div></section>", icon::OK_CIRCLE)
 }
 
+/// A change whose record was changed after it was made (ruling R6-DIGEST-1): said above
+/// everything the record holds.
+fn record_changed(view: &ChangeView) -> String {
+    let Some(said) = view.record_changed else { return String::new() };
+    let (head, more) = if view.status == Status::Pending {
+        ("This change cannot be approved.", "What stands below is what the record holds now, not what the agent proposed. Reject the change to close it, and ask the agent to propose it again if it is still wanted.")
+    } else {
+        ("This record was edited.", "Do not take what stands below as what was written. Chopmark does not undo this change.")
+    };
+    format!("<section class=\"banner warn\" aria-labelledby=\"rcH\" data-record-changed=\"true\">{}<div><h3 id=\"rcH\">{head}</h3><p>{said} {more}</p></div></section>", icon::WARN)
+}
+
 /// The outcome of a decided change, above the reason: a banner, or for an applied change the
 /// receipt with the stamp.
 fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
@@ -2269,7 +2281,7 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
         // never the passphrase form. Ruling R2 of the owner's decisions: a rejection needs no
         // database, so ?decide=reject shows the rejection's form as at any other time.
         let inner = match cx.asked.mode {
-            Some(Mode::Approve) if cx.reachable => {
+            Some(Mode::Approve) if cx.reachable && view.record_changed.is_none() => {
                 let words = if destroy { format!("delete {}", plural(view.counts.rows, "row", "rows")) } else { format!("write {}", plural(view.counts.rows, "row", "rows")) };
                 // What to weigh comes first, as in the idle bar: what cannot be undone (C7, R4)
                 // and the flagged values (walk-through F19), so a flagged change is not as quick
@@ -2330,6 +2342,14 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
                     send_key = "<kbd class=\"k1 mod\" aria-hidden=\"true\">Ctrl ↵</kbd>",
                 )
             }
+            // Ruling R6-DIGEST-1: Approve is shown off and says why; Reject closes the change.
+            _ if view.record_changed.is_some() => format!(
+                "<div class=\"decide\" data-mode=\"idle\"><div class=\"decide-in\"><div class=\"decide-info warn\">{}<span class=\"one\" id=\"offWhy\"><b>Cannot be approved.</b> Its record was changed after it was made.</span></div><div class=\"decide-actions\"><a class=\"btn lg\" href=\"{}\" data-act=\"reject\" data-keys=\"R\">Reject {}</a><button class=\"btn lg {}\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">{approve}</button></div></div></div>",
+                icon::WARN,
+                cx.here(id, Some(Mode::Reject), cx.asked.page, cols),
+                kbd("R"),
+                if destroy { "destroy" } else { "primary" },
+            ),
             _ if !cx.reachable => {
                 // Deciding is off (design section 26.12): Approve is shown off and says why;
                 // Reject is live, since a rejection needs no database (ruling R2 of the owner's
@@ -2687,7 +2707,8 @@ pub fn detail_pane(view: &ChangeView, cx: &DetailContext) -> (String, String) {
         _ => format!("{reason}{}{computed}{flags}{rows}", facts(view, flag_count, undo_flag, cx.rows_estimate, cx.retention_days)),
     };
     let body = format!(
-        "<div class=\"dbody\"><div class=\"d-meta\" data-status=\"{status}\"><span class=\"chip{chip_class}\">{chip_svg}{chip_word}</span><span title=\"{when}\">{proposed}</span><span class=\"vh\">, on {when}</span></div><h2 class=\"d-title\" id=\"dTitle\" tabindex=\"-1\" data-action=\"{action}\">{title}</h2>{sub}{top_error}{elsewhere}{outcome}{middle}{timeline}{tech}</div>",
+        "<div class=\"dbody\"><div class=\"d-meta\" data-status=\"{status}\"><span class=\"chip{chip_class}\">{chip_svg}{chip_word}</span><span title=\"{when}\">{proposed}</span><span class=\"vh\">, on {when}</span></div><h2 class=\"d-title\" id=\"dTitle\" tabindex=\"-1\" data-action=\"{action}\">{title}</h2>{sub}{top_error}{edited}{elsewhere}{outcome}{middle}{timeline}{tech}</div>",
+        edited = record_changed(view),
         elsewhere = elsewhere(view, cx),
         status = esc(view.status.as_str()),
         when = esc(&crate::app::full_time(&view.created_at)),

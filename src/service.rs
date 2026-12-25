@@ -271,6 +271,11 @@ impl ChangeService {
 
     pub fn view(&self, change: &Change) -> ChangeView {
         let mut view = change_view(change, self.review_url(&change.id));
+        // The digest is computed again whenever a record is loaded to be shown or answered for
+        // (ruling R6-DIGEST-1).
+        let edited = change.edited();
+        self.store.note_edited(&change.id, edited);
+        view.record_changed = edited.then_some(if change.status == Status::Pending { crate::view::RECORD_CHANGED_PENDING } else { crate::view::RECORD_CHANGED });
         // An unknown change whose last recovery round could not ask the database (ruling G1): its
         // reason says so while that lasts; its record is unchanged. Not once a person closed it
         // (ruling R1): recovery no longer reads it.
@@ -467,6 +472,12 @@ impl ChangeService {
         if original.status != Status::Applied {
             return Err(Refusal(format!("Only an applied change can be undone; this one is {}.", original.status.as_str())));
         }
+        // Ruling R6-DIGEST-1: the values an undo would write back come from the record.
+        if original.edited() {
+            return Err(Refusal(
+                "Chopmark does not undo this change: its record was changed after it was made, so the values it holds may not be the ones that were there before. Nothing was proposed.".into(),
+            ));
+        }
         if !matches!(&original.applied_rows, Some(rows) if rows.len() == original.rows.len()) {
             return Err(Refusal("Chopmark does not hold the rows as this change wrote them, so it cannot check that they are still true.".into()));
         }
@@ -530,6 +541,11 @@ impl ChangeService {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let mut change = self.pending_with_digest(id, digest, "approved")?;
+        // Ruling R6-DIGEST-1: read once, checked, and applied as it was read. A rejection is taken
+        // all the same: it writes nothing, and closes the change.
+        if change.edited() {
+            return Err(Decision::Conflict(crate::view::RECORD_CHANGED_PENDING.into()));
+        }
         self.deciding_on()?;
         let as_it_was = change.clone();
         change.authorisation = Some(Authorisation {
@@ -1063,9 +1079,10 @@ mod tests {
         // approve and for reject, before anything is applied or recorded.
         let service = service_for("postgresql://r:p@127.0.0.1:1/app?sslmode=disable");
         let mut a = crate::store::tests::sample("00000000-0000-4000-8000-0000000000a1", Status::Pending, "2026-12-18T00:00:00.000Z");
-        a.digest = "a".repeat(64);
+        a.reason = "The first.".into();
+        a.digest = change_digest(&a);
         let mut b = crate::store::tests::sample("00000000-0000-4000-8000-0000000000b2", Status::Pending, "2026-12-18T00:00:00.000Z");
-        b.digest = "b".repeat(64);
+        b.digest = change_digest(&b);
         service.store.save(&a).unwrap();
         service.store.save(&b).unwrap();
         let different = "This page showed a different version of the change. Reload it and review again.";

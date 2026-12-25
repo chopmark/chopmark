@@ -179,7 +179,21 @@ pub struct ChangeView {
     /// the owner's decisions); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<ClosedView>,
+    /// The record was changed after it was made (`Change::edited`), in one sentence; absent
+    /// otherwise. Set where a record is loaded (`ChangeService::view`), not by `change_view`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_changed: Option<&'static str>,
 }
+
+/// What a person and the agent are told of a change that waits, whose record was changed after it
+/// was made (ruling R6-DIGEST-1).
+pub const RECORD_CHANGED_PENDING: &str = "The record of this change was changed after it was made, so Chopmark never applies it, and nothing was written.";
+
+/// The same of a change already decided: what was written, if anything, is not said here.
+pub const RECORD_CHANGED: &str = "The record of this change was changed after it was made, so what it says now may not be what was reviewed.";
+
+/// What the agent does next with a change that waits and can never be approved.
+const RECORD_CHANGED_NEXT_STEP: &str = "Do not wait for this change: it cannot be approved. Tell the person what record_changed says; they can reject it to close it. Propose it again only if it is still wanted.";
 
 /// A person's record of a change Chopmark could not decide (ruling R1 of the owner's decisions),
 /// as the agent's status and the change's JSON give it: what they recorded ("written", "not
@@ -433,6 +447,7 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         person_message: change.reject_message.clone(),
         stale: stale_view(change),
         closed: change.closed.as_ref().map(|c| ClosedView { recorded: c.recorded.as_str(), recorded_at: c.at.clone(), said: closed_sentence(c.recorded).to_string() }),
+        record_changed: None,
     }
 }
 
@@ -460,6 +475,9 @@ pub struct StatusView {
     /// (ruling R-UNDO-1); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
+    /// The record was changed after it was made (ruling R6-DIGEST-1); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_changed: Option<&'static str>,
     /// What the agent does next, in one plain sentence or two, for every status.
     pub next_step: &'static str,
 }
@@ -519,6 +537,9 @@ pub const OTHER_ENGINE_NEXT_STEP: &str =
 /// The next step for this change: `next_step` of its status, or the one for a change of another
 /// kind of database.
 pub fn next_step_of(view: &ChangeView) -> &'static str {
+    if view.status == Status::Pending && view.record_changed.is_some() {
+        return RECORD_CHANGED_NEXT_STEP;
+    }
     if let (Status::Unknown, Some(closed)) = (view.status, &view.closed) {
         return closed_next_step(match closed.recorded {
             "written" => crate::model::Recorded::Written,
@@ -546,10 +567,14 @@ pub fn status_view(view: ChangeView) -> StatusView {
         next_step: next_step_of(&view),
         person_message: view.person_message.clone(),
         closed: view.closed.clone(),
+        record_changed: view.record_changed,
         undo_note: view.undo_note.as_deref().map(|why| undo_sentence(view.action, why)),
         change_id: view.change_id,
         status: view.status,
-        status_reason: view.status_reason,
+        status_reason: match view.record_changed {
+            Some(_) if view.status == Status::Pending => Some("Waiting for a person to reject it: it cannot be approved.".into()),
+            _ => view.status_reason,
+        },
         kind: view.kind,
         action: view.action,
         undo_of: view.undo_of,

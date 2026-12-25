@@ -516,6 +516,7 @@ fn x6_every_kind_of_refusal_serve_makes_has_its_short_reason_and_the_databases_o
         ("Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.", "the read calls an advisory lock function"),
         ("Chopmark refused the read: it calls pg_logical_emit_message, which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back.", "the read calls a function that sends a message"),
         ("Chopmark refused the read: it calls pg_cancel_backend, which stops the statement another session of the same role is running.", "the read calls a function that ends or stops another session"),
+        ("Chopmark does not undo this change: its record was changed after it was made, so the values it holds may not be the ones that were there before. Nothing was proposed.", "the change's record was changed after it was made"),
         ("Give one SELECT statement.", "the read was not of a form Chopmark takes"),
         ("Chopmark could not connect to the database: password authentication failed for user \"r\" (SQLSTATE 28P01)", "Chopmark could not connect to the database"),
         ("The read did not finish within its time limit of 5000 ms (readTimeoutMs). Chopmark cancelled it and closed the connection.", "the read ran past its time limit"),
@@ -565,6 +566,7 @@ fn mysql_cannot(id: &str, rest: &str) -> crate::model::Change {
         "Unknown. {}: recovery read chopmark.applied (and, where they could decide it, the change's rows) several rounds in a row, and what it read does not show whether the change was written. It looks again less and less often, at most every 5 minutes. {rest}",
         crate::engine::words::CANNOT_DECIDE
     ));
+    change.digest = crate::model::change_digest(&change);
     change
 }
 
