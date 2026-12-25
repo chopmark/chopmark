@@ -2,7 +2,9 @@
 
 Each release is one version, the one in `Cargo.toml`. Security fixes are named as such, under their own heading.
 
-### Unreleased: security fixes
+## 0.4.1 (25 December 2026)
+
+### Security fixes
 
 - **On Postgres, another database role could make its code run as the role running `init`.** `init` checked an existing `chopmark` schema once, before its questions, and not again. A role that could create a schema in the database, or that held TRIGGER on `chopmark.installation`, could add a trigger while `init` waited at "Type apply to run", and the trigger's function then ran as the role running `init`, a superuser included. `init` now checks the schema and the marker tables again inside its transaction, under locks that keep such a change out until it ends, before the first statement that can run their code.
 - **On Postgres, `init` accepted rights of other roles on the `chopmark` schema and its tables.** It now refuses, names each right (`planter holds TRIGGER on chopmark.installation`), and prints the SQL that takes it away. Rights that came from the operator's default privileges are refused too, and `init` says what else the SQL it offers takes away. Rights held through membership in another role are not seen. The rights `init` gives the writer of another installation in the same database are accepted, for a role named `<prefix>_writer`. If you gave another role a right there, for a report or a monitor, the next `init --replace` stops until it is taken away.
@@ -23,11 +25,40 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 - **On MySQL, `init` could say "Nothing was changed" after its SQL had run.** MySQL commits each statement, so the accounts were there. `init` now says so, and to run it again with `--replace`.
 - **On both engines, when `init` could not save its configuration after the SQL, it did not say that the passwords were already changed.** It now says so, that the data directory does not hold them, and to run `init --replace` again.
 - **A project's files could choose what the Claude plugin, the Cursor plugin and the Gemini extension ran.** They started npx in the folder the client chose. When that was the open project, its `node_modules` or `.npmrc` could put another program in Chopmark's place. Now they start npx outside the project. Your own npm settings still apply. `npx chopmark init` or `npx chopmark serve`, typed inside a project, still reads that project's `.npmrc` and `node_modules`: run them only in a project you trust.
-- On Postgres, every connection now turns `jit` off. Chopmark's questions about a table's catalogs are long and return little, and compiling them could take longer than running them. A long `read` by the agent runs without it too.
 
-### Unreleased: other changes
+### Added
 
 - **On Postgres, `describe` and `read` now say when row-level security may hide rows.** Chopmark's reader sees only the rows a table's policies show, which can be none, and nothing said so. An agent could take that for an empty table, or report a count of the rows shown as the count of the table. `describe` has a new `note` on such a table. `read` adds to its `note` the names of such tables the statement used. Such tables still cannot be changed through Chopmark, and all other reads answer as before.
+
+### Changed
+
+- On Postgres, every connection now turns `jit` off. Chopmark's questions about a table's catalogs are long and return little, and compiling them could take longer than running them. A long `read` by the agent runs without it too.
+
+### Upgrading from 0.4.0
+
+Everyone on 0.4.0 should upgrade. Stop `serve`, then run the same commands with `chopmark@0.4.1`:
+
+```sh
+npx chopmark@0.4.1 version
+npx chopmark@0.4.1 serve
+```
+
+Your data directory stays as it is: the upgrade alone needs no `init --replace`. If you use the Claude plugin, the Cursor plugin or the Gemini extension, update it too, because its own files name the version it starts.
+
+**When to change a password or a token.** Three of the fixes above close a way for a password or the agent token to end up where it should not. Upgrading does not change either. Look at these three cases:
+
+- **You ran `init` or `serve` in a repository someone else wrote.** It could hold links or files, in `.chopmark` or beside it, that made `init` write the roles' passwords or the agent token outside the project, or let git record them. If you find such an entry, or cannot rule it out, run `init --replace`.
+- **On MySQL, you gave `init` a socket in a folder another user of the machine can write to, such as `/tmp`, without `socket-peer-uid`.** If that user listened there while MySQL was stopped, `init` sent them the password in your connection string. That is the database owner's own password. Chopmark does not store it and cannot change it: change it in MySQL yourself. Then run `init --replace`, because Chopmark's two accounts log in over the same socket.
+- **A plugin or the extension started Chopmark's bridge inside a project someone else wrote.** The project's `node_modules` or `.npmrc` could choose what ran in its place, with the agent token. Run `init --replace` to make a new token. What ran there ran as you, so it could also read what you can read; a new token does not undo that.
+
+`chopmark init --replace` (with the same `--dir`) gives both roles new passwords, asks for the passphrase again and makes a new agent token. Stop `serve` first. Afterwards start it again, and give your agent, plugin or extension the new token. Do not run `npx chopmark` inside a project you do not trust, since npx reads that project's `.npmrc` and `node_modules`: run it from a folder of your own, and pass `--dir` with a data directory outside that project.
+
+**What you may notice.**
+
+- On MySQL, when another user serves the socket, `init` now asks on your terminal before it logs in. This is usual where MySQL is installed as a service. Without a terminal it stops, so a script needs `socket-peer-uid=<MySQL's user id>` in the connection string. The same holds for `init --replace`.
+- `init` and `serve` refuse a `changes` that is a link. Without `--dir` and `CHOPMARK_DIR`, they also refuse a `.chopmark` that is a link. If you made such a link, name the real data directory with `--dir`; for a linked `changes`, move the whole data directory first.
+- A name, label or address from `config.json` may be printed in double quotes.
+- On Postgres, some tables that 0.4.0 accepted are now not supported, and `init --replace` stops when another role holds a right on the `chopmark` schema or its tables. The security fixes above say which, and what to do.
 
 ## 0.4.0 (22 December 2026)
 
