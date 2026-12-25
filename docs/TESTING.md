@@ -65,3 +65,10 @@ For the fixes after 0.4.1 (rulings R-LOCK, R-UNDO, R-NAME, R-COUNT, R-EMIT and R
 node conformance/run.mjs undo-limit init-names logical-message file-access-lists
 CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs lock-second-look once.test undo-limit init-names
 ```
+
+Round six of the same fixes (rulings R6; cases after those) was written before its fixes too. `read-name-check.test.ts` hides a refused function's name behind each form of string, comment and quoted name, and looks for the message in the write-ahead log; `message-right.test.ts` changes who the right to send a message comes from; `record-digest.test.ts` and its MySQL file edit records in the data directory; `init-prose.test.ts` and its MySQL file put runs of spaces in the names init prints. Run the first two on every version of Postgres you have: what is said of an upgrade depends on it. `CHOPMARK_TEST_RELEASE_COMMAND` names the `chopmark` program of an earlier release, 0.4.0 or later: DIGEST-R6-08 and DIGEST-R6-28 then make changes with it and approve them with this build. Without it they are skipped, and only the records of 0.4.0 in `tests/fixtures/records-0.4.0` are checked.
+
+```sh
+node conformance/run.mjs read-name-check message-right record-digest init-prose init-names file-access-lists
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-digest init-prose init-names
+```

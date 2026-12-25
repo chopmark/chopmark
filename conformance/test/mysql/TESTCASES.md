@@ -3316,3 +3316,93 @@ macOS, with the reason.
 - `lock-second-look`, `once` and `round4-recovery-lock`, twenty times in a row: 17 of 17 each time.
 - One full run on Postgres 16: no failure.
 - No case was changed for the fixes. UNDO-L10-09 was added.
+
+## Round six of the fixes after 0.4.1: what a review of round five found
+
+Written before the fixes. A row marked "control" passes before them. The Postgres files are named with `../`.
+
+### The name check of `read` (R6-NAME-CHECK)
+
+The check looks at the whole text, with nothing blanked. It stays a first check: READ-R6-06 pins what it cannot see.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| READ-R6-01 | ../read-name-check.test.ts | `pg_logical_emit_message` after an E-string, a nested comment, two dollar-quoted strings and two quoted names: refused, and no message in the write-ahead log | R6-NAME-CHECK-1 |
+| READ-R6-02 | ../read-name-check.test.ts | the name only in a string or a comment, in any letter case: refused | R6-NAME-CHECK-1 |
+| READ-R6-03 | ../read-name-check.test.ts | the name as `U&"..."` with escapes, with and without `UESCAPE` | R6-NAME-CHECK-2 |
+| READ-R6-04 | ../read-name-check.test.ts | the advisory locks in the forms of -01 | R6-NAME-CHECK-1, -3 |
+| READ-R6-05 | ../read-name-check.test.ts | `pg_terminate_backend` and `pg_cancel_backend`: refused, and another session of the role lives | R6-NAME-CHECK-3 |
+| READ-R6-06 | ../read-name-check.test.ts | a name joined inside `query_to_xml` passes the check, and its message is sent; with the right taken away Postgres refuses it (control, a known limit) | R6-NAME-CHECK-4 |
+| READ-R6-07 | ../read-name-check.test.ts | ordinary reads in all of these forms (control) | R6-NAME-CHECK-1 |
+
+### The right to send a message (R6-UPGRADE, R6-DESCRIBE, R6-DOC)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| UPG-R6-01 | ../message-right.test.ts | Postgres 16 and earlier: init, serve and `describe` say what to do before an upgrade to 17; no upgrade is run | R6-UPGRADE-1 |
+| UPG-R6-02 | ../message-right.test.ts | Postgres 17 and later: nothing is said of an upgrade (control) | R6-UPGRADE-1 |
+| DESC-R6-01 | ../message-right.test.ts | `describe` right after the `REVOKE`, and right after the right is given back | R6-DESCRIBE-1 |
+| DESC-R6-02 | ../message-right.test.ts | a grant to the reader itself: `describe`'s statement names it, and takes the right away | R6-DESCRIBE-2 |
+| DESC-R6-03 | ../message-right.test.ts | a role the reader is a member of: the same | R6-DESCRIBE-2 |
+| DESC-R6-04 | ../message-right.test.ts | in both, serve's start names the right one (control) | R6-DESCRIBE-2 |
+| DESC-R6-05 | ../message-right.test.ts | in both, so does `init --replace` (control) | R6-DESCRIBE-2 |
+| unit | src/message_docs_tests.rs | `r6_upgrade_2_...` and `r6_doc_...`: the words of SECURITY.md, docs/NOTES.md and docs/INTERFACE.md | R6-UPGRADE-2, R6-DOC-1 to -3 |
+
+Two cases expect the agent's new first words, "You have no tool that changes a table." (R6-DOC-3): the one on every status
+in `../decide-forms.test.ts`, and STDIO-02.
+
+### A record's digest (R6-DIGEST)
+
+The edits are in `../helpers/edited-record.ts`. The digest has no key: whoever computes it again after an edit is not caught.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| DIGEST-R6-01, -21 | ../record-digest.test.ts, record-digest | nine edits of a waiting update: a before value, an after value, the new value everywhere, an operation more, the table, the shape, the reason, the time, the digest. The page and `status` say it, it cannot be approved, nothing is written | R6-DIGEST-1, -3 |
+| DIGEST-R6-02 | ../record-digest.test.ts | a delete's undo note and summary taken out | R6-DIGEST-3 |
+| DIGEST-R6-03, -23 | ../record-digest.test.ts, record-digest | the Inbox, after serve starts again | R6-DIGEST-1 |
+| DIGEST-R6-04, -24 | ../record-digest.test.ts, record-digest | an applied change that was edited: no undo is proposed; `status` says it, and not that nothing was written | R6-DIGEST-1 |
+| DIGEST-R6-05, -25 | ../record-digest.test.ts, record-digest | an edit while the apply waits for a row lock: what was approved is written (control) | R6-DIGEST-3 |
+| DIGEST-R6-06, -26 | ../record-digest.test.ts, record-digest | the keys in another order: the content is the same, and it is applied (control) | R6-DIGEST-3 |
+| DIGEST-R6-07 | ../record-digest.test.ts | the agent's name and the estimate of the table's rows, which the digest leaves out: approved (control) | R6-DIGEST-1 |
+| DIGEST-R6-08, -28 | ../record-digest.test.ts, record-digest | changes made by the release `CHOPMARK_TEST_RELEASE_COMMAND` names are approved and applied (control) | R6-DIGEST-2 |
+| unit | src/record_digest_tests.rs | four records of release 0.4.0 give the digest they were stored with (control) | R6-DIGEST-2 |
+
+### Names in what init prints (R6-PROSE, R6-INVISIBLE)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| PROSE-R6-01 | init-prose | "It was:", after a statement of init failed | R6-PROSE-1 |
+| PROSE-R6-02 | init-prose | "Not supported: column ..." | R6-PROSE-1 |
+| PROSE-R6-03 | init-prose | the table a foreign key points to | R6-PROSE-1 |
+| PROSE-R6-04 | init-prose | a table that was not found | R6-PROSE-1 |
+| PROSE-R6-05 | init-prose | "Tables with expressions of their owner" | R6-PROSE-1 |
+| PROSE-R6-06 | init-prose | "Connected as", and the number of statements | R6-PROSE-1 |
+| PROSE-R6-21 | ../init-prose.test.ts | a refusal's user and database | R6-PROSE-1 |
+| PROSE-R6-22 | ../init-prose.test.ts | "Connected as", and the number of statements | R6-PROSE-1 |
+| PROSE-R6-23 | ../init-prose.test.ts | the notes on tables, whose names are in double quotes (control) | R6-PROSE-1 |
+| PROSE-R6-24 | ../init-prose.test.ts | "Earlier records" (control) | R6-PROSE-1 |
+| PROSE-R6-25 | ../init-prose.test.ts | Postgres 14 and 15: the other roles that can change Chopmark's | R6-PROSE-1 |
+| NAME-R6-01 | init-names | eight characters that cannot be seen or look like a space, in the SQL: tokens, and the line below it | R6-INVISIBLE-1 |
+| NAME-R6-02 | init-names | the same in "Already done" | R6-INVISIBLE-1 |
+| NAME-R6-03 | init-names | with `--apply` the grants are on the real names (control) | R6-INVISIBLE-1 |
+| NAME-R6-04 | init-names | another script, and a plain space: as they are (control) | R6-INVISIBLE-1 |
+| NAME-R6-21 | ../init-names.test.ts | Postgres: the same characters are escapes in the SQL | R6-INVISIBLE-1 |
+| NAME-R6-22 | ../init-names.test.ts | Postgres: with `--apply` the grants are on the real names (control) | R6-INVISIBLE-1 |
+| NAME-R6-23 | ../init-names.test.ts | Postgres: accents, another script and a plain space: as they are (control) | R6-INVISIBLE-1 |
+
+### Access-control list entries that only deny (R6-ACL)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| ACL-R6-01 | ../file-access-lists.test.ts | a `.gitignore` that cannot be replaced: no temporary file stays | R6-ACL-1 |
+| ACL-R6-02 | ../file-access-lists.test.ts | a data directory whose entries all deny: not "can let other users in" | R6-ACL-2 |
+| ACL-R6-03 | ../file-access-lists.test.ts | the sentence on inherited entries, when they only deny | R6-ACL-2 |
+| ACL-R6-04 | ../file-access-lists.test.ts | one entry that denies and one that allows: it is still said (control) | R6-ACL-2 |
+| ACL-R6-05 | ../file-access-lists.test.ts | an inherited entry that denies reading stops init after its SQL: what init says (control) | R6-ACL-2 |
+
+### Runs of round six (before the fixes, on macOS with Postgres 16 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `read-name-check` and `message-right` gave the same on Postgres 15, 17 and 18, but for UPG-R6-01 and -02, of which one
+  is skipped on each. PROSE-R6-25 fails on Postgres 15.
+- DIGEST-R6-08 and -28 pass with release 0.4.0, and with 0.4.1 before the fixes.

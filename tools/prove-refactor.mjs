@@ -127,6 +127,12 @@ const AFTER_BASELINE = [
   { file: 'init-names.test.ts', ruling: 'R-NAME-4' },
   { file: 'logical-message.test.ts', ruling: 'R-EMIT-1' },
   { file: 'file-access-lists.test.ts', ruling: 'R-ACL-1' },
+  // Round six of those fixes: the name check of read, where the right to send a message comes from, a
+  // digest computed again whenever a record is loaded, and names in the prose init wraps.
+  { file: 'read-name-check.test.ts', ruling: 'R6-NAME-CHECK-1' },
+  { file: 'message-right.test.ts', ruling: 'R6-DESCRIBE-1' },
+  { file: 'record-digest.test.ts', ruling: 'R6-DIGEST-1' },
+  { file: 'init-prose.test.ts', ruling: 'R6-PROSE-1' },
 ];
 
 function arg(name) {
