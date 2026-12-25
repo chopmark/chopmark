@@ -134,3 +134,61 @@ fn demo_d8_the_changelog_has_it_under_added_in_the_unreleased_part() {
     let added = part(&log[..end], |h| h.to_lowercase().contains("added")).expect("the unreleased part of CHANGELOG.md has no heading for what was added");
     assert!(added.contains("chopmark demo"), "{added}");
 }
+
+// Round two (rulings R2-LEFT-1 to R2-EMPTY-1): sentences a reviewer found stronger than what the
+// command did. Each of these holds a sentence to what the command must do now.
+
+/// Section 37 of the design.
+fn design() -> String {
+    part(&read("docs/DESIGN.md"), |h| h.starts_with("37.")).expect("docs/DESIGN.md has no section 37")
+}
+
+#[test]
+fn demo_d9_the_interface_says_when_a_folder_is_left_and_what_is_never_followed() {
+    let part = interface();
+    for (what, groups) in [
+        ("a folder with a link on the way to its cluster or data directory is named and left", &[&["link"][..], &["cluster", "data directory"], &["left", "leave"]][..]),
+        ("what it reads there is a plain file of a limited size", &[&["plain file"], &["size", "large", "larger", "bytes", "kib", "mib"]]),
+        ("an empty folder with a demo's name is removed", &[&["empty"], &["remove"]]),
+        ("the folder that is removed is the one that was checked", &[&["remove"], &["same folder", "the one it checked", "the one that was checked", "another folder", "is no longer the one"]]),
+    ] {
+        assert!(says(&part, groups), "the part about the demo does not say: {what}");
+    }
+}
+
+#[test]
+fn demo_d10_the_interface_and_the_design_say_how_a_process_is_known() {
+    // By the words it was started with: never by the folder it works in, nor by a number in a file.
+    for (path, text) in [("docs/INTERFACE.md", interface()), ("docs/DESIGN.md", design())] {
+        assert!(says(&text, &[&["words it was started with", "started with"], &["process", "postgres"]]), "{path} does not say that a process is known by the words it was started with");
+        assert!(says(&text, &[&["folder it works in", "working folder"], &["never", "not"]]), "{path} does not say that the folder a process works in proves nothing");
+    }
+}
+
+#[test]
+fn demo_d11_the_design_says_how_a_folder_is_removed() {
+    let text = design();
+    assert!(says(&text, &[&["inode"], &["device"]]), "section 37 does not say that the folder removed is the one checked, by device and inode");
+    assert!(says(&text, &[&["link"], &["never follow", "not follow", "follows no", "without following"]]), "section 37 does not say that a removal follows no link");
+}
+
+#[test]
+fn demo_d12_the_interface_says_what_path_a_child_gets() {
+    let part = interface();
+    assert!(says(&part, &[&["path"], &["/usr/bin"], &["/usr/sbin"], &["postgres"]]), "the part about the demo does not say that what it starts gets a PATH of the Postgres folder and the system's own folders");
+}
+
+#[test]
+fn demo_d13_the_documents_say_what_becomes_of_shared_memory() {
+    // "Removes everything" is true of files and processes; this is the one thing outside the folder.
+    assert!(says(&interface(), &[&["shared memory"], &["remove"]]), "docs/INTERFACE.md does not say that the demo removes its Postgres's shared memory");
+    let notes = read("docs/NOTES.md");
+    let about: Vec<&str> = notes.lines().filter(|l| l.contains("chopmark demo")).collect();
+    assert!(says(&about.join("\n"), &[&["shared memory"], &["killed", "sigkill"]]), "docs/NOTES.md does not say what a killed demo leaves in shared memory");
+}
+
+#[test]
+fn demo_d14_the_interface_says_that_a_postgres_that_does_not_answer_is_passed_over() {
+    let part = interface();
+    assert!(says(&part, &[&["version"], &["seconds"], &["passed over", "passes over", "left out", "skipped"]]), "the part about the demo does not say what happens when `postgres --version` gives no answer");
+}
