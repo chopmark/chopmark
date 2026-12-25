@@ -33,12 +33,26 @@
 //   UPG-R7-01     (Postgres 16 and earlier) before an upgrade everyone gets the right back, and every
 //                 separate grant of the function goes: one left makes the upgrade fail too. No upgrade is
 //                 run here.
+//
+// Round eight (ruling R8-GRANTOR-1). A role that gave the right on and was made a superuser since acts as
+// the function's owner, so the REVOKE run as that role changes nothing, and says nothing. Of what was
+// tried on Postgres 15 to 18, three things take its grant back: the REVOKE while the role is no
+// superuser for a moment; the REVOKE run as a new role that is a member of it, which changes no role that
+// was there; and the function handed to that role and back. The first, run by that role itself, leaves it
+// without the attribute, or fails.
+//
+//   REVOKE-R8-01  everyone has the right from such a role: Chopmark says why its grant is another case,
+//                 and what it gives, run by a superuser, takes the right away, or it gives no statement;
+//   REVOKE-R8-02  the reader has it from such a role: the same;
+//   REVOKE-R8-03  the same run by that role itself: it stays a superuser;
+//   REVOKE-R8-04  serve's start and init say it too, and give the same statements.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { connectAgent, runCli, startServer } from './helpers/chopmark.ts';
-import { PG_MAJOR } from './helpers/cluster.ts';
+import { PG_BIN, PG_MAJOR } from './helpers/cluster.ts';
 import { PASSPHRASE, startScenario, tokenFrom, unwrapped, type Scenario } from './helpers/scenario.ts';
 
 const NAME = 'pg_logical_emit_message';
@@ -360,4 +374,93 @@ function stepsLack(where: string, text: string): string[] {
 
 test('UPG-R7-01: before an upgrade to Postgres 17, init, serve and describe say to give everyone the right back and to take away every separate grant', { skip: !OLD && `the sentence is for Postgres 16 and earlier; this is ${PG_MAJOR}` }, async () => {
   assert.deepEqual([...stepsLack('init', s.initOutput), ...stepsLack('serve', s.server.output()), ...stepsLack('describe', await described())], []);
+});
+
+/** Whether a text says that a role which gave the right is a superuser now. */
+const saysSuperuser = (text: string): boolean =>
+  unwrapped(text).replace(/\s+/g, ' ').split(/(?<=[.:;]) /).some((x) => /\b(is|are|became|been made|was made|were made|has become)\b[^.]*\bsuperusers?\b/i.test(x) && /\b(grant|gave|given|right|REVOKE)\b/i.test(x));
+
+/** Every role, and who is a member of whom. */
+const roles = async (): Promise<string> =>
+  JSON.stringify([
+    (await s.db.query('SELECT rolname, rolsuper, rolcanlogin FROM pg_catalog.pg_roles ORDER BY 1')).rows,
+    (await s.db.query('SELECT roleid::pg_catalog.regrole::text AS role, member::pg_catalog.regrole::text AS member FROM pg_catalog.pg_auth_members ORDER BY 1, 2')).rows,
+  ]);
+
+/** Runs `work` while the right comes from "helper", a superuser since it gave the right to `grantee`. */
+const fromSuperuser = (grantee: string, work: () => Promise<void>): Promise<void> =>
+  only(
+    async () => {
+      await throughAnother('helper', forms[0]!, grantee);
+      await s.db.query('ALTER ROLE helper SUPERUSER');
+    },
+    ['helper'],
+    async () => {
+      try {
+        await work();
+      } finally {
+        // As a plain role again it can take its own grant back, and be dropped.
+        await s.db.query('ALTER ROLE helper NOSUPERUSER');
+        await s.db.query(`GRANT EXECUTE ON FUNCTION ${forms[0]} TO helper WITH GRANT OPTION`);
+        await s.db.query('SET ROLE helper');
+        await s.db.query(`REVOKE EXECUTE ON FUNCTION ${forms[0]} FROM PUBLIC, ${READER}`);
+        await s.db.query('RESET ROLE');
+      }
+    },
+  );
+
+/** What is wrong with what describe says and gives for such a grant, run by a superuser: the server's own, or `as`. */
+async function superuserGrant(as?: string): Promise<string[]> {
+  const problems = saysSuperuser(await described()) ? [] : ['describe does not say that the role which gave the right is a superuser now'];
+  const statements = await given();
+  if (!statements.length) return problems;
+  const before = await roles();
+  // With psql, as a person would: each statement by itself, and on after an error.
+  const user = "SELECT 'now ' || current_user;";
+  const ran = spawnSync(join(PG_BIN, 'psql'), ['-X', '-q', '-A', '-t', '-d', s.cluster.ownerUrl('app')], { encoding: 'utf8', timeout: 20_000, input: [...(as ? [`SET SESSION AUTHORIZATION ${quoted(as)};`] : []), user, ...statements, user, ''].join('\n') });
+  const errors = ran.stderr.trim() ? [`what is given fails: ${ran.stderr.trim()}`] : [];
+  const users = [...ran.stdout.matchAll(/^now (.*)$/gm)].map((m) => m[1]);
+  if (users.length !== 2 || users[0] !== users[1]) problems.push(`the session is left as another role: ${users.join(', ')}`);
+  if ((await roles()) !== before) problems.push(`the roles are not as they were: ${await roles()}`);
+  // Run by the role itself, an error that changes nothing is an answer too: it is not silent.
+  if (as && errors.length) return problems;
+  problems.push(...errors);
+  if (await may()) problems.push(`the reader still has the right after ${statements.join(' ')}`);
+  else if ((await given()).length) problems.push('describe still gives statements');
+  return problems;
+}
+
+test('REVOKE-R8-01: everyone has the right from a role that is a superuser now: Chopmark says so, and gives no statement that does nothing', async () => {
+  await serving();
+  await fromSuperuser('PUBLIC', async () => assert.deepEqual(await superuserGrant(), []));
+});
+
+test('REVOKE-R8-02: the reader has the right from a role that is a superuser now: the same', async () => {
+  await fromSuperuser(READER, async () => assert.deepEqual(await superuserGrant(), []));
+});
+
+test('REVOKE-R8-03: run by that role itself, what is given leaves it a superuser, and does not do nothing in silence', async () => {
+  await fromSuperuser('PUBLIC', async () => assert.deepEqual(await superuserGrant('helper'), []));
+});
+
+test('REVOKE-R8-04: serve\'s start and init say it too, and give the statements that describe gives', async () => {
+  const problems: string[] = [];
+  await fromSuperuser('PUBLIC', async () => {
+    const served = await serving();
+    const statements = await given();
+    await s.agent.close().catch(() => {});
+    await s.server.stop();
+    const init = await runCli(['init', '--dir', s.dataDir, '--tables', 'public.accounts', '--port', String(s.port), '--approver', 'test reviewer', '--client', 'claude', '--client-config', join(s.projectDir, '.mcp.json'), '--apply', '--replace'], {
+      cwd: s.projectDir,
+      env: { CHOPMARK_DATABASE_URL: s.appUrl, CHOPMARK_PASSPHRASE: PASSPHRASE },
+    });
+    assert.equal(init.code, 0, init.stdout + init.stderr);
+    const flat = (text: string): string => unwrapped(text).replace(/\s+/g, ' ');
+    for (const [where, text] of [['serve', served], ['init', init.stdout + init.stderr]] as const) {
+      if (!saysSuperuser(text)) problems.push(`${where} does not say that the role which gave the right is a superuser now`);
+      for (const sql of statements) if (!flat(text).includes(flat(sql))) problems.push(`${where} does not give: ${sql}`);
+    }
+  });
+  await serving();
+  assert.deepEqual(problems, []);
 });
