@@ -1155,6 +1155,7 @@ impl Web {
                 protocol_version: header(&req, "mcp-protocol-version").map(str::to_string),
                 method: header(&req, "mcp-method").map(str::to_string),
                 name: header(&req, "mcp-name").map(str::to_string),
+                session: header(&req, "mcp-session-id").map(str::to_string),
             };
             let body = match read_body(req, MAX_MCP_BODY).await {
                 Ok(b) => b,
@@ -1172,6 +1173,9 @@ impl Web {
                 r
             }
         };
+        if let Some(id) = &reply.session {
+            r = with_header(r, "Mcp-Session-Id", id);
+        }
         if reply.allow_post {
             r = with_header(r, "Allow", "POST");
         }

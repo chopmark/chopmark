@@ -200,6 +200,69 @@ async fn s1_8_a_2026_request_mirrors_its_three_headers_and_encodes_one_that_is_n
     assert!(head.contains(&format!("\r\nmcp-name: {encoded}")), "{head}");
 }
 
+/// An answer as serve writes one, with these header lines added (each with its line end).
+fn answer_with(lines: &str) -> Vec<u8> {
+    let answer = String::from_utf8(serve_answer("200 OK", BODY)).expect("text");
+    answer.replacen("\r\n", &format!("\r\n{lines}"), 1).into_bytes()
+}
+
+/// A bridge to a peer that gives these answers, one per request, and the heads of the requests.
+fn bridge_to_answers(answers: Vec<Vec<u8>>) -> (Bridge, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let heads = std::thread::spawn(move || {
+        let one = |answer: Vec<u8>| {
+            let (mut stream, _) = listener.accept().expect("the bridge connects");
+            let request = read_request(&mut stream);
+            stream.write_all(&answer).expect("the answer");
+            String::from_utf8_lossy(&request[..find(&request, b"\r\n\r\n").expect("a head")]).to_string()
+        };
+        answers.into_iter().map(one).collect()
+    });
+    (bridge_to(port, ok()), heads)
+}
+
+/// The Mcp-Session-Id headers of a request's head.
+fn sessions(head: &str) -> Vec<&str> {
+    head.split("\r\n").filter_map(|l| l.split_once(": ")).filter(|(n, _)| n.eq_ignore_ascii_case("mcp-session-id")).map(|(_, v)| v).collect()
+}
+
+const INITIALIZE: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_id_of_initialize_goes_with_each_later_request_until_the_next_initialize() {
+    let (bridge, heads) = bridge_to_answers(vec![
+        answer_with("Mcp-Session-Id: one\r\n"),
+        // An id on any other answer is not taken.
+        answer_with("mcp-session-id: other\r\n"),
+        serve_answer("200 OK", BODY),
+        answer_with("mcp-session-id: two\r\n"),
+        serve_answer("200 OK", BODY),
+        // An `initialize` answered without an id: none is sent after it.
+        serve_answer("200 OK", BODY),
+        serve_answer("200 OK", BODY),
+    ]);
+    for line in [INITIALIZE, &describe(2), &describe(3), INITIALIZE, &describe(4), INITIALIZE, &describe(5)] {
+        assert_eq!(bridge.answer(line).await.as_deref(), Some(BODY.as_bytes()), "serve's body is passed on as it is");
+    }
+    let heads = heads.join().expect("the peer");
+    let sent: Vec<Vec<&str>> = heads.iter().map(|h| sessions(h)).collect();
+    assert_eq!(sent, [vec![], vec!["one"], vec!["one"], vec![], vec!["two"], vec![], vec![]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_that_cannot_be_a_session_id_is_not_sent_back_and_the_answer_is_passed_on() {
+    let long = format!("Mcp-Session-Id: {}\r\n", "a".repeat(16 * 1024 + 1));
+    let cases = [("two ids", "Mcp-Session-Id: one\r\nMcp-Session-Id: two\r\n"), ("empty", "Mcp-Session-Id:\r\n"), ("a space", "Mcp-Session-Id: a b\r\n"), ("not ASCII", "Mcp-Session-Id: \u{e9}\r\n"), ("too long", &long)];
+    for (what, lines) in cases {
+        let (bridge, heads) = bridge_to_answers(vec![answer_with(lines), serve_answer("200 OK", BODY)]);
+        for line in [INITIALIZE, &describe(2)] {
+            assert_eq!(bridge.answer(line).await.as_deref(), Some(BODY.as_bytes()), "{what}");
+        }
+        assert!(sessions(&heads.join().expect("the peer")[1]).is_empty(), "{what}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s1_8_an_answer_in_pieces_is_passed_on_whole() {
     let bytes = serve_answer("200 OK", BODY);

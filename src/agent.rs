@@ -1,7 +1,8 @@
 // The agent as the review app sees it (design section 26.13): the name its MCP client gave
 // itself, whether it has been heard from lately, and its last calls. All of it is kept in
 // memory only, for as long as serve runs, and none of it is used for any decision: it is
-// shown, and the name is copied onto the records of the changes the client proposes.
+// shown. The name here is that of the client heard last. A change is recorded under the name its
+// own client gave, which mcp.rs reads from the request (design section 38).
 //
 // The name is text the agent chose. It is kept to its first NAME_KEPT characters, and the
 // pages show at most NAME_SHOWN of them, escaped, with every character that does not show
@@ -344,7 +345,9 @@ impl AgentLog {
         }
     }
 
-    /// The name kept, as the client gave it (cut to NAME_KEPT characters).
+    /// The name kept, as the client gave it (cut to NAME_KEPT characters). For the tests: a page
+    /// takes it from the snapshot, and no change is recorded under it.
+    #[cfg(test)]
     pub fn name(&self) -> Option<String> {
         self.inner.lock().expect("agent log").name.clone()
     }

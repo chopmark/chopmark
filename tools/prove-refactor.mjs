@@ -149,6 +149,8 @@ const AFTER_BASELINE = [
   { file: 'demo-swap.test.ts', ruling: 'R2-REMOVE-1' },
   { file: 'demo-children.test.ts', ruling: 'R2-PATH-1' },
   { file: 'demo-memory.test.ts', ruling: 'R2-SHM-1' },
+  // Whose name a change carries when several clients share serve.
+  { file: 'client-name.test.ts', ruling: 'R-CN-1' },
 ];
 
 function arg(name) {
