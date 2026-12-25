@@ -55,6 +55,8 @@ mod page_states_tests;
 #[cfg(test)]
 mod message_docs_tests;
 #[cfg(test)]
+mod r7_docs_tests;
+#[cfg(test)]
 mod record_digest_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod acl_tests;
