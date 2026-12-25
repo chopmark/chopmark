@@ -326,7 +326,8 @@ export const flat = (text: string): string => text.replace(/\s+/g, ' ');
 
 // ---- processes and listeners ----------------------------------------------------------------------
 
-const commandOf = (pid: number): string => spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+/** What a process was started with, as the process list shows it; empty when there is none. */
+export const commandOf = (pid: number): string => spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
 
 export interface Process {
   pid: number;
