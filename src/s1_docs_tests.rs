@@ -123,9 +123,10 @@ fn s1_10_the_interface_documents_the_command_and_the_stdio_settings() {
 }
 
 /// The settings the README gives first for the bridge (ruling R20): the npm form, which works for
-/// someone who ran `npx chopmark`.
+/// someone who ran `npx chopmark`. A client may start it in the open project, whose files can choose
+/// what npx runs, so a shell goes to / first; the version is this build's (R-README-1).
 fn npm_settings() -> serde_json::Value {
-    serde_json::json!({ "mcpServers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } })
+    serde_json::json!({ "mcpServers": { "chopmark": { "type": "stdio", "command": "/bin/sh", "args": ["-c", concat!("cd / && exec npx -y chopmark@", env!("CARGO_PKG_VERSION"), " mcp")], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } })
 }
 
 /// The text of the first ```json fenced block of `text`, its lines as they are; None when there is none.
