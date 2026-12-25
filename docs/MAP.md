@@ -19,7 +19,7 @@ The code is a neutral core and one adapter per database engine (design section 2
 | `src/config.rs` | The data directory and `config.json`: durable writes, limits, and the refusal of a configuration that holds removed settings. |
 | `src/serve.rs` | `chopmark serve`: start-up checks, the lock on the data directory, and the background work (recovery, retention). |
 | `src/web.rs` | The HTTP server on the loopback address: the review app's routes (Inbox, History, a change beside its list, Lock, the typefaces, the script), the Content-Security-Policy, sessions, unlock, approve and reject with the message to the agent, a person's close of a change Chopmark cannot decide, connection limits. |
-| `src/mcp.rs` | The agent's endpoint: the MCP protocol and its five tools. None of them writes. |
+| `src/mcp.rs` | The agent's endpoint: the MCP protocol and its five tools. None of them writes. It also makes and reads the session id, which carries a client's name to the changes it proposes (design section 38). |
 | `src/bridge.rs` | `chopmark mcp`, the stdio bridge: reads MCP messages from standard input, sends each to the running serve over a small loopback HTTP client of its own, and writes serve's answers to standard output. It checks the address and reads the agent token; serve decides everything else. |
 | `src/demo.rs` | `chopmark demo` (design section 37): finds the Postgres programs, makes the throwaway cluster and folder, runs init and serve as child processes, proposes the sample over MCP with the bridge's client, waits, and stops and removes all of it. |
 | `src/processes.rs` | This user's processes as macOS and Linux give them (the words each was started with), for what a killed demo left. The one place that sends signals. |
