@@ -13,14 +13,16 @@
 //   PROSE-R7-26  a table that inherits from a chosen one;
 //   PROSE-R7-27  (control) a role that is a member of the reader, which had its quotes already;
 //   PROSE-R7-28  init --replace, when the reader is a member of such a role;
-//   PROSE-R7-29  (control) an ordinary name is still named.
+//   PROSE-R7-29  (control) an ordinary name is still named;
+//   PROSE-R7-30  what everyone may reach, which serve lists when it starts: a table with a table that
+//                inherits from it, a column of another, and a function that runs with its owner's rights.
 //
 // mysql/privilege-prose.test.ts is the twin.
 
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { runCli } from './helpers/chopmark.ts';
+import { runCli, startServer } from './helpers/chopmark.ts';
 import { serveRefuses } from './helpers/refused-start.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 import { spaced, unquoted } from './helpers/spaced-names.ts';
@@ -103,4 +105,25 @@ test('PROSE-R7-28: init --replace names a role that the reader is a member of wh
 test('PROSE-R7-29 (control): an ordinary name is still named', async () => {
   const said = await refused(['CREATE ROLE ordinary', `GRANT ordinary TO ${READER}`], ['DROP ROLE ordinary']);
   assert.match(said, /chopmark_reader"?\s+is\s+a\s+member\s+of\s+"?ordinary\b/);
+});
+
+test('PROSE-R7-30: serve lists what everyone may reach with each name whole and in quotes', async () => {
+  for (const sql of [
+    `CREATE TABLE ${q('t')} (id integer)`,
+    `CREATE TABLE ${q('k')} () INHERITS (${q('t')})`,
+    `CREATE TABLE ${q('u')} (id integer, ${q('c')} integer)`,
+    `GRANT SELECT ON ${q('t')} TO PUBLIC`,
+    `GRANT SELECT (${q('c')}) ON ${q('u')} TO PUBLIC`,
+    `CREATE FUNCTION public.${q('p')}() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'`,
+  ]) await s.db.query(sql);
+  try {
+    const server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
+    const said = server.output();
+    await server.stop();
+    assert.match(said, /^Grants to everyone$/m);
+    assert.deepEqual(unquoted('serve', said, 'tkucp', '"'), []);
+  } finally {
+    await s.db.query(`DROP TABLE ${q('k')}, ${q('t')}, ${q('u')}`);
+    await s.db.query(`DROP FUNCTION public.${q('p')}()`);
+  }
 });

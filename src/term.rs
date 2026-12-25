@@ -133,6 +133,31 @@ pub fn visible(text: &str) -> String {
     tokens(text, hidden)
 }
 
+/// A text that holds names, made visible once and for all: as `visible`, and where a name itself
+/// holds the text of a token, its `<` is written as a token too, so that `<U+000A>` always stands for
+/// a line break and two names never show the same (ruling R7-TOKEN-1). Applied to a name as it is, and
+/// only once; what it gives passes `visible` unchanged.
+pub fn once(text: &str) -> String {
+    visible(&own_tokens(text))
+}
+
+/// The first token `once` writes for a text, if it writes any.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub fn first_token(text: &str) -> Option<String> {
+    let found = text.char_indices().find(|(at, c)| hidden(*c) || token_text(&text[*at..]))?.1;
+    Some(format!("<U+{:04X}>", found as u32))
+}
+
+/// Whether a text begins with what reads as a token.
+fn token_text(text: &str) -> bool {
+    text.strip_prefix("<U+").and_then(|t| t.split_once('>')).is_some_and(|(code, _)| (4..=6).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `<U+XXXX>` as text, its `<` written as the token of `<`. Every other `<` stays.
+fn own_tokens(text: &str) -> String {
+    text.char_indices().map(|(at, c)| if token_text(&text[at..]) { "<U+003C>".to_string() } else { c.to_string() }).collect()
+}
+
 fn tokens(text: &str, as_token: fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -148,7 +173,7 @@ fn tokens(text: &str, as_token: fn(char) -> bool) -> String {
 /// A name from the database as a message shows it, to a person or to the agent: in
 /// double quotes, inner double quotes doubled, and every `hidden` character as its token.
 pub fn quoted(name: &str) -> String {
-    format!("\"{}\"", visible(name).replace('"', "\"\""))
+    format!("\"{}\"", once(name).replace('"', "\"\""))
 }
 
 /// The name of a user, a database or a table that the server gave, in a sentence `wrap` lays out:
@@ -156,7 +181,8 @@ pub fn quoted(name: &str) -> String {
 /// that the sentence is never broken inside it and no run of its spaces is folded (design section
 /// 35). Characters that do not show are written as tokens by the line itself.
 pub fn name(text: &str) -> String {
-    if text.is_empty() || text.contains([' ', '"', '`', '\'']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+    let shown = own_tokens(text);
+    if text.is_empty() || text.contains([' ', '"', '`', '\'']) { format!("\"{}\"", shown.replace('"', "\"\"")) } else { shown }
 }
 
 /// For each character of a sentence, whether it stands inside quotes, the marks included: double
@@ -266,7 +292,7 @@ impl Line {
     pub fn render_lines(&self, style: Style) -> Vec<String> {
         // A line that is not prose can be there to be copied (a command, SQL, JSON): a character
         // that only does not show stays in it, or the copy would name something else.
-        let shown = |kind: Kind, text: &str| tokens(text, if self.hang.is_some() || kind == Kind::Sql { hidden } else { needs_token });
+        let shown = |kind: Kind, text: &str| if kind == Kind::Sql { once(text) } else { tokens(text, if self.hang.is_some() { hidden } else { needs_token }) };
         let visible = |text: &str| shown(Kind::Plain, text);
         let lead = visible(&self.lead);
         let Some(hang) = self.hang.filter(|_| lead.chars().count() + 20 <= style.width) else {
@@ -652,6 +678,20 @@ mod tests {
     use super::*;
 
     const ON: Style = Style { styled: true, utf8: true, width: MAX_WIDTH - 2 };
+
+    #[test]
+    fn r7_a_name_that_holds_the_text_of_a_token_is_not_shown_as_the_character() {
+        assert_eq!(once("same\nname"), "same<U+000A>name");
+        assert_eq!(once("same<U+000A>name"), "same<U+003C>U+000A>name");
+        assert_eq!(visible(&once("a<U+000A>\n")), once("a<U+000A>\n"), "what it gives passes `visible` as it is");
+        for as_it_is in ["a < b", "<U+>", "<U+00>", "<U+zzzz>", "<U+000A", "<b>"] {
+            assert_eq!((once(as_it_is).as_str(), first_token(as_it_is)), (as_it_is, None));
+        }
+        assert_eq!(first_token("größe<U+000A>\n").as_deref(), Some("<U+003C>"));
+        assert_eq!(first_token("größe\n<U+000A>").as_deref(), Some("<U+000A>"));
+        assert_eq!(quoted("a<U+000A>"), "\"a<U+003C>U+000A>\"");
+        assert_eq!(name("a <U+000A>"), "\"a <U+003C>U+000A>\"");
+    }
 
     #[test]
     fn styling_needs_a_terminal_no_no_color_and_a_term_that_is_not_dumb() {

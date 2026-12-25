@@ -28,6 +28,8 @@
 //   REVOKE-R7-03  several sources at once, from the owner and from others, one with an odd name: the same;
 //   REVOKE-R7-04  serve's start and init give the same statements as describe for such a grant;
 //   REVOKE-R7-05  (control) the owner's own grants: what is given works, and changes no other right;
+//   REVOKE-R7-06  the reader has it with grant option and gave it on, to everyone and to another role: what
+//                 is given runs in its order, and takes it from all of them, as it says;
 //   UPG-R7-01     (Postgres 16 and earlier) before an upgrade everyone gets the right back, and every
 //                 separate grant of the function goes: one left makes the upgrade fail too. No upgrade is
 //                 run here.
@@ -322,6 +324,23 @@ test('REVOKE-R7-05 (control): for the owner\'s own grants what describe gives wo
     async () => {
       assert.deepEqual(await runWhatIsGiven(), []);
       assert.equal((await s.db.query('SELECT pg_catalog.has_function_privilege($1, $2::pg_catalog.regprocedure, $3) AS has', ['program', forms[0], 'EXECUTE'])).rows[0].has, 't');
+    },
+  );
+});
+
+test('REVOKE-R7-06: the reader gave the right on, to everyone and to another role: what describe gives works in its order, and it says that the other role loses the right too', async () => {
+  await only(
+    async () => {
+      await s.db.query('CREATE ROLE program');
+      await s.db.query(`GRANT EXECUTE ON FUNCTION ${forms[0]} TO ${READER} WITH GRANT OPTION`);
+      await s.db.query(`SET ROLE ${READER}`);
+      await s.db.query(`GRANT EXECUTE ON FUNCTION ${forms[0]} TO PUBLIC, program`);
+      await s.db.query('RESET ROLE');
+    },
+    ['program'],
+    async () => {
+      assert.match(await described(), /CASCADE also takes the right from the roles it was given on to/);
+      assert.deepEqual(await runWhatIsGiven(), []);
     },
   );
 });

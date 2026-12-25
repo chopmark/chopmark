@@ -3452,6 +3452,7 @@ Postgres files are named with `../`; the others are in this folder.
 | REVOKE-R7-03 | ../message-right.test.ts | several grants at once, one role with an odd name | R7-REVOKE-1 |
 | REVOKE-R7-04 | ../message-right.test.ts | serve's start and `init` give the same statements | R7-REVOKE-1 |
 | REVOKE-R7-05 | ../message-right.test.ts | the owner's own grants; another role keeps its grant (control) | R7-REVOKE-1 |
+| REVOKE-R7-06 | ../message-right.test.ts | the reader gave the right on: the order, and `CASCADE` (added with the fix) | R7-REVOKE-1 |
 | UPG-R7-01 | ../message-right.test.ts | Postgres 16 and earlier: before an upgrade, the right back to everyone, and every separate grant gone; no upgrade is run | R7-UPGRADE-1 |
 
 `REVOKE ... GRANTED BY <another role>` fails on Postgres 15 to 18, for a superuser too: "grantor must be current user".
@@ -3471,6 +3472,7 @@ The `REVOKE` run after `SET ROLE <that role>` works. The cases do not pin the fo
 | PROSE-R7-27 | ../privilege-prose.test.ts | a role that is a member of the reader (control) | R7-PROSE-1 |
 | PROSE-R7-28 | ../privilege-prose.test.ts | the first of these from `init --replace` | R7-PROSE-1 |
 | PROSE-R7-29 | ../privilege-prose.test.ts | an ordinary name (control) | R7-PROSE-1 |
+| PROSE-R7-30 | ../privilege-prose.test.ts | what everyone may reach: tables, a column, a function (added with the fix) | R7-PROSE-1 |
 | NAME-R7-01 | init-names | a line break in one column's name and the text `<U+000A>` in another's: shown as two names | R7-TOKEN-1 |
 | NAME-R7-02 | init-names | the text alone is not shown as a line break is | R7-TOKEN-1 |
 | NAME-R7-03 | init-names | with `--apply` the grants are on both names (control) | R7-TOKEN-1 |

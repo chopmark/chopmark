@@ -493,7 +493,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
     // Rulings F5 and G2 of round P3: the name in a sentence, each character that does not show as
     // its token; `me_name` itself is what is compared and stored. A name with a space is in quotes,
     // so that no sentence is broken inside it (design section 35).
-    let me_shown = crate::term::name(&crate::page::unseen_tokens(&me_name));
+    let me_shown = crate::term::visible(&crate::term::name(&me_name));
     let database_shown = crate::term::name(&database.database);
     let superuser = t(&me[1]);
     if me_name == roles.reader || me_name == roles.writer {
@@ -714,7 +714,7 @@ async fn init_with(admin: &mut Conn, info: &ConnInfo, options: &InitOptions, rol
                     "f" => " (foreign)",
                     _ => " (materialized view)",
                 };
-                out.text(&format!("  {:>digits$}. {}{kind}", i + 1, crate::term::visible(&table_label(&tb.schema, &tb.name))));
+                out.text(&format!("  {:>digits$}. {}{kind}", i + 1, crate::term::once(&table_label(&tb.schema, &tb.name))));
             }
             // A wrong answer is asked again, in place, up to three tries (design section 25).
             let mut tries = 0;
@@ -1479,7 +1479,7 @@ pub fn reasons_by_action(report: &Compatibility) -> Vec<(Vec<crate::model::Actio
 /// option or command that would make a table supported is printed (design section 21.2).
 pub fn report(entries: &[Entry], requested: &[crate::model::Action]) -> Vec<Line> {
     use crate::model::Action;
-    let labels: Vec<String> = entries.iter().map(|(s, _, _)| table_label(&s.schema, &s.name)).collect();
+    let labels: Vec<String> = entries.iter().map(|(s, _, _)| crate::term::once(&table_label(&s.schema, &s.name))).collect();
     // As wide as the widest name as shown, so every row lines up (design section 25);
     // only a name so wide that no room would be left for the actions is not counted.
     let left = crate::term::column_width(&labels, TABLE_COLUMN_CAP);
@@ -1510,11 +1510,11 @@ pub fn report(entries: &[Entry], requested: &[crate::model::Action]) -> Vec<Line
             notes.push(format!("Extensions whose code runs when a row is updated: {}", places.join("; ")));
         }
         for (column, why) in &report.locked_columns {
-            notes.push(format!("Column \"{column}\" cannot be changed: {why}"));
+            notes.push(format!("Column {} cannot be changed: {why}", crate::term::quoted(column)));
         }
         if report.insert.supported {
             for (column, why) in &report.null_columns {
-                notes.push(format!("Column \"{column}\" must be null in an inserted row: {why}"));
+                notes.push(format!("Column {} must be null in an inserted row: {why}", crate::term::quoted(column)));
             }
         }
         out.extend(notes.iter().flat_map(|n| note(n, left)));
@@ -2000,7 +2000,7 @@ To fix
         let text = crate::term::render(&operator_membership_lines(me, &["oop_writer".to_string()], 15), Style::PLAIN);
         assert!(text.contains("REVOKE \"oop_writer\" FROM U&\"op\\200B\\+0E0041\\+0E0042\\202Ex\";"), "{text}");
         assert!(!text.chars().any(|c| crate::page::is_unseen(c) || (crate::term::needs_token(c) && c != '\n')), "{text:?}");
-        let sql = crate::term::render(&sql_section(&SqlLead { me: crate::page::unseen_tokens(me), ..lead() }, &[]), Style::PLAIN);
+        let sql = crate::term::render(&sql_section(&SqlLead { me: crate::term::visible(me), ..lead() }, &[]), Style::PLAIN);
         assert!(sql.contains("statements as op<U+200B><U+E0041><U+E0042><U+202E>x on shop."), "{sql}");
     }
 

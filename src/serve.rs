@@ -43,7 +43,7 @@ fn ready_lines(
         out.push(Line::plain("  none"));
     }
     // Names from the configuration: shown whole on their line, a character that does not show as its token.
-    let labels: Vec<String> = tables.iter().map(|t| crate::term::visible(&t.label)).collect();
+    let labels: Vec<String> = tables.iter().map(|t| crate::term::once(&t.label)).collect();
     let left = crate::term::column_width(&labels, crate::init_common::TABLE_COLUMN_CAP);
     for (t, label) in tables.iter().zip(&labels) {
         let value = if !t.can.is_empty() {

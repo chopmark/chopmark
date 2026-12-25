@@ -63,10 +63,11 @@ fn sql_lines(indent: &str, sql: &str) -> Vec<Line> {
 }
 
 /// The line below shown SQL when a name in it was written with a token (ruling R-NAME-2); none
-/// otherwise. `real`: what is said of the real name.
+/// otherwise. It names the first token as it stands there, which for a name that holds the text of one
+/// is the token of `<` (ruling R7-TOKEN-1). `real`: what is said of the real name.
 fn token_line(shown: &[Line], real: &str) -> Vec<Line> {
-    let token = shown.iter().flat_map(|l| &l.pieces).flat_map(|(_, text)| text.chars()).find(|c| crate::term::hidden(*c));
-    token.map_or_else(Vec::new, |c| wrap(&format!("{} stands for a character in a name. {real}", crate::term::visible(&c.to_string())), 2, 2))
+    let token = shown.iter().flat_map(|l| &l.pieces).find_map(|(_, text)| crate::term::first_token(text));
+    token.map_or_else(Vec::new, |t| wrap(&format!("{t} stands for a character in a name. {real}"), 2, 2))
 }
 
 /// The roles of the server's mandatory_roles in a sentence, each with its name whole (design
@@ -166,7 +167,7 @@ fn reasons_by_action(support: &catalog::Support) -> Vec<(Vec<Action>, String)> {
 
 /// The report of the chosen tables (the form of Postgres's init).
 fn report(entries: &[Entry], requested: &[Action]) -> Vec<Line> {
-    let labels: Vec<String> = entries.iter().map(|e| table_label(&e.schema, &e.name)).collect();
+    let labels: Vec<String> = entries.iter().map(|e| crate::term::once(&table_label(&e.schema, &e.name))).collect();
     let left = crate::term::column_width(&labels, TABLE_COLUMN_CAP);
     let mut out = vec![Line::blank(), Line::heading("Tables for the agent")];
     let mut limited = false;
@@ -199,7 +200,7 @@ fn report(entries: &[Entry], requested: &[Action]) -> Vec<Line> {
         }
         if e.support.possible(Action::Insert) {
             for (column, why) in &e.support.null_columns {
-                notes.push(format!("Column \"{column}\" must be null in an inserted row: {why}"));
+                notes.push(format!("Column {} must be null in an inserted row: {why}", crate::term::quoted(column)));
             }
         }
         out.extend(notes.iter().flat_map(|n| note(n, left)));

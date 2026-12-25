@@ -280,11 +280,16 @@ pub fn shown_version(version: &str) -> String {
     login_word(version).chars().take(32).map(|c| if c.is_ascii_graphic() { c.to_string() } else { format!("<U+{:04X}>", c as u32) }).collect()
 }
 
+/// `shown_version` in double quotes: its tokens stand already, so `term::quoted` would take them for text.
+fn quoted_version(version: &str) -> String {
+    format!("\"{}\"", shown_version(version).replace('"', "\"\""))
+}
+
 /// Ruling C2 of round P3: what the server said of its version at login, as a clause.
 fn at_login(login: Option<&str>) -> String {
     match login.filter(|v| !login_word(v).is_empty()) {
         None => "The server named no version at login".to_string(),
-        Some(v) if major_of(v).is_none() => format!("The server gave {} as its version at login, which names none", crate::term::quoted(&shown_version(v))),
+        Some(v) if major_of(v).is_none() => format!("The server gave {} as its version at login, which names none", quoted_version(v)),
         Some(v) => format!("The server named Postgres {} at login", shown_version(v)),
     }
 }
@@ -333,7 +338,7 @@ pub fn version_changed_server_found(login: Option<&str>, major: u32, found: Opti
 fn at_login_now(login: Option<&str>) -> String {
     match login.filter(|v| !login_word(v).is_empty()) {
         None => "No version at login now".to_string(),
-        Some(v) if major_of(v).is_none() => format!("{} at login now, which names no version", crate::term::quoted(&shown_version(v))),
+        Some(v) if major_of(v).is_none() => format!("{} at login now, which names no version", quoted_version(v)),
         Some(v) => format!("Postgres {} at login now", shown_version(v)),
     }
 }
