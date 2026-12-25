@@ -610,6 +610,8 @@ enum Holder {
     Other(u64),
     /// No session held it any more when Chopmark asked which one did.
     Released,
+    /// Two looks found two sessions, and neither showed whose it is (ruling R-LOCK-1).
+    Changing(u64, u64),
     /// Chopmark could not read which session holds it.
     Unread(String),
 }
@@ -625,12 +627,24 @@ fn holder_of(row: Option<&Vec<Option<String>>>, writer: &str) -> Holder {
     }
 }
 
-/// What two looks at the lock's holder show together (pure, for tests; ruling R-LOCK-1). The
-/// tests of `r_lock_1_...` below hold it to the ruling. Until the fix it is the first look alone,
-/// as `take_lock` does today, and `take_lock` does not call it.
-#[cfg(test)]
-fn settled(first: Holder, _second: Holder) -> Holder {
-    first
+/// What two looks at the lock's holder show together (pure, for tests; ruling R-LOCK-1). One look
+/// reads the holder's id and then the process list, and the holder can leave in between: an id
+/// with no user is then no session of another account. So `Other` is said only when both looks
+/// give it with the same id. A first look that names the holder, or finds none, stands.
+fn settled(first: Holder, second: Holder) -> Holder {
+    match (first, second) {
+        (Holder::Other(a), Holder::Other(b)) if a != b => Holder::Changing(a, b),
+        (Holder::Other(_), second) => second,
+        (first, _) => first,
+    }
+}
+
+/// One look at who holds that lock, on the connection that asked for it.
+async fn look(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Holder {
+    match send::rows(conn, &sql::lock_holder(name)).await {
+        Ok(rows) => holder_of(rows.first(), &engine.roles.writer),
+        Err(e) => Holder::Unread(e.to_string()),
+    }
 }
 
 /// GET_LOCK(name, 0) on this connection; when it does not give the lock, who holds it.
@@ -641,10 +655,17 @@ async fn take_lock(conn: &mut Conn, engine: &MySqlEngine, name: &str) -> Result<
     };
     match answer.as_deref() {
         Some("1") => Ok(()),
-        Some("0") => Err(NoLock::Held(match send::rows(conn, &sql::lock_holder(name)).await {
-            Ok(rows) => holder_of(rows.first(), &engine.roles.writer),
-            Err(e) => Holder::Unread(e.to_string()),
-        })),
+        Some("0") => {
+            let first = look(conn, engine, name).await;
+            let holder = match first {
+                Holder::Other(_) => {
+                    let second = look(conn, engine, name).await;
+                    settled(first, second)
+                }
+                named => named,
+            };
+            Err(NoLock::Held(holder))
+        }
         other => Err(NoLock::Null(other.unwrap_or("NULL").to_string())),
     }
 }
@@ -675,10 +696,13 @@ fn busy_in_apply(no: &NoLock, writer: &str) -> String {
             "MySQL says another session holds the lock Chopmark takes to apply this change: connection {id}, a session of another account than Chopmark's {writer}. Chopmark applies changes only as {writer}, so that session is not an apply of Chopmark's, and Chopmark cannot see why it holds the lock. {SENT}"
         ),
         NoLock::Held(Holder::Released) => format!(
-            "MySQL said another session held the lock Chopmark takes to apply this change (GET_LOCK answered 0); when Chopmark then asked which session, none held it any more. {SENT}"
+            "Another session held the lock Chopmark takes to apply this change a moment ago (MySQL's GET_LOCK answered 0), and it is not held now: when Chopmark asked which session holds it, none held it any more. {SENT} You can try again."
+        ),
+        NoLock::Held(Holder::Changing(a, b)) => format!(
+            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark looked twice and found two sessions (connection {a}, then connection {b}), so it could not tell whose session holds it. {SENT} You can try again."
         ),
         NoLock::Held(Holder::Unread(e)) => format!(
-            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark could not read which session ({e}). {SENT}"
+            "MySQL says another session holds the lock Chopmark takes to apply this change (GET_LOCK answered 0); Chopmark could not read which session ({e}). {SENT} You can try again."
         ),
         NoLock::Null(answer) => format!(
             "MySQL did not give Chopmark the lock it takes to apply this change: GET_LOCK answered {answer}, which MySQL gives on an error of its own. {SENT}"
@@ -705,6 +729,9 @@ fn busy_in_recovery(no: &NoLock, writer: &str, left: Option<u64>) -> String {
         ),
         NoLock::Held(Holder::Released) => format!(
             "Recovery cannot read this change yet: another session held the change's lock in MySQL when recovery asked for it, and none did a moment later. {none}"
+        ),
+        NoLock::Held(Holder::Changing(a, b)) => format!(
+            "Recovery cannot read this change yet: another session holds the change's lock in MySQL; Chopmark looked twice and found two sessions (connection {a}, then connection {b}), so it could not tell whose session holds it. {none}"
         ),
         NoLock::Held(Holder::Unread(e)) => format!("Recovery cannot read this change yet: another session holds the change's lock in MySQL; Chopmark could not read which ({e}). {none}"),
         NoLock::Null(answer) => format!("Recovery cannot read this change yet: MySQL did not give it the change's lock (GET_LOCK answered {answer}). {none}"),
