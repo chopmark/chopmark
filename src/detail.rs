@@ -1600,6 +1600,10 @@ fn receipt(view: &ChangeView, cx: &DetailContext) -> String {
     let live = if cx.fresh { "live" } else { "static" };
     let undo = if view.action == Action::Delete && (view.undo_summary.is_some() || view.undo_note.is_some()) {
         String::new()
+    } else if let Some(why) = view.undo_summary.as_ref().or(view.undo_note.as_ref()) {
+        // An insert whose undo would name too many values (ruling R-UNDO-1); a delete says it above,
+        // where it says how the rows come back.
+        format!("<p class=\"rc-undo\">{}<span data-undo=\"none\">{}</span></p>", icon::DB_SM, esc(&crate::view::undo_sentence(view.action, why)))
     } else if view.action == Action::Insert && view.engine.as_deref() == Some(crate::engine::MYSQL) {
         // Ruling U6 of the page states: undoing an insert deletes rows, and Chopmark takes no
         // deletes on MySQL in this build, so no undo is offered that cannot be had. Ruling R4 of the
@@ -1803,7 +1807,7 @@ fn facts(view: &ChangeView, flag_count: usize, undo_flag: Option<&Flag>, rows_es
         }
         Action::Delete => {
             let value = match (undo_flag, pending || applied) {
-                (Some(Flag { kind: Kind::Undo(why), .. }), _) => format!("<div class=\"fact-v plain warn\"><span data-undo=\"none\">{} {}.</span></div>", esc(crate::view::UNDO_NOTE), esc(why)),
+                (Some(Flag { kind: Kind::Undo(why), .. }), _) => format!("<div class=\"fact-v plain warn\"><span data-undo=\"none\">{}</span></div>", esc(&crate::view::undo_sentence(view.action, why))),
                 // How the rows come back, and when they cannot (design section 26.14).
                 (_, true) => format!(
                     "<div class=\"fact-v plain\">Undo puts them back as shown: your agent proposes it from {} receipt, and you approve it. Not once their keys are used again, or after {}.</div>",
@@ -1899,7 +1903,7 @@ fn return_keys(keys: &Option<String>, pending: bool) -> String {
 /// Where a flag is, as the flagged-values panel says it, and the link to it.
 fn flag_place(view: &ChangeView, flag: &Flag, cx: &DetailContext) -> (String, Option<String>) {
     match &flag.place {
-        Place::Undo => ("This delete".into(), None),
+        Place::Undo => (format!("This {}", view.action.as_str()), None),
         Place::Table => ("Table name".into(), Some("#dTitle".into())),
         Place::Reason => ("The agent's reason".into(), Some("#reason".into())),
         Place::Column(i) => (format!("Column <b>{}</b>", column_name(view, *i)), Some(format!("#h-{i}"))),
@@ -1923,7 +1927,7 @@ fn flag_what(view: &ChangeView, flag: &Flag) -> String {
             Some(cell) => cell_note(view, cell, kind),
             None => String::new(),
         },
-        (Place::Undo, Kind::Undo(why)) => format!("<span data-undo=\"none\">{} {}.</span>", esc(crate::view::UNDO_NOTE), esc(why)),
+        (Place::Undo, Kind::Undo(why)) => format!("<span data-undo=\"none\">{}</span>", esc(&crate::view::undo_sentence(view.action, why))),
         (Place::Table, Kind::Unseen(chars, side)) | (Place::Column(_), Kind::Unseen(chars, side)) => {
             format!("<span class=\"note flag\" data-unseen=\"{}\">{}</span>", chars.iter().map(|c| crate::page::code_point(*c)).collect::<Vec<_>>().join(" "), unseen_words(chars, *side).replacen("This text holds", "This name holds", 1))
         }
@@ -2211,7 +2215,7 @@ fn kbd(key: &str) -> String {
 /// The decision bar of a change in the Inbox (design section 26.7). The bar and its forms carry
 /// the change's id, as the detail pane does: the script swaps a bar alone only into a pane of
 /// the same change, and stops a form whose id is not the pane's (design section 26.14).
-/// `cannot_undo`: a delete Chopmark cannot undo, said again at decision time (C7).
+/// `cannot_undo`: a change Chopmark cannot undo, said again at decision time (C7).
 fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bool) -> String {
     let id = &view.change_id;
     let cols = cx.cols(view);
@@ -2219,7 +2223,7 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
     let wrap = |inner: String| format!("<div id=\"decide\" class=\"decide-wrap\" role=\"region\" aria-label=\"Decision\" data-id=\"{}\">{inner}</div>", esc(id));
     let destroy = view.action == Action::Delete;
     let (approve, write, writing) = approve_words(view);
-    // What cannot be had back once it is written, said before the passphrase: a delete Chopmark
+    // What cannot be had back once it is written, said before the passphrase: a change Chopmark
     // cannot undo (C7), and an insert on MySQL, whose undo would delete rows (ruling R4 of the
     // owner's decisions).
     let mysql_insert = view.engine.as_deref() == Some(crate::engine::MYSQL) && view.action == Action::Insert;

@@ -419,7 +419,7 @@ impl Engine for PostgresEngine {
                 for (row, applied) in original.rows.iter().zip(&applied_rows) {
                     expected_before.insert(key_text(&original.primary_key, &row.key), applied.clone());
                 }
-                (Action::Delete, original.rows.iter().map(|row| Operation::delete(row.key.clone())).collect())
+                (Action::Delete, crate::engine::rows::undo_of_insert(&original.rows))
             }
             // Insert the deleted rows whole: keys and identity values included, each checked
             // against its sequence (A3).
@@ -428,21 +428,9 @@ impl Engine for PostgresEngine {
                 let shape = crate::catalog::TableShape::from_record(&original.shape)
                     .map_err(|e| Refusal(format!("The change's record holds a table shape Chopmark cannot read ({e}).")))?;
                 let generated: Vec<bool> = shape.columns.iter().map(|c| c.generated).collect();
-                let operations = applied_rows
-                    .iter()
-                    .map(|cells| {
-                        Operation::insert(OrderedMap(
-                            original
-                                .columns
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| !generated.get(*i).copied().unwrap_or(false))
-                                .map(|(i, c)| (c.name.clone(), cells.get(i).cloned().flatten()))
-                                .collect(),
-                        ))
-                    })
-                    .collect();
-                (Action::Insert, operations)
+                let columns: Vec<&str> = original.columns.iter().map(|c| c.name.as_str()).collect();
+                let deleted: Vec<&[Cell]> = applied_rows.iter().map(Vec::as_slice).collect();
+                (Action::Insert, crate::engine::rows::undo_of_delete(&columns, &generated, &deleted))
             }
         };
         let input = ProposalInput {

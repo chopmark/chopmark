@@ -18,7 +18,9 @@
 //   UNDO-L10-05  (control) 500 x 40 (20,000, exactly the limit): promised, and it works end to end;
 //   UNDO-L10-06  (control) 500 x 40 and a generated column: it does not count, so promised, and works;
 //   UNDO-L10-07  (control) 487 x 41 (19,967): the page's words are as they were, to the letter;
-//   UNDO-L10-08  500 x 41 and a generated column: the sentence's number is 20,500, not 21,000.
+//   UNDO-L10-08  500 x 41 and a generated column: the sentence's number is 20,500, not 21,000;
+//   UNDO-L10-09  with maxRows raised: an insert of 1,001 rows whose key is 20 columns the database fills
+//                names 1,001 values, and its undo names 20,020 key values: the same is said of it.
 //
 // MySQL has no such gap: a delete is not possible there, the undo of an insert is not offered, and
 // the undo of an update names as many values as the update did. mysql/undo-limit.test.ts shows it.
@@ -180,4 +182,39 @@ test('UNDO-L10-08: a generated column is left out of the number too: 20,500, as 
   const refused = await s.agent.refusal('propose_undo', { change_id: del.change_id, reason: 'Put them back.' });
   if (!namesBoth(refused, 20_500)) problems.push(`propose_undo counts something else: ${refused.slice(0, 300)}`);
   assert.deepEqual(problems, []);
+});
+
+test('UNDO-L10-09: with maxRows raised, an insert whose undo would name 20,020 key values says so in propose\'s answer, in status, on the page and in the receipt, and propose_undo is refused for the same reason', async () => {
+  const keys = Array.from({ length: 20 }, (_, i) => `k${i + 1}`);
+  const wide = await startScenario({
+    schema: `CREATE TABLE keyed (${keys.map((k) => `${k} uuid DEFAULT gen_random_uuid()`).join(', ')}, v text NOT NULL, PRIMARY KEY (${keys.join(', ')}));`,
+    tables: ['public.keyed'],
+    serveEnv: { CHOPMARK_LIMIT_MAX_ROWS: '1001' },
+  });
+  try {
+    const propose = (rows: number): Promise<any> => wide.agent.call('propose', { table: 'public.keyed', reason: 'Add the rows.', operations: Array.from({ length: rows }, () => ({ insert: { v: 'x' } })) });
+    const problems: string[] = [];
+    const says = (where: string, text: string): void => {
+      if (!/Chopmark will not be able to undo this insert: /.test(text) || !namesBoth(text, 20_020)) problems.push(`${where} does not say that this insert cannot be undone, with both numbers`);
+    };
+    const insert = await propose(1_001);
+    says('propose\'s answer', insert.message);
+    says('status', JSON.stringify(await wide.agent.call('status', { change_id: insert.change_id })));
+    const before = await wide.browser.open(insert.change_id);
+    says('the review page', words(before.html));
+    if (!/<b>Cannot be undone\.<\/b>/.test(before.html)) problems.push('the bar with the buttons does not say "Cannot be undone."');
+    assert.equal((await wide.browser.decide(insert.change_id, 'approve', PASSPHRASE)).status, 303);
+    says('status after the apply', JSON.stringify(await wide.agent.call('status', { change_id: insert.change_id })));
+    const receipt = await wide.browser.open(insert.change_id);
+    says('the receipt', words(receipt.html));
+    if (/To reverse this/.test(receipt.html)) problems.push('the receipt offers the undo');
+    const refused = await wide.agent.refusal('propose_undo', { change_id: insert.change_id, reason: 'Take them out.' });
+    if (!namesBoth(refused, 20_020)) problems.push(`propose_undo's refusal does not name both numbers: ${refused.slice(0, 300)}`);
+    // One row fewer: 20,000, the limit. Promised, as before.
+    const fits = await propose(1_000);
+    if (/not be able to undo/.test(fits.message)) problems.push('an insert whose undo names exactly 20,000 values is said not to be undoable');
+    assert.deepEqual(problems, []);
+  } finally {
+    await wide.stop();
+  }
 });

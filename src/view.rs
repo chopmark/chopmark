@@ -137,7 +137,7 @@ pub struct ChangeView {
     pub table: String,
     pub reason: String,
     pub digest: String,
-    /// For a delete Chopmark could not undo: why (design section 23.15, R10).
+    /// For a change Chopmark could not undo: why (design sections 23.15, R10, and 34.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
     /// The same in one short sentence, shown on the page (design section 23.16, S8).
@@ -456,6 +456,10 @@ pub struct StatusView {
     /// the owner's decisions); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<ClosedView>,
+    /// For a change Chopmark will not be able to undo: the sentence propose's message says it with
+    /// (ruling R-UNDO-1); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
     /// What the agent does next, in one plain sentence or two, for every status.
     pub next_step: &'static str,
 }
@@ -542,6 +546,7 @@ pub fn status_view(view: ChangeView) -> StatusView {
         next_step: next_step_of(&view),
         person_message: view.person_message.clone(),
         closed: view.closed.clone(),
+        undo_note: view.undo_note.as_deref().map(|why| undo_sentence(view.action, why)),
         change_id: view.change_id,
         status: view.status,
         status_reason: view.status_reason,
@@ -596,7 +601,7 @@ pub fn proposal_message(change: &Change) -> String {
     }
     // Said before approval (design section 23.15, R10).
     if let Some(note) = &change.undo_note {
-        message.push_str(&format!(" {} {note}.", UNDO_NOTE));
+        message.push_str(&format!(" {}", undo_sentence(change.action(), note)));
     }
     message
 }
@@ -612,8 +617,11 @@ pub fn zone_warning(utc: &crate::model::UtcTimes) -> Option<String> {
     })
 }
 
-/// How the page and propose begin the sentence for a delete Chopmark could not undo.
-pub const UNDO_NOTE: &str = "Chopmark will not be able to undo this delete:";
+/// The sentence for a delete or an insert Chopmark could not undo, as the page, propose and
+/// status say it; `why` is the change's note, or the short one for the page.
+pub fn undo_sentence(action: Action, why: &str) -> String {
+    format!("Chopmark will not be able to undo this {}: {why}.", action.as_str())
+}
 
 pub fn proposal_result(change: &Change, view: ChangeView) -> ProposalResult {
     ProposalResult {

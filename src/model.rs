@@ -453,7 +453,7 @@ pub struct Change {
     /// wrote, which is an update; its digest was computed without it and is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Action>,
-    /// For a delete that Chopmark could not undo by the rules it knows when the change is
+    /// For a delete, or an insert, that Chopmark could not undo by the rules it knows when the change is
     /// proposed, why (design section 23.15, R10). Shown before approval; not a refusal.
     #[serde(default, rename = "undoNote", skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
