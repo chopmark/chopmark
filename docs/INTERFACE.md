@@ -10,6 +10,7 @@ Words used below: a **cell** is Postgres's text for one value, or `null`. Cells 
 chopmark init  [options]
 chopmark serve [options]
 chopmark mcp   [--url <address>]
+chopmark demo  [--pg-bin <folder>] [--port <n>]
 chopmark help        (also --help, -h)
 chopmark version     (also --version)
 ```
@@ -18,14 +19,14 @@ Options take a value as `--name value` or `--name=value`. List options accept a 
 
 `chopmark mcp` takes `--url <address>` (or `--url=<address>`) once, and nothing else; section 3 says what it does. Its arguments are read apart from the other commands', and none is ever repeated in a message, since one could be the agent token. Given `--token` or `--agent-token`, with or without a value, it says `chopmark mcp does not take the agent token as an argument: other programs on this machine can read a program's arguments. Set CHOPMARK_AGENT_TOKEN, or CHOPMARK_AGENT_TOKEN_FILE to the path of a file that holds it.` Given anything else, it says `chopmark mcp takes only --url <address>. What it was given is not repeated here, in case it is the agent token.` Both are usage errors: nothing is read from standard input and nothing is connected to. An argument of `mcp` that is not valid text gets the second, before anything else is checked. No other command repeats an argument either where it could be the agent token. A command line with an argument that is not valid text gets `Chopmark does not understand this command line. It is not repeated here, in case it holds the agent token.` Otherwise, `--token` or `--agent-token` anywhere on it gets the first message above, and a usage error on a command line that has `mcp` among its arguments gets the same sentence as an argument that is not text. Other usage errors are as this section describes.
 
-`chopmark version` prints the version alone on one line (`0.4.1`), never styled, for scripts. `chopmark help` prints the help text: `Chopmark <version>`, one sentence, then the sections `Usage`, `Options for init and serve`, `Options for init`, `Options for serve`, `Options for mcp`, `Environment` and `In this release`, each line at most 80 columns. `In this release` ends with one line naming the databases the build was made with, MySQL as a preview (ruling R8 of the owner's decisions): `Databases this build supports: PostgreSQL, MySQL (preview).` on the release binary, from npm or the GitHub release, and `Databases this build supports: PostgreSQL.` on a build from source without the cargo feature `mysql`. The options removed in release 0.1 are not in it. `init` given a `mysql://` or `mongodb://` connection string, and `serve` given the configuration of an engine the build was made without, refuse before connecting: `This build of Chopmark was made without MySQL support.`
+`chopmark version` prints the version alone on one line (`0.4.1`), never styled, for scripts. `chopmark help` prints the help text: `Chopmark <version>`, one sentence, then the sections `Usage`, `Options for init and serve`, `Options for init`, `Options for serve`, `Options for mcp`, `Environment` and `In this release` (and `Options for demo`, after `Options for mcp`), each line at most 80 columns. `In this release` ends with one line naming the databases the build was made with, MySQL as a preview (ruling R8 of the owner's decisions): `Databases this build supports: PostgreSQL, MySQL (preview).` on the release binary, from npm or the GitHub release, and `Databases this build supports: PostgreSQL.` on a build from source without the cargo feature `mysql`. The options removed in release 0.1 are not in it. `init` given a `mysql://` or `mongodb://` connection string, and `serve` given the configuration of an engine the build was made without, refuse before connecting: `This build of Chopmark was made without MySQL support.`
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Success. For `serve`: stopped by SIGINT or SIGTERM. For `mcp`: standard input ended and every request in flight was answered. |
-| 1 | Refused or failed. The reason is on standard error. For `mcp`: its address was refused at start (section 3), or it could not read standard input or write standard output. |
+| 0 | Success. For `serve`: stopped by SIGINT or SIGTERM. For `mcp`: standard input ended and every request in flight was answered. For `demo`: stopped by a signal or by a closed terminal, also while it started, and its folder is removed. |
+| 1 | Refused or failed. The reason is on standard error. For `mcp`: its address was refused at start (section 3), or it could not read standard input or write standard output. For `demo`: it was refused, a step failed, its serve or its Postgres ended by itself, or its folder could not be removed. |
 | 2 | Usage error. Standard error says `chopmark: <message>` and `  Run "<program> help" for usage.`, where `<program>` is how the person started Chopmark (below). |
 
 ### What is printed, and how (design section 25)
@@ -60,6 +61,9 @@ Every line the program writes follows these rules. What scripts wait for is unch
 | `--apply` | init | Run the SQL without asking to type `apply`. |
 | `--replace` | init | Set up again over an existing configuration (new role passwords, new grants, new token). When the configuration was for another database, its change records are moved aside (section 4). |
 | `--url <address>` | mcp | The address of serve's MCP endpoint. Default: `CHOPMARK_MCP_URL`, else `http://localhost:7420/mcp`. Only `http` on `localhost`, `127.0.0.1` or `[::1]`, with the path `/mcp` (section 3). |
+| `--pg-bin <folder>` | demo | The folder that holds `initdb`, `pg_ctl` and `postgres`. Default: searched for ("`chopmark demo`", below). |
+
+`demo` also takes `--port <n>`, with a default of its own, and no other option.
 
 Names in `--tables` are split on `.`; names containing a dot cannot be given by flag.
 
@@ -422,6 +426,43 @@ In serve nothing is bold but the headings.
 A reason a table cannot take an action now is one of section 7's, or that init did not grant it (`init did not grant Chopmark's writer role <PRIVILEGE> on <schema.table> (the table did not support it when init ran, or --actions left it out), so it may not <action>. To grant it, run chopmark init --replace (with the same --dir).`). `Review page:` is printed last, never styled, and means the server is ready. Recovery of unknown outcomes runs at start and every `recoveryIntervalMs`; retention runs at start and every hour. While serve runs, `chopmark: Recovery of change <id> failed: <error>`, `chopmark: Change <id> is <status>, but saving that failed (<error>); Chopmark keeps it and tries again.` and the errors of reading a record are written on standard error as errors. SIGINT or SIGTERM prints a blank line and `Stopping.`, and exits 0.
 
 A port that is taken is an error, exit 1: `chopmark: Port <n> on 127.0.0.1 is already in use.`, then `Perhaps another Chopmark. Stop it, or use --port <n> and give your agent http://localhost:<n>/mcp.` The same applies to `[::1]` when the machine has IPv6 and another program holds the port there (otherwise `localhost` could reach that program instead). A port below 1024 that may not be used: `chopmark: Chopmark is not allowed to listen on port <n> (ports below 1024 need special rights).`, then `Choose another port with --port. With --port <n>, give your agent http://localhost:<n>/mcp.`
+
+### `chopmark demo`: a trial on a throwaway database
+
+(Design section 37.) It makes a Postgres cluster of its own, runs this same program's `init` and `serve` on it, proposes one sample change, and waits until it is stopped.
+
+**Options.** `--pg-bin <folder>` and `--port <n>`, each at most once, as `--name value` or `--name=value`. Anything else is a usage error (exit 2), `--dir`, `--tables` and a connection string included; the message names it and says that the demo only makes a new throwaway folder. A connection string that names a user is not repeated. Usage errors come before every refusal.
+
+**What it touches, and what it does not.**
+
+- Everything is in one private folder with a random name (`chopmark-demo-` and 12 hexadecimal digits) in the temporary folder, with mode 0700. `TMPDIR` is honoured; `/tmp` is used where a socket's path would be too long, or where the path holds a comma or a character that does not show.
+- Every variable whose name starts with `CHOPMARK_` or `PG` is removed from the environment of each process it starts, and the demo reads none of them. `init` alone is given two that the demo sets itself: the throwaway database's address and the passphrase.
+- The database listens on a Unix socket in that folder and has no TCP port. The review page listens on the loopback address only, as serve's does.
+- The current folder is not read and not written.
+- No agent's settings are changed: the demo prints a command that adds it to an agent, and does not run it.
+
+**Which Postgres.** It looks in Homebrew's folders, in Postgres.app and in `/usr/lib/postgresql/<n>/bin`, then in the folders on `PATH`, without relative ones and without any in a `node_modules`. A folder counts when it holds `initdb`, `pg_ctl` and `postgres`. The newest version from 14 to 18 is used; of two alike, the first found. `--pg-bin` takes the place of the search, and the same versions are accepted.
+
+**Which port.** The first from 7421 to 7430 that serve could listen on, or the one given with `--port`. Never 7420 unless you give it.
+
+**What it prints.** A line with `✓` for each step, then `Review it` (the page of the sample change and the passphrase, each alone on its line) and `Try your own agent` (a command for Claude Code, which names the file with the agent token and not the token, and the file with the entry for other clients). `init`'s and `serve`'s own output goes to logs in the folder; when one fails, the log is printed. Neither the passphrase nor the agent token is in a log.
+
+**While it runs.** The sample is proposed over `/mcp` by an MCP client named `chopmark demo sample`. The demo asks for its `status` about once a second. When the change is applied it says how many rows were written and offers the undo: `u` and Enter proposes it, and it waits for approval like any change. A rejected sample is said, and the demo goes on.
+
+**How it ends.** SIGINT (Ctrl+C), SIGTERM, SIGHUP or a closed terminal: it stops serve, then Postgres, then removes the folder, and exits 0, also while it starts. Another signal does not interrupt that. When serve or Postgres ends by itself, the demo says which, cleans up the same way, and exits 1.
+
+**What a killed demo leaves.** The next demo looks for folders with a demo's name in the temporary folder and in `/tmp`. The next demo removes one only when it is a real folder of the same user, holds the demo's marker file, and its lock is free. Before that it stops the `postgres` whose data directory is in the folder and the `chopmark serve` whose `--dir` is, and no other process; what a process is, it reads from the system, never from a process id in a file. A folder it is not sure of is named and left. Two demos can run side by side.
+
+**Refusals**, exit 1. Each changes nothing and says what to do.
+
+| When | What it says |
+|---|---|
+| It runs as root | Postgres does not run as root; run it as an ordinary user. |
+| Standard input or output is not a terminal | It shows a passphrase, which must go to a person; run it yourself in a terminal. |
+| The temporary folder is inside a git repository | The folder and the repository; set `TMPDIR` to another folder. |
+| No folder holds `initdb`, `pg_ctl` and `postgres` | Where it looked; `brew install postgresql@17` or `sudo apt install postgresql`, and that this package also starts a Postgres service. |
+| Only a Postgres older than 14 or newer than 18 is there | The version found and the versions it takes; how to install one. |
+| Ports 7421 to 7430 are all in use, or the one given is | To give a free one with `--port`. |
 
 ## 2. HTTP
 

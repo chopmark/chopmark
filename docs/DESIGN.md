@@ -1436,3 +1436,23 @@ A second reviewer attacked the fixes of section 35 and broke two of them (36.1 a
   - The twin of that: a record whose status is set to `applied`, with `appliedRows` copied from its own images, fits its digest too. Its undo can be proposed, and approved with the passphrase. It writes only values the digest covers, and only where the rows are as the change would have left them.
 
 Tests: `record-undo.test.ts`, `read-name-check.test.ts`, `message-right.test.ts`, `privilege-prose.test.ts` and `init-names.test.ts`, with MySQL files of the same names for the first and the last two; unit tests in `r7_docs_tests.rs`, `term.rs`, `engine/postgres/read.rs` and `engine/postgres/privileges.rs`.
+
+## 37. `chopmark demo`: a trial on a throwaway database (2026-12-25)
+
+To see Chopmark work, a person needed a database, a role that may create roles, two commands and an agent. `chopmark demo` shows the same path with one command. Its rulings are R-DEMO-1 to R-DEMO-14; the contract is in INTERFACE.md, section 1.
+
+- **37.1 The decision.** The demo makes a Postgres cluster in a private folder in the temporary folder, from the Postgres programs that are on the machine, and runs the real `init` and `serve` on it as child processes. Neither has a demo mode, and neither checks less. So what the person sees is what they get on their own database. A bundled database, a container and a download were not taken: each adds something to trust or to install.
+- **37.2 What it must never do.**
+  - Reach a database of the person's. Every child starts from one function, `command_for`, which leaves out each variable whose name starts with `CHOPMARK_` or `PG`. The demo reads none itself, so `main.rs` runs it before anything that does.
+  - Give a secret to anyone but the person. It runs only on a terminal, since the passphrase is shown there. The passphrase reaches `init` in its environment, not as an argument. The command for an agent names the token's file.
+  - Take a short way for the sample. It is proposed through `/mcp` with the agent token, with the client that `chopmark mcp` uses. The name `chopmark demo sample` goes with the request itself (the revision 2026-07-28 of MCP), so it is right whatever agent connected since.
+  - Stop a process, or remove a folder, that is not a demo's.
+- **37.3 How it ends.** Each child is kept in `Demo` from the moment it runs and has a process group of its own, so Ctrl+C reaches the demo alone and serve ends before Postgres. The signal handlers are there before the first file is made and stay to the end. Only `Demo::end` cleans up, whatever ended the demo.
+- **37.4 What a killed demo leaves.** The lock is taken before the marker is written, and both are removed last. So a folder with a marker and a free lock is one whose demo is gone, also when a removal was cut short. A process counts as the folder's only by the words it was started with, read from the system again before each signal (`processes.rs`). The process id in `postmaster.pid` is never enough: the system gives a number out again.
+- **37.5 What remains unproven.**
+  - It was run on macOS on arm64 only. On Linux the reading of `/proc` and the layout of Debian's packages were not run; nor was Postgres.app.
+  - Between the last look at a process and the signal to it, the process can end and its number can go to another one. The time is very short, and no portable call closes it.
+  - The demo lets go of its port just before serve takes it. Another program can come between; then serve says that the port is taken, and the demo ends.
+  - A program that runs as the same user can read the folder while the demo runs. That is so for every quick local setup (NOTES.md).
+
+Tests: `demo.test.ts` and the other `demo*.test.ts` files; unit tests in `demo.rs`, `processes.rs`, `cli.rs` and `demo_docs_tests.rs`.

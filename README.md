@@ -18,6 +18,18 @@ Chopmark is a small local server between a coding agent and your database: the a
 <sub>Example data.</sub>
 </div>
 
+## Try it
+
+One command shows the whole path, from a proposed change to an approved one, on a throwaway database:
+
+```sh
+npx -y chopmark demo
+```
+
+It needs the programs of Postgres 14 to 18 on your machine (`brew install postgresql@17`, or `sudo apt install postgresql`, which also starts a Postgres service). It makes a database of its own in the temporary folder, reached over a Unix socket only, and does not use your databases, your projects or your agent's settings. Ctrl+C stops it and removes everything it made.
+
+Run it from a folder you trust, since a project's `node_modules` or `.npmrc` can choose what `npx` runs. Run it yourself in a terminal, not through your agent: it shows an approval passphrase, and that is for a person.
+
 ## Install
 
 Needs Node 18 or later and Postgres 14 or later (or MySQL, as a preview), on macOS 11+ or Linux (glibc 2.28+). In your project folder:

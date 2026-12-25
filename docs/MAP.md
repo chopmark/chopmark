@@ -8,7 +8,7 @@ The code is a neutral core and one adapter per database engine (design section 2
 
 | File | What it owns |
 |---|---|
-| `src/main.rs` | The program's entry: parses the command line, works out how the person started the program (`CHOPMARK_INVOKED_AS`, `PATH`, the current folder), and runs init or serve. |
+| `src/main.rs` | The program's entry: parses the command line, works out how the person started the program (`CHOPMARK_INVOKED_AS`, `PATH`, the current folder), and runs the command. |
 | `src/cli.rs` | The command line: options, the help text, usage errors, and the options removed in release 0.1, refused by name. |
 | `src/term.rs` | The terminal (design section 25): whether each stream is styled and how wide it is, the one function every printed text passes through (control characters become `<U+XXXX>`), headings, rows of two columns, wrapping, the done mark, the form of an error and of `To fix`, and the program's name in printed commands. |
 | `src/init_common.rs` | The parts of `chopmark init` every engine shares: the options, the run and its errors, how a path and the next commands are said, the terminal's notes, the MCP client file and git. |
@@ -21,6 +21,8 @@ The code is a neutral core and one adapter per database engine (design section 2
 | `src/web.rs` | The HTTP server on the loopback address: the review app's routes (Inbox, History, a change beside its list, Lock, the typefaces, the script), the Content-Security-Policy, sessions, unlock, approve and reject with the message to the agent, a person's close of a change Chopmark cannot decide, connection limits. |
 | `src/mcp.rs` | The agent's endpoint: the MCP protocol and its five tools. None of them writes. |
 | `src/bridge.rs` | `chopmark mcp`, the stdio bridge: reads MCP messages from standard input, sends each to the running serve over a small loopback HTTP client of its own, and writes serve's answers to standard output. It checks the address and reads the agent token; serve decides everything else. |
+| `src/demo.rs` | `chopmark demo` (design section 37): finds the Postgres programs, makes the throwaway cluster and folder, runs init and serve as child processes, proposes the sample over MCP with the bridge's client, waits, and stops and removes all of it. |
+| `src/processes.rs` | This user's processes as macOS and Linux give them (the words each was started with, its folder), for what a killed demo left. The one place that sends signals. |
 | `src/service.rs` | The change lifecycle: describe, read, propose, approve, reject, apply, recover, undo, and a person's close of a change Chopmark cannot decide (kept beside its status; recovery leaves it). It ties the other modules together, and asks the database for everything through the engine. |
 | `src/engine/mod.rs` | The boundary between the core and the engines: the trait `Engine`, the facade `AnyEngine` the core holds, the neutral types that cross (`ProposalInput`, `PreviewOptions`, `Work`, `Described`, `StartReport`, `ApplyOutcome`, `RecoveryOutcome`), and which engine a configuration, a record or a connection string names. |
 | `src/engine/words.rs` | The words that differ by engine, for the pages, the terminal and the agent's tool texts: one table per engine, always compiled, so a record of any engine can be drawn. |
