@@ -1456,7 +1456,7 @@ To see Chopmark work, a person needed a database, a role that may create roles, 
   - Between the last look at a segment of shared memory and its removal, a process could attach to it. The system then keeps it until that process ends.
   - Postgres takes the next key when the key of its cluster is in use. The demo does not know such a segment as its own, so it is left and named.
   - While initdb runs its Postgres, that one shares other memory by name (POSIX). When it is killed at that moment, a small object can stay. The demo's own server keeps that memory in files of its cluster (`dynamic_shared_memory_type=mmap`).
-  - It was run on macOS on arm64 only. On Linux the reading of `/proc` and the layout of Debian's packages were not run; nor was Postgres.app.
+  - It was run by hand on macOS on arm64 only. On Linux the conformance suite runs it, on x86_64, with the programs in `/usr/lib/postgresql/<n>/bin`. The first run there found that stopping while initdb ran took 20 seconds: a child that has ended stays in its process group on Linux until its parent collects it, and the demo waited for an empty group before it collected the child (`group_over` in `demo.rs`). Postgres.app was not run.
   - Between the last look at a process and the signal to it, the process can end and its number can go to another one. The time is very short, and no portable call closes it.
   - The demo lets go of its port just before serve takes it. Another program can come between; then serve says that the port is taken, and the demo ends.
   - A program that runs as the same user can read the folder while the demo runs. That is so for every quick local setup (NOTES.md).

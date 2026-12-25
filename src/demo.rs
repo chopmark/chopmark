@@ -1280,11 +1280,7 @@ async fn end_step(mut step: Child) {
     if matches!(step.try_wait(), Ok(None)) {
         processes::signal(-group, libc::SIGTERM);
     }
-    until(STEP_ENDS, || {
-        let left = processes::signal(group, libc::SIGCONT);
-        !left && !matches!(step.try_wait(), Ok(None))
-    })
-    .await;
+    until(STEP_ENDS, || group_over(&mut step, || processes::signal(group, libc::SIGCONT))).await;
     end_child(step, &[(libc::SIGTERM, STEP_TERM)]).await;
 }
 
@@ -1299,11 +1295,16 @@ async fn end_child(mut child: Child, signals: &[(i32, u64)]) {
             until(*seconds, || !matches!(child.try_wait(), Ok(None))).await;
         }
     }
-    until(KILLED, || {
-        let left = processes::signal(group, libc::SIGKILL);
-        !left && !matches!(child.try_wait(), Ok(None))
-    })
-    .await;
+    until(KILLED, || group_over(&mut child, || processes::signal(group, libc::SIGKILL))).await;
+}
+
+/// Whether a child has ended and its process group is empty. `signal` sends the group a signal, and
+/// says whether there was a process to send it to. The child is collected first: on Linux one that
+/// has ended counts as a process of its group until then, so the group would never be empty.
+fn group_over(child: &mut Child, signal: impl FnOnce() -> bool) -> bool {
+    let ended = !matches!(child.try_wait(), Ok(None));
+    let left = signal();
+    ended && !left
 }
 
 fn joined(option: &str, path: &Path) -> OsString {
@@ -1755,6 +1756,15 @@ mod tests {
         let (found, passed) = both.unwrap();
         assert_eq!(found, Found { folder: real, major: 16 });
         assert!(passed.len() == 1 && passed[0].contains("version manager") && passed[0].contains("pg_config --bindir") && passed[0].contains("passed over"), "{passed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ended_does_not_keep_its_own_group_from_being_empty() {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().unwrap();
+        let pid = child.id() as i32;
+        // As a group is on Linux: a child that has ended, and was not collected, is still in it. For
+        // the process alone that is so on macOS too.
+        assert!(until(10, || group_over(&mut child, || processes::is_there(pid))).await, "the child was never collected");
     }
 
     #[test]
