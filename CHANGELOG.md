@@ -2,6 +2,19 @@
 
 Each release is one version, the one in `Cargo.toml`. Security fixes are named as such, under their own heading.
 
+### Unreleased: security fixes
+
+- **A read could leave a message behind.** On Postgres, everyone may by default call `pg_logical_emit_message`, which sends a message to the programs that read the database's change stream, and a rollback does not take it back. The documents said that the agent's role can only read. `read` now refuses a statement that names the function; that is a first check, not a complete one. `init`, `serve` at start and `describe` say when the right is there, with the `REVOKE` that takes it from everyone, which affects every role.
+- **On macOS, the files Chopmark made could be readable by other users.** A folder there can carry access-control list entries that new files inherit, and mode 0600 does not stop them. The configuration, with the roles' passwords, and a project's `.mcp.json`, with the agent's token, were among those files. Chopmark now takes such entries off what it makes before it writes the first byte, and off its data directory. If your project folder has such entries (`ls -le` shows them), run `init --replace`, which writes `config.json` and `.mcp.json` anew.
+- **A change could promise an undo that would be refused.** An undo that would name more than 20,000 values is refused, but the review page of a large delete said that it could be undone. `propose`, `status`, the review page and the receipt now say from the start that it cannot, with both numbers. The same holds for an insert.
+- **On MySQL, a name with a line break could start a line of its own in the SQL `init` shows.** Text in a table's, a column's or an account's name could read as SQL, or as words of Chopmark's own. Such a character is now shown as a token (`<U+000A>`), and a line below the SQL says that the SQL that runs uses the real name. The SQL that runs was right and has not changed.
+
+### Unreleased: other changes
+
+- On MySQL, an approval that met a change's lock could say that a session of another account held it when the holder had just left. Chopmark now looks twice, and says "another account" only when both looks agree.
+- On MySQL, `init` gave one number of statements above the SQL and another in its question. Both now give the same number.
+- `status` has a field `undo_note`, the sentence `propose` gave, when Chopmark will not be able to undo the change.
+
 ## 0.4.1 (25 December 2026)
 
 ### Security fixes

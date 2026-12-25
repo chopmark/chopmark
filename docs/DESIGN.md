@@ -35,7 +35,7 @@ Not promised: that the change is wise; that effects outside the changed rows are
 - `status`: pending, approved, applied, rejected, stale, not applied, unknown.
 - `propose_undo`: for an applied change.
 
-There is no tool that writes.
+There is no tool that writes to your tables.
 
 **Person:** a page at `http://localhost:<port>` (the name, not the number: passkeys need it). Pending changes; for each, the database and table, the reason, counts, and per row the changed cells before and after as exact text. Cells the database changed by itself are marked. Untouched cells are available, folded away.
 
@@ -1337,3 +1337,33 @@ Chopmark's reader does not bypass row-level security. A chosen table that has it
   - Views and functions can hide rows in other ways, such as a `WHERE` of their own. Chopmark does not look for that.
 
 Tests: `rls-reads.test.ts` (PG-RLS-01 to PG-RLS-26); unit tests in `engine/postgres/row_security.rs`.
+
+## 34. After release 0.4.1: five fixes (2026-12-25)
+
+Leads left open by the third audit, and one test that failed once in 40 runs, were looked at again. Five things were wrong. The tests were written first, by another author than the fixes.
+
+- **34.1 Who holds a change's lock on MySQL (R-LOCK).** Chopmark asked for the holder's connection id and its user in one statement. The holder can leave between the two parts, and then has an id and no user, which is also how a session of another account looks. Chopmark called it "a session of another account" when it had only just left.
+  - When the first look finds an id without a user, `take_lock` in `engine/mysql/apply.rs` looks a second time, on the same connection. `settled` decides from the two looks, and does nothing else. The same id without a user both times: another account. No holder at the second look: the lock was held a moment ago, and is not now. A user at the second look: that session is named. Two different ids, or a second look that failed: Chopmark says the lock is held and that it could not tell by whom.
+  - Where the person can simply try again, the sentence says so. The change stays pending, and nothing of it was sent. A recovery round asks in the same way, and gives no verdict in that round.
+  - Limit: a connection id is not used twice while the server runs, but two looks are still two moments. The sentence says what was found, not what holds now.
+- **34.2 An undo past the value limit (R-UNDO).** One change names at most 20,000 values. The undo of a delete inserts every row whole, so a delete of 500 rows of 41 columns has an undo of 20,500 values. `propose_undo` refused it, after the page had promised it.
+  - The undo's operations are now built by the same functions for the promise and for `propose_undo` (`undo_of_delete` and `undo_of_insert` in `engine/rows.rs`), and `undo_over_value_limit` counts them with `values_in`. So the two cannot count differently: nulls count, generated columns do not.
+  - The reason goes where the other reasons of R10 (section 23.15) go: the change's `undo_note`, so also its digest. The page, the receipt and `propose` say it in one sentence, and `status` now returns that sentence for every reason.
+  - An insert's undo names only keys. It passes the limit only when `maxRows` is raised and the key is wide, or the rows very many. The same rule covers it. An update's undo names the values the update named, so it is never over.
+  - Limit: a delete proposed by an earlier release has no note in its record, and a record's words are not changed after it was made. Its page still promises an undo that would be refused.
+- **34.3 Names in the SQL that init shows on MySQL (R-NAME, R-COUNT).** init split the SQL it shows at every line break, also one inside a name. The rest of the name then started a line, and could read as a statement or as init's own words.
+  - Only Chopmark's own two `CREATE TABLE` texts are split into lines now (`sql_lines` in `engine/mysql/init.rs`). Every other statement is one line, and a character that does not show is a token in it. This holds in all four places: the SQL, the accounts init replaces, what is already done, and who else can write `chopmark.applied`.
+  - When a token was shown, one line below says what it stands for, and that the SQL that runs uses the real name. Such SQL cannot be copied and run as it is shown. The SQL that runs is byte for byte what it was.
+  - The number of statements in the section left out the step that ends old sessions, and the question counted it. Both leave it out now.
+- **34.4 A message that a read leaves behind (R-EMIT).** `pg_logical_emit_message` with a first argument of false writes a message into the write-ahead log at once. A read-only transaction may call it, a rollback does not take the message back, and everyone may execute it by default.
+  - `read` refuses a statement that names it (`calls_emit_message` in `engine/postgres/read.rs`), beside the refusal of the advisory locks and by the same rules. That is a first check, not a complete one. It does not see a name written with Unicode escapes, or one inside a text that a function such as `query_to_xml` runs. To chase each such route would promise what a check of text cannot keep.
+  - What holds is the right in the database. Chopmark's check of the roles' rights now also asks whether the reader may execute any function of that name in `pg_catalog`, whatever its arguments, since Postgres 17 added one. While it may, init, serve at start and `describe` report it, with the `REVOKE` for each form.
+  - It is reported and not refused, as with the schemas everyone may create in: the right is Postgres's default, and taking it away affects every role. Chopmark does not run the statement.
+  - Limit: until someone runs it, a read can send such a message. Other built-in functions that everyone may run are not listed.
+- **34.5 Access-control lists on macOS (R-ACL).** A folder there can carry entries that new files inherit. An inherited "allow read" lets another user read a file with mode 0600. Files that Chopmark wrote in such a folder, the configuration and the agent's token among them, were readable.
+  - `access_list.rs` takes the entries off through the open descriptor, and looks again to see that none is left. If that fails, the file is removed and the write is an error. It is the only place that calls the system's functions, in a few `unsafe` blocks, each with its reason.
+  - The order is in one function, `write_new` in `config.rs`: the file is made new and with mode 0600, its list is settled, and only then is the content written. Every private file goes through it; `serve.lock`, which holds no secret, is cleared while empty in `serve.rs`. Folders are made by `make_private_dir`, and are empty when they are cleared.
+  - Chopmark does not change the list of what it did not make, except its data directory, whose mode it always set too. init and serve take that directory's entries off and say so. A project's `.gitignore` is the person's file: when init adds its line, the new file gets the list the old one had, and no other.
+  - Limits: a data directory made by an earlier version keeps entries on the files in it until they are written again. The directory, now closed, keeps others out of them. An older `.mcp.json` lies outside it, and is cleared when init writes it again. Whoever opened a file before that can go on reading it. An empty file can be seen with an entry for a moment, before the first byte.
+
+Tests: `mysql/lock-second-look.test.ts` (MY-LOCK-10 to MY-LOCK-13); `undo-limit.test.ts` (UNDO-L10-01 to UNDO-L10-09) and `mysql/undo-limit.test.ts` (UNDO-L10-20 and UNDO-L10-21); `mysql/init-names.test.ts` (NAME-L9-01 to NAME-L9-08) and `init-names.test.ts` (NAME-L9-20 and NAME-L9-21); `logical-message.test.ts` (EMIT-L8-01 to EMIT-L8-09); `file-access-lists.test.ts` (ACL-L7-01 to ACL-L7-10); unit tests in `message_docs_tests.rs`, `acl_tests.rs`, `replace.rs`, `engine/rows.rs`, `engine/mysql/apply.rs`, `engine/mysql/init.rs`, `engine/postgres/read.rs` and `engine/postgres/privileges.rs`.

@@ -3236,6 +3236,7 @@ then not be undone.
 | UNDO-L10-06 | ../undo-limit.test.ts | 500 x 40 and a generated column, which does not count: promised, and works (control) | R-UNDO-1 |
 | UNDO-L10-07 | ../undo-limit.test.ts | 19,967 values: the page's words as before (control) | R-UNDO-1 |
 | UNDO-L10-08 | ../undo-limit.test.ts | 500 x 41 and a generated column: the number said is 20,500, not 21,000 | R-UNDO-1 |
+| UNDO-L10-09 | ../undo-limit.test.ts | an insert, with `maxRows` raised to 1,001 and a key of 20 columns: 1,001 rows cannot be undone, and it says so with 20,020 and 20,000; 1,000 rows, exactly the limit, can (added with the fix) | R-UNDO-1, R-UNDO-2 |
 | UNDO-L10-20 | undo-limit | MySQL: an update of exactly 20,000 values, and its undo, which names as many (control) | R-UNDO-3 |
 | UNDO-L10-21 | undo-limit | MySQL: a delete is refused, so none is promised an undo (control) | R-UNDO-3 |
 
@@ -3307,3 +3308,11 @@ macOS, with the reason.
 - `init-names`: on MySQL NAME-L9-02 to -08 fail and -01 passes; on Postgres both pass.
 - `logical-message`: EMIT-L8-01 and -04 to -08 fail, the three controls pass; the same on Postgres 15, 17 and 18.
 - `file-access-lists`: ACL-L7-01 and -03 to -09 fail, the two controls pass.
+
+### Runs (after the fixes, on the same machine)
+
+- Every case above passes: the four Postgres files on Postgres 16, `logical-message` also on 15, 17 and 18, and the
+  MySQL files.
+- `lock-second-look`, `once` and `round4-recovery-lock`, twenty times in a row: 17 of 17 each time.
+- One full run on Postgres 16: no failure.
+- No case was changed for the fixes. UNDO-L10-09 was added.
