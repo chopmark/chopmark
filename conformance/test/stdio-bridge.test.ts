@@ -122,7 +122,7 @@ test('STDIO-02: the connect words are serve\'s, in every revision', async () => 
     [5, '1999-01-01'],
   ] as const) {
     const answer = await assertSame(bridge, s.port, s.token, initialize(id, version), `initialize ${version}`);
-    assert.match(answer.message.result.instructions, /^You have no tool that writes to the database\./);
+    assert.match(answer.message.result.instructions, /^You have no tool that changes a table\./);
   }
   await assertSame(bridge, s.port, s.token, { jsonrpc: '2.0', id: 'discover', method: 'server/discover', params: { _meta: MODERN_META } }, 'server/discover (2026-07-28)');
   await assertSame(bridge, s.port, s.token, { jsonrpc: '2.0', id: 'ping-2026', method: 'ping', params: { _meta: MODERN_META } }, 'ping (2026-07-28)');
