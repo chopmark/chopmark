@@ -3256,3 +3256,24 @@ above the question. Postgres init writes such a name as `U&"...\000A..."`, which
 | NAME-L9-08 | init-names | the section's number of statements and the question's agree, or the text says what the extra one is | R-COUNT-1 |
 | NAME-L9-20 | ../init-names.test.ts | Postgres: a table's and a column's name, above the question (control) | R-NAME-4 |
 | NAME-L9-21 | ../init-names.test.ts | Postgres: with `--apply` the grants are on the real names (control) | R-NAME-4 |
+
+### A read that sends a message (R-EMIT)
+
+Postgres's `pg_logical_emit_message(false, ...)` sends a message to the programs that read the database's change stream,
+also from a read-only transaction that is rolled back, and everyone may call it by default. The cases read the stream
+from a replication slot with Postgres's own `test_decoding` plugin, on a cluster with `wal_level = logical`. Postgres only.
+Before the build, the call inside `query_to_xml` and the name written with Unicode escapes sent their messages through
+`read` too.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| EMIT-L8-01 | ../logical-message.test.ts | `read` refuses the call by name, however the name is written, with the reason; no message in the stream | R-EMIT-1 |
+| EMIT-L8-02 | ../logical-message.test.ts | the name in a string or a comment, an ordinary read, the advisory locks' refusal: as before (control) | R-EMIT-1 |
+| EMIT-L8-03 | ../logical-message.test.ts | the transactional form leaves nothing (control) | R-EMIT-1 |
+| EMIT-L8-04 | ../logical-message.test.ts | init finishes, and reports the right, what it allows, and the SQL that takes it from everyone | R-EMIT-2 |
+| EMIT-L8-05 | ../logical-message.test.ts | serve's start says the same | R-EMIT-2 |
+| EMIT-L8-06 | ../logical-message.test.ts | `describe` says the same, for the two routes the first check does not see | R-EMIT-2, R-EMIT-3 |
+| EMIT-L8-07 | ../logical-message.test.ts | a function of this name with another signature is reported, with its own statement | R-EMIT-2 |
+| EMIT-L8-08 | ../logical-message.test.ts | the SQL that `describe` gives takes every one of them from the reader | R-EMIT-2 |
+| EMIT-L8-09 | ../logical-message.test.ts | with the right taken away, none of the three routes sends a message, and nothing is reported (control) | R-EMIT-3 |
+| unit | src/message_docs_tests.rs | SECURITY, NOTES and INTERFACE say that a read can send such a message, and SECURITY no longer says the role "can only read" | R-EMIT-4 |
