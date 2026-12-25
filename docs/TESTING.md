@@ -72,3 +72,10 @@ Round six of the same fixes (rulings R6; cases after those) was written before i
 node conformance/run.mjs read-name-check message-right record-digest init-prose init-names file-access-lists
 CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-digest init-prose init-names
 ```
+
+Round seven (rulings R7; cases after those) was written before its fixes as well. `record-undo.test.ts` and its MySQL file edit the parts of a record that its digest does not cover, and ask for the undo; `read-name-check.test.ts` tries every escape character the server takes in a `U&"..."` name; `message-right.test.ts` has another role than the owner give the right to send a message, and runs what Chopmark prints; `privilege-prose.test.ts` and its MySQL file put runs of spaces in the names that serve prints when it does not start; `init-names.test.ts` and its MySQL file have a name that holds the text of a token. `CHOPMARK_TEST_RELEASE_COMMAND` also adds UNDO-R7-07 and UNDO-R7-27. `src/r7_docs_tests.rs` reads the documents.
+
+```sh
+node conformance/run.mjs record-undo read-name-check message-right privilege-prose init-names
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-undo privilege-prose init-names
+```

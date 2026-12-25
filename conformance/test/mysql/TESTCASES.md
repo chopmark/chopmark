@@ -3410,3 +3410,77 @@ The edits are in `../helpers/edited-record.ts`. The digest has no key: whoever c
 - `read-name-check` and `message-right` gave the same on Postgres 15, 17 and 18, but for UPG-R6-01 and -02, of which one
   is skipped on each. PROSE-R6-25 fails on Postgres 15.
 - DIGEST-R6-08 and -28 pass with release 0.4.0, and with 0.4.1 before the fixes.
+
+## Round seven of the fixes after 0.4.1 (rulings R7), written before the fixes
+
+A second reviewer tried to get past the fixes of round six. "Control" marks a case that passed before the fixes. The
+Postgres files are named with `../`; the others are in this folder.
+
+### What an undo rests on (R7-UNDO, R7-EARLIER, R7-RECEIPT, R7-LISTS)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| UNDO-R7-01 | ../record-undo.test.ts | a delete, one value of `appliedRows` edited: no undo is proposed, for the record | R7-UNDO-1 |
+| UNDO-R7-02, -22 | ../record-undo.test.ts, record-undo | an update, the row changed since, `appliedRows` set to what it is now: the later work stays | R7-UNDO-1 |
+| UNDO-R7-03 | ../record-undo.test.ts | an insert, the same | R7-UNDO-1 |
+| UNDO-R7-23 | record-undo | an insert, the same: MySQL has no undo of an insert (control) | R7-UNDO-1 |
+| UNDO-R7-04 | ../record-undo.test.ts | `attempt.readBack` edited while the outcome is unknown, then recovery: a delete, an update, an insert | R7-UNDO-2 |
+| UNDO-R7-24 | record-undo | the same for an update: recovery never calls a change applied on MySQL (control) | R7-UNDO-2 |
+| UNDO-R7-05, -25 | ../record-undo.test.ts, record-undo | nothing edited: undone, values the database made included (control) | R7-UNDO-1 |
+| UNDO-R7-06 | ../record-undo.test.ts | nothing edited, the outcome learned by recovery: undone (control) | R7-UNDO-2 |
+| UNDO-R7-07, -27 | ../record-undo.test.ts, record-undo | changes applied by the release `CHOPMARK_TEST_RELEASE_COMMAND` names: undone (control) | R7-UNDO-1 |
+| UNDO-R7-08 | ../record-undo.test.ts | `appliedRows` taken out: refused (control) | R7-UNDO-1 |
+| EARLIER-R7-01, -21 | ../record-undo.test.ts, record-undo | an applied change with each of the three marks of the earlier rules, with a before value edited and without: no undo, for those rules | R7-EARLIER-1 |
+| EARLIER-R7-02, -22 | ../record-undo.test.ts, record-undo | a waiting change, edited, with each mark: the page and `status` say why it is refused; it is never written | R7-EARLIER-1 |
+| EARLIER-R7-03 | ../record-undo.test.ts | the marks there and empty: the record is called changed (control) | R7-EARLIER-1 |
+| RECEIPT-R7-01, -21 | ../record-undo.test.ts, record-undo | the receipt of an edited change does not offer the undo | R7-RECEIPT-1 |
+| RECEIPT-R7-02 | ../record-undo.test.ts | nor after an edit of `appliedRows`, or with a mark of the earlier rules | R7-RECEIPT-1 |
+| LISTS-R7-01, -21 | ../record-undo.test.ts, record-undo | the Inbox marks an edited change while serve runs, unopened | R7-LISTS-1 |
+| LISTS-R7-02, -21 | ../record-undo.test.ts, record-undo | History marks one too; on Postgres also after serve starts again | R7-LISTS-1 |
+
+### The names `read` refuses, and the right to send a message (R7-UESCAPE, R7-WORDS, R7-REVOKE, R7-UPGRADE)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| READ-R7-01 | ../read-name-check.test.ts | a `U&"..."` name escaped with a control character: refused, and no message in the write-ahead log | R7-UESCAPE-1 |
+| READ-R7-02 | ../read-name-check.test.ts | every one-byte escape character the server takes | R7-UESCAPE-1 |
+| READ-R7-03 | ../read-name-check.test.ts | one of more than one byte: Postgres refuses it (control) | R7-UESCAPE-1 |
+| READ-R7-04 | ../read-name-check.test.ts | a name spelled with escapes in a string, or in adjacent strings, that `query_to_xml` runs: a known limit, closed by taking the right away (control) | R7-UESCAPE-2 |
+| READ-R7-05 | ../read-name-check.test.ts | the refusal says that the statement names the function, not that it calls it | R7-WORDS-1 |
+| REVOKE-R7-01 | ../message-right.test.ts | everyone has the right from a role that is not the owner: what `describe` gives takes it away | R7-REVOKE-1 |
+| REVOKE-R7-02 | ../message-right.test.ts | the reader has it from such a role | R7-REVOKE-1 |
+| REVOKE-R7-03 | ../message-right.test.ts | several grants at once, one role with an odd name | R7-REVOKE-1 |
+| REVOKE-R7-04 | ../message-right.test.ts | serve's start and `init` give the same statements | R7-REVOKE-1 |
+| REVOKE-R7-05 | ../message-right.test.ts | the owner's own grants; another role keeps its grant (control) | R7-REVOKE-1 |
+| UPG-R7-01 | ../message-right.test.ts | Postgres 16 and earlier: before an upgrade, the right back to everyone, and every separate grant gone; no upgrade is run | R7-UPGRADE-1 |
+
+`REVOKE ... GRANTED BY <another role>` fails on Postgres 15 to 18, for a superuser too: "grantor must be current user".
+The `REVOKE` run after `SET ROLE <that role>` works. The cases do not pin the form, only what running it does.
+
+### Names in what serve and init print (R7-PROSE, R7-TOKEN)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| PROSE-R7-01 to -03 | privilege-prose | a table and a column, a database and a routine, a role: whole and in backquotes (control) | R7-PROSE-1 |
+| PROSE-R7-21 | ../privilege-prose.test.ts | a role the reader is a member of | R7-PROSE-1 |
+| PROSE-R7-22 | ../privilege-prose.test.ts | a table, and a column of another | R7-PROSE-1 |
+| PROSE-R7-23 | ../privilege-prose.test.ts | a schema, and a function | R7-PROSE-1 |
+| PROSE-R7-24 | ../privilege-prose.test.ts | what the reader owns | R7-PROSE-1 |
+| PROSE-R7-25 | ../privilege-prose.test.ts | a type with a grant to the reader (control) | R7-PROSE-1 |
+| PROSE-R7-26 | ../privilege-prose.test.ts | a table that inherits from a chosen one | R7-PROSE-1 |
+| PROSE-R7-27 | ../privilege-prose.test.ts | a role that is a member of the reader (control) | R7-PROSE-1 |
+| PROSE-R7-28 | ../privilege-prose.test.ts | the first of these from `init --replace` | R7-PROSE-1 |
+| PROSE-R7-29 | ../privilege-prose.test.ts | an ordinary name (control) | R7-PROSE-1 |
+| NAME-R7-01 | init-names | a line break in one column's name and the text `<U+000A>` in another's: shown as two names | R7-TOKEN-1 |
+| NAME-R7-02 | init-names | the text alone is not shown as a line break is | R7-TOKEN-1 |
+| NAME-R7-03 | init-names | with `--apply` the grants are on both names (control) | R7-TOKEN-1 |
+| NAME-R7-21 | ../init-names.test.ts | Postgres: two such tables in "Tables for the agent" | R7-TOKEN-1 |
+| NAME-R7-22 | ../init-names.test.ts | Postgres: the SQL, and the grants with `--apply` (control) | R7-TOKEN-1 |
+| unit | src/r7_docs_tests.rs | the sentences of SECURITY.md, CHANGELOG.md, docs/NOTES.md, docs/INTERFACE.md and docs/DESIGN.md that were false or left something out | all |
+
+### Runs of round seven (before the fixes, on macOS with Postgres 15 to 18 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `read-name-check` and `message-right` gave the same on Postgres 15 to 18, but for UPG-R7-01, which is skipped on 17 and
+  18. Postgres 17 and 18 do not take 0x0b as an escape character; 15 and 16 do.
+- UNDO-R7-07 and -27 pass with release 0.4.0.

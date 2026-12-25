@@ -133,6 +133,8 @@ const AFTER_BASELINE = [
   { file: 'message-right.test.ts', ruling: 'R6-DESCRIBE-1' },
   { file: 'record-digest.test.ts', ruling: 'R6-DIGEST-1' },
   { file: 'init-prose.test.ts', ruling: 'R6-PROSE-1' },
+  { file: 'record-undo.test.ts', ruling: 'R7-UNDO-1' },
+  { file: 'privilege-prose.test.ts', ruling: 'R7-PROSE-1' },
 ];
 
 function arg(name) {
