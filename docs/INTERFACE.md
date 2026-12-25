@@ -437,11 +437,12 @@ A port that is taken is an error, exit 1: `chopmark: Port <n> on 127.0.0.1 is al
 
 - Everything is in one private folder with a random name (`chopmark-demo-` and 12 hexadecimal digits) in the temporary folder, with mode 0700. `TMPDIR` is honoured; `/tmp` is used where a socket's path would be too long, or where the path holds a comma or a character that does not show.
 - Every variable whose name starts with `CHOPMARK_` or `PG` is removed from the environment of each process it starts, and the demo reads none of them. `init` alone is given two that the demo sets itself: the throwaway database's address and the passphrase.
+- The `PATH` of each process it starts is made of the folder of the chosen Postgres programs, `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, and nothing of yours. So a program in a project's `node_modules/.bin` is not run by one of them.
 - The database listens on a Unix socket in that folder and has no TCP port. The review page listens on the loopback address only, as serve's does.
 - The current folder is not read and not written.
 - No agent's settings are changed: the demo prints a command that adds it to an agent, and does not run it.
 
-**Which Postgres.** It looks in Homebrew's folders, in Postgres.app and in `/usr/lib/postgresql/<n>/bin`, then in the folders on `PATH`, without relative ones and without any in a `node_modules`. A folder counts when it holds `initdb`, `pg_ctl` and `postgres`. The newest version from 14 to 18 is used; of two alike, the first found. `--pg-bin` takes the place of the search, and the same versions are accepted.
+**Which Postgres.** It looks in Homebrew's folders, in Postgres.app and in `/usr/lib/postgresql/<n>/bin`, then in the folders on your `PATH`, leaving out relative ones and those in a `node_modules`. A folder counts when it holds `initdb`, `pg_ctl` and `postgres`. The newest version from 14 to 18 is used; of two alike, the first found. `--pg-bin` takes the place of the search, and the same versions are accepted. A `postgres` that does not say its version within 5 seconds is stopped, and its folder is passed over with a sentence; given with `--pg-bin`, it is a refusal.
 
 **Which port.** The first from 7421 to 7430 that serve could listen on, or the one given with `--port`. Never 7420 unless you give it.
 
@@ -449,9 +450,18 @@ A port that is taken is an error, exit 1: `chopmark: Port <n> on 127.0.0.1 is al
 
 **While it runs.** The sample is proposed over `/mcp` by an MCP client named `chopmark demo sample`. The demo asks for its `status` about once a second. When the change is applied it says how many rows were written and offers the undo: `u` and Enter proposes it, and it waits for approval like any change. A rejected sample is said, and the demo goes on.
 
-**How it ends.** SIGINT (Ctrl+C), SIGTERM, SIGHUP or a closed terminal: it stops serve, then Postgres, then removes the folder, and exits 0, also while it starts. Another signal does not interrupt that. When serve or Postgres ends by itself, the demo says which, cleans up the same way, and exits 1.
+**How it ends.** SIGINT (Ctrl+C), SIGTERM, SIGHUP or a closed terminal: it stops serve, then Postgres, then removes the folder, and exits 0, also while it starts. Another signal does not interrupt that. A Postgres that is still being made is given the time to end by itself, up to 20 seconds; as a rule it takes about one. When serve or Postgres ends by itself, the demo says which, cleans up the same way, and exits 1.
 
-**What a killed demo leaves.** The next demo looks for folders with a demo's name in the temporary folder and in `/tmp`. The next demo removes one only when it is a real folder of the same user, holds the demo's marker file, and its lock is free. Before that it stops the `postgres` whose data directory is in the folder and the `chopmark serve` whose `--dir` is, and no other process; what a process is, it reads from the system, never from a process id in a file. A folder it is not sure of is named and left. Two demos can run side by side.
+**What a killed demo leaves.** The next demo looks for folders with a demo's name in the temporary folder and in `/tmp`, and says what it did with each.
+
+- The next demo acts on a folder only when it is a real folder of the same user, holds the demo's marker file, and its lock is free. When its cluster, its data directory or another thing a demo makes there is a link, the folder is named and left, and no process gets a signal.
+- What it reads there is a plain file of a limited size: at most 4 KiB for the marker and 16 KiB for `postmaster.pid`. With anything else in place of one, such as a link or a named pipe, the folder is named and left.
+- It stops the `postgres` that was started with that folder's cluster as its data directory, and the `chopmark serve` that was started with that folder's data directory. A process is known by the words it was started with, as the system gives them. The folder it works in proves nothing and is never used, nor is a process id in a file. The processes a killed Postgres had started end by themselves; the demo waits for them, and signals none.
+- Then it removes the folder it checked. When another folder or a link stands in its place by then, it removes nothing more and says so. A link in the folder is removed as a link; what it leads to stays.
+- A folder with a demo's name that is empty, or holds only an empty lock file that is free, is removed once it is more than 60 seconds old. Before that a demo may be starting there. One with other content and no marker is named and left.
+- Two demos can run side by side.
+
+**Shared memory.** Postgres makes one small segment of shared memory (System V) for a cluster, outside its folder, and removes it when it ends in order. After a Postgres that was killed, the demo removes the segment of shared memory that the folder's `postmaster.pid` names, or the next demo does. It does so only when the segment belongs to this user, was made for that folder's cluster, no process is attached to it, and the process that made it is gone. Any other is left, and the demo says so.
 
 **Refusals**, exit 1. Each changes nothing and says what to do.
 
@@ -461,6 +471,7 @@ A port that is taken is an error, exit 1: `chopmark: Port <n> on 127.0.0.1 is al
 | Standard input or output is not a terminal | It shows a passphrase, which must go to a person; run it yourself in a terminal. |
 | The temporary folder is inside a git repository | The folder and the repository; set `TMPDIR` to another folder. |
 | No folder holds `initdb`, `pg_ctl` and `postgres` | Where it looked; `brew install postgresql@17` or `sudo apt install postgresql`, and that this package also starts a Postgres service. |
+| The `postgres` given with `--pg-bin` does not say its version | The folder, and that the program was stopped. |
 | Only a Postgres older than 14 or newer than 18 is there | The version found and the versions it takes; how to install one. |
 | Ports 7421 to 7430 are all in use, or the one given is | To give a free one with `--port`. |
 

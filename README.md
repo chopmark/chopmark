@@ -26,7 +26,7 @@ One command shows the whole path, from a proposed change to an approved one, on 
 npx -y chopmark demo
 ```
 
-It needs the programs of Postgres 14 to 18 on your machine (`brew install postgresql@17`, or `sudo apt install postgresql`, which also starts a Postgres service). It makes a database of its own in the temporary folder, reached over a Unix socket only, and does not use your databases, your projects or your agent's settings. Ctrl+C stops it and removes everything it made.
+It needs the programs of Postgres 14 to 18 on your machine (`brew install postgresql@17`, or `sudo apt install postgresql`, which also starts a Postgres service). It makes a database of its own in the temporary folder, reached over a Unix socket only, and does not use your databases, your projects or your agent's settings. Ctrl+C stops its programs and removes its folder, with the database in it.
 
 Run it from a folder you trust, since a project's `node_modules` or `.npmrc` can choose what `npx` runs. Run it yourself in a terminal, not through your agent: it shows an approval passphrase, and that is for a person.
 
