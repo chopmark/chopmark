@@ -103,22 +103,29 @@ pub struct Headers {
 /// serve cannot read, which means no name.
 const SESSION_FORM: &str = "name-v1.";
 
-/// The session id for a client that gave this name on `initialize`: SESSION_FORM, then the kept
-/// name's UTF-8 in base64url without padding (nothing for a client that gave no name).
+/// The session id for a client that gave this name on `initialize`: SESSION_FORM, the kept name's
+/// UTF-8 (nothing for a client that gave no name), a point, and 16 random bytes, both parts in
+/// base64url without padding. At most 565 characters.
+///
+/// The random part only makes each id distinct, as clients expect of one. It proves nothing, and
+/// `session_name` does not look at it.
 ///
 /// The client carries its own name, so serve stores nothing and a restart loses nothing. The id is
-/// not a credential and not a secret: it is not signed, two clients of one name get the same one,
-/// and anyone can write one. That gives nobody anything, since the name decides nothing and a
+/// not a credential and not a secret: it is not signed, and anyone can write one. That gives nobody anything, since the name decides nothing and a
 /// client can call itself anything on `initialize`. The agent token alone gives access.
 fn session_id(name: Option<&str>) -> String {
     let kept = name.and_then(crate::agent::kept_name).unwrap_or_default();
-    format!("{SESSION_FORM}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kept))
+    let base64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!("{SESSION_FORM}{}.{}", base64url.encode(kept), base64url.encode(crate::util::random_bytes::<16>()))
 }
 
 /// The name in a session id, held to `kept_name`'s limits as a name on `initialize` is, or None
-/// for an id that holds no name or that serve cannot read. Never an error.
+/// for an id that holds no name or that serve cannot read. What follows the name's point is
+/// ignored, and may be missing. Never an error.
 fn session_name(id: &str) -> Option<String> {
-    let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.strip_prefix(SESSION_FORM)?).ok()?;
+    let rest = id.strip_prefix(SESSION_FORM)?;
+    let name = rest.split_once('.').map_or(rest, |(name, _)| name);
+    let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(name).ok()?;
     crate::agent::kept_name(std::str::from_utf8(&name).ok()?)
 }
 
@@ -746,16 +753,31 @@ mod tests {
             assert!(id.bytes().all(|b| (0x21..=0x7e).contains(&b)), "visible ASCII alone: {id}");
             assert_eq!(session_name(&id).as_deref(), Some(name));
         }
-        assert_eq!(session_id(Some("claude-code")), "name-v1.Y2xhdWRlLWNvZGU");
-        assert_eq!((session_id(None), session_id(Some(""))), ("name-v1.".into(), "name-v1.".into()));
+        // The form: the name's part, then 16 random bytes, so each id is another one.
+        let base64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        for (name, part) in [(Some("claude-code"), "name-v1.Y2xhdWRlLWNvZGU."), (None, "name-v1.."), (Some(""), "name-v1..")] {
+            let (one, two) = (session_id(name), session_id(name));
+            assert_ne!(one, two);
+            for id in [one, two] {
+                let random = id.strip_prefix(part).unwrap_or_else(|| panic!("{id} does not begin with {part}"));
+                assert_eq!(base64url.decode(random).expect("base64url").len(), 16, "{id}");
+                assert_eq!(session_name(&id).as_deref(), name.filter(|n| !n.is_empty()));
+            }
+        }
+        // The random part is not looked at: it can be any text, or missing.
+        for id in ["name-v1.Y2xhdWRlLWNvZGU", "name-v1.Y2xhdWRlLWNvZGU.", "name-v1.Y2xhdWRlLWNvZGU.*", "name-v1.Y2xhdWRlLWNvZGU.a.b"] {
+            assert_eq!(session_name(id).as_deref(), Some("claude-code"), "{id}");
+        }
         // An id a client wrote itself is held to the limit of a name on `initialize`.
         let encoded = |b: &[u8]| format!("name-v1.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b));
         let long = "\u{1f916}".repeat(500);
         assert_eq!(session_name(&encoded(long.as_bytes())), crate::agent::kept_name(&long));
-        assert_eq!(session_id(Some(&long)), encoded("\u{1f916}".repeat(crate::agent::NAME_KEPT).as_bytes()));
+        let longest = session_id(Some(&long));
+        assert_eq!(session_name(&longest), crate::agent::kept_name(&long));
+        assert!(longest.len() <= 565, "{} characters", longest.len());
         // Unreadable: no name.
         let not_utf8 = encoded(b"\xff\xfe");
-        for id in ["", "name-v1.", "name-v1", "name-v1.*", "name-v1.Y2xhdWRlLWNvZGU=", "name-v2.Y2xhdWRlLWNvZGU", "Y2xhdWRlLWNvZGU", "00000000-0000-4000-8000-000000000000", &not_utf8] {
+        for id in ["", "name-v1.", "name-v1..", "name-v1..Y2xhdWRlLWNvZGU", "name-v1", "name-v1.*", "name-v1.Y2xhdWRlLWNvZGU=", "name-v2.Y2xhdWRlLWNvZGU", "Y2xhdWRlLWNvZGU", "00000000-0000-4000-8000-000000000000", &not_utf8] {
             assert_eq!(session_name(id), None, "{id}");
         }
     }
@@ -772,9 +794,14 @@ mod tests {
             async move { handle_post(&service, &headers, &serde_json::to_vec(&message).unwrap()).await }
         };
         let named = send("initialize", Some(1), json!({ "clientInfo": { "name": "first" } }), None).await;
-        assert_eq!((named.status, named.session.clone()), (200, Some(session_id(Some("first")))));
+        let name_in = |reply: &Reply| session_name(reply.session.as_deref().expect("a session id"));
+        assert_eq!((named.status, name_in(&named).as_deref()), (200, Some("first")));
+        // The same name again: another id, which reads back to the same name.
+        let again = send("initialize", Some(1), json!({ "clientInfo": { "name": "first" } }), None).await;
+        assert_eq!(name_in(&again).as_deref(), Some("first"));
+        assert_ne!(named.session, again.session);
         // A new `initialize` without a name does not take the name of the id sent with it.
-        assert_eq!(send("initialize", Some(2), json!({}), named.session.clone()).await.session, Some(session_id(None)));
+        assert_eq!(name_in(&send("initialize", Some(2), json!({}), named.session.clone()).await), None);
         for session in [named.session.clone(), Some("made-up".into()), None] {
             let ping = send("ping", Some(3), json!({}), session.clone()).await;
             assert_eq!((ping.status, ping.session), (200, None));
