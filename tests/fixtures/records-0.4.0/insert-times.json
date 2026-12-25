@@ -1,0 +1,127 @@
+{
+  "format": 1,
+  "id": "38a03f22-766c-4ca8-a2b0-830b50d7f923",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-25T05:08:58.879Z",
+  "updatedAt": "2026-12-25T05:08:58.879Z",
+  "database": {
+    "label": "app on 127.0.0.1:26636",
+    "host": "127.0.0.1",
+    "port": "26636",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7723104266156528520",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "e90379da-bffc-4cd9-8757-9c73dfb6133b"
+  },
+  "table": {
+    "schema": "public",
+    "name": "timed"
+  },
+  "reason": "A record of release 0.4.0.",
+  "shape": {
+    "tableOid": "16401",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "at",
+        "typeOid": "1114",
+        "type": "timestamp without time zone",
+        "generated": false
+      },
+      {
+        "name": "v",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "at",
+      "type": "timestamp without time zone"
+    },
+    {
+      "name": "v",
+      "type": "text"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "insert",
+  "utcTimes": {
+    "columns": [
+      "at"
+    ],
+    "zone": "Europe/Paris",
+    "zoneIsUtc": false
+  },
+  "operations": [
+    {
+      "insert": {
+        "id": "1",
+        "v": "n"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {
+        "id": "1",
+        "v": "n"
+      },
+      "after": [
+        "1",
+        "2026-12-25 05:08:58.827394",
+        "n"
+      ],
+      "filled": {
+        "at": "time"
+      }
+    }
+  ],
+  "digest": "aa7b2c601d026973419503c0fab9b047887d41dad77e1848d49dc22ee57aefe6",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-25T05:08:58.879Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "agentName": "chopmark-tests"
+}
