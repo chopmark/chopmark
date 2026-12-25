@@ -545,6 +545,32 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Ruling R-ACL-1: the staged configuration, the marker and the folder for the old records, looked
+    /// at while the move goes on, in a data directory whose entries are inherited (one an earlier
+    /// version made).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r_acl_1_what_the_move_makes_has_no_access_list_entry_at_any_step() {
+        use crate::acl_tests::{entries, inherit};
+        let dir = directory();
+        inherit(&dir);
+        let plan = the_plan(&dir);
+        let mut found = Vec::new();
+        finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| {
+            for path in [dir.join(MARKER), dir.join(STAGED), plan.folder.clone(), plan.folder.join("config.json")] {
+                if path.exists() && !entries(&path).is_empty() {
+                    found.push(format!("before {step:?}: {}", path.file_name().unwrap().to_string_lossy()));
+                }
+            }
+            Hook::Go
+        })
+        .unwrap();
+        let config = entries(&config_path(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(config, Vec::<String>::new(), "the new config.json");
+    }
+
     #[test]
     fn a_failure_at_any_step_before_the_last_leaves_the_directory_exactly_as_it_was() {
         for failing in STEPS {

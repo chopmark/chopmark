@@ -53,6 +53,8 @@ mod page_states_tests;
 #[cfg(test)] mod r8_docs_tests;
 #[cfg(test)]
 mod message_docs_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod acl_tests;
 
 // The Postgres modules keep their old paths (crate::pg, crate::catalog, ...) after their
 // move into src/engine/postgres/ (plan step R2).

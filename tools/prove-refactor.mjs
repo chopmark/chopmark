@@ -121,6 +121,12 @@ const AFTER_BASELINE = [
   { file: 'project-files.test.ts', ruling: 'DD-L6' },
   // read and describe say that row-level security may hide rows.
   { file: 'rls-reads.test.ts', ruling: 'R-RLS-13' },
+  // The fixes after 0.4.1: an undo the value limit would refuse, line breaks in the names init
+  // shows, a read that sends a message, and macOS's inherited access-control lists.
+  { file: 'undo-limit.test.ts', ruling: 'R-UNDO-1' },
+  { file: 'init-names.test.ts', ruling: 'R-NAME-4' },
+  { file: 'logical-message.test.ts', ruling: 'R-EMIT-1' },
+  { file: 'file-access-lists.test.ts', ruling: 'R-ACL-1' },
 ];
 
 function arg(name) {

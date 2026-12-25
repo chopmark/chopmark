@@ -16,8 +16,8 @@
 #       CHOPMARK_TEST_POSTGRES_ONLY_COMMAND (a build without the mysql feature, for MY-INIT-06) and
 #       CHOPMARK_TEST_EARLIER_COMMAND (release 0.3.0, for MY-INIT-05). A failed run does not stop
 #       the next, so one CI run shows every failure. At the end it prints the totals of all runs in
-#       one line, and exits 1 when a run failed or printed no totals, or when MY-INIT-05 or
-#       MY-INIT-06 did not run and pass.
+#       one line, and exits 1 when a run failed or printed no totals, or when a case it names
+#       (MY-INIT-05 and MY-INIT-06 among them) did not run and pass.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -218,11 +218,14 @@ run_suite() {
   done
   one_run rest "" "${rest[@]}"
 
-  # The two cases that need the other builds, and the ten that need a second
-  # user on the machine, ran and passed, rather than skipped.
+  # The two cases that need the other builds, the ten that need a second user on
+  # the machine, and those of the fixes after 0.4.1, ran and passed, rather than
+  # skipped.
   local id
   for id in MY-INIT-05 MY-INIT-06 MY-L4-03 MY-L4-04 MY-L4-05 \
-    MY-L4-11 MY-L4-12 MY-L4-13 MY-L4-14 MY-L4-15 MY-L4-16 MY-L4-17; do
+    MY-L4-11 MY-L4-12 MY-L4-13 MY-L4-14 MY-L4-15 MY-L4-16 MY-L4-17 \
+    MY-LOCK-04 MY-LOCK-10 MY-LOCK-11 MY-LOCK-12 MY-LOCK-13 UNDO-L10-20 UNDO-L10-21 \
+    NAME-L9-01 NAME-L9-02 NAME-L9-03 NAME-L9-04 NAME-L9-05 NAME-L9-06 NAME-L9-07 NAME-L9-08; do
     if ! grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ]" "$LOGS/rest.log" || grep -Eq "^[[:space:]]*ok [0-9]+ - $id[: ].*# SKIP" "$LOGS/rest.log"; then
       failed+=("$id did not run and pass")
     fi

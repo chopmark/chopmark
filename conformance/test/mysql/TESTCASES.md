@@ -3277,3 +3277,33 @@ Before the build, the call inside `query_to_xml` and the name written with Unico
 | EMIT-L8-08 | ../logical-message.test.ts | the SQL that `describe` gives takes every one of them from the reader | R-EMIT-2 |
 | EMIT-L8-09 | ../logical-message.test.ts | with the right taken away, none of the three routes sends a message, and nothing is reported (control) | R-EMIT-3 |
 | unit | src/message_docs_tests.rs | SECURITY, NOTES and INTERFACE say that a read can send such a message, and SECURITY no longer says the role "can only read" | R-EMIT-4 |
+
+### Inherited access-control lists on macOS (R-ACL)
+
+A folder on macOS can carry an entry that every file made in it inherits. Chopmark's private files have mode 0600, but an
+inherited "allow read" entry lets another user read them all the same. The cases give a folder of their own such an entry
+for `nobody` with `chmod +a` and read the lists with `ls -le`. They never become another user. All but ACL-L7-10 skip off
+macOS, with the reason.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| ACL-L7-01 | ../file-access-lists.test.ts | init: the data directory, `changes`, `config.json` and `.mcp.json` carry no entry | R-ACL-1 |
+| ACL-L7-02 | ../file-access-lists.test.ts | the lists of the folder above, the project and a file of the person's stay the same (control) | R-ACL-2 |
+| ACL-L7-03 | ../file-access-lists.test.ts | init says in one line that it left inherited entries out | R-ACL-4 |
+| ACL-L7-04 | ../file-access-lists.test.ts | `serve.lock`, and a change's record while pending and once applied | R-ACL-1 |
+| ACL-L7-05 | ../file-access-lists.test.ts | a record's temporary file is never seen with content and an entry | R-ACL-1 |
+| ACL-L7-06 | ../file-access-lists.test.ts | `init --replace` onto another database: the moved-aside folder and what is in it, the new `config.json`; `config.json.next` while init runs | R-ACL-1 |
+| ACL-L7-07 | ../file-access-lists.test.ts | a `.mcp.json` that is there is replaced: no entry, the person's other servers kept | R-ACL-1 |
+| ACL-L7-08 | ../file-access-lists.test.ts | a data directory an older version made: serve takes the entry off the directory, as it puts its mode right, and says so with the command that shows the list; a new record carries none | R-ACL-3 |
+| ACL-L7-09 | ../file-access-lists.test.ts | the same with `init --replace` | R-ACL-3 |
+| ACL-L7-10 | ../file-access-lists.test.ts | nothing inherited: nothing said, modes 0700 and 0600 (control, on every system) | R-ACL-4 |
+| unit | src/acl_tests.rs, src/replace.rs | `r_acl_1_...`: each file and folder as it is made, and each temporary file before its rename | R-ACL-1 |
+
+### Runs (before the fixes, on macOS with Postgres 16 and MySQL 26.10)
+
+- `lock-second-look` and `once`: MY-LOCK-10, -11 and -12 fail with "another account"; MY-LOCK-13 and the changed
+  MY-LOCK-04 pass. MY-LOCK-04 depends on timing: it failed once in 40 runs before.
+- `undo-limit`: UNDO-L10-01 to -04 and -08 fail, the controls pass, on both engines.
+- `init-names`: on MySQL NAME-L9-02 to -08 fail and -01 passes; on Postgres both pass.
+- `logical-message`: EMIT-L8-01 and -04 to -08 fail, the three controls pass; the same on Postgres 15, 17 and 18.
+- `file-access-lists`: ACL-L7-01 and -03 to -09 fail, the two controls pass.
