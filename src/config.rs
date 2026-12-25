@@ -457,6 +457,8 @@ pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
         Ok(())
     };
     closed().inspect_err(|_| {
+        #[cfg(unix)]
+        crate::access_list::clear_to_remove(path);
         let _ = fs::remove_dir(path);
     })
 }
@@ -594,9 +596,16 @@ fn write_new(path: &Path, content: &[u8], list: impl FnOnce(&fs::File) -> std::i
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
-    list(&file).and_then(|_| file.write_all(content)).and_then(|_| file.sync_all()).inspect_err(|_| {
-        let _ = fs::remove_file(path);
-    })
+    list(&file).and_then(|_| file.write_all(content)).and_then(|_| file.sync_all()).inspect_err(|_| remove_made(path))
+}
+
+/// Removes a file this process made, whatever the access-control list it was given denies (ruling
+/// R6-ACL-1: a person's file that may not be deleted cannot be replaced, and the temporary file
+/// that took its list could not be removed either).
+fn remove_made(path: &Path) {
+    #[cfg(unix)]
+    crate::access_list::clear_to_remove(path);
+    let _ = fs::remove_file(path);
 }
 
 /// What an entry that is not a plain file is, for a sentence; None for a plain file.
@@ -635,7 +644,7 @@ impl Steps for Disk {
         sync_dir(dir)
     }
     fn remove(&mut self, path: &Path) {
-        let _ = fs::remove_file(path);
+        remove_made(path);
     }
 }
 
