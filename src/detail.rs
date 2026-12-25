@@ -1154,6 +1154,14 @@ fn elsewhere(view: &ChangeView, cx: &DetailContext) -> String {
 /// A change whose record was changed after it was made (ruling R6-DIGEST-1): said above
 /// everything the record holds.
 fn record_changed(view: &ChangeView) -> String {
+    // Ruling R7-EARLIER-1: said before anyone decides. An approval is still taken, and ends stale.
+    if let (Status::Pending, Some(why)) = (view.status, &view.earlier_rules) {
+        return format!(
+            "<section class=\"banner warn\" aria-labelledby=\"rcH\" data-earlier-rules=\"true\">{}<div><h3 id=\"rcH\">Chopmark never applies this change.</h3><p>{} Nothing was written. Reject the change to close it.</p></div></section>",
+            icon::WARN,
+            esc(why)
+        );
+    }
     let Some(said) = view.record_changed else { return String::new() };
     let (head, more) = if view.status == Status::Pending {
         ("This change cannot be approved.", "What stands below is what the record holds now, not what the agent proposed. Reject the change to close it, and ask the agent to propose it again if it is still wanted.")
@@ -1621,6 +1629,14 @@ fn receipt(view: &ChangeView, cx: &DetailContext) -> String {
         // deletes on MySQL in this build, so no undo is offered that cannot be had. Ruling R4 of the
         // owner's decisions: without the undo arrow beside it.
         format!("<p class=\"rc-undo\">{}<span>{MYSQL_INSERT_NO_UNDO}</span></p>", icon::DB_SM)
+    } else if view.undo_refused {
+        // Ruling R7-RECEIPT-1: no undo is offered that propose_undo refuses for the record.
+        let why = match &view.earlier_rules {
+            Some(_) => "it was previewed by an earlier version of Chopmark under rules that are not supported in this release",
+            None if view.record_changed.is_some() => "its record was changed after it was made",
+            None => "its record does not hold the rows as it wrote them",
+        };
+        format!("<p class=\"rc-undo\">{}<span data-undo=\"none\">Chopmark does not undo this change: {why}.</span></p>", icon::DB_SM)
     } else {
         // A sentence the person can act on, with the whole request and a labelled Copy
         // (design section 26.14): the agent proposes the reverse, and the person approves it.

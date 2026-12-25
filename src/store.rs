@@ -59,8 +59,13 @@ pub struct ChangeSummary {
     pub agent_name: Option<String>,
     /// For a change waiting for review: what the Inbox says of its flags.
     pub flags: Option<FlagCount>,
-    /// It waits for review and its record was changed after it was made (`Change::edited`).
+    /// Its record was changed after it was made (`Change::edited`), and holds no mark of the earlier
+    /// rules, when it was last looked at (`look_again`).
     pub edited: bool,
+    /// Its record holds a mark of the rules before release 0.1 (`Change::earlier_rules`).
+    pub earlier: bool,
+    /// The record's file when `edited` was found from it; None before that.
+    seen: Option<FileStamp>,
     /// Absent in a record release 0.2 wrote: an update.
     pub action: Option<Action>,
     pub row_count: usize,
@@ -71,6 +76,27 @@ pub struct ChangeSummary {
     pub transaction_id: Option<String>,
     /// The bytes of the record on disk.
     pub bytes: u64,
+}
+
+/// What tells one state of a record's file from another without reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+    /// The file's number and the time of its last change of any kind, which no program sets: a file
+    /// put in its place, or given an older time, is seen.
+    place: (u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<FileStamp> {
+        let m = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let place = (std::os::unix::fs::MetadataExt::ino(&m), std::os::unix::fs::MetadataExt::ctime(&m), std::os::unix::fs::MetadataExt::ctime_nsec(&m));
+        #[cfg(not(unix))]
+        let place = (0, 0, 0);
+        Some(FileStamp { bytes: m.len(), modified: m.modified().ok(), place })
+    }
 }
 
 /// When a change took its present status: the last history entry with that status (for
@@ -102,7 +128,9 @@ impl ChangeSummary {
             readable: true,
             agent_name: change.agent_name.clone(),
             flags: flags_of(change),
-            edited: change.status == Status::Pending && change.edited(),
+            edited: change.status == Status::Pending && change.edited() && change.earlier_rules().is_none(),
+            earlier: change.earlier_rules().is_some(),
+            seen: None,
             action: change.action,
             engine: change.engine.clone(),
             row_count: if change.format == 2 { change.documents.as_ref().and_then(serde_json::Value::as_array).map_or(0, Vec::len) } else { change.rows.len() },
@@ -383,7 +411,7 @@ impl ChangeStore {
             };
             // Only a change waiting for review is read whole, for its flags and its digest.
             let whole = if record.status == Status::Pending { parse_change(&text).ok() } else { None };
-            let (flags, edited) = whole.as_ref().map_or((None, false), |c| (flags_of(c), c.edited()));
+            let (flags, edited, earlier) = whole.as_ref().map_or((None, false, false), |c| (flags_of(c), c.edited(), c.earlier_rules().is_some()));
             index.insert(ChangeSummary {
                 decided_at: decided_at(record.status, &record.history),
                 id: record.id,
@@ -404,7 +432,9 @@ impl ChangeStore {
                 readable,
                 agent_name: record.agent_name,
                 flags,
-                edited,
+                edited: edited && !earlier,
+                earlier,
+                seen: None,
                 action: record.action,
                 row_count: count,
                 engine: record.engine,
@@ -499,11 +529,35 @@ impl ChangeStore {
         self.index.lock().expect("index").entries.get(id).cloned()
     }
 
-    /// Keeps in the index what was found when a record was read: whether a change that waits had its
-    /// record changed since it was made.
-    pub fn note_edited(&self, id: &str, edited: bool) {
+    /// Keeps in the index what was found when a record was read: whether it was changed since the
+    /// change was made, and whether it holds a mark of the earlier rules.
+    pub fn note_edited(&self, id: &str, edited: bool, earlier: bool) {
         if let Some(entry) = self.index.lock().expect("index").entries.get_mut(id) {
-            entry.edited = edited && entry.status == Status::Pending;
+            entry.edited = edited && !earlier;
+            entry.earlier = earlier;
+        }
+    }
+
+    /// Brings `edited` and `earlier` up to date for the items a list is about to show (ruling
+    /// R7-LISTS-1): a record can be changed while serve runs, and one of a decided change is not read
+    /// whole at start. A record is read only when its file is not the one last looked at, so a list
+    /// shown again costs one look at each file's metadata. A file that cannot be read is left as it
+    /// is: its own page says so.
+    pub fn look_again<'a>(&self, items: impl Iterator<Item = &'a mut ChangeSummary>) {
+        for item in items.filter(|i| i.readable) {
+            let Some(path) = self.path(&item.id) else { continue };
+            // Taken before the read: a file written in between is looked at again next time.
+            let now = FileStamp::of(&path);
+            if now.is_none() || now == item.seen {
+                continue;
+            }
+            let Some(change) = fs::read_to_string(&path).ok().and_then(|text| parse_change(&text).ok()) else { continue };
+            item.earlier = change.earlier_rules().is_some();
+            item.edited = change.edited() && !item.earlier;
+            item.seen = now;
+            if let Some(entry) = self.index.lock().expect("index").entries.get_mut(&item.id) {
+                (entry.edited, entry.earlier, entry.seen) = (item.edited, item.earlier, item.seen);
+            }
         }
     }
 

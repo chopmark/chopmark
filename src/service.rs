@@ -174,6 +174,11 @@ pub async fn save_with_retries(mut save: impl FnMut() -> Result<(), String>, pau
     Err(last_error)
 }
 
+/// Whether the record holds as many rows read back as it has rows: an undo needs that proof.
+fn holds_applied_rows(change: &Change) -> bool {
+    matches!(&change.applied_rows, Some(rows) if rows.len() == change.rows.len())
+}
+
 impl ChangeService {
     /// `engine`: opened from this configuration, and checked at serve start.
     pub fn new(config: Config, limits: Limits, dir: &Path, base_url: String, engine: AnyEngine) -> Result<ChangeService, String> {
@@ -271,11 +276,17 @@ impl ChangeService {
 
     pub fn view(&self, change: &Change) -> ChangeView {
         let mut view = change_view(change, self.review_url(&change.id));
-        // The digest is computed again whenever a record is loaded to be shown or answered for
-        // (ruling R6-DIGEST-1).
+        // The digest is computed again when a record is loaded to be shown or answered for (ruling
+        // R6-DIGEST-1). Recovery, a rejection, a close and a dismissal do not ask: they write
+        // nothing to a table.
         let edited = change.edited();
-        self.store.note_edited(&change.id, edited);
-        view.record_changed = edited.then_some(if change.status == Status::Pending { crate::view::RECORD_CHANGED_PENDING } else { crate::view::RECORD_CHANGED });
+        self.store.note_edited(&change.id, edited, change.earlier_rules().is_some());
+        // The earlier rules come first (ruling R7-EARLIER-1): a true record of such a build does not
+        // fit its digest either, and was not changed.
+        view.earlier_rules = change.earlier_rules().map(|why| format!("{}.", crate::engine::capitalise(&why)));
+        // What `propose_undo` refuses for the record alone is not offered on the receipt.
+        view.undo_refused = edited || view.earlier_rules.is_some() || !holds_applied_rows(change);
+        view.record_changed = (edited && view.earlier_rules.is_none()).then_some(if change.status == Status::Pending { crate::view::RECORD_CHANGED_PENDING } else { crate::view::RECORD_CHANGED });
         // An unknown change whose last recovery round could not ask the database (ruling G1): its
         // reason says so while that lasts; its record is unchanged. Not once a person closed it
         // (ruling R1): recovery no longer reads it.
@@ -472,13 +483,21 @@ impl ChangeService {
         if original.status != Status::Applied {
             return Err(Refusal(format!("Only an applied change can be undone; this one is {}.", original.status.as_str())));
         }
-        // Ruling R6-DIGEST-1: the values an undo would write back come from the record.
+        // Ruling R7-EARLIER-1: before the digest, which such a build computed over other fields.
+        if let Some(held) = original.earlier_marks() {
+            return Err(Refusal(format!(
+                "Chopmark does not undo this change: it was previewed by an earlier version of Chopmark under rules that are {}: {held}. Nothing was proposed.",
+                crate::model::NOT_IN_THIS_RELEASE
+            )));
+        }
+        // Rulings R6-DIGEST-1 and R7-UNDO-1: the values an undo would write back, and those it
+        // expects to find, come from the images the digest covers; appliedRows must say the same.
         if original.edited() {
             return Err(Refusal(
                 "Chopmark does not undo this change: its record was changed after it was made, so the values it holds may not be the ones that were there before. Nothing was proposed.".into(),
             ));
         }
-        if !matches!(&original.applied_rows, Some(rows) if rows.len() == original.rows.len()) {
+        if !holds_applied_rows(&original) {
             return Err(Refusal("Chopmark does not hold the rows as this change wrote them, so it cannot check that they are still true.".into()));
         }
         // The opposite action, built by the engine from the record (design section 23, D7).
@@ -544,7 +563,12 @@ impl ChangeService {
         // Ruling R6-DIGEST-1: read once, checked, and applied as it was read. A rejection is taken
         // all the same: it writes nothing, and closes the change.
         if change.edited() {
-            return Err(Decision::Conflict(crate::view::RECORD_CHANGED_PENDING.into()));
+            // Ruling R7-EARLIER-1: a mark of the earlier rules never lets an edited record through; it
+            // only names the reason. One that fits its digest is taken, and ends stale, unwritten.
+            return Err(Decision::Conflict(match change.earlier_rules() {
+                Some(why) => format!("{}. Nothing was written.", crate::engine::capitalise(&why)),
+                None => crate::view::RECORD_CHANGED_PENDING.into(),
+            }));
         }
         self.deciding_on()?;
         let as_it_was = change.clone();
@@ -848,7 +872,8 @@ impl ChangeService {
             });
             match outcome {
                 RecoveryOutcome::Applied { transaction_id, transaction_time, note } => {
-                    let read_back = change.attempt.as_ref().and_then(|a| a.read_back.clone());
+                    // Ruling R7-UNDO-2: never from the attempt's own record of the rows.
+                    let read_back = change.learned_rows();
                     change.execution = Some(Execution {
                         outcome: "applied".into(),
                         transaction_id,

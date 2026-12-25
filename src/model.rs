@@ -721,17 +721,53 @@ impl Change {
     }
 
     /// Whether the record no longer holds what it held when the change was made: its digest, computed
-    /// again, is not the one it carries (ruling R6-DIGEST-1). A record from before release 0.1, whose
-    /// digest covered fields this build does not keep, is refused by `earlier_rules` and is never
-    /// called changed. The digest has no key: whoever changes a record can compute a new digest for
-    /// it, and this does not see that (design section 35).
+    /// again, is not the one it carries (ruling R6-DIGEST-1), or the rows it says were read back are
+    /// not the ones the digest covers (ruling R7-UNDO-1). Asked whatever else the record holds: a mark
+    /// of the earlier rules takes nothing from it (ruling R7-EARLIER-1). A record from before release
+    /// 0.1, whose digest covered fields this build does not keep, is edited by this measure too, so
+    /// what is said of it is `earlier_rules`, which is asked first. The digest has no key: whoever
+    /// changes a record can compute a new digest for it, and this does not see that (design section 35).
     pub fn edited(&self) -> bool {
-        change_digest(self) != self.digest && self.earlier_rules().is_none()
+        change_digest(self) != self.digest || self.read_back_differs()
+    }
+
+    /// The rows as the change left them, or for a delete the rows it took, from the images the digest
+    /// covers: apply commits only when the rows it read back are these, byte for byte. An undo takes
+    /// what it writes, and what it expects to find, from here alone (ruling R7-UNDO-1).
+    pub fn written_rows(&self) -> impl Iterator<Item = &Vec<Cell>> {
+        let delete = self.action() == Action::Delete;
+        self.rows.iter().map(move |row| if delete { &row.before } else { &row.after })
+    }
+
+    /// The rows for `appliedRows` when the outcome was learned later, from an attempt that had read them
+    /// back: the covered images, not what the attempt's record says now (ruling R7-UNDO-2). None when
+    /// the attempt holds no rows.
+    pub fn learned_rows(&self) -> Option<Vec<Vec<Cell>>> {
+        self.attempt.as_ref().and_then(|a| a.read_back.as_ref())?;
+        Some(self.written_rows().cloned().collect())
+    }
+
+    /// Whether `appliedRows` or `attempt.readBack`, which the digest does not cover, says that other
+    /// values were written than `written_rows`. A list with another number of rows says nothing.
+    fn read_back_differs(&self) -> bool {
+        [self.applied_rows.as_ref(), self.attempt.as_ref().and_then(|a| a.read_back.as_ref())]
+            .into_iter()
+            .flatten()
+            .any(|read| read.len() == self.rows.len() && !read.iter().eq(self.written_rows()))
     }
 
     /// What a build before release 0.1 recorded for this change that this release does
     /// not support (design section 21.2), as a sentence; None for any other change.
     pub fn earlier_rules(&self) -> Option<String> {
+        self.earlier_marks().map(|held| {
+            format!(
+                "this change was previewed by an earlier version of Chopmark under rules that are {NOT_IN_THIS_RELEASE}: {held}. Chopmark never applies such a change; ask the agent to propose it again"
+            )
+        })
+    }
+
+    /// The marks of those rules that the record holds, in words.
+    pub fn earlier_marks(&self) -> Option<String> {
         let mut held = Vec::new();
         if !self.earlier_acknowledged_triggers.is_empty() {
             held.push(format!("acknowledged triggers ({})", self.earlier_acknowledged_triggers.join(", ")));
@@ -742,13 +778,7 @@ impl Change {
         if self.earlier_accept_unseen_effects {
             held.push("accept unseen effects".to_string());
         }
-        (!held.is_empty()).then(|| {
-            format!(
-                "this change was previewed by an earlier version of Chopmark under rules that are {}: {}. Chopmark never applies such a change; ask the agent to propose it again",
-                NOT_IN_THIS_RELEASE,
-                held.join("; ")
-            )
-        })
+        (!held.is_empty()).then(|| held.join("; "))
     }
 }
 

@@ -389,18 +389,16 @@ impl Engine for PostgresEngine {
     /// Each undo is a new proposal of the opposite action, and passes the same rules as
     /// that action (design section 23, D7).
     fn undo_proposal(&self, original: &Change, reason: String) -> Result<(ProposalInput, PreviewOptions), Refusal> {
-        let applied_rows = match &original.applied_rows {
-            Some(rows) if rows.len() == original.rows.len() => rows.clone(),
-            _ => return Err(Refusal("Chopmark does not hold the rows as this change wrote them, so it cannot check that they are still true.".into())),
-        };
+        // From the images the digest covers, never from appliedRows (ruling R7-UNDO-1).
+        let written: Vec<&Vec<Cell>> = original.written_rows().collect();
         let index: HashMap<&str, usize> = original.columns.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
         let mut expected_before: HashMap<String, Vec<Cell>> = HashMap::new();
         let mut whole_row_keys = None;
         let (action, operations): (Action, Vec<Operation>) = match original.action() {
             // Set each asked column back to its before text, where the rows are as written.
             Action::Update => {
-                for (row, applied) in original.rows.iter().zip(&applied_rows) {
-                    expected_before.insert(key_text(&original.primary_key, &row.after_key), applied.clone());
+                for (row, written) in original.rows.iter().zip(&written) {
+                    expected_before.insert(key_text(&original.primary_key, &row.after_key), (*written).clone());
                 }
                 let operations = original
                     .rows
@@ -416,8 +414,8 @@ impl Engine for PostgresEngine {
             }
             // Delete the inserted rows, where they are still as the insert wrote them.
             Action::Insert => {
-                for (row, applied) in original.rows.iter().zip(&applied_rows) {
-                    expected_before.insert(key_text(&original.primary_key, &row.key), applied.clone());
+                for (row, written) in original.rows.iter().zip(&written) {
+                    expected_before.insert(key_text(&original.primary_key, &row.key), (*written).clone());
                 }
                 (Action::Delete, crate::engine::rows::undo_of_insert(&original.rows))
             }
@@ -429,7 +427,7 @@ impl Engine for PostgresEngine {
                     .map_err(|e| Refusal(format!("The change's record holds a table shape Chopmark cannot read ({e}).")))?;
                 let generated: Vec<bool> = shape.columns.iter().map(|c| c.generated).collect();
                 let columns: Vec<&str> = original.columns.iter().map(|c| c.name.as_str()).collect();
-                let deleted: Vec<&[Cell]> = applied_rows.iter().map(Vec::as_slice).collect();
+                let deleted: Vec<&[Cell]> = written.iter().map(|r| r.as_slice()).collect();
                 (Action::Insert, crate::engine::rows::undo_of_delete(&columns, &generated, &deleted))
             }
         };
