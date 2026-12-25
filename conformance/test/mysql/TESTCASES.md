@@ -2905,7 +2905,8 @@ build and no database, so they live in `tools/plugin-launch.test.mjs`, and `AFTE
 node --test tools/plugin-launch.test.mjs
 ```
 
-PL-L5-11 to -18 start the real package from the public npm registry, once for each of the three, with an empty
+PL-L5-11 to -18 start the real package from the public npm registry, once for each of the three and once for the
+README's entry for any client, with an empty
 home and npm cache, and with `version` in the place of `mcp`. They skip when the registry cannot be reached or
 the version in `Cargo.toml` is not published yet. `CHOPMARK_TEST_NPM=reachable` makes the first a failure,
 `CHOPMARK_TEST_NPM=required` both. The other cases need no network.
@@ -2925,6 +2926,12 @@ the version in `Cargo.toml` is not published yet. `CHOPMARK_TEST_NPM=reachable` 
 | PL-L5-14 | tools/plugin-launch.test.mjs | Case B, `.npmrc` names another registry: npm does not ask it, and the real package runs |
 | PL-L5-15, -16 | tools/plugin-launch.test.mjs | Cases C and D, `.npmrc` sets `script-shell` or `node-options`: the project's program does not run, the real package does |
 | PL-L5-17, -18 | tools/plugin-launch.test.mjs | Cases E and F, `node_modules/.bin/sh` or `node_modules/.bin/node`: the same |
+| PL-R-01 | tools/plugin-launch.test.mjs | `README.md` has its seven entries (five written out, two links decoded), each `/bin/sh -c 'cd / && exec npx -y chopmark@<version> mcp'` with the version in `Cargo.toml` |
+| PL-R-02 | tools/plugin-launch.test.mjs | Each of the seven, started with a project open, starts npx outside that project (the stand-in of PL-L5-01) |
+| PL-R-03 | tools/plugin-launch.test.mjs | Each install link decodes to the entry of the same client |
+| PL-R-04 | tools/plugin-launch.test.mjs | In the command for Claude Code, the name is not read as one more variable of `--env` |
+| PL-R-05 | tools/plugin-launch.test.mjs | The npm entry of `docs/INTERFACE.md` has the same form |
+| PL-R-06, -07 | tools/plugin-launch.test.mjs | `tools/listing-versions.mjs` passes on the documents as they are, and fails on another version, plain npx or an old link in one |
 
 `tools/listing-versions.mjs`, which CI runs, compares the version in each launch line with `Cargo.toml`. It now
 also finds the version inside a command line given to a shell.
@@ -2939,7 +2946,9 @@ also finds the version inside a command line given to a shell.
 - The controls pass: PL-L5-05, -10 and -11.
 - On a copy with the launch lines and sentences as wanted, all pass.
 
-Runs after the fix (same machine, with `CHOPMARK_TEST_NPM=reachable`): 34 checks, 34 pass, none skipped, in 22 to 27 s (two runs).
+PL-R-01 to -07 were written later, before the README's entries changed, and all seven failed on the entries as they were.
+
+Runs after the fix of the plugins, before PL-R was written (same machine, with `CHOPMARK_TEST_NPM=reachable`): 34 checks, 34 pass, none skipped, in 22 to 27 s (two runs).
 
 ## The third audit's leads 4 and 6, second round (after an independent review; written before the build)
 

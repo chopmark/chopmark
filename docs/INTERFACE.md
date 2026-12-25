@@ -553,13 +553,13 @@ Some MCP clients start a local server as a command and talk to it over its stand
 { "mcpServers": { "chopmark": { "type": "stdio", "command": "chopmark", "args": ["mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
 ```
 
-Run through the npm package, the command is `npx`, with the arguments `-y`, `chopmark` and `mcp`:
+Run through the npm package, a shell goes to `/` and then starts npx, because a client may start the server in the open project, whose `node_modules` and `.npmrc` can choose what npx runs (design section 32.3):
 
 ```json
-{ "mcpServers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "/bin/sh", "args": ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"], "env": { "CHOPMARK_AGENT_TOKEN": "<token>" } } } }
 ```
 
-The npm launcher runs the program from the platform package with the same arguments, environment, standard streams, signals and exit code, and sets only `CHOPMARK_INVOKED_AS` (section 1). `-y` lets npx install the package without asking. `chopmark@<version>` in place of `chopmark` runs one exact release. The npm package has `chopmark mcp` from release 0.4.0 on.
+The npm launcher runs the program from the platform package with the same arguments, environment, standard streams, signals and exit code, and sets only `CHOPMARK_INVOKED_AS` (section 1). `-y` lets npx install the package without asking. `chopmark@<version>` runs that exact release. The npm package has `chopmark mcp` from release 0.4.0 on.
 
 - **The token.** From `CHOPMARK_AGENT_TOKEN`, or from the file `CHOPMARK_AGENT_TOKEN_FILE` names (read once, at most 4096 bytes); an empty value counts as unset. White space at both ends is removed; what is left must be 1 to 512 letters, digits and `- _ . ~ + / =`. It is never taken as an argument, and it is sent only in the `Authorization` header to the checked address. With no token, both variables, a file that cannot be read, or a value that is not a token, the bridge still starts, sends nothing, and answers each request with a sentence that says what to set. chopmark mcp does not check the token file's permissions: make it readable by your user only (chmod 600).
 - **The address.** From `--url`, else `CHOPMARK_MCP_URL`, else `http://localhost:7420/mcp`. It does not read serve's port from `config.json`: when serve listens on another port, give the address of the MCP endpoint that serve prints when it starts. The address must be `http`, with no user or password, on `localhost`, `127.0.0.1` or `[::1]` as written, and the path `/mcp` alone. `localhost` is resolved once, at start, and only `127.0.0.1` and `::1` among its addresses are used. Any other address ends the bridge at start, before it reads a line or connects: `chopmark: chopmark mcp will not use <which>: <reason>. It talks only to chopmark serve on this machine, over http, at localhost, 127.0.0.1 or [::1], as in http://localhost:7420/mcp.`, exit 1. The address itself is not repeated.

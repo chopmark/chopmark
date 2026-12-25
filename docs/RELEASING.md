@@ -91,6 +91,7 @@ Each names the version in `Cargo.toml`, and `tools/listing-versions.mjs` (CI's `
 - `gemini-extension.json`: `version`, and `chopmark@<version>` in `args`.
 - `plugins/claude/.claude-plugin/plugin.json`: `version`. `plugins/claude/.mcp.json`: `chopmark@<version>` in `args`.
 - `plugins/cursor/.cursor-plugin/plugin.json`: `version`. `plugins/cursor/mcp.json`: `chopmark@<version>` in `args`.
+- `README.md`, "Connect an agent over stdio": `chopmark@<version>` in the five entries and in the two install links (one is URL-encoded JSON, the other base64 JSON; build each again from the entry of the same client). `docs/INTERFACE.md`, section 3: `chopmark@<version>` in the npm entry. These are not listing files, but the same check reads them: each names the version in `Cargo.toml`, and starts npx only as `/bin/sh -c 'cd / && exec npx -y chopmark@<version> mcp'`.
 
 `plugins/claude/package.json` and `plugins/claude/package-lock.json` are not set in step 1. They lock what `npx -y chopmark@<version>` installs (the launcher and the four platform packages, each with its integrity value), so the Claude directory's scan can check it. A version can be locked only once it is public on npm, so they change after the publish (below). Until then they name the version before, and `tools/listing-versions.mjs` says so without failing.
 
@@ -140,7 +141,7 @@ The interactive `mcp-publisher login github` grants only a personal namespace. I
 - **mcpservers.org.** First time: the form at mcpservers.org/submit, with the registry name.
 - **GitHub MCP Registry** (github.com/mcp). Look a few days after publishing to the official registry; if Chopmark is not there, write to GitHub as its blog of October 2025 says.
 
-The README has two install links, in "Connect an agent over stdio": one for VS Code and one for Cursor. Both give `npx -y chopmark mcp` with no version, so they need no change at a release. The VS Code link was followed to its `vscode:` address; the Cursor link was not tried inside Cursor. A VS Code link by registry name (`vscode:mcp/by-name/io.github.chopmark/chopmark`) was drafted and not tested; it is not in the README.
+The README has two install links, in "Connect an agent over stdio": one for VS Code and one for Cursor. Both name the version, so both change at each release (step 1). An earlier form of the VS Code link was followed to its `vscode:` address; neither link was tried in its present form inside a client. A VS Code link by registry name (`vscode:mcp/by-name/io.github.chopmark/chopmark`) was drafted and not tested; it is not in the README.
 
 ## Provenance while the repository is private
 

@@ -45,19 +45,21 @@ For other MCP clients, `chopmark mcp` carries the agent's messages to `chopmark 
 ```json
 { "mcpServers": { "chopmark": {
     "type": "stdio",
-    "command": "npx",
-    "args": ["-y", "chopmark", "mcp"],
+    "command": "/bin/sh",
+    "args": ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"],
     "env": {
       "CHOPMARK_AGENT_TOKEN": "<token>"
     }
 } } }
 ```
 
+A client may start the server in the open project, and a project's `node_modules` or `.npmrc` can choose what `npx` runs. So the entry goes to `/` first; your own `~/.npmrc`, `PATH` and npx cache still apply.
+
 While `chopmark serve` is not running, any program on this machine can listen on its port and receive the agent token with the next request; start serve before the agent, and if the token may have been taken, run `chopmark init --replace` to make a new one.
 
 After `init`, one click adds the same entry:
 
-<a href="https://insiders.vscode.dev/redirect/mcp/install?name=chopmark&inputs=%5B%7B%22type%22%3A%22promptString%22%2C%22id%22%3A%22chopmark-agent-token%22%2C%22password%22%3Atrue%2C%22description%22%3A%22Chopmark%20agent%20token%2C%20printed%20by%20npx%20chopmark%20init%22%7D%5D&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22chopmark%22%2C%22mcp%22%5D%2C%22env%22%3A%7B%22CHOPMARK_AGENT_TOKEN%22%3A%22%24%7Binput%3Achopmark-agent-token%7D%22%7D%7D"><img src="https://img.shields.io/badge/Install_in-VS_Code-3f3f46?style=flat-square&labelColor=18181b" alt="Install in VS Code"></a> <a href="https://cursor.com/en/install-mcp?name=chopmark&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImNob3BtYXJrIiwibWNwIl0sImVudiI6eyJDSE9QTUFSS19BR0VOVF9UT0tFTiI6IiR7ZW52OkNIT1BNQVJLX0FHRU5UX1RPS0VOfSJ9fQ%3D%3D"><img src="https://img.shields.io/badge/Install_in-Cursor-3f3f46?style=flat-square&labelColor=18181b" alt="Install in Cursor"></a>
+<a href="https://insiders.vscode.dev/redirect/mcp/install?name=chopmark&inputs=%5B%7B%22type%22%3A%22promptString%22%2C%22id%22%3A%22chopmark-agent-token%22%2C%22password%22%3Atrue%2C%22description%22%3A%22Chopmark%20agent%20token%2C%20printed%20by%20npx%20chopmark%20init%22%7D%5D&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22%2Fbin%2Fsh%22%2C%22args%22%3A%5B%22-c%22%2C%22cd%20%2F%20%26%26%20exec%20npx%20-y%20chopmark%400.4.1%20mcp%22%5D%2C%22env%22%3A%7B%22CHOPMARK_AGENT_TOKEN%22%3A%22%24%7Binput%3Achopmark-agent-token%7D%22%7D%7D"><img src="https://img.shields.io/badge/Install_in-VS_Code-3f3f46?style=flat-square&labelColor=18181b" alt="Install in VS Code"></a> <a href="https://cursor.com/en/install-mcp?name=chopmark&config=eyJ0eXBlIjoic3RkaW8iLCJjb21tYW5kIjoiL2Jpbi9zaCIsImFyZ3MiOlsiLWMiLCJjZCAvICYmIGV4ZWMgbnB4IC15IGNob3BtYXJrQDAuNC4xIG1jcCJdLCJlbnYiOnsiQ0hPUE1BUktfQUdFTlRfVE9LRU4iOiIke2VudjpDSE9QTUFSS19BR0VOVF9UT0tFTn0ifX0%3D"><img src="https://img.shields.io/badge/Install_in-Cursor-3f3f46?style=flat-square&labelColor=18181b" alt="Install in Cursor"></a>
 
 VS Code asks for the token. Cursor reads it from `CHOPMARK_AGENT_TOKEN` in the environment it was started in.
 
@@ -73,13 +75,13 @@ Claude Code has a plugin, which asks for the token and keeps it in Claude Code's
 **Claude Code**, by hand: the command below puts the token in your shell's history and in Claude Code's settings. Add `--scope user` to use it in every project.
 
 ```sh
-claude mcp add --transport stdio --env CHOPMARK_AGENT_TOKEN=<token> chopmark -- npx -y chopmark mcp
+claude mcp add --env CHOPMARK_AGENT_TOKEN=<token> --transport stdio chopmark -- /bin/sh -c 'cd / && exec npx -y chopmark@0.4.1 mcp'
 ```
 
 **Cursor**: in `.cursor/mcp.json` (or `~/.cursor/mcp.json` for every project). The token comes from the environment Cursor was started in:
 
 ```json
-{ "mcpServers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"],
+{ "mcpServers": { "chopmark": { "type": "stdio", "command": "/bin/sh", "args": ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"],
   "env": { "CHOPMARK_AGENT_TOKEN": "${env:CHOPMARK_AGENT_TOKEN}" } } } }
 ```
 
@@ -88,7 +90,7 @@ claude mcp add --transport stdio --env CHOPMARK_AGENT_TOKEN=<token> chopmark -- 
 ```json
 { "inputs": [{ "type": "promptString", "id": "chopmark-agent-token", "password": true,
                "description": "Chopmark agent token, printed by npx chopmark init" }],
-  "servers": { "chopmark": { "type": "stdio", "command": "npx", "args": ["-y", "chopmark", "mcp"],
+  "servers": { "chopmark": { "type": "stdio", "command": "/bin/sh", "args": ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"],
                              "env": { "CHOPMARK_AGENT_TOKEN": "${input:chopmark-agent-token}" } } } }
 ```
 
@@ -96,8 +98,8 @@ claude mcp add --transport stdio --env CHOPMARK_AGENT_TOKEN=<token> chopmark -- 
 
 ```toml
 [mcp_servers.chopmark]
-command = "npx"
-args = ["-y", "chopmark", "mcp"]
+command = "/bin/sh"
+args = ["-c", "cd / && exec npx -y chopmark@0.4.1 mcp"]
 env_vars = ["CHOPMARK_AGENT_TOKEN", "CHOPMARK_MCP_URL"]
 ```
 
@@ -136,7 +138,7 @@ The life of one change:
 - [SECURITY.md](SECURITY.md): report a vulnerability privately
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to help
 
-Apache-2.0. No telemetry.
+Apache-2.0. No telemetry. Chopmark as you run it on your own machine is free and open source, and stays so. Features for teams, such as a shared server, single sign-on and approval rules, are planned and will be paid.
 
 <br>
 
