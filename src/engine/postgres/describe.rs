@@ -1,6 +1,6 @@
 // describe for Postgres: what the agent is told about each chosen table, read from the
 // catalogs as the reader role (moved from service.rs; plan step R3). The agent's JSON is
-// byte for byte what release 0.3.0 answered.
+// what release 0.3.0 answered, with the fields added since that are named below.
 
 use super::PostgresEngine;
 use crate::catalog::{compatibility, read_table, table_label};
@@ -110,6 +110,10 @@ pub(crate) struct DescribeTable {
     /// says it for each action.
     supported: bool,
     reasons: Vec<String>,
+    /// That reads of the table are filtered, when row-level security is enabled on it (design
+    /// section 33); absent otherwise. It is no reason: refusals and init's report do not say it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
     pub(crate) actions: DescribeActions,
     primary_key: Vec<String>,
     pub(crate) columns: Vec<DescribeColumn>,
@@ -280,6 +284,7 @@ impl PostgresEngine {
                 },
                 supported: compat.supported,
                 reasons: compat.reasons.clone(),
+                note: info.as_ref().is_some_and(|i| i.row_security).then_some(super::row_security::DESCRIBE_NOTE),
                 actions,
                 primary_key: info.as_ref().map(|i| i.primary_key.iter().map(|p| crate::sql::shown_name(p.as_str())).collect()).unwrap_or_default(),
                 columns,

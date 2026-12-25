@@ -119,6 +119,8 @@ const AFTER_BASELINE = [
   // Its lead 6: links and other odd entries in the data directory.
   { file: 'data-dir-links.test.ts', ruling: 'DD-L6' },
   { file: 'project-files.test.ts', ruling: 'DD-L6' },
+  // read and describe say that row-level security may hide rows.
+  { file: 'rls-reads.test.ts', ruling: 'R-RLS-13' },
 ];
 
 function arg(name) {

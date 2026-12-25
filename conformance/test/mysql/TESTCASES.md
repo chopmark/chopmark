@@ -3141,3 +3141,51 @@ cases of the rounds before. DD-L6-80 and -90 skip here. DD-L6-50 and -51 were ch
 other name, and the disk now holds the exact one. DD-L6-85 was written before R6-17 was narrowed to
 leave ordinary values as they were; its ordinary half was then changed to expect the label unquoted, as
 `init-replace-order.test.ts` also expects, and it passes. The older tests named above therefore did not have to change.
+
+## Reads of tables with row-level security (written before the fix)
+
+Chopmark's reader does not bypass row-level security, so a read can leave rows out, and nothing told the agent.
+The wanted behaviour is in rulings R-RLS-13a to R-RLS-13e. Postgres only. A "secured" table below is one with row-level
+security enabled. `describe` says it in a new field, `note`, of the table's entry. `read` says it in the `note` it has,
+after today's sentence. The broader note names every secured table the reader can select from, and says that Chopmark
+could not tell which the statement used.
+
+| Case | Where | What it pins | Ruling |
+| --- | --- | --- | --- |
+| PG-RLS-01 | ../rls-reads.test.ts | A table with row-level security and no policy: no rows, and the read's note names the table and says rows may be hidden | 13b, 13c |
+| PG-RLS-02 | ../rls-reads.test.ts | The same for a count, which is 0 | 13b, 13c |
+| PG-RLS-03 | ../rls-reads.test.ts | A policy that shows the reader every row: the note is there too | 13c |
+| PG-RLS-04 | ../rls-reads.test.ts | A policy that shows the reader some rows | 13c |
+| PG-RLS-05 | ../rls-reads.test.ts | A table with `FORCE ROW LEVEL SECURITY` as well as `ENABLE` | 13b |
+| PG-RLS-06 | ../rls-reads.test.ts | The table reached through a view that reads as its owner: the note names the table under the view | 13b |
+| PG-RLS-07 | ../rls-reads.test.ts | The same view with `security_invoker` (Postgres 15 and later) | 13b |
+| PG-RLS-08 | ../rls-reads.test.ts | A join with a plain table: only the secured table is named | 13b |
+| PG-RLS-09 | ../rls-reads.test.ts | A subquery | 13b |
+| PG-RLS-10 | ../rls-reads.test.ts | A CTE | 13b |
+| PG-RLS-11 | ../rls-reads.test.ts | A quoted name in mixed case, written as `describe` shows it | 13b |
+| PG-RLS-12 | ../rls-reads.test.ts | A table of another schema, where `public` has a plain table of the same name | 13b |
+| PG-RLS-13 | ../rls-reads.test.ts | Two secured tables in one statement: both are named | 13b |
+| PG-RLS-14 | ../rls-reads.test.ts | A condition that is never true, so the plan leaves the table out: it is still named | 13b |
+| PG-RLS-15 | ../rls-reads.test.ts | A function that reads the table: the note names it, or is the broader note | 13b |
+| PG-RLS-16 | ../rls-reads.test.ts | A read cut at the row limit: the sentence on the limit comes first, as today, and the note follows | 13b |
+| PG-RLS-17 | ../rls-reads.test.ts | Row-level security turned on and off while serve runs: `read` and `describe` follow, without a restart | 13a, 13b |
+| PG-RLS-18 | ../rls-reads.test.ts | `describe` says it in `note` for each secured table; `reasons` stay as they are | 13a |
+| PG-RLS-19 | ../rls-reads.test.ts | Control: `describe` of a plain table has the fields it has today | 13d |
+| PG-RLS-20 | ../rls-reads.test.ts | Control: reads that use no secured table answer as today, also when its name is in a string, a comment, an alias or a CTE | 13d |
+| PG-RLS-21 | ../rls-reads.test.ts | Control: a read of plain rows cut at the row limit has today's note | 13d |
+| PG-RLS-22 | ../rls-reads.test.ts | Control: `FORCE` without `ENABLE` hides nothing, so the read has no such note | 13d |
+| PG-RLS-23 | ../rls-reads.test.ts | Control: a refused read, a failed one and one past the time limit say what they say today | 13d, 13e |
+| PG-RLS-24 | ../rls-reads.test.ts | Control: `propose` refuses a secured table with today's words | 13d |
+| PG-RLS-25 | ../rls-reads.test.ts | Control: after its statement a read asks at most one question more than today's two | 13e |
+| PG-RLS-26 | ../rls-reads.test.ts | `pg_locks` cannot be read: the rows are returned, with a note (the broader one, if the tables are found that way) | 13e |
+
+### Runs (before the fix, on macOS with Postgres 15, 17 and 18)
+
+- PG-RLS-01 to -17 and -26 fail: the rows are right, and the note is today's sentence alone.
+- PG-RLS-18 fails: the entry has no `note`.
+- The controls PG-RLS-19 to -25 pass.
+- The three versions gave the same results. `compatibility.test.ts` passes on 17 and was not changed: it compares the
+  rows of the read, not its note.
+
+Runs after the fix, on the same machine: all 26 cases pass on Postgres 15, 17 and 18. PG-RLS-15 names the table. PG-RLS-26
+gives the broader note. In PG-RLS-25 a read asks three questions after its statement, one more than before.
