@@ -197,3 +197,46 @@ export function listItem(html: string, id: string): string {
 
 /** Whether a list's item says that its record was changed. */
 export const marked = (item: string): boolean => /\brecord (was )?changed\b/i.test(plain(item.replace(/^[^>]*>/, '')));
+
+/**
+ * Ruling R8-MARK-1: an edited record of a decided change is called changed whatever mark of the earlier
+ * rules it holds: by its page, by History and by status. Tries every mark with every state a decided
+ * change can be in, on an applied change whose record says so (the digest does not cover the state).
+ * Returns what is wrong. With `edited` false nothing is changed but the mark and the state, and nothing
+ * must be said.
+ */
+export async function decidedAndMarked(g: Ground, id: string, edited: boolean): Promise<string[]> {
+  const problems: string[] = [];
+  const was = readFileSync(recordFile(g.dataDir, id), 'utf8');
+  const states: [string, (record: any) => void][] = [
+    ['applied', () => {}],
+    ['rejected', (r) => void ((r.status = 'rejected'), delete r.appliedRows, delete r.execution, delete r.attempt)],
+    ['stale', (r) => void ((r.status = 'stale'), (r.statusReason = 'The rows changed. Nothing was written.'), delete r.appliedRows, delete r.execution, delete r.attempt)],
+    ['unknown', forgetOutcome],
+    ['closed', (r) => (forgetOutcome(r), void (r.closed = { recorded: 'written', at: r.updatedAt }))],
+  ];
+  for (const [state, become] of states) {
+    for (const { field, value } of EARLIER_MARKS) {
+      writeFileSync(recordFile(g.dataDir, id), was, { mode: 0o600 });
+      edit(g.dataDir, id, (r) => {
+        become(r);
+        if (edited) r.rows[0].before[2] = 'edited';
+        r[field] = value;
+      });
+      const history = (await g.browser.get(g.browser.path('/history'))).text;
+      assert.ok(listItem(history, id), 'History lists the change');
+      const status = await g.agent.call('status', { change_id: id });
+      const page = await g.browser.open(id);
+      assert.equal(page.status, 200, `${state}, ${field}: the page`);
+      for (const [where, says] of [
+        ['History', marked(listItem(history, id))],
+        ['status', status.record_changed !== undefined && saysChanged(String(status.record_changed))],
+        ['the page', saysChanged(page.html)],
+      ] as const) {
+        if (says !== edited) problems.push(`${state}, ${field}: ${where} ${edited ? 'does not say' : 'says'} that the record was changed`);
+      }
+    }
+  }
+  writeFileSync(recordFile(g.dataDir, id), was, { mode: 0o600 });
+  return problems;
+}

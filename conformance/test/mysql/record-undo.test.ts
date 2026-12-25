@@ -18,11 +18,14 @@
 //                  and it is never written;
 //   RECEIPT-R7-21  the receipt of an edited change does not offer the undo that is refused;
 //   LISTS-R7-21    the Inbox and History mark an edited change while serve runs, and nobody opened it.
+//   MARK-R8-21     a decided change, a before value edited, and each mark of the earlier rules: the page,
+//                  History and status say that the record was changed (R8-MARK-1);
+//   MARK-R8-22     (control) the mark alone: nothing is said of an edit.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { sleep } from '../helpers/chopmark.ts';
-import { apply, EARLIER_MARKS, edit, forgetOutcome, listItem, marked, propose, readRecord, saysChanged, saysEarlierRules, statusText, undoRefused, type Ground } from '../helpers/edited-record.ts';
+import { apply, decidedAndMarked, EARLIER_MARKS, edit, forgetOutcome, listItem, marked, propose, readRecord, saysChanged, saysEarlierRules, statusText, undoRefused, type Ground } from '../helpers/edited-record.ts';
 import { PASSPHRASE, restartServe, startMysqlScenario, type MysqlScenario } from './helpers/scenario.ts';
 
 const values = Array.from({ length: 99 }, (_, i) => `(${i + 1}, 'a', 'x')`).join(', ');
@@ -190,4 +193,12 @@ test('LISTS-R7-21: the Inbox and History mark a change whose record was edited w
     return items.map(marked);
   };
   assert.deepEqual({ inbox: await marks('/', waiting), history: await marks('/history', decided) }, { inbox: [false, true, false], history: [false, true, false] });
+});
+
+test('MARK-R8-21: an edited record of a decided change is called changed whatever mark of the earlier rules it holds', async () => {
+  assert.deepEqual(await decidedAndMarked(ground(s), await applied(s, { key: { id: '90' }, set: { v: 'new' } }), true), []);
+});
+
+test('MARK-R8-22 (control): a decided change with such a mark and nothing edited is not called changed', async () => {
+  assert.deepEqual(await decidedAndMarked(ground(s), await applied(s, { key: { id: '91' }, set: { v: 'new' } }), false), []);
 });

@@ -29,12 +29,22 @@
 //   LISTS-R7-01    the Inbox marks an edited change while serve runs, and nobody opened it;
 //   LISTS-R7-02    History marks one, while serve runs and after it starts again.
 //
+// Round eight:
+//   MARK-R8-01     a decided change, a before value edited, and each mark of the earlier rules: the page,
+//                  History and status say that the record was changed, whatever the change's state
+//                  (R8-MARK-1);
+//   MARK-R8-02     (control) the mark alone: the digest fits, and nothing is said of an edit;
+//   STATUS-R8-01   (control, a known limit) a waiting change whose status was set to applied in its file,
+//                  with appliedRows as the digest's own images: not called changed, and its undo can be
+//                  approved where the row is as the change would have left it. It writes only values the
+//                  digest covers.
+//
 // mysql/record-undo.test.ts is the twin.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, startServer, waitFor } from './helpers/chopmark.ts';
-import { apply, EARLIER_MARKS, edit, forgetOutcome, listItem, marked, propose, readRecord, saysChanged, saysEarlierRules, statusText, undoRefused, type Ground } from './helpers/edited-record.ts';
+import { apply, decidedAndMarked, EARLIER_MARKS, edit, forgetOutcome, listItem, marked, propose, readRecord, saysChanged, saysEarlierRules, statusText, undoRefused, type Ground } from './helpers/edited-record.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -305,4 +315,26 @@ test('LISTS-R7-02: History marks an applied change whose record was edited, whil
   await stopServe(s);
   await startServe(s);
   assert.deepEqual({ running, again: await marks() }, { running: [false, true, false], again: [false, true, false] });
+});
+
+test('MARK-R8-01: an edited record of a decided change is called changed whatever mark of the earlier rules it holds', async () => {
+  assert.deepEqual(await decidedAndMarked(ground(s), await applied({ key: { id: '90' }, set: { v: 'new' } }), true), []);
+});
+
+test('MARK-R8-02 (control): a decided change with such a mark and nothing edited is not called changed', async () => {
+  assert.deepEqual(await decidedAndMarked(ground(s), await applied({ key: { id: '91' }, set: { v: 'new' } }), false), []);
+});
+
+test('STATUS-R8-01 (control, a known limit): a waiting change whose status was set to applied is not called changed, and its undo writes only what the digest covers', async () => {
+  const g = ground(s);
+  const id = await propose(g, 92);
+  await s.db.query("UPDATE plain SET v = 'reviewed' WHERE id = 92");
+  edit(s.dataDir, id, (r) => {
+    r.status = 'applied';
+    r.appliedRows = r.rows.map((row: any) => row.after);
+  });
+  assert.ok(!saysChanged(await statusText(g, id)));
+  const undo = await s.agent.call('propose_undo', { change_id: id, reason: 'Put it back.' });
+  await apply(g, undo.change_id);
+  assert.deepEqual((await s.db.query('SELECT v, w FROM plain WHERE id = 92')).rows, [{ v: 'a', w: 'x' }]);
 });
