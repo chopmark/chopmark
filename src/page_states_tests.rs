@@ -514,6 +514,7 @@ fn x6_every_kind_of_refusal_serve_makes_has_its_short_reason_and_the_databases_o
         ("The before and after images of this change are more than the limit of 10 bytes. Split the change.", "the change's rows were larger than Chopmark keeps"),
         ("The row with primary key [\"1\"] could not be read back after the update.", "the preview did not pass Chopmark's checks"),
         ("Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.", "the read calls an advisory lock function"),
+        ("Chopmark refused the read: it calls pg_logical_emit_message, which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back.", "the read calls a function that sends a message"),
         ("Give one SELECT statement.", "the read was not of a form Chopmark takes"),
         ("Chopmark could not connect to the database: password authentication failed for user \"r\" (SQLSTATE 28P01)", "Chopmark could not connect to the database"),
         ("The read did not finish within its time limit of 5000 ms (readTimeoutMs). Chopmark cancelled it and closed the connection.", "the read ran past its time limit"),

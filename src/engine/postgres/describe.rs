@@ -26,6 +26,17 @@ pub struct GrantedToEveryone {
     /// absent when there is none, so that describe answers as release 0.3.0 did.
     #[serde(skip_serializing_if = "Option::is_none")]
     schemas_anyone_may_create_in: Option<CreateInSchemas>,
+    /// What a read can send to the database's change stream, and the statements that take that away
+    /// (ruling R-EMIT-2); absent when the reader may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages_a_read_can_send: Option<MessagesARead>,
+}
+
+/// What pg_logical_emit_message lets a read do, and one statement for each function of that name.
+#[derive(Serialize, Clone, Debug)]
+struct MessagesARead {
+    note: &'static str,
+    statements: Vec<String>,
 }
 
 /// The schemas everyone may create objects in: what that means, and each with its statement.
@@ -50,6 +61,8 @@ impl GrantedToEveryone {
                 note: crate::privileges::create_note(&access.reader, &access.writer),
                 schemas: access.create_schemas.clone(),
             }),
+            messages_a_read_can_send: (!access.messages.is_empty())
+                .then(|| MessagesARead { note: crate::privileges::MESSAGE_NOTE, statements: access.messages.clone() }),
         }
     }
 }

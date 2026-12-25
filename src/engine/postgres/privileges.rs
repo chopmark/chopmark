@@ -35,6 +35,10 @@
 //     P3). Chopmark does not change the person's schema grants; it names the
 //     schema, its owner, the two roles, the statement that removes the grant,
 //     and who must run it for it to (ruling C7 of round P3).
+//   - pg_logical_emit_message, which everyone may execute by default: a read can
+//     send a message with it that a rollback does not take back. It is reported
+//     while the reader may execute any function of that name in pg_catalog, with
+//     the statements that take it from everyone (ruling R-EMIT-2).
 //
 // init runs this inside its transaction, after its own grants, and rolls back
 // on any problem; serve runs it at every start, before each propose and each
@@ -138,6 +142,9 @@ pub struct Access {
     pub settings: Vec<String>,
     /// Schemas in which everyone may create objects, and so Chopmark's roles too (ruling P3-A3).
     pub create_schemas: Vec<CreateSchema>,
+    /// The statements that take pg_logical_emit_message from everyone, one for each function of that
+    /// name in pg_catalog the reader may execute (ruling R-EMIT-2).
+    pub messages: Vec<String>,
     /// The roles of Chopmark's two that the role which ran init (the operator) is a member of:
     /// allowed, and said once by init on Postgres 14 and 15 (ruling C10 of round P3).
     pub operator_member_of: Vec<String>,
@@ -400,6 +407,12 @@ SELECT 'public create', NULL, n.nspname::pg_catalog.text, pg_catalog.quote_ident
  CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) x
  WHERE x.grantee = 0 AND x.privilege_type = 'CREATE'
 UNION ALL
+SELECT 'message function', NULL, pg_catalog.oidvectortypes(p.proargtypes), NULL, NULL, NULL, NULL
+  FROM pg_catalog.pg_proc p
+  JOIN roles r ON r.name = $1 AND r.oid IS NOT NULL
+ WHERE p.proname = 'pg_logical_emit_message' AND p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace AND p.prokind <> 'p'
+   AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')
+UNION ALL
 SELECT 'role setting', r.name, CASE WHEN s.setdatabase = 0 THEN NULL ELSE pg_catalog.current_database()::pg_catalog.text END, x.setting, NULL, NULL, NULL
   FROM pg_catalog.pg_db_role_setting s
   JOIN roles r ON r.oid = s.setrole
@@ -658,6 +671,8 @@ pub fn classify(rows: &[Vec<Cell>], roles: (&str, &str), operator: &str, tables:
                     None => creates.push(Creatable { plain: cell(3) == name, name, owner: cell(4), grantors: vec![cell(5)], database_owner: cell(6) }),
                 }
             }
+            // Ruling R-EMIT-2: whatever its arguments (Postgres 17 added one).
+            "message function" => access.messages.push(format!("REVOKE EXECUTE ON FUNCTION pg_catalog.{EMIT_MESSAGE}({}) FROM PUBLIC;", cell(2))),
             // Ruling C3 of round P3: a setting either role carries, for every database or this one.
             "role setting" => access.problems.push(setting_problem(&role, r[2].as_deref(), &cell(3))),
             "descendant" => {
@@ -929,8 +944,25 @@ pub fn public_lines(access: &Access) -> Vec<Line> {
             out.push(Line::command(6, found.statement.clone()));
         }
     }
+    // Ruling R-EMIT-2: under a heading of its own, so that the sentence above about functions
+    // (ruling C9) stays with the functions it is about.
+    if !access.messages.is_empty() {
+        out.extend([Line::blank(), Line::heading(MESSAGE_HEADING)]);
+        out.extend(crate::term::wrap(MESSAGE_NOTE, 2, 2));
+        out.extend(access.messages.iter().map(|m| Line::command(4, m.clone())));
+    }
     out
 }
+
+/// The built-in function that writes a message into the write-ahead log (ruling R-EMIT-1).
+pub const EMIT_MESSAGE: &str = "pg_logical_emit_message";
+
+/// The heading of what init and serve say of it (ruling R-EMIT-2).
+pub const MESSAGE_HEADING: &str = "Messages a read can send";
+
+/// What init, serve and describe say while the reader may execute it (ruling R-EMIT-2): what it
+/// lets a read do, where the right comes from, and whom taking it away affects.
+pub const MESSAGE_NOTE: &str = "The agent's read can send a message to the programs that read this database's change stream (logical replication, change data capture), and rolling back the read does not take the message back. Nothing in a table changes. It does this with Postgres's function pg_logical_emit_message, which everyone (PUBLIC) may execute. read refuses a statement that names it, but that is a first check, not a complete one. A superuser can take the right from everyone with the SQL below, in this database. That affects every role, not only Chopmark's:";
 
 /// The heading of the schemas everyone may create objects in (ruling C1 of round P3).
 pub const CREATE_HEADING: &str = "Schemas anyone may create in";
@@ -1484,6 +1516,19 @@ mod tests {
         // A name whose characters all show carries no list.
         let (access, _) = create_report(&[row(&[Some("public create"), None, Some("public"), Some("public"), Some("own"), Some("own"), Some("own")])]);
         assert!(!serde_json::to_string(&access.create_schemas[0]).unwrap().contains("unseen"));
+    }
+
+    #[test]
+    fn r_emit_2_the_message_function_is_reported_under_its_own_heading_with_one_statement_for_each_form() {
+        let form = |args: &'static str| row(&[Some("message function"), None, Some(args), None, None, None, None]);
+        let (access, text) = create_report(&[form("boolean, text, text, boolean"), form("boolean, text, bytea, boolean")]);
+        assert!(access.problems.is_empty(), "a report, not a refusal");
+        assert!(text.contains("\nMessages a read can send\n") && !text.contains("Grants to everyone"), "{text}");
+        for args in ["boolean, text, text, boolean", "boolean, text, bytea, boolean"] {
+            assert!(text.contains(&format!("\n    REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message({args}) FROM PUBLIC;")), "{text}");
+        }
+        let (_, text) = create_report(&[]);
+        assert!(!text.contains("Messages a read can send"), "{text}");
     }
 
     #[test]

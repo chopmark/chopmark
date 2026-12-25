@@ -107,6 +107,14 @@ pub fn calls_advisory_lock(sql: &str) -> bool {
     text.contains("pg_advisory_") || text.contains("pg_try_advisory_")
 }
 
+/// Whether the query names pg_logical_emit_message, by the same rules (ruling R-EMIT-1). A first
+/// check, not a complete one: it does not see a name written with Unicode escapes, or one inside a
+/// text that a function runs as SQL. What holds is the right itself, taken from everyone in the
+/// database; init, serve and describe report it while the reader has it (`Access::messages`).
+pub fn calls_emit_message(sql: &str) -> bool {
+    blank_comments_and_strings(sql).replace('"', "").to_ascii_lowercase().contains(crate::privileges::EMIT_MESSAGE)
+}
+
 /// Said after a refusal for a name that was not found.
 const SEARCH_PATH_HINT: &str = " read runs with search_path set to pg_catalog, pg_temp: name tables with their schema, as describe lists them (for example public.customers).";
 
@@ -139,6 +147,11 @@ pub async fn run_read(
     if calls_advisory_lock(sql) {
         return Err(Refusal(
             "Chopmark refused the read: it calls an advisory lock function (pg_advisory_... or pg_try_advisory_...). Chopmark takes advisory locks to apply changes; read does not take them.".into(),
+        ));
+    }
+    if calls_emit_message(sql) {
+        return Err(Refusal(
+            "Chopmark refused the read: it calls pg_logical_emit_message, which sends a message to the programs that read the database's change stream. Chopmark rolls every read back, but a rollback does not take such a message back.".into(),
         ));
     }
     let query = trim_query(sql);
@@ -332,6 +345,24 @@ mod tests {
         for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT 1 -- pg_advisory_lock(1)", "SELECT advisory_note FROM public.notes", "SELECT 'pg_advisory notes'"] {
             assert!(!calls_advisory_lock(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn r_emit_1_notices_the_message_function_however_it_is_written() {
+        for sql in [
+            "SELECT pg_logical_emit_message(false, 'p', 'm')",
+            "select PG_LOGICAL_EMIT_MESSAGE(false, 'p', 'm', true)",
+            "SELECT pg_catalog.\"pg_logical_emit_message\"(true, 'p', 'm')",
+            "SELECT pg_catalog . /* a note */ pg_logical_emit_message (false, 'p', x) FROM public.t",
+        ] {
+            assert!(calls_emit_message(sql), "{sql}");
+        }
+        for sql in ["SELECT 'pg_logical_emit_message(false)'", "SELECT 1 -- pg_logical_emit_message", "SELECT message FROM public.notes"] {
+            assert!(!calls_emit_message(sql), "{sql}");
+        }
+        // A first check, not a complete one: these two pass it (docs/NOTES.md says so).
+        assert!(!calls_emit_message("SELECT U&\"pg_logical_emit_messag\\0065\"(false, 'p', 'm')"));
+        assert!(!calls_emit_message("SELECT query_to_xml('SELECT pg_logical_emit_message(false, ''p'', ''m'')', true, false, '')"));
     }
 
     #[test]
