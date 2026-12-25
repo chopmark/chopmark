@@ -11,7 +11,7 @@
 
 Chopmark is a small local server between a coding agent and your database: the agent reads and proposes exact row changes, you review every cell, and Chopmark writes a change only after you approve it.
 
-**Status:** release 0.4.0, not yet reviewed for production use. What was audited and what was not is in the [CHANGELOG](CHANGELOG.md) and [docs/NOTES.md](docs/NOTES.md#status-of-this-build).
+**Status:** release 0.4.1, not yet reviewed for production use. What was audited and what was not is in the [CHANGELOG](CHANGELOG.md) and [docs/NOTES.md](docs/NOTES.md#status-of-this-build).
 
 <div align="center">
 <img src="docs/assets/review-page.png" width="100%" alt="Chopmark's review page with one waiting change: update 1 row in public.customers. The plan goes from free to pro, and the note becomes null, which is flagged for a look. Reject and Approve 1 row are in the bar at the bottom.">

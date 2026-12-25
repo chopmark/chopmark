@@ -1,7 +1,7 @@
 {
   "name": "chopmark",
   "description": "Postgres and MySQL (preview) MCP server: the agent reads and proposes row changes, and a person approves every write.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": {
     "name": "Sparsh Prakash"
   },
