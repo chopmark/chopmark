@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, startServer } from './helpers/chopmark.ts';
+import { digestOf } from './helpers/edited-record.ts';
 import { PASSPHRASE, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -77,7 +78,9 @@ test('inbox: Needs a look shows at most 50, says how many more and links to them
   for (let i = 0; i < 54; i++) {
     const id = randomUUID();
     copies.push(id);
-    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...template, id, reason: `Copy ${i}.`, updatedAt: new Date(base + i).toISOString() }, null, 2) + '\n', { mode: 0o600 });
+    const copy = { ...template, id, reason: `Copy ${i}.`, updatedAt: new Date(base + i).toISOString() };
+    copy.digest = digestOf(copy);
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify(copy, null, 2) + '\n', { mode: 0o600 });
   }
   s.server = await startServer({ cwd: s.projectDir, dir: s.dataDir, port: s.port });
   s.agent = await connectAgent(s.server.base, s.token);

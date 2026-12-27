@@ -32,7 +32,7 @@ import { after, before, test } from 'node:test';
 import { Browser, decodeHtml, startServer, waitFor } from '../helpers/chopmark.ts';
 import { dataLocks, generalLogOf, markers, rowsAsText, type LogEntry } from './helpers/inspect.ts';
 import { within } from './helpers/narrow.ts';
-import { beyondTheLockLook } from './helpers/round4-write.ts';
+import { beyondTheLockLook, HELD_THEN_FREE, visible } from './helpers/round4-write.ts';
 import { freePort, PASSPHRASE, startMysqlScenario, WRITER, type MysqlScenario } from './helpers/scenario.ts';
 
 const SCHEMA = `
@@ -261,8 +261,13 @@ test('MY-LOCK-04: two Chopmark processes approve one change at the same moment, 
       assert.ok([303, 409].includes(responses[loser]!.status), String(responses[loser]!.status));
       const page = await (loser === 0 ? s.browser : browser2).open(id);
       const shown = decodeHtml(responses[loser]!.text + '\n' + page.html);
-      assert.match(shown, /another Chopmark process/i, 'the person is told another Chopmark process is applying this change');
-      assert.match(shown, /applying this change/i);
+      // Ruling R-LOCK-1: which true sentence it is depends on when the winner let the lock go. Still
+      // held at a look: another Chopmark process is applying the change. Let go meanwhile: the lock
+      // was held a moment ago and is not held now, so try again. Never "another account": the
+      // winner is Chopmark's own.
+      const copyApplying = /another Chopmark process/i.test(shown) && /applying this change/i.test(shown);
+      assert.ok(copyApplying || HELD_THEN_FREE.test(shown), `the person is told neither true sentence: ${visible(responses[loser]!.text).slice(0, 900)}`);
+      assert.doesNotMatch(shown, /another account/i, 'the lock was held by the other Chopmark process, not by another account');
       assert.deepEqual(other.history.map((h: { status: string }) => h.status), ['pending'], 'the change stays as it was in the losing process');
     }
     assert.ok(!other.receipt?.execution, 'no receipt claims a write');

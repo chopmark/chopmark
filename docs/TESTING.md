@@ -58,3 +58,31 @@ CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs data-dir-links socket-first-
 For lead 5 (design section 32.3; cases PL-L5), `node --test tools/plugin-launch.test.mjs` starts the launch lines of the Claude plugin, the Cursor plugin and the Gemini extension from inside a hostile project. It does the same with the README's entry for any client, and checks the form and the version of every entry in the README and in `docs/INTERFACE.md` (cases PL-R). It needs no build and no database. It downloads the published npm package; CI's `listings` job runs it with `CHOPMARK_TEST_NPM=reachable`.
 
 For reads of tables with row-level security (design section 33), `rls-reads.test.ts` was written before the change (cases PG-RLS-01 to PG-RLS-26, listed at the end of `conformance/test/mysql/TESTCASES.md`). It checks the note of `read` through joins, views, functions and cut results, the note of `describe`, that other reads answer as before, how many questions a read asks, and what is said when `pg_locks` cannot be read. `node conformance/run.mjs rls-reads` runs it; it was run on Postgres 15, 17 and 18. Unit tests in `src/engine/postgres/row_security.rs` pin the sentences.
+
+For the fixes after 0.4.1 (rulings R-LOCK, R-UNDO, R-NAME, R-COUNT, R-EMIT and R-ACL; cases at the end of `conformance/test/mysql/TESTCASES.md`), written before the fixes: `mysql/lock-second-look.test.ts` changes who holds a change's lock between Chopmark's two looks at it; `undo-limit.test.ts` and its MySQL file check that an undo the value limit would refuse is not promised; `init-names.test.ts` and its MySQL file put line breaks in the names init shows; `logical-message.test.ts` reads a replication slot to see whether a read left a message there, and needs the `test_decoding` module of the contrib extensions; `file-access-lists.test.ts` gives a folder an inherited access-control list entry, which only macOS has, so all but one of its cases skip elsewhere. To run these files:
+
+```sh
+node conformance/run.mjs undo-limit init-names logical-message file-access-lists
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs lock-second-look once.test undo-limit init-names
+```
+
+Round six of the same fixes (rulings R6; cases after those) was written before its fixes too. `read-name-check.test.ts` hides a refused function's name behind each form of string, comment and quoted name, and looks for the message in the write-ahead log; `message-right.test.ts` changes who the right to send a message comes from; `record-digest.test.ts` and its MySQL file edit records in the data directory; `init-prose.test.ts` and its MySQL file put runs of spaces in the names init prints; `init-names.test.ts` and its MySQL file have names with characters that cannot be seen; `file-access-lists.test.ts` has entries that deny. PROSE-R6-25 runs only on Postgres 14 and 15. Run the first two on every version of Postgres you have: what is said of an upgrade depends on it. `CHOPMARK_TEST_RELEASE_COMMAND` names the `chopmark` program of an earlier release, 0.4.0 or later: DIGEST-R6-08 and DIGEST-R6-28 then make changes with it and approve them with this build. Without it they are skipped, and only the records of 0.4.0 in `tests/fixtures/records-0.4.0` are checked.
+
+```sh
+node conformance/run.mjs read-name-check message-right record-digest init-prose init-names file-access-lists
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-digest init-prose init-names
+```
+
+Round seven (rulings R7; cases after those) was written before its fixes as well. `record-undo.test.ts` and its MySQL file edit the parts of a record that its digest does not cover, and ask for the undo; `read-name-check.test.ts` tries every escape character the server takes in a `U&"..."` name; `message-right.test.ts` has another role than the owner give the right to send a message, and runs what Chopmark prints; `privilege-prose.test.ts` and its MySQL file put runs of spaces in the names that serve prints when it does not start; `init-names.test.ts` and its MySQL file have a name that holds the text of a token. `CHOPMARK_TEST_RELEASE_COMMAND` also adds UNDO-R7-07 and UNDO-R7-27. `src/r7_docs_tests.rs` reads the documents.
+
+```sh
+node conformance/run.mjs record-undo read-name-check message-right privilege-prose init-names
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-undo privilege-prose init-names
+```
+
+Round eight (rulings R8) was written before its fixes too. `record-files.test.ts` puts a named pipe, a link, a folder and a socket in place of a change's record, and asks for the lists, and starts serve with them there; it lets go of whatever waits on a pipe before it ends. `record-undo.test.ts` and its MySQL file have edited records with a mark of the earlier rules; `message-right.test.ts` has a role that gave the right on and is a superuser now, and runs what Chopmark prints with `psql`. `src/record_docs_tests.rs` reads the documents.
+
+```sh
+node conformance/run.mjs record-files record-undo message-right
+CHOPMARK_TEST_ENGINE=mysql node conformance/run.mjs record-undo
+```

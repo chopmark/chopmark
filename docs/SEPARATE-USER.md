@@ -10,7 +10,7 @@ The fix is to run Chopmark as another operating-system user, as a system service
 
 With Chopmark under a separate user, as long as the agent cannot act as an administrator or reach the terminal where you set it up:
 
-- **The agent keeps** the MCP address (`http://localhost:<port>/mcp`) and its agent token. Chopmark listens on the loopback address only, which every user of this machine can reach, so the agent connects as before, with the same five tools. It reads and proposes. It has no tool that writes.
+- **The agent keeps** the MCP address (`http://localhost:<port>/mcp`) and its agent token. Chopmark listens on the loopback address only, which every user of this machine can reach, so the agent connects as before, with the same five tools. It reads and proposes. It has no tool that writes to your tables.
 - **The agent loses** the data directory. Under a separate user, the agent cannot read `config.json`: the roles' passwords, the secret Chopmark derives its database lock keys from, the stored form of the review passphrase and the hash of the agent token. It cannot read the change records either, or serve's memory.
 - **You keep** the review page. You open `http://localhost:<port>` in your own browser and approve or reject with your passphrase, as before.
 

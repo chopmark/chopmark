@@ -134,13 +134,19 @@ pub fn quote_unseen(name: &Ident) -> String {
 
 /// A name in a sentence (rulings C8 and F5 of round P3): as `shown_name`, with each character that
 /// does not show, and each the terminal writes as a token (a control character, one that reorders
-/// text), written as its token, `<U+XXXX>`; for the terminal and the agent alike. Where the agent
+/// text), written as its token, `<U+XXXX>` (`term::once`); for the terminal and the agent alike. Where the agent
 /// gets a name as a field of its own, it gets it as it is, with the list of such characters beside it.
 pub fn shown_name_unseen(name: &str) -> String {
-    crate::term::visible(&crate::page::unseen_tokens(&shown_name(name)))
+    crate::term::once(&shown_name(name))
+}
+
+/// `schema.name`, each part by `quote_unseen`: for a statement shown to a person.
+pub fn qualified_unseen(schema: &Ident, name: &Ident) -> String {
+    format!("{}.{}", quote_unseen(schema), quote_unseen(name))
 }
 
 /// `schema.name`, each part by `quote_visible`.
+#[cfg(test)]
 pub fn qualified_visible(schema: &Ident, name: &Ident) -> String {
     format!("{}.{}", quote_visible(schema), quote_visible(name))
 }

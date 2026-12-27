@@ -845,7 +845,8 @@ impl Web {
     #[allow(clippy::too_many_arguments)]
     fn inbox_html(&self, sid: Option<&str>, csrf: &str, root: &str, selected: Option<&str>, asked: Asked, error: Option<BarError>, message: String, form: Option<FormAnswer>) -> Result<(u16, String), Response<Body>> {
         let now = now_ms();
-        let (waiting, attention, needing) = self.service.store.inbox(now).map_err(Self::read_failed)?;
+        let (mut waiting, mut attention, needing) = self.service.store.inbox(now).map_err(Self::read_failed)?;
+        self.service.store.look_again(waiting.iter_mut().chain(&mut attention));
         // One health for the whole page: the bar across the app, the sidebar and the decision bar
         // (ruling X4 of the page states; audit U2A-6).
         let (health, try_href) = match form {
@@ -969,10 +970,11 @@ impl Web {
         let page = query.get(page_key).and_then(|p| p.parse::<usize>().ok()).filter(|p| *p >= 1 && *p <= 100_000).unwrap_or(1);
         let now = now_ms();
         let store = &self.service.store;
-        let (total, items) = match store.history(listing, page, HISTORY_PAGE, now) {
+        let (total, mut items) = match store.history(listing, page, HISTORY_PAGE, now) {
             Ok(x) => x,
             Err(e) => return Self::read_failed(e),
         };
+        store.look_again(items.iter_mut());
         let count = |l| store.history(l, 1, 0, now).map(|(n, _)| n).unwrap_or(0);
         let counts = [
             count(crate::store::Listing::Any(crate::store::DECIDED)),

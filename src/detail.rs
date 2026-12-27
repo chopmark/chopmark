@@ -1151,6 +1151,26 @@ fn elsewhere(view: &ChangeView, cx: &DetailContext) -> String {
     format!("<section class=\"banner info\" aria-labelledby=\"elH\" data-elsewhere=\"true\">{}<div><h3 id=\"elH\">{head}</h3><p>{body}</p></div></section>", icon::OK_CIRCLE)
 }
 
+/// A change whose record was changed after it was made (ruling R6-DIGEST-1): said above
+/// everything the record holds.
+fn record_changed(view: &ChangeView) -> String {
+    // Ruling R7-EARLIER-1: said before anyone decides. An approval is still taken, and ends stale.
+    if let (Status::Pending, Some(why)) = (view.status, &view.earlier_rules) {
+        return format!(
+            "<section class=\"banner warn\" aria-labelledby=\"rcH\" data-earlier-rules=\"true\">{}<div><h3 id=\"rcH\">Chopmark never applies this change.</h3><p>{} Nothing was written. Reject the change to close it.</p></div></section>",
+            icon::WARN,
+            esc(why)
+        );
+    }
+    let Some(said) = view.record_changed else { return String::new() };
+    let (head, more) = if view.status == Status::Pending {
+        ("This change cannot be approved.", "What stands below is what the record holds now, not what the agent proposed. Reject the change to close it, and ask the agent to propose it again if it is still wanted.")
+    } else {
+        ("This record was edited.", "Do not take what stands below as what was written. Chopmark does not undo this change.")
+    };
+    format!("<section class=\"banner warn\" aria-labelledby=\"rcH\" data-record-changed=\"true\">{}<div><h3 id=\"rcH\">{head}</h3><p>{said} {more}</p></div></section>", icon::WARN)
+}
+
 /// The outcome of a decided change, above the reason: a banner, or for an applied change the
 /// receipt with the stamp.
 fn outcome(view: &ChangeView, cx: &DetailContext) -> String {
@@ -1600,11 +1620,23 @@ fn receipt(view: &ChangeView, cx: &DetailContext) -> String {
     let live = if cx.fresh { "live" } else { "static" };
     let undo = if view.action == Action::Delete && (view.undo_summary.is_some() || view.undo_note.is_some()) {
         String::new()
+    } else if let Some(why) = view.undo_summary.as_ref().or(view.undo_note.as_ref()) {
+        // An insert whose undo would name too many values (ruling R-UNDO-1); a delete says it above,
+        // where it says how the rows come back.
+        format!("<p class=\"rc-undo\">{}<span data-undo=\"none\">{}</span></p>", icon::DB_SM, esc(&crate::view::undo_sentence(view.action, why)))
     } else if view.action == Action::Insert && view.engine.as_deref() == Some(crate::engine::MYSQL) {
         // Ruling U6 of the page states: undoing an insert deletes rows, and Chopmark takes no
         // deletes on MySQL in this build, so no undo is offered that cannot be had. Ruling R4 of the
         // owner's decisions: without the undo arrow beside it.
         format!("<p class=\"rc-undo\">{}<span>{MYSQL_INSERT_NO_UNDO}</span></p>", icon::DB_SM)
+    } else if view.undo_refused {
+        // Ruling R7-RECEIPT-1: no undo is offered that propose_undo refuses for the record.
+        let why = match &view.earlier_rules {
+            Some(_) => "it was previewed by an earlier version of Chopmark under rules that are not supported in this release",
+            None if view.record_changed.is_some() => "its record was changed after it was made",
+            None => "its record does not hold the rows as it wrote them",
+        };
+        format!("<p class=\"rc-undo\">{}<span data-undo=\"none\">Chopmark does not undo this change: {why}.</span></p>", icon::DB_SM)
     } else {
         // A sentence the person can act on, with the whole request and a labelled Copy
         // (design section 26.14): the agent proposes the reverse, and the person approves it.
@@ -1803,7 +1835,7 @@ fn facts(view: &ChangeView, flag_count: usize, undo_flag: Option<&Flag>, rows_es
         }
         Action::Delete => {
             let value = match (undo_flag, pending || applied) {
-                (Some(Flag { kind: Kind::Undo(why), .. }), _) => format!("<div class=\"fact-v plain warn\"><span data-undo=\"none\">{} {}.</span></div>", esc(crate::view::UNDO_NOTE), esc(why)),
+                (Some(Flag { kind: Kind::Undo(why), .. }), _) => format!("<div class=\"fact-v plain warn\"><span data-undo=\"none\">{}</span></div>", esc(&crate::view::undo_sentence(view.action, why))),
                 // How the rows come back, and when they cannot (design section 26.14).
                 (_, true) => format!(
                     "<div class=\"fact-v plain\">Undo puts them back as shown: your agent proposes it from {} receipt, and you approve it. Not once their keys are used again, or after {}.</div>",
@@ -1899,7 +1931,7 @@ fn return_keys(keys: &Option<String>, pending: bool) -> String {
 /// Where a flag is, as the flagged-values panel says it, and the link to it.
 fn flag_place(view: &ChangeView, flag: &Flag, cx: &DetailContext) -> (String, Option<String>) {
     match &flag.place {
-        Place::Undo => ("This delete".into(), None),
+        Place::Undo => (format!("This {}", view.action.as_str()), None),
         Place::Table => ("Table name".into(), Some("#dTitle".into())),
         Place::Reason => ("The agent's reason".into(), Some("#reason".into())),
         Place::Column(i) => (format!("Column <b>{}</b>", column_name(view, *i)), Some(format!("#h-{i}"))),
@@ -1923,7 +1955,7 @@ fn flag_what(view: &ChangeView, flag: &Flag) -> String {
             Some(cell) => cell_note(view, cell, kind),
             None => String::new(),
         },
-        (Place::Undo, Kind::Undo(why)) => format!("<span data-undo=\"none\">{} {}.</span>", esc(crate::view::UNDO_NOTE), esc(why)),
+        (Place::Undo, Kind::Undo(why)) => format!("<span data-undo=\"none\">{}</span>", esc(&crate::view::undo_sentence(view.action, why))),
         (Place::Table, Kind::Unseen(chars, side)) | (Place::Column(_), Kind::Unseen(chars, side)) => {
             format!("<span class=\"note flag\" data-unseen=\"{}\">{}</span>", chars.iter().map(|c| crate::page::code_point(*c)).collect::<Vec<_>>().join(" "), unseen_words(chars, *side).replacen("This text holds", "This name holds", 1))
         }
@@ -2211,7 +2243,7 @@ fn kbd(key: &str) -> String {
 /// The decision bar of a change in the Inbox (design section 26.7). The bar and its forms carry
 /// the change's id, as the detail pane does: the script swaps a bar alone only into a pane of
 /// the same change, and stops a form whose id is not the pane's (design section 26.14).
-/// `cannot_undo`: a delete Chopmark cannot undo, said again at decision time (C7).
+/// `cannot_undo`: a change Chopmark cannot undo, said again at decision time (C7).
 fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bool) -> String {
     let id = &view.change_id;
     let cols = cx.cols(view);
@@ -2219,7 +2251,7 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
     let wrap = |inner: String| format!("<div id=\"decide\" class=\"decide-wrap\" role=\"region\" aria-label=\"Decision\" data-id=\"{}\">{inner}</div>", esc(id));
     let destroy = view.action == Action::Delete;
     let (approve, write, writing) = approve_words(view);
-    // What cannot be had back once it is written, said before the passphrase: a delete Chopmark
+    // What cannot be had back once it is written, said before the passphrase: a change Chopmark
     // cannot undo (C7), and an insert on MySQL, whose undo would delete rows (ruling R4 of the
     // owner's decisions).
     let mysql_insert = view.engine.as_deref() == Some(crate::engine::MYSQL) && view.action == Action::Insert;
@@ -2265,7 +2297,7 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
         // never the passphrase form. Ruling R2 of the owner's decisions: a rejection needs no
         // database, so ?decide=reject shows the rejection's form as at any other time.
         let inner = match cx.asked.mode {
-            Some(Mode::Approve) if cx.reachable => {
+            Some(Mode::Approve) if cx.reachable && view.record_changed.is_none() => {
                 let words = if destroy { format!("delete {}", plural(view.counts.rows, "row", "rows")) } else { format!("write {}", plural(view.counts.rows, "row", "rows")) };
                 // What to weigh comes first, as in the idle bar: what cannot be undone (C7, R4)
                 // and the flagged values (walk-through F19), so a flagged change is not as quick
@@ -2326,6 +2358,14 @@ fn bar(view: &ChangeView, cx: &DetailContext, flag_count: usize, cannot_undo: bo
                     send_key = "<kbd class=\"k1 mod\" aria-hidden=\"true\">Ctrl ↵</kbd>",
                 )
             }
+            // Ruling R6-DIGEST-1: Approve is shown off and says why; Reject closes the change.
+            _ if view.record_changed.is_some() => format!(
+                "<div class=\"decide\" data-mode=\"idle\"><div class=\"decide-in\"><div class=\"decide-info warn\">{}<span class=\"one\" id=\"offWhy\"><b>Cannot be approved.</b> Its record was changed after it was made.</span></div><div class=\"decide-actions\"><a class=\"btn lg\" href=\"{}\" data-act=\"reject\" data-keys=\"R\">Reject {}</a><button class=\"btn lg {}\" type=\"button\" aria-disabled=\"true\" aria-describedby=\"offWhy\" data-act=\"off\">{approve}</button></div></div></div>",
+                icon::WARN,
+                cx.here(id, Some(Mode::Reject), cx.asked.page, cols),
+                kbd("R"),
+                if destroy { "destroy" } else { "primary" },
+            ),
             _ if !cx.reachable => {
                 // Deciding is off (design section 26.12): Approve is shown off and says why;
                 // Reject is live, since a rejection needs no database (ruling R2 of the owner's
@@ -2683,7 +2723,8 @@ pub fn detail_pane(view: &ChangeView, cx: &DetailContext) -> (String, String) {
         _ => format!("{reason}{}{computed}{flags}{rows}", facts(view, flag_count, undo_flag, cx.rows_estimate, cx.retention_days)),
     };
     let body = format!(
-        "<div class=\"dbody\"><div class=\"d-meta\" data-status=\"{status}\"><span class=\"chip{chip_class}\">{chip_svg}{chip_word}</span><span title=\"{when}\">{proposed}</span><span class=\"vh\">, on {when}</span></div><h2 class=\"d-title\" id=\"dTitle\" tabindex=\"-1\" data-action=\"{action}\">{title}</h2>{sub}{top_error}{elsewhere}{outcome}{middle}{timeline}{tech}</div>",
+        "<div class=\"dbody\"><div class=\"d-meta\" data-status=\"{status}\"><span class=\"chip{chip_class}\">{chip_svg}{chip_word}</span><span title=\"{when}\">{proposed}</span><span class=\"vh\">, on {when}</span></div><h2 class=\"d-title\" id=\"dTitle\" tabindex=\"-1\" data-action=\"{action}\">{title}</h2>{sub}{top_error}{edited}{elsewhere}{outcome}{middle}{timeline}{tech}</div>",
+        edited = record_changed(view),
         elsewhere = elsewhere(view, cx),
         status = esc(view.status.as_str()),
         when = esc(&crate::app::full_time(&view.created_at)),

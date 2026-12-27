@@ -1,0 +1,154 @@
+{
+  "format": 1,
+  "engine": "mysql",
+  "id": "7b2f2016-622d-41cf-af9b-ee10ac6ef882",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-25T05:09:01.783Z",
+  "updatedAt": "2026-12-25T05:09:01.783Z",
+  "database": {
+    "label": "app on localhost (socket)",
+    "host": "/var/folders/mv/qgb6ysy95lq2g18nhrcf4_8m0000gn/T/chopmark-test-NRSJWU/mysql.sock",
+    "port": "",
+    "database": "app",
+    "databaseOid": "",
+    "systemIdentifier": "4af20a62-0021-11f2-84c5-0024b316535f",
+    "serverVersion": "26.10.0",
+    "installationId": "d63e3ffe-5839-4a5f-97de-d291dec5a4b0"
+  },
+  "table": {
+    "schema": "app",
+    "name": "plain"
+  },
+  "reason": "A record of release 0.4.0.",
+  "shape": {
+    "table": {
+      "schema": "app",
+      "name": "plain",
+      "kind": "BASE TABLE",
+      "engine": "InnoDB",
+      "createOptions": "",
+      "columns": [
+        {
+          "name": "id",
+          "type": "int",
+          "dataType": "int",
+          "nullable": false,
+          "default": null,
+          "extra": ""
+        },
+        {
+          "name": "v",
+          "type": "varchar(20)",
+          "dataType": "varchar",
+          "nullable": true,
+          "default": null,
+          "extra": "",
+          "charset": "utf8mb4",
+          "collation": "utf8mb4_0900_ai_ci"
+        },
+        {
+          "name": "w",
+          "type": "varchar(20)",
+          "dataType": "varchar",
+          "nullable": true,
+          "default": null,
+          "extra": "",
+          "charset": "utf8mb4",
+          "collation": "utf8mb4_0900_ai_ci"
+        }
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "indexes": [
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "parts": [
+            "id"
+          ],
+          "prefixes": [
+            null
+          ],
+          "kinds": [
+            "column"
+          ]
+        }
+      ],
+      "keys": [],
+      "referencedBy": [],
+      "triggers": [],
+      "checks": []
+    },
+    "markerToken": "ab5203cd03943c108d3f25cd5e344d03b444102d76ec5cee3bc7e2264e695acd"
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "int"
+    },
+    {
+      "name": "v",
+      "type": "varchar(20)"
+    },
+    {
+      "name": "w",
+      "type": "varchar(20)"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "update",
+  "operations": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "set": {
+        "v": "b"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {
+        "v": "b"
+      },
+      "before": [
+        "1",
+        "a",
+        "x"
+      ],
+      "after": [
+        "1",
+        "b",
+        "x"
+      ]
+    }
+  ],
+  "digest": "113ceb7e9f0115ec97153166c3a77bc8a9f3398b77f74cd43afb380e42666243",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-25T05:09:01.783Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "tableRowsEstimate": 2,
+  "agentName": "chopmark-tests"
+}

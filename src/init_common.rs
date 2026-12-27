@@ -152,6 +152,11 @@ pub async fn run_init(options: InitOptions, io: &Io) -> i32 {
                 Printer::err().line(Line::blank());
             }
             Printer::err().lines(&lines);
+            // The data directory was closed before init stopped: said here, or it is never said.
+            if let Some(said) = crate::access_list::closed() {
+                Printer::err().line(Line::blank());
+                Printer::err().lines(&wrap(&said, 0, 2));
+            }
             1
         }
     }
@@ -415,6 +420,9 @@ pub(crate) fn project_files(options: &InitOptions, who: &str, renewed: bool, mcp
     steps.extend(of_config);
     let mut files = vec![Line::blank(), Line::heading("Files")];
     files.extend(crate::term::columns(2, &rows, 32));
+    // What macOS's access-control lists would have let in (rulings R-ACL-2 and R-ACL-4).
+    let lists = [crate::access_list::closed(), crate::access_list::left_out().map(str::to_string)];
+    files.extend(lists.into_iter().flatten().flat_map(|said| wrap(&said, 2, 2)));
     if !steps.is_empty() {
         files.extend(crate::term::fix(&steps));
     }

@@ -25,7 +25,7 @@
 // changes nothing in the database either.
 
 use crate::catalog::{DatabaseIdentity, identity_difference};
-use crate::config::{Config, Found, changes_dir, config_path, not_a_plain_file, odd_changes, own_gitignore, read_plain, sync_dir, write_new_private};
+use crate::config::{Config, Found, changes_dir, config_path, make_private_dir, not_a_plain_file, odd_changes, own_gitignore, read_plain, sync_dir, write_new_private};
 use crate::util::{iso_from_ms, ms_from_iso, now_iso, shell_word};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -203,16 +203,6 @@ fn write_staged(path: &Path, content: &[u8]) -> io::Result<()> {
 
 fn parent(path: &Path) -> &Path {
     crate::config::parent_of(path)
-}
-
-fn make_private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// The steps, in order.
@@ -543,6 +533,32 @@ mod tests {
         assert!(!dir.join("changes").exists() && !dir.join(MARKER).exists() && !dir.join(STAGED).exists());
         assert_eq!(pending_text(&dir), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ruling R-ACL-1: the staged configuration, the marker and the folder for the old records, looked
+    /// at while the move goes on, in a data directory whose entries are inherited (one an earlier
+    /// version made).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r_acl_1_what_the_move_makes_has_no_access_list_entry_at_any_step() {
+        use crate::acl_tests::{entries, inherit};
+        let dir = directory();
+        inherit(&dir);
+        let plan = the_plan(&dir);
+        let mut found = Vec::new();
+        finish_with(&dir, &plan, "ok on 127.0.0.1:6000", NEW, &mut |step| {
+            for path in [dir.join(MARKER), dir.join(STAGED), plan.folder.clone(), plan.folder.join("config.json")] {
+                if path.exists() && !entries(&path).is_empty() {
+                    found.push(format!("before {step:?}: {}", path.file_name().unwrap().to_string_lossy()));
+                }
+            }
+            Hook::Go
+        })
+        .unwrap();
+        let config = entries(&config_path(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(config, Vec::<String>::new(), "the new config.json");
     }
 
     #[test]

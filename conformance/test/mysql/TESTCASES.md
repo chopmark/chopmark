@@ -3198,3 +3198,329 @@ could not tell which the statement used.
 
 Runs after the fix, on the same machine: all 26 cases pass on Postgres 15, 17 and 18. PG-RLS-15 names the table. PG-RLS-26
 gives the broader note. In PG-RLS-25 a read asks three questions after its statement, one more than before.
+
+## The fixes after 0.4.1 (written before the fixes)
+
+Five items: the MySQL lock race that MY-LOCK-04 met in CI, and four findings of a review of 0.4.1. Both engines. The
+wanted behaviour is in rulings R-LOCK, R-UNDO, R-NAME, R-COUNT, R-EMIT and R-ACL. A row marked "control" passes before
+the fixes and must still pass after them.
+
+### Who holds the lock (R-LOCK)
+
+Chopmark asks who holds a change's lock in one statement: the holder's id, then its user in the process list. The holder
+can leave between the two, and Chopmark then called it "a session of another account". The proxy forces that moment: it
+lets the first look through and holds the next command of the connection while the test changes who holds the lock.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| MY-LOCK-10 | lock-second-look | the holder leaves between the two looks: the approval says the lock was held a moment ago, is not held now, and to try again; never "another account"; approved again, the change is applied once | R-LOCK-1 |
+| MY-LOCK-11 | lock-second-look | a session of Chopmark's own account takes the lock between the two looks: it is named, with its id | R-LOCK-1 |
+| MY-LOCK-12 | lock-second-look | MY-LOCK-10 in a recovery round; no verdict in that round, a true one in a later round | R-LOCK-2 |
+| MY-LOCK-13 | lock-second-look | the lock is free before the first look (control) | R-LOCK-1 |
+| MY-LOCK-04 | once | changed: the process that did not get the lock says one of the two true sentences, never "another account" | R-LOCK-1 |
+| unit | src/engine/mysql/apply.rs | `r_lock_1_...`: every pair of looks, and that the sentence says to try again | R-LOCK-1 |
+
+### An undo the value limit would refuse (R-UNDO)
+
+One change names at most 20,000 values, and so does its undo. The undo of a delete inserts every column of every deleted
+row that the database does not compute, so a delete of 500 rows of 41 columns could be applied, promised an undo, and
+then not be undone.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| UNDO-L10-01 | ../undo-limit.test.ts | 500 rows x 41 columns: propose's answer, status and the change's JSON say Chopmark cannot undo it, with 20,500 and 20,000 in one sentence | R-UNDO-1 |
+| UNDO-L10-02 | ../undo-limit.test.ts | its page before approval says it where it says how rows come back, and in the bar; no undo is promised | R-UNDO-1 |
+| UNDO-L10-03 | ../undo-limit.test.ts | its receipt and status after the apply say it; `propose_undo` is refused with the same numbers | R-UNDO-1 |
+| UNDO-L10-04 | ../undo-limit.test.ts | nulls count, as `propose_undo` counts them | R-UNDO-1 |
+| UNDO-L10-05 | ../undo-limit.test.ts | exactly 20,000: the undo is promised and puts every row back (control) | R-UNDO-2 |
+| UNDO-L10-06 | ../undo-limit.test.ts | 500 x 40 and a generated column, which does not count: promised, and works (control) | R-UNDO-1 |
+| UNDO-L10-07 | ../undo-limit.test.ts | 19,967 values: the page's words as before (control) | R-UNDO-1 |
+| UNDO-L10-08 | ../undo-limit.test.ts | 500 x 41 and a generated column: the number said is 20,500, not 21,000 | R-UNDO-1 |
+| UNDO-L10-09 | ../undo-limit.test.ts | an insert, with `maxRows` raised to 1,001 and a key of 20 columns: 1,001 rows cannot be undone, and it says so with 20,020 and 20,000; 1,000 rows, exactly the limit, can (added with the fix) | R-UNDO-1, R-UNDO-2 |
+| UNDO-L10-20 | undo-limit | MySQL: an update of exactly 20,000 values, and its undo, which names as many (control) | R-UNDO-3 |
+| UNDO-L10-21 | undo-limit | MySQL: a delete is refused, so none is promised an undo (control) | R-UNDO-3 |
+
+### Line breaks in names, in the SQL init shows (R-NAME, R-COUNT)
+
+MySQL init printed a name with a line break as it is, in four places, so the rest of the name began a line of its own
+above the question. Postgres init writes such a name as `U&"...\000A..."`, which is also what it runs.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| NAME-L9-01 | init-names | ordinary names: the SQL shown is what 0.4.1 showed, line for line (control) | R-NAME-3 |
+| NAME-L9-02 | init-names | a column's name, above the question: on one line with `<U+000A>`; a line below the SQL says what a token is and that the SQL that runs uses the real name | R-NAME-1, R-NAME-2 |
+| NAME-L9-03 | init-names | a table's name; a carriage return and an escape in a column's | R-NAME-1, R-NAME-2 |
+| NAME-L9-04 | init-names | with `--apply` the grants are on the real names | R-NAME-3 |
+| NAME-L9-05 | init-names | "Accounts init replaces" | R-NAME-1 |
+| NAME-L9-06 | init-names | "Already done", after a statement of init failed | R-NAME-1 |
+| NAME-L9-07 | init-names | "Who else can write chopmark.applied": an account's name | R-NAME-1 |
+| NAME-L9-08 | init-names | the section's number of statements and the question's agree, or the text says what the extra one is | R-COUNT-1 |
+| NAME-L9-20 | ../init-names.test.ts | Postgres: a table's and a column's name, above the question (control) | R-NAME-4 |
+| NAME-L9-21 | ../init-names.test.ts | Postgres: with `--apply` the grants are on the real names (control) | R-NAME-4 |
+
+### A read that sends a message (R-EMIT)
+
+Postgres's `pg_logical_emit_message(false, ...)` sends a message to the programs that read the database's change stream,
+also from a read-only transaction that is rolled back, and everyone may call it by default. The cases read the stream
+from a replication slot with Postgres's own `test_decoding` plugin, on a cluster with `wal_level = logical`. Postgres only.
+Before the build, the call inside `query_to_xml` and the name written with Unicode escapes sent their messages through
+`read` too.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| EMIT-L8-01 | ../logical-message.test.ts | `read` refuses the call by name, however the name is written, with the reason; no message in the stream | R-EMIT-1 |
+| EMIT-L8-02 | ../logical-message.test.ts | the name in a string or a comment, an ordinary read, the advisory locks' refusal: as before (control) | R-EMIT-1 |
+| EMIT-L8-03 | ../logical-message.test.ts | the transactional form leaves nothing (control) | R-EMIT-1 |
+| EMIT-L8-04 | ../logical-message.test.ts | init finishes, and reports the right, what it allows, and the SQL that takes it from everyone | R-EMIT-2 |
+| EMIT-L8-05 | ../logical-message.test.ts | serve's start says the same | R-EMIT-2 |
+| EMIT-L8-06 | ../logical-message.test.ts | `describe` says the same, for the two routes the first check does not see | R-EMIT-2, R-EMIT-3 |
+| EMIT-L8-07 | ../logical-message.test.ts | a function of this name with another signature is reported, with its own statement | R-EMIT-2 |
+| EMIT-L8-08 | ../logical-message.test.ts | the SQL that `describe` gives takes every one of them from the reader | R-EMIT-2 |
+| EMIT-L8-09 | ../logical-message.test.ts | with the right taken away, none of the three routes sends a message, and nothing is reported (control) | R-EMIT-3 |
+| unit | src/message_docs_tests.rs | SECURITY, NOTES and INTERFACE say that a read can send such a message, and SECURITY no longer says the role "can only read" | R-EMIT-4 |
+
+### Inherited access-control lists on macOS (R-ACL)
+
+A folder on macOS can carry an entry that every file made in it inherits. Chopmark's private files have mode 0600, but an
+inherited "allow read" entry lets another user read them all the same. The cases give a folder of their own such an entry
+for `nobody` with `chmod +a` and read the lists with `ls -le`. They never become another user. All but ACL-L7-10 skip off
+macOS, with the reason.
+
+| Case | Where | What it pins | Ruling |
+|---|---|---|---|
+| ACL-L7-01 | ../file-access-lists.test.ts | init: the data directory, `changes`, `config.json` and `.mcp.json` carry no entry | R-ACL-1 |
+| ACL-L7-02 | ../file-access-lists.test.ts | the lists of the folder above, the project and a file of the person's stay the same (control) | R-ACL-2 |
+| ACL-L7-03 | ../file-access-lists.test.ts | init says in one line that it left inherited entries out | R-ACL-4 |
+| ACL-L7-04 | ../file-access-lists.test.ts | `serve.lock`, and a change's record while pending and once applied | R-ACL-1 |
+| ACL-L7-05 | ../file-access-lists.test.ts | a record's temporary file is never seen with content and an entry | R-ACL-1 |
+| ACL-L7-06 | ../file-access-lists.test.ts | `init --replace` onto another database: the moved-aside folder and what is in it, the new `config.json`; `config.json.next` while init runs | R-ACL-1 |
+| ACL-L7-07 | ../file-access-lists.test.ts | a `.mcp.json` that is there is replaced: no entry, the person's other servers kept | R-ACL-1 |
+| ACL-L7-08 | ../file-access-lists.test.ts | a data directory an older version made: serve takes the entry off the directory, as it puts its mode right, and says so with the command that shows the list; a new record carries none | R-ACL-3 |
+| ACL-L7-09 | ../file-access-lists.test.ts | the same with `init --replace` | R-ACL-3 |
+| ACL-L7-10 | ../file-access-lists.test.ts | nothing inherited: nothing said, modes 0700 and 0600 (control, on every system) | R-ACL-4 |
+| unit | src/acl_tests.rs, src/replace.rs | `r_acl_1_...`: each file and folder as it is made, and each temporary file before its rename | R-ACL-1 |
+
+### Runs (before the fixes, on macOS with Postgres 16 and MySQL 26.10)
+
+- `lock-second-look` and `once`: MY-LOCK-10, -11 and -12 fail with "another account"; MY-LOCK-13 and the changed
+  MY-LOCK-04 pass. MY-LOCK-04 depends on timing: it failed once in 40 runs before.
+- `undo-limit`: UNDO-L10-01 to -04 and -08 fail, the controls pass, on both engines.
+- `init-names`: on MySQL NAME-L9-02 to -08 fail and -01 passes; on Postgres both pass.
+- `logical-message`: EMIT-L8-01 and -04 to -08 fail, the three controls pass; the same on Postgres 15, 17 and 18.
+- `file-access-lists`: ACL-L7-01 and -03 to -09 fail, the two controls pass.
+
+### Runs (after the fixes, on the same machine)
+
+- Every case above passes: the four Postgres files on Postgres 16, `logical-message` also on 15, 17 and 18, and the
+  MySQL files.
+- `lock-second-look`, `once` and `round4-recovery-lock`, twenty times in a row: 17 of 17 each time.
+- One full run on Postgres 16: no failure.
+- No case was changed for the fixes. UNDO-L10-09 was added.
+
+## Round six of the fixes after 0.4.1: what a review of round five found
+
+Written before the fixes. A row marked "control" passes before them. The Postgres files are named with `../`.
+
+### The name check of `read` (R6-NAME-CHECK)
+
+The check looks at the whole text, with nothing blanked. It stays a first check: READ-R6-06 pins what it cannot see.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| READ-R6-01 | ../read-name-check.test.ts | `pg_logical_emit_message` after an E-string, a nested comment, two dollar-quoted strings and two quoted names: refused, and no message in the write-ahead log | R6-NAME-CHECK-1 |
+| READ-R6-02 | ../read-name-check.test.ts | the name only in a string or a comment, in any letter case: refused | R6-NAME-CHECK-1 |
+| READ-R6-03 | ../read-name-check.test.ts | the name as `U&"..."` with escapes, with and without `UESCAPE` | R6-NAME-CHECK-2 |
+| READ-R6-04 | ../read-name-check.test.ts | the advisory locks in the forms of -01 | R6-NAME-CHECK-1, -3 |
+| READ-R6-05 | ../read-name-check.test.ts | `pg_terminate_backend` and `pg_cancel_backend`: refused, and another session of the role lives | R6-NAME-CHECK-3 |
+| READ-R6-06 | ../read-name-check.test.ts | a name joined inside `query_to_xml` passes the check, and its message is sent; with the right taken away Postgres refuses it (control, a known limit) | R6-NAME-CHECK-4 |
+| READ-R6-07 | ../read-name-check.test.ts | ordinary reads in all of these forms (control) | R6-NAME-CHECK-1 |
+
+### The right to send a message (R6-UPGRADE, R6-DESCRIBE, R6-DOC)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| UPG-R6-01 | ../message-right.test.ts | Postgres 16 and earlier: init, serve and `describe` say what to do before an upgrade to 17; no upgrade is run | R6-UPGRADE-1 |
+| UPG-R6-02 | ../message-right.test.ts | Postgres 17 and later: nothing is said of an upgrade (control) | R6-UPGRADE-1 |
+| DESC-R6-01 | ../message-right.test.ts | `describe` right after the `REVOKE`, and right after the right is given back | R6-DESCRIBE-1 |
+| DESC-R6-02 | ../message-right.test.ts | a grant to the reader itself: `describe`'s statement names it, and takes the right away | R6-DESCRIBE-2 |
+| DESC-R6-03 | ../message-right.test.ts | a role the reader is a member of: the same | R6-DESCRIBE-2 |
+| DESC-R6-04 | ../message-right.test.ts | in both, serve's start names the right one (control) | R6-DESCRIBE-2 |
+| DESC-R6-05 | ../message-right.test.ts | in both, so does `init --replace` (control) | R6-DESCRIBE-2 |
+| unit | src/message_docs_tests.rs | `r6_upgrade_2_...` and `r6_doc_...`: the words of SECURITY.md, docs/NOTES.md and docs/INTERFACE.md | R6-UPGRADE-2, R6-DOC-1 to -3 |
+
+Two cases expect the agent's new first words, "You have no tool that changes a table." (R6-DOC-3): the one on every status
+in `../decide-forms.test.ts`, and STDIO-02.
+
+### A record's digest (R6-DIGEST)
+
+The edits are in `../helpers/edited-record.ts`. The digest has no key: whoever computes it again after an edit is not caught.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| DIGEST-R6-01, -21 | ../record-digest.test.ts, record-digest | nine edits of a waiting update: a before value, an after value, the new value everywhere, an operation more, the table, the shape, the reason, the time, the digest. The page and `status` say it, it cannot be approved, nothing is written | R6-DIGEST-1, -3 |
+| DIGEST-R6-02 | ../record-digest.test.ts | a delete's undo note and summary taken out | R6-DIGEST-3 |
+| DIGEST-R6-03, -23 | ../record-digest.test.ts, record-digest | the Inbox, after serve starts again | R6-DIGEST-1 |
+| DIGEST-R6-04, -24 | ../record-digest.test.ts, record-digest | an applied change that was edited: no undo is proposed; `status` says it, and not that nothing was written | R6-DIGEST-1 |
+| DIGEST-R6-05, -25 | ../record-digest.test.ts, record-digest | an edit while the apply waits for a row lock: what was approved is written (control) | R6-DIGEST-3 |
+| DIGEST-R6-06, -26 | ../record-digest.test.ts, record-digest | the keys in another order: the content is the same, and it is applied (control) | R6-DIGEST-3 |
+| DIGEST-R6-07 | ../record-digest.test.ts | the agent's name and the estimate of the table's rows, which the digest leaves out: approved (control) | R6-DIGEST-1 |
+| DIGEST-R6-08, -28 | ../record-digest.test.ts, record-digest | changes made by the release `CHOPMARK_TEST_RELEASE_COMMAND` names are approved and applied (control) | R6-DIGEST-2 |
+| unit | src/record_digest_tests.rs | four records of release 0.4.0 give the digest they were stored with (control) | R6-DIGEST-2 |
+
+### Names in what init prints (R6-PROSE, R6-INVISIBLE)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| PROSE-R6-01 | init-prose | "It was:", after a statement of init failed | R6-PROSE-1 |
+| PROSE-R6-02 | init-prose | "Not supported: column ..." | R6-PROSE-1 |
+| PROSE-R6-03 | init-prose | the table a foreign key points to | R6-PROSE-1 |
+| PROSE-R6-04 | init-prose | a table that was not found | R6-PROSE-1 |
+| PROSE-R6-05 | init-prose | "Tables with expressions of their owner" | R6-PROSE-1 |
+| PROSE-R6-06 | init-prose | "Connected as", and the number of statements | R6-PROSE-1 |
+| PROSE-R6-07 | init-prose | "Earlier records" | R6-PROSE-1 |
+| PROSE-R6-08 | init-prose | "Could not connect to", and MySQL's own message | R6-PROSE-1 |
+| PROSE-R6-21 | ../init-prose.test.ts | a refusal's user and database | R6-PROSE-1 |
+| PROSE-R6-22 | ../init-prose.test.ts | "Connected as", and the number of statements | R6-PROSE-1 |
+| PROSE-R6-23 | ../init-prose.test.ts | the notes on tables, whose names are in double quotes (control) | R6-PROSE-1 |
+| PROSE-R6-24 | ../init-prose.test.ts | "Earlier records" (control) | R6-PROSE-1 |
+| PROSE-R6-25 | ../init-prose.test.ts | Postgres 14 and 15: the other roles that can change Chopmark's | R6-PROSE-1 |
+| PROSE-R6-26 | ../init-prose.test.ts | a role that cannot log in: "Already done", and the line for `pg_hba.conf` | R6-PROSE-1 |
+| PROSE-R6-27 | ../init-prose.test.ts | "Could not connect to" | R6-PROSE-1 |
+| NAME-R6-01 | init-names | eight characters that cannot be seen or look like a space, in the SQL: tokens, and the line below it | R6-INVISIBLE-1 |
+| NAME-R6-02 | init-names | the same in "Already done" | R6-INVISIBLE-1 |
+| NAME-R6-03 | init-names | with `--apply` the grants are on the real names (control) | R6-INVISIBLE-1 |
+| NAME-R6-04 | init-names | another script, and a plain space: as they are (control) | R6-INVISIBLE-1 |
+| NAME-R6-21 | ../init-names.test.ts | Postgres: the same characters are escapes in the SQL | R6-INVISIBLE-1 |
+| NAME-R6-22 | ../init-names.test.ts | Postgres: with `--apply` the grants are on the real names (control) | R6-INVISIBLE-1 |
+| NAME-R6-23 | ../init-names.test.ts | Postgres: accents, another script and a plain space: as they are (control) | R6-INVISIBLE-1 |
+
+### Access-control list entries that only deny (R6-ACL)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| ACL-R6-01 | ../file-access-lists.test.ts | a `.gitignore` that cannot be replaced: no temporary file stays | R6-ACL-1 |
+| ACL-R6-02 | ../file-access-lists.test.ts | a data directory whose entries all deny: not "can let other users in" | R6-ACL-2 |
+| ACL-R6-03 | ../file-access-lists.test.ts | the sentence on inherited entries, when they only deny | R6-ACL-2 |
+| ACL-R6-04 | ../file-access-lists.test.ts | one entry that denies and one that allows: it is still said (control) | R6-ACL-2 |
+| ACL-R6-05 | ../file-access-lists.test.ts | an inherited entry that denies reading stops init after its SQL: what init says (control) | R6-ACL-2 |
+
+### Runs of round six (before the fixes, on macOS with Postgres 16 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `read-name-check` and `message-right` gave the same on Postgres 15, 17 and 18, but for UPG-R6-01 and -02, of which one
+  is skipped on each. PROSE-R6-25 fails on Postgres 15.
+- DIGEST-R6-08 and -28 pass with release 0.4.0, and with 0.4.1 before the fixes.
+
+## Round seven of the fixes after 0.4.1 (rulings R7), written before the fixes
+
+A second reviewer tried to get past the fixes of round six. "Control" marks a case that passed before the fixes. The
+Postgres files are named with `../`; the others are in this folder.
+
+### What an undo rests on (R7-UNDO, R7-EARLIER, R7-RECEIPT, R7-LISTS)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| UNDO-R7-01 | ../record-undo.test.ts | a delete, one value of `appliedRows` edited: no undo is proposed, for the record | R7-UNDO-1 |
+| UNDO-R7-02, -22 | ../record-undo.test.ts, record-undo | an update, the row changed since, `appliedRows` set to what it is now: the later work stays | R7-UNDO-1 |
+| UNDO-R7-03 | ../record-undo.test.ts | an insert, the same | R7-UNDO-1 |
+| UNDO-R7-23 | record-undo | an insert, the same: MySQL has no undo of an insert (control) | R7-UNDO-1 |
+| UNDO-R7-04 | ../record-undo.test.ts | `attempt.readBack` edited while the outcome is unknown, then recovery: a delete, an update, an insert | R7-UNDO-2 |
+| UNDO-R7-24 | record-undo | the same for an update: recovery never calls a change applied on MySQL (control) | R7-UNDO-2 |
+| UNDO-R7-05, -25 | ../record-undo.test.ts, record-undo | nothing edited: undone, values the database made included (control) | R7-UNDO-1 |
+| UNDO-R7-06 | ../record-undo.test.ts | nothing edited, the outcome learned by recovery: undone (control) | R7-UNDO-2 |
+| UNDO-R7-07, -27 | ../record-undo.test.ts, record-undo | changes applied by the release `CHOPMARK_TEST_RELEASE_COMMAND` names: undone (control) | R7-UNDO-1 |
+| UNDO-R7-08 | ../record-undo.test.ts | `appliedRows` taken out: refused (control) | R7-UNDO-1 |
+| EARLIER-R7-01, -21 | ../record-undo.test.ts, record-undo | an applied change with each of the three marks of the earlier rules, with a before value edited and without: no undo, for those rules | R7-EARLIER-1 |
+| EARLIER-R7-02, -22 | ../record-undo.test.ts, record-undo | a waiting change, edited, with each mark: the page and `status` say why it is refused; it is never written | R7-EARLIER-1 |
+| EARLIER-R7-03 | ../record-undo.test.ts | the marks there and empty: the record is called changed (control) | R7-EARLIER-1 |
+| RECEIPT-R7-01, -21 | ../record-undo.test.ts, record-undo | the receipt of an edited change does not offer the undo | R7-RECEIPT-1 |
+| RECEIPT-R7-02 | ../record-undo.test.ts | nor after an edit of `appliedRows`, or with a mark of the earlier rules | R7-RECEIPT-1 |
+| LISTS-R7-01, -21 | ../record-undo.test.ts, record-undo | the Inbox marks an edited change while serve runs, unopened | R7-LISTS-1 |
+| LISTS-R7-02, -21 | ../record-undo.test.ts, record-undo | History marks one too; on Postgres also after serve starts again | R7-LISTS-1 |
+
+### The names `read` refuses, and the right to send a message (R7-UESCAPE, R7-WORDS, R7-REVOKE, R7-UPGRADE)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| READ-R7-01 | ../read-name-check.test.ts | a `U&"..."` name escaped with a control character: refused, and no message in the write-ahead log | R7-UESCAPE-1 |
+| READ-R7-02 | ../read-name-check.test.ts | every one-byte escape character the server takes | R7-UESCAPE-1 |
+| READ-R7-03 | ../read-name-check.test.ts | one of more than one byte: Postgres refuses it (control) | R7-UESCAPE-1 |
+| READ-R7-04 | ../read-name-check.test.ts | a name spelled with escapes in a string, or in adjacent strings, that `query_to_xml` runs: a known limit, closed by taking the right away (control) | R7-UESCAPE-2 |
+| READ-R7-05 | ../read-name-check.test.ts | the refusal says that the statement names the function, not that it calls it | R7-WORDS-1 |
+| REVOKE-R7-01 | ../message-right.test.ts | everyone has the right from a role that is not the owner: what `describe` gives takes it away | R7-REVOKE-1 |
+| REVOKE-R7-02 | ../message-right.test.ts | the reader has it from such a role | R7-REVOKE-1 |
+| REVOKE-R7-03 | ../message-right.test.ts | several grants at once, one role with an odd name | R7-REVOKE-1 |
+| REVOKE-R7-04 | ../message-right.test.ts | serve's start and `init` give the same statements | R7-REVOKE-1 |
+| REVOKE-R7-05 | ../message-right.test.ts | the owner's own grants; another role keeps its grant (control) | R7-REVOKE-1 |
+| REVOKE-R7-06 | ../message-right.test.ts | the reader gave the right on: the order, and `CASCADE` (added with the fix) | R7-REVOKE-1 |
+| UPG-R7-01 | ../message-right.test.ts | Postgres 16 and earlier: before an upgrade, the right back to everyone, and every separate grant gone; no upgrade is run | R7-UPGRADE-1 |
+
+`REVOKE ... GRANTED BY <another role>` fails on Postgres 15 to 18, for a superuser too: "grantor must be current user".
+The `REVOKE` run after `SET ROLE <that role>` works. The cases do not pin the form, only what running it does.
+
+### Names in what serve and init print (R7-PROSE, R7-TOKEN)
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| PROSE-R7-01 to -03 | privilege-prose | a table and a column, a database and a routine, a role: whole and in backquotes (control) | R7-PROSE-1 |
+| PROSE-R7-21 | ../privilege-prose.test.ts | a role the reader is a member of | R7-PROSE-1 |
+| PROSE-R7-22 | ../privilege-prose.test.ts | a table, and a column of another | R7-PROSE-1 |
+| PROSE-R7-23 | ../privilege-prose.test.ts | a schema, and a function | R7-PROSE-1 |
+| PROSE-R7-24 | ../privilege-prose.test.ts | what the reader owns | R7-PROSE-1 |
+| PROSE-R7-25 | ../privilege-prose.test.ts | a type with a grant to the reader (control) | R7-PROSE-1 |
+| PROSE-R7-26 | ../privilege-prose.test.ts | a table that inherits from a chosen one | R7-PROSE-1 |
+| PROSE-R7-27 | ../privilege-prose.test.ts | a role that is a member of the reader (control) | R7-PROSE-1 |
+| PROSE-R7-28 | ../privilege-prose.test.ts | the first of these from `init --replace` | R7-PROSE-1 |
+| PROSE-R7-29 | ../privilege-prose.test.ts | an ordinary name (control) | R7-PROSE-1 |
+| PROSE-R7-30 | ../privilege-prose.test.ts | what everyone may reach: tables, a column, a function (added with the fix) | R7-PROSE-1 |
+| NAME-R7-01 | init-names | a line break in one column's name and the text `<U+000A>` in another's: shown as two names | R7-TOKEN-1 |
+| NAME-R7-02 | init-names | the text alone is not shown as a line break is | R7-TOKEN-1 |
+| NAME-R7-03 | init-names | with `--apply` the grants are on both names (control) | R7-TOKEN-1 |
+| NAME-R7-21 | ../init-names.test.ts | Postgres: two such tables in "Tables for the agent" | R7-TOKEN-1 |
+| NAME-R7-22 | ../init-names.test.ts | Postgres: the SQL, and the grants with `--apply` (control) | R7-TOKEN-1 |
+| unit | src/r7_docs_tests.rs | the sentences of SECURITY.md, CHANGELOG.md, docs/NOTES.md, docs/INTERFACE.md and docs/DESIGN.md that were false or left something out | all |
+
+### Runs of round seven (before the fixes, on macOS with Postgres 15 to 18 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `read-name-check` and `message-right` gave the same on Postgres 15 to 18, but for UPG-R7-01, which is skipped on 17 and
+  18. Postgres 17 and 18 do not take 0x0b as an escape character; 15 and 16 do.
+- UNDO-R7-07 and -27 pass with release 0.4.0.
+
+## Round eight of the fixes after 0.4.1 (rulings R8), written before the fixes
+
+What was left, or new, when the second reviewer looked at round seven's fixes. "Control" marks a case that passed before
+the fixes. The Postgres files are named with `../`; the others are in this folder.
+
+| Id | File | What it checks | Ruling |
+|---|---|---|---|
+| LISTS-R8-01 | ../record-files.test.ts | a named pipe in place of a waiting change's record: the Inbox and the page of another change answer | R8-LIST-1 |
+| LISTS-R8-02 | ../record-files.test.ts | one in place of a decided change's record: the same for History | R8-LIST-1 |
+| LISTS-R8-03 | ../record-files.test.ts | a link to a named pipe is not followed | R8-LIST-1 |
+| LISTS-R8-04 | ../record-files.test.ts | a link to a large file: the file is not read | R8-LIST-1 |
+| LISTS-R8-05 | ../record-files.test.ts | a folder, a socket, a file that is no record: both lists answer and name the change (control) | R8-LIST-1 |
+| LISTS-R8-06 | ../record-files.test.ts | with a folder in place of one record, an edit of another is still marked (control) | R8-LIST-1 |
+| LISTS-R8-07 | ../record-files.test.ts | serve starts with a named pipe, or a link to one, in place of a record, and lists the other changes (added with the fix) | R8-LIST-1 |
+| unit | src/store.rs | a record that does not parse is read once, and again only when its file changes | R8-LIST-1 |
+| MARK-R8-01, -21 | ../record-undo.test.ts, record-undo | a decided change, edited, with each mark of the earlier rules, applied, rejected, stale, unknown and closed: the page, History and `status` call the record changed | R8-MARK-1 |
+| MARK-R8-02, -22 | ../record-undo.test.ts, record-undo | the mark alone: nothing is said of an edit (control) | R8-MARK-1 |
+| STATUS-R8-01 | ../record-undo.test.ts | a waiting change whose status was set to applied: not called changed, and its undo writes only covered values (control, a known limit) | documents |
+| REVOKE-R8-01 | ../message-right.test.ts | everyone has the right from a role that is a superuser now: Chopmark says so, and what it gives works, or it gives no statement | R8-GRANTOR-1 |
+| REVOKE-R8-02 | ../message-right.test.ts | the reader has it from such a role | R8-GRANTOR-1 |
+| REVOKE-R8-03 | ../message-right.test.ts | run by that role itself, what is given leaves it a superuser | R8-GRANTOR-1 |
+| REVOKE-R8-04 | ../message-right.test.ts | serve's start and `init` say it too, with the same statements | R8-GRANTOR-1 |
+| REVOKE-R8-05 | ../message-right.test.ts | the role that gave the right has lost its grant option: Chopmark names it and gives no statement; with the option back, or as a member of the function's owner too, what is given works (added with the fix) | R8-GRANTOR-1 |
+| unit | src/engine/postgres/privileges.rs | the printed transaction, and the sentence without SQL | R8-GRANTOR-1 |
+| unit | src/model.rs | a record made before release 0.1 is told from a later one that was given its marks | R8-MARK-1 |
+| unit | src/record_docs_tests.rs | what the documents leave out of these limits, and the Agent page's short reasons for a refused read | documents |
+
+On Postgres 15 to 18 these take back a grant of a role that is a superuser now: the `REVOKE` as that role while it is no
+superuser (`ALTER ROLE ... NOSUPERUSER`, and `SUPERUSER` after); the `REVOKE` as a new role that is a member of it, which
+is dropped again; and giving the function to that role and back. These do not: a plain `REVOKE` of a superuser,
+`SET ROLE <that role>` first, `GRANTED BY`, also run as that role, and a `REVOKE ... CASCADE` from that role. Run by that
+role itself, the first way leaves it no superuser, and in a transaction it fails; the second works.
+
+### Runs of round eight (before the fixes, on macOS with Postgres 15 to 18 and MySQL 26.10)
+
+- Every case fails for its ruling's reason, and every control passes.
+- `message-right` gave the same for these cases on Postgres 15 to 18.

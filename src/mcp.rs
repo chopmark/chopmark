@@ -1,5 +1,5 @@
 // The agent's tools over MCP, streamable HTTP, stateless (interface section 3).
-// Read and propose only: there is no tool that writes.
+// Read and propose only: there is no tool that changes a table.
 //
 // Both protocol eras are served on one endpoint, per request:
 //   - a request whose params carry `_meta["io.modelcontextprotocol/protocolVersion"]`
@@ -23,7 +23,7 @@ const LEGACY_LATEST: &str = "2025-11-25";
 /// say nothing is applied yet, and end the turn; status later; what each outcome means;
 /// refusals; the passphrase. The first two sentences hold for any agent, one that runs as the
 /// same operating-system user included (ruling B6).
-const INSTRUCTIONS: &str = "You have no tool that writes to the database. A person approves every change with a passphrase you do not have. \
+const INSTRUCTIONS: &str = "You have no tool that changes a table. A person approves every change with a passphrase you do not have. \
 Call describe first. Read the current rows before you propose. \
 Propose the smallest change that does the job, with exact keys and one sentence of reason. One kind of change (update, insert or delete) per proposal. \
 After proposing: give the person the review link exactly as returned, say that nothing has been applied yet, and end your turn. Do not poll. \
@@ -442,8 +442,7 @@ mod tests {
     const APPLIED: &str = include_str!("../tests/fixtures/records/0.3.0-update-applied.json");
 
     /// The applied record under a new id, with `reason` as its reason when given: its id and its
-    /// file's text. Its digest no longer matches its content; neither status nor propose_undo
-    /// checks that before the store and the engine are reached.
+    /// file's text, with the digest of what it holds.
     fn applied_record(reason: Option<&str>) -> (String, String) {
         let mut record: Value = serde_json::from_str(APPLIED).expect("the fixture");
         let id = crate::util::uuid_v4();
@@ -451,6 +450,8 @@ mod tests {
         if let Some(reason) = reason {
             record["reason"] = json!(reason);
         }
+        let change: crate::model::Change = serde_json::from_value(record.clone()).expect("a record");
+        record["digest"] = json!(crate::model::change_digest(&change));
         (id, serde_json::to_string_pretty(&record).expect("JSON"))
     }
 
@@ -650,7 +651,7 @@ mod tests {
     }
 
     /// Ruling B6 (P1A-6): the first words an agent gets when it connects, on every engine.
-    const CONNECT_WORDS: &str = "You have no tool that writes to the database. A person approves every change with a passphrase you do not have. ";
+    const CONNECT_WORDS: &str = "You have no tool that changes a table. A person approves every change with a passphrase you do not have. ";
 
     /// The words at connect hold the ruled sentences first, and neither false sentence of before.
     fn connect_words_are_true(words: &str, what: &str) {

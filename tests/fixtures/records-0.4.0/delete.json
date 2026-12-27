@@ -1,0 +1,113 @@
+{
+  "format": 1,
+  "id": "5f1fe349-ca78-4959-a511-cbb1fc738234",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-25T05:08:58.807Z",
+  "updatedAt": "2026-12-25T05:08:58.807Z",
+  "database": {
+    "label": "app on 127.0.0.1:26636",
+    "host": "127.0.0.1",
+    "port": "26636",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7723104266156528520",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "e90379da-bffc-4cd9-8757-9c73dfb6133b"
+  },
+  "table": {
+    "schema": "public",
+    "name": "numbered"
+  },
+  "reason": "A record of release 0.4.0.",
+  "shape": {
+    "tableOid": "16394",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "n",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "v",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "n",
+      "type": "integer"
+    },
+    {
+      "name": "v",
+      "type": "text"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "delete",
+  "operations": [
+    {
+      "delete": {
+        "id": "1"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {},
+      "before": [
+        "1",
+        "1",
+        "a"
+      ]
+    }
+  ],
+  "digest": "25762da11ffea1ec38ca1117909d9cd5715a9f45e79d5aae9eae1c688d4a5a09",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-25T05:08:58.807Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "agentName": "chopmark-tests"
+}

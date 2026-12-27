@@ -585,7 +585,7 @@ impl AnyEngine {
 }
 
 /// The text with its first letter upper case.
-fn capitalise(text: &str) -> String {
+pub(crate) fn capitalise(text: &str) -> String {
     let mut c = text.chars();
     match c.next() {
         Some(first) => first.to_uppercase().chain(c).collect(),

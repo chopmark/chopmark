@@ -468,17 +468,18 @@ impl MySqlUrl {
     /// "app on 127.0.0.1:3306 (TLS, VERIFY_CA) as chopmark_reader", or
     /// "app on the address's host, port 3306 (TLS, VERIFY_IDENTITY) as chopmark_reader".
     pub fn describe(&self) -> String {
-        let db = self.database.as_deref().map(|d| format!("{d} ")).unwrap_or_default();
+        let db = self.database.as_deref().map(|d| format!("{} ", crate::term::name(d))).unwrap_or_default();
+        let user = crate::term::name(&self.user);
         match &self.place {
-            Place::Socket { path, .. } => format!("{db}over the socket {path} as {}", self.user),
+            Place::Socket { path, .. } => format!("{db}over the socket {path} as {user}"),
             // Another machine's name is not shown: it may be the tail of a password that holds an
             // unencoded @ (audit M3-14). VERIFY_CA names this machine only.
             Place::Tls { port, check, .. } if check.mode == TlsMode::VerifyIdentity => {
-                format!("{db}on the address's host, port {port} (TLS, {}) as {}", check.mode.as_str(), self.user)
+                format!("{db}on the address's host, port {port} (TLS, {}) as {user}", check.mode.as_str())
             }
             Place::Tls { host, port, check } => {
                 let host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-                format!("{db}on {host}:{port} (TLS, {}) as {}", check.mode.as_str(), self.user)
+                format!("{db}on {host}:{port} (TLS, {}) as {user}", check.mode.as_str())
             }
         }
     }

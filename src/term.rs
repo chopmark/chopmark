@@ -133,6 +133,31 @@ pub fn visible(text: &str) -> String {
     tokens(text, hidden)
 }
 
+/// A text that holds names, made visible once and for all: as `visible`, and where a name itself
+/// holds the text of a token, its `<` is written as a token too, so that `<U+000A>` always stands for
+/// a line break and two names never show the same (ruling R7-TOKEN-1). Applied to a name as it is, and
+/// only once; what it gives passes `visible` unchanged.
+pub fn once(text: &str) -> String {
+    visible(&own_tokens(text))
+}
+
+/// The first token `once` writes for a text, if it writes any.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub fn first_token(text: &str) -> Option<String> {
+    let found = text.char_indices().find(|(at, c)| hidden(*c) || token_text(&text[*at..]))?.1;
+    Some(format!("<U+{:04X}>", found as u32))
+}
+
+/// Whether a text begins with what reads as a token.
+fn token_text(text: &str) -> bool {
+    text.strip_prefix("<U+").and_then(|t| t.split_once('>')).is_some_and(|(code, _)| (4..=6).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `<U+XXXX>` as text, its `<` written as the token of `<`. Every other `<` stays.
+fn own_tokens(text: &str) -> String {
+    text.char_indices().map(|(at, c)| if token_text(&text[at..]) { "<U+003C>".to_string() } else { c.to_string() }).collect()
+}
+
 fn tokens(text: &str, as_token: fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -148,7 +173,38 @@ fn tokens(text: &str, as_token: fn(char) -> bool) -> String {
 /// A name from the database as a message shows it, to a person or to the agent: in
 /// double quotes, inner double quotes doubled, and every `hidden` character as its token.
 pub fn quoted(name: &str) -> String {
-    format!("\"{}\"", visible(name).replace('"', "\"\""))
+    format!("\"{}\"", once(name).replace('"', "\"\""))
+}
+
+/// The name of a user, a database or a table that the server gave, in a sentence `wrap` lays out:
+/// as it is, and in double quotes (inner ones doubled) when it holds a space or a quote mark, so
+/// that the sentence is never broken inside it and no run of its spaces is folded (design section
+/// 35). Characters that do not show are written as tokens by the line itself.
+pub fn name(text: &str) -> String {
+    let shown = own_tokens(text);
+    if text.is_empty() || text.contains([' ', '"', '`', '\'']) { format!("\"{}\"", shown.replace('"', "\"\"")) } else { shown }
+}
+
+/// For each character of a sentence, whether it stands inside quotes, the marks included: double
+/// quotes, the backquotes MySQL's names are written in, and the single quotes a server's message
+/// puts around a name. A mark with no other to close it is an ordinary character. A single quote
+/// is also an apostrophe: it opens only after a character that is no letter or digit, and closes
+/// only before one.
+fn in_quotes(chars: &[char]) -> Vec<bool> {
+    let word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+    let mut inside = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        let mark = chars[i];
+        let opens = matches!(mark, '"' | '`') || (mark == '\'' && !(i > 0 && word(chars.get(i - 1))));
+        let end = if opens { (i + 1..chars.len()).find(|&j| chars[j] == mark && (mark != '\'' || !word(chars.get(j + 1)))) } else { None };
+        if let Some(end) = end {
+            inside[i..=end].fill(true);
+            i = end;
+        }
+        i += 1;
+    }
+    inside
 }
 
 /// Whether a value can stand in a sentence without quotes: it cannot read as more than one word.
@@ -184,6 +240,10 @@ pub enum Kind {
     Heading,
     /// A command or a value the person should copy: bold.
     Command,
+    /// SQL shown to be read before it runs, not to be copied: every `hidden` character in it is
+    /// written as its token, as in prose (design section 35).
+    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+    Sql,
     /// The done mark: a green check, or "ok" where the locale is not UTF-8.
     Mark,
 }
@@ -232,34 +292,30 @@ impl Line {
     pub fn render_lines(&self, style: Style) -> Vec<String> {
         // A line that is not prose can be there to be copied (a command, SQL, JSON): a character
         // that only does not show stays in it, or the copy would name something else.
-        let visible = |text: &str| tokens(text, if self.hang.is_some() { hidden } else { needs_token });
+        let shown = |kind: Kind, text: &str| if kind == Kind::Sql { once(text) } else { tokens(text, if self.hang.is_some() { hidden } else { needs_token }) };
+        let visible = |text: &str| shown(Kind::Plain, text);
         let lead = visible(&self.lead);
         let Some(hang) = self.hang.filter(|_| lead.chars().count() + 20 <= style.width) else {
             let mut out = lead;
             for (kind, text) in &self.pieces {
-                out.push_str(&styled(*kind, &visible(text), style));
+                out.push_str(&styled(*kind, &shown(*kind, text), style));
             }
             return vec![out];
         };
-        // Words, each with its kind, split at spaces outside double quotes.
+        // Words, each with its kind, split at spaces outside quotes.
         let mut words: Vec<(Kind, String)> = Vec::new();
-        let mut quoted = false;
         let mut start_word = true;
-        for (kind, text) in &self.pieces {
-            for c in visible(text).chars() {
-                if c == '"' {
-                    quoted = !quoted;
-                }
-                if c == ' ' && !quoted {
-                    start_word = true;
-                    continue;
-                }
-                if start_word || words.is_empty() {
-                    words.push((*kind, String::new()));
-                    start_word = false;
-                }
-                words.last_mut().expect("a word").1.push(c);
+        let (kinds, chars): (Vec<Kind>, Vec<char>) = self.pieces.iter().flat_map(|(kind, text)| visible(text).chars().map(|c| (*kind, c)).collect::<Vec<_>>()).unzip();
+        for ((kind, c), quoted) in kinds.into_iter().zip(&chars).zip(in_quotes(&chars)) {
+            if *c == ' ' && !quoted {
+                start_word = true;
+                continue;
             }
+            if start_word || words.is_empty() {
+                words.push((kind, String::new()));
+                start_word = false;
+            }
+            words.last_mut().expect("a word").1.push(*c);
         }
         let mut lines: Vec<Vec<(Kind, String)>> = vec![Vec::new()];
         let mut indents = vec![lead];
@@ -339,7 +395,7 @@ fn styled(kind: Kind, text: &str, style: Style) -> String {
         _ => text.to_string(),
     };
     let code = match kind {
-        Kind::Plain => None,
+        Kind::Plain | Kind::Sql => None,
         Kind::Heading | Kind::Command => Some(BOLD),
         Kind::Mark => Some(GREEN),
     };
@@ -360,7 +416,7 @@ pub fn plain_lines(text: &str) -> Vec<Line> {
 }
 
 /// Prose: the first line starts with `first` spaces, the others with `rest`. It is
-/// broken only at a space outside double quotes, so a quoted name is never split; a
+/// broken only at a space outside quotes, so a quoted name is never split or folded; a
 /// word longer than a line stays whole on its own line (paths, addresses and SQL are
 /// never broken). Widths are counted as the text will show.
 pub fn wrap(text: &str, first: usize, rest: usize) -> Vec<Line> {
@@ -408,15 +464,15 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The first sentence of a message, and the rest: the first ". " outside double
-/// quotes and brackets that is followed by a capital letter ends it.
+/// The first sentence of a message, and the rest: the first ". " outside quotes
+/// and brackets that is followed by a capital letter ends it.
 pub fn first_sentence(text: &str) -> (&str, &str) {
-    let mut quoted = false;
     let mut depth = 0i32;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let inside = in_quotes(&chars.iter().map(|(_, c)| *c).collect::<Vec<_>>());
     for (i, &(at, c)) in chars.iter().enumerate() {
+        let quoted = inside[i];
         match c {
-            '"' => quoted = !quoted,
             '(' | '[' if !quoted => depth += 1,
             ')' | ']' if !quoted => depth -= 1,
             '.' if !quoted && depth <= 0 => {
@@ -624,6 +680,20 @@ mod tests {
     const ON: Style = Style { styled: true, utf8: true, width: MAX_WIDTH - 2 };
 
     #[test]
+    fn r7_a_name_that_holds_the_text_of_a_token_is_not_shown_as_the_character() {
+        assert_eq!(once("same\nname"), "same<U+000A>name");
+        assert_eq!(once("same<U+000A>name"), "same<U+003C>U+000A>name");
+        assert_eq!(visible(&once("a<U+000A>\n")), once("a<U+000A>\n"), "what it gives passes `visible` as it is");
+        for as_it_is in ["a < b", "<U+>", "<U+00>", "<U+zzzz>", "<U+000A", "<b>"] {
+            assert_eq!((once(as_it_is).as_str(), first_token(as_it_is)), (as_it_is, None));
+        }
+        assert_eq!(first_token("größe<U+000A>\n").as_deref(), Some("<U+003C>"));
+        assert_eq!(first_token("größe\n<U+000A>").as_deref(), Some("<U+000A>"));
+        assert_eq!(quoted("a<U+000A>"), "\"a<U+003C>U+000A>\"");
+        assert_eq!(name("a <U+000A>"), "\"a <U+003C>U+000A>\"");
+    }
+
+    #[test]
     fn styling_needs_a_terminal_no_no_color_and_a_term_that_is_not_dumb() {
         assert!(decide(true, None, Some("xterm-256color")));
         assert!(!decide(false, None, Some("xterm-256color")), "a pipe gets no styling");
@@ -731,6 +801,26 @@ mod tests {
         assert!(lines.contains("\"a name with   spaces in it\""), "{lines}");
         // Widths count the tokens a control character becomes.
         assert_eq!(render(&wrap(&format!("{} \u{1b}\u{1b}", "x".repeat(70)), 0, 0), Style::PLAIN).lines().count(), 2);
+    }
+
+    #[test]
+    fn r6_prose_1_a_name_is_never_split_or_folded_whatever_marks_it_stands_in() {
+        let spaced = "ta  tbzz tczz tdzz tezz tfzz tgzz thzz tizz tjzz";
+        for shown in [name(spaced), format!("`{spaced}`"), format!("'{spaced}'@'localhost'"), format!("app.`{spaced}`")] {
+            for lead in ["It is", "Chopmark's roles' tables and the accounts' grants are all here, and so is"] {
+                let out = render(&wrap(&format!("{lead} {shown}, which is there. It was the roles' table."), 2, 4), Style::PLAIN);
+                assert!(out.contains(&shown), "{out}");
+                assert!(out.lines().all(|l| l.trim_start().starts_with(['\'', '`', '"']) || l.chars().count() <= 78 || l.contains(&shown)), "{out}");
+            }
+        }
+        // A mark that nothing closes, and an apostrophe, are ordinary characters.
+        for text in ["one ` two  three", "one \" two  three", "the roles' two  three", "Chopmark's 'two  three"] {
+            assert_eq!(render(&wrap(text, 0, 0), Style::PLAIN), format!("{}\n", text.replace("  ", " ")));
+        }
+        assert_eq!(first_sentence("The table `a. B` is there. Look."), ("The table `a. B` is there.", "Look."));
+        for (text, shown) in [("app", "app"), ("Ann-1", "Ann-1"), ("a b", "\"a b\""), ("a\"b", "\"a\"\"b\""), ("a`b", "\"a`b\""), ("", "\"\"")] {
+            assert_eq!(name(text), shown);
+        }
     }
 
     #[test]

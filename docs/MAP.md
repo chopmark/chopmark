@@ -13,6 +13,7 @@ The code is a neutral core and one adapter per database engine (design section 2
 | `src/term.rs` | The terminal (design section 25): whether each stream is styled and how wide it is, the one function every printed text passes through (control characters become `<U+XXXX>`), headings, rows of two columns, wrapping, the done mark, the form of an error and of `To fix`, and the program's name in printed commands. |
 | `src/init_common.rs` | The parts of `chopmark init` every engine shares: the options, the run and its errors, how a path and the next commands are said, the terminal's notes, the MCP client file and git. |
 | `src/engine/postgres/init.rs` | `chopmark init` on Postgres: checks what the user can do, reports which actions each table supports, prints and runs the SQL (with each action and sequence granted only where supported and named by `--actions`), sets the passphrase, writes the configuration with what was granted. |
+| `src/access_list.rs` | macOS's access-control lists: takes inherited entries off the private files and folders Chopmark makes and off the data directory. The one place that calls the system's functions for them. Does nothing elsewhere. |
 | `src/replace.rs` | `init --replace` onto another database: moves the old records aside, step by step, so a crash can be undone or finished. |
 | `src/prompt.rs` | Questions in the terminal for init, including hidden input. |
 | `src/config.rs` | The data directory and `config.json`: durable writes, limits, and the refusal of a configuration that holds removed settings. |

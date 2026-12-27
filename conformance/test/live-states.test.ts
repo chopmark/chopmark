@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { Browser, connectAgent, decodeHtml, rawRequest, startServer } from './helpers/chopmark.ts';
+import { digestOf } from './helpers/edited-record.ts';
 import { PASSPHRASE, changeFiles, startScenario, type Scenario } from './helpers/scenario.ts';
 
 const SCHEMA = `CREATE TABLE things (id integer PRIMARY KEY, v text);
@@ -243,6 +244,7 @@ test('dismiss on every status: only a change that was not applied leaves the Inb
     r.status = 'unknown';
     // Another installation id: recovery cannot decide, so the change stays unknown.
     r.database.installationId = '00000000-0000-4000-8000-000000000000';
+    r.digest = r.authorisation.digest = digestOf(r);
     r.statusReason = 'Unknown. The reply to COMMIT was lost.';
     r.history.push({ at: now, status: 'unknown', note: 'The reply to COMMIT was lost.' });
   });

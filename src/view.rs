@@ -137,7 +137,7 @@ pub struct ChangeView {
     pub table: String,
     pub reason: String,
     pub digest: String,
-    /// For a delete Chopmark could not undo: why (design section 23.15, R10).
+    /// For a change Chopmark could not undo: why (design sections 23.15, R10, and 34.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
     /// The same in one short sentence, shown on the page (design section 23.16, S8).
@@ -179,7 +179,31 @@ pub struct ChangeView {
     /// the owner's decisions); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<ClosedView>,
+    /// The record was changed after it was made (`Change::edited`), in one sentence; absent
+    /// otherwise. Set where a record is loaded (`ChangeService::view`), not by `change_view`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_changed: Option<&'static str>,
+    /// It was previewed under rules of a build before release 0.1 (`Change::earlier_rules`), in one
+    /// sentence; absent otherwise. Set as `record_changed` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_rules: Option<String>,
+    /// `propose_undo` refuses it for what its record holds, so the receipt offers no undo.
+    #[serde(skip)]
+    pub undo_refused: bool,
 }
+
+/// What a person and the agent are told of a change that waits, whose record was changed after it
+/// was made (ruling R6-DIGEST-1).
+pub const RECORD_CHANGED_PENDING: &str = "The record of this change was changed after it was made, so Chopmark never applies it, and nothing was written.";
+
+/// The same of a change already decided: what was written, if anything, is not said here.
+pub const RECORD_CHANGED: &str = "The record of this change was changed after it was made, so what it says now may not be what was reviewed.";
+
+/// What the agent does next with a change that waits and can never be approved.
+const RECORD_CHANGED_NEXT_STEP: &str = "Do not wait for this change: it cannot be approved. Tell the person what record_changed says; they can reject it to close it. Propose it again only if it is still wanted.";
+
+/// The same for a change that waits and was previewed under the earlier rules (ruling R7-EARLIER-1).
+const EARLIER_RULES_NEXT_STEP: &str = "Do not wait for this change: Chopmark never applies it. Tell the person what status_reason says; they can reject it to close it. Propose it again if it is still wanted.";
 
 /// A person's record of a change Chopmark could not decide (ruling R1 of the owner's decisions),
 /// as the agent's status and the change's JSON give it: what they recorded ("written", "not
@@ -433,6 +457,9 @@ pub fn change_view(change: &Change, review_url: String) -> ChangeView {
         person_message: change.reject_message.clone(),
         stale: stale_view(change),
         closed: change.closed.as_ref().map(|c| ClosedView { recorded: c.recorded.as_str(), recorded_at: c.at.clone(), said: closed_sentence(c.recorded).to_string() }),
+        record_changed: None,
+        earlier_rules: None,
+        undo_refused: false,
     }
 }
 
@@ -456,6 +483,13 @@ pub struct StatusView {
     /// the owner's decisions); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<ClosedView>,
+    /// For a change Chopmark will not be able to undo: the sentence propose's message says it with
+    /// (ruling R-UNDO-1); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
+    /// The record was changed after it was made (ruling R6-DIGEST-1); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_changed: Option<&'static str>,
     /// What the agent does next, in one plain sentence or two, for every status.
     pub next_step: &'static str,
 }
@@ -515,6 +549,12 @@ pub const OTHER_ENGINE_NEXT_STEP: &str =
 /// The next step for this change: `next_step` of its status, or the one for a change of another
 /// kind of database.
 pub fn next_step_of(view: &ChangeView) -> &'static str {
+    if view.status == Status::Pending && view.record_changed.is_some() {
+        return RECORD_CHANGED_NEXT_STEP;
+    }
+    if view.status == Status::Pending && view.earlier_rules.is_some() {
+        return EARLIER_RULES_NEXT_STEP;
+    }
     if let (Status::Unknown, Some(closed)) = (view.status, &view.closed) {
         return closed_next_step(match closed.recorded {
             "written" => crate::model::Recorded::Written,
@@ -542,9 +582,15 @@ pub fn status_view(view: ChangeView) -> StatusView {
         next_step: next_step_of(&view),
         person_message: view.person_message.clone(),
         closed: view.closed.clone(),
+        record_changed: view.record_changed,
+        undo_note: view.undo_note.as_deref().map(|why| undo_sentence(view.action, why)),
         change_id: view.change_id,
         status: view.status,
-        status_reason: view.status_reason,
+        status_reason: match (view.record_changed, view.earlier_rules) {
+            (Some(_), _) if view.status == Status::Pending => Some("Waiting for a person to reject it: it cannot be approved.".into()),
+            (None, Some(why)) if view.status == Status::Pending => Some(format!("{why} Nothing was written.")),
+            _ => view.status_reason,
+        },
         kind: view.kind,
         action: view.action,
         undo_of: view.undo_of,
@@ -596,7 +642,7 @@ pub fn proposal_message(change: &Change) -> String {
     }
     // Said before approval (design section 23.15, R10).
     if let Some(note) = &change.undo_note {
-        message.push_str(&format!(" {} {note}.", UNDO_NOTE));
+        message.push_str(&format!(" {}", undo_sentence(change.action(), note)));
     }
     message
 }
@@ -612,8 +658,11 @@ pub fn zone_warning(utc: &crate::model::UtcTimes) -> Option<String> {
     })
 }
 
-/// How the page and propose begin the sentence for a delete Chopmark could not undo.
-pub const UNDO_NOTE: &str = "Chopmark will not be able to undo this delete:";
+/// The sentence for a delete or an insert Chopmark could not undo, as the page, propose and
+/// status say it; `why` is the change's note, or the short one for the page.
+pub fn undo_sentence(action: Action, why: &str) -> String {
+    format!("Chopmark will not be able to undo this {}: {why}.", action.as_str())
+}
 
 pub fn proposal_result(change: &Change, view: ChangeView) -> ProposalResult {
     ProposalResult {

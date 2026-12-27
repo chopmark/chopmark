@@ -7,7 +7,7 @@
 // agent asked; a cell the database changed although it was not asked; a cell that
 // becomes null or empty text; before and after that differ only in white space at an
 // end; a new row's time filled when the change was proposed, and the warning about the
-// database's time zone; a delete Chopmark could not undo.
+// database's time zone; a change Chopmark could not undo.
 
 use crate::model::Action;
 use crate::page::{edge_space, mixed_alphabet_letters, name_unseen, unseen_characters};
@@ -41,7 +41,7 @@ pub enum Side {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// Chopmark could not undo this delete; the short sentence why.
+    /// Chopmark could not undo this change; the short sentence why.
     Undo(String),
     /// Characters that do not show.
     Unseen(Vec<char>, Side),
@@ -85,7 +85,7 @@ pub struct Flag {
     pub kind: Kind,
 }
 
-/// What the Inbox says of a waiting change: how many flags (the delete's undo aside),
+/// What the Inbox says of a waiting change: how many flags (what cannot be undone aside),
 /// and whether it cannot be undone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlagCount {
@@ -175,13 +175,11 @@ pub fn cell_flags(action: Action, cell: &CellView) -> Vec<Kind> {
     out
 }
 
-/// Every flag of a change, in the order the page lists them: the delete's undo, the
+/// Every flag of a change, in the order the page lists them: what cannot be undone, the
 /// table's name, the reason, column names, then the cells row by row.
 pub fn flags(view: &ChangeView) -> Vec<Flag> {
     let mut out = Vec::new();
-    if view.action == Action::Delete
-        && let Some(why) = view.undo_summary.as_ref().or(view.undo_note.as_ref())
-    {
+    if let Some(why) = view.undo_summary.as_ref().or(view.undo_note.as_ref()) {
         out.push(Flag { place: Place::Undo, kind: Kind::Undo(why.clone()) });
     }
     let (schema, name) = &view.table_parts;

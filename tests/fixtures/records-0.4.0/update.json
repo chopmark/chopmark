@@ -1,0 +1,123 @@
+{
+  "format": 1,
+  "id": "fdc98172-4b23-48e9-9e18-ac555575857e",
+  "kind": "change",
+  "undoOf": null,
+  "createdAt": "2026-12-25T05:08:58.742Z",
+  "updatedAt": "2026-12-25T05:08:58.742Z",
+  "database": {
+    "label": "app on 127.0.0.1:26636",
+    "host": "127.0.0.1",
+    "port": "26636",
+    "database": "app",
+    "databaseOid": "16385",
+    "systemIdentifier": "7723104266156528520",
+    "serverVersion": "16.15 (Homebrew)",
+    "installationId": "e90379da-bffc-4cd9-8757-9c73dfb6133b"
+  },
+  "table": {
+    "schema": "public",
+    "name": "plain"
+  },
+  "reason": "A record of release 0.4.0.",
+  "shape": {
+    "tableOid": "16386",
+    "columns": [
+      {
+        "name": "id",
+        "typeOid": "23",
+        "type": "integer",
+        "generated": false
+      },
+      {
+        "name": "v",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      },
+      {
+        "name": "w",
+        "typeOid": "25",
+        "type": "text",
+        "generated": false
+      }
+    ],
+    "primaryKey": [
+      "id"
+    ],
+    "triggers": [],
+    "rowSecurity": false,
+    "rules": [],
+    "foreignKeys": [],
+    "code": [],
+    "inheritance": [],
+    "statistics": []
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer"
+    },
+    {
+      "name": "v",
+      "type": "text"
+    },
+    {
+      "name": "w",
+      "type": "text"
+    }
+  ],
+  "primaryKey": [
+    "id"
+  ],
+  "action": "update",
+  "operations": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "set": {
+        "v": "b"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "key": {
+        "id": "1"
+      },
+      "afterKey": {
+        "id": "1"
+      },
+      "asked": {
+        "v": "b"
+      },
+      "before": [
+        "1",
+        "a",
+        "x"
+      ],
+      "after": [
+        "1",
+        "b",
+        "x"
+      ]
+    }
+  ],
+  "digest": "d314243f55b52ffca80980daa4a31633006be90695ff7e82faad64ab94c1f318",
+  "status": "pending",
+  "statusReason": "Waiting for a person to review it.",
+  "history": [
+    {
+      "at": "2026-12-25T05:08:58.742Z",
+      "status": "pending",
+      "note": "proposed"
+    }
+  ],
+  "authorisation": null,
+  "attempt": null,
+  "execution": null,
+  "appliedRows": null,
+  "recovery": null,
+  "agentName": "chopmark-tests"
+}
