@@ -10,7 +10,7 @@
 // clusters. Other segments of this user are never counted, touched or removed.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { sleep, waitFor } from './chopmark.ts';
@@ -130,6 +130,35 @@ export function segments(): Segment[] {
 export const segmentKey = (cluster: string): number => Number(lstatSync(cluster, { bigint: true }).ino & 0xffffffffn);
 
 export const segmentsOf = (key: number): Segment[] => segments().filter((s) => s.key === key);
+
+export interface HeldCluster {
+  key: number;
+  /** Lets the folder go; its inode number can be given again from then on. */
+  close(): void;
+}
+
+/**
+ * The key of a cluster, with its folder held open. Once a folder is removed, a file system such as
+ * ext4 can give its inode number to the next new folder, and other test files make clusters at the
+ * same time: one of those could then have a segment with this key. An open folder keeps its number,
+ * removed or not. So a case that looks for the key after the demo removed the folder holds it until then.
+ */
+export function holdCluster(cluster: string): HeldCluster {
+  // Opened first: the number is then read from the folder that is held, whatever the path names later.
+  const fd = openSync(cluster, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    return { key: Number(fstatSync(fd, { bigint: true }).ino & 0xffffffffn), close: () => closeSync(fd) };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+/** For a failure's message: a segment, and the process that made it, with its parent and command line. */
+export function describeSegment(s: Segment): string {
+  const maker = spawnSync('ps', ['-ww', '-o', 'pid=,ppid=,command=', '-p', String(s.creator)], { encoding: 'utf8' }).stdout?.trim();
+  return `${JSON.stringify(s)}, made by (pid, parent, command): ${maker || `${s.creator}, which has ended`}`;
+}
 
 /** Removes the segments of this case's own clusters that nothing uses any more. */
 export function removeOwnSegments(keys: number[]): void {
