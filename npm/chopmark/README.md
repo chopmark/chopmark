@@ -2,6 +2,14 @@
 
 Chopmark is a small local server that lets a coding agent read a Postgres database, or a MySQL database as a preview, and propose exact row changes, but not write them. A person approves each change on a local page.
 
+To try it on a throwaway database, with the programs of Postgres 14 to 18 on your machine, run this yourself in a terminal, from a folder you trust:
+
+```sh
+npx -y chopmark demo
+```
+
+On your own database:
+
 ```sh
 npx chopmark init --client claude
 npx chopmark serve

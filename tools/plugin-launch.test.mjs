@@ -6,7 +6,7 @@
 // PL-L5-01 to PL-L5-18, are listed in conformance/test/mysql/TESTCASES.md ("The third audit's
 // lead 5").
 //
-// PL-R-01 to PL-R-07 hold the entries people copy from README.md and docs/INTERFACE.md to the same.
+// PL-R-01 to PL-R-08 hold the entries people copy from README.md and docs/INTERFACE.md to the same.
 //
 //   node --test tools/plugin-launch.test.mjs
 //
@@ -323,6 +323,33 @@ test('PL-R-07 tools/listing-versions.mjs fails on another version, plain npx, or
     const r = await checkVersions(`versions-${id}`, path, change);
     assert.equal(r.code, 1, `${id}: ${r.all}`);
     assert.ok(r.stderr.includes(path), `${id}: ${r.all}`);
+  }
+});
+
+test('PL-R-08 the line `npx -y chopmark demo`, which a person types, is allowed; anything near it, or the same words in an entry, is reported', () => {
+  const readme = read('README.md');
+  const line = '\n```sh\nnpx -y chopmark demo\n```\n';
+  assert.ok(readme.includes(line), 'README.md has the line in a shell block of its own');
+  assert.deepEqual(wrongEntries(readme, VERSION), []);
+  const typed = (command) => readme.replace(line, () => line.replace('npx -y chopmark demo', () => command));
+  const json = (server) => `${readme}\n\`\`\`json\n${JSON.stringify({ mcpServers: { chopmark: server } })}\n\`\`\`\n`;
+  const claude = (command) => readme.replace(/-- \/bin\/sh -c '[^']*'/, () => `-- ${command}`);
+  const cases = [
+    ['another command', typed('npx -y chopmark mcp'), 'npx -y chopmark mcp'],
+    ['an option after it', typed('npx -y chopmark demo --port 1'), 'npx -y chopmark demo --port 1'],
+    ['a command after it', typed('npx -y chopmark demo && npx -y chopmark mcp'), 'npx -y chopmark demo && npx -y chopmark mcp'],
+    ['a version', typed(`npx -y ${SPEC} demo`), `npx -y ${SPEC} demo`],
+    ['a sentence', `${readme}\nRun npx -y chopmark demo\n`, 'npx -y chopmark demo'],
+    ['a line of a json block', `${readme}\n\`\`\`json\nnpx -y chopmark demo\n\`\`\`\n`, 'npx -y chopmark demo'],
+    ['an entry with a version', claude(`npx -y ${SPEC} demo`), 'claude mcp add'],
+    ['an entry', claude('npx -y chopmark demo'), 'claude mcp add'],
+    ['a json entry', json({ command: 'npx', args: ['-y', 'chopmark', 'demo'] }), 'mcpServers, json'],
+    ['a json entry with a shell', json({ command: '/bin/sh', args: ['-c', 'npx -y chopmark demo'] }), 'mcpServers, json'],
+  ];
+  for (const [what, text, named] of cases) {
+    assert.notEqual(text, readme, `${what}: nothing was changed`);
+    const wrong = wrongEntries(text, VERSION);
+    assert.ok(wrong.some((w) => w.includes(named)), `${what}: ${JSON.stringify(wrong)}`);
   }
 });
 

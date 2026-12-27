@@ -8,14 +8,21 @@ mod bridge;
 mod canonical;
 mod cli;
 mod config;
+// The demo makes a Postgres reached over a Unix socket.
+#[cfg(unix)]
+mod demo;
 mod detail;
 mod engine;
 mod flags;
+#[cfg(unix)]
+mod held_folder;
 mod init_common;
 mod mcp;
 mod model;
 mod page;
 mod passphrase;
+#[cfg(unix)]
+mod processes;
 mod prompt;
 mod refusal;
 mod replace;
@@ -23,6 +30,8 @@ mod serve;
 mod service;
 mod setup;
 mod store;
+#[cfg(unix)]
+mod shared_memory;
 mod style;
 mod term;
 mod tls;
@@ -58,6 +67,8 @@ mod message_docs_tests;
 mod r7_docs_tests;
 #[cfg(test)]
 mod record_docs_tests;
+#[cfg(test)]
+mod demo_docs_tests;
 #[cfg(test)]
 mod record_digest_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -169,6 +180,10 @@ async fn run(argv: Vec<std::ffi::OsString>, program: &Program, arenas: arena::Ar
 
 /// Every command but `mcp`, with the general parser.
 async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) -> Result<i32, Failure> {
+    // Before anything reads a variable of Chopmark's: the demo uses none (ruling R-DEMO-2).
+    if args.first().is_some_and(|c| c == "demo") {
+        return demo_command(&args[1..]).await;
+    }
     let parsed = parse(&args)?;
     let dir = match parsed.single("dir")? {
         Some(d) => config::absolute(&PathBuf::from(d)),
@@ -226,6 +241,18 @@ async fn general(args: Vec<String>, program: &Program, arenas: arena::Arenas) ->
             Ok(0)
         }
         other => Err(UsageError(format!("Unknown command {}.", refusal::json_string(other))).into()),
+    }
+}
+
+/// `chopmark demo`: its options are read first, so that a usage error comes before any refusal.
+async fn demo_command(args: &[String]) -> Result<i32, Failure> {
+    let (pg_bin, port) = cli::demo_options(args)?;
+    #[cfg(unix)]
+    return Ok(demo::run(demo::Options { pg_bin: pg_bin.map(PathBuf::from), port }).await?);
+    #[cfg(not(unix))]
+    {
+        let _ = (pg_bin, port);
+        Err(Failure::Error("chopmark demo runs on macOS and Linux only.".into()))
     }
 }
 

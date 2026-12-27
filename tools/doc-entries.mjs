@@ -71,6 +71,14 @@ export function docEntries(text) {
   return found;
 }
 
+/**
+ * The one line that may start npx in the reader's own folder: a person types it, no client starts
+ * it, and the README says to run it from a folder you trust (docs/DESIGN.md, section 37). Allowed
+ * only as a whole line of a shell block; the same words anywhere else are still reported.
+ */
+const TYPED = 'npx -y chopmark demo';
+const withoutTyped = (text) => text.replace(/^```sh\n[\s\S]*?^```$/gm, (block) => block.split('\n').filter((line) => line !== TYPED).join('\n'));
+
 /** What is wrong with a document's entries, each as a line; nothing when all is well. */
 export function wrongEntries(text, version) {
   let entries;
@@ -90,7 +98,7 @@ export function wrongEntries(text, version) {
   }
   if (!entries.some(({ server }) => server.command === '/bin/sh')) wrong.push('no entry that uses npx was found');
   // What the entries above do not hold: another version, or npx started in another way.
-  const rest = text.replaceAll(safe[1], '');
+  const rest = withoutTyped(text).replaceAll(safe[1], '');
   for (const [said] of rest.matchAll(/chopmark@\d[\w.-]*|npx["',\s]+(?:args[^\n]*)?-y[^\n`]*|command"?\s*[:=]\s*"npx"/g)) wrong.push(`${JSON.stringify(said)} stands outside an entry of that form`);
   return wrong;
 }
