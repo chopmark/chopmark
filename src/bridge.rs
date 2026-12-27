@@ -4,11 +4,12 @@
 // output, one per line, as serve wrote them. It has no tools of its own and decides nothing: serve
 // checks the token, applies the limits and runs the tools.
 //
-// It holds two things: serve's MCP address and the agent token. It never opens Chopmark's data
-// directory or config.json, never connects to a database, never starts or stops serve, and talks
-// only to a loopback address, over plain http, with the small client below, written for this one
-// job: one request per message, with Content-Length, no redirects, no proxies, no second lookup of
-// the name between its check and the connection.
+// It holds three things: serve's MCP address, the agent token, and the session id of serve's answer
+// to `initialize`, which it sends back so that serve knows this client's name. It never opens
+// Chopmark's data directory or config.json, never connects to a database, never starts or stops
+// serve, and talks only to a loopback address, over plain http, with the small client below,
+// written for this one job: one request per message, with Content-Length, no redirects, no proxies,
+// no second lookup of the name between its check and the connection.
 
 use base64::Engine;
 use serde::Deserializer;
@@ -17,8 +18,8 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -517,8 +518,8 @@ enum Said {
 }
 
 enum Outcome {
-    /// Serve's answer, to be passed on as it is.
-    Pass(Vec<u8>),
+    /// Serve's answer, to be passed on as it is, with its status and the session id in its head.
+    Pass { status: u16, body: Vec<u8>, session: Option<String> },
     /// 202 with no body: a notification serve accepted.
     Accepted,
     Said(Said),
@@ -541,6 +542,15 @@ const SERVE_REFUSALS: [(u16, &[u8], &str); 4] = [
 /// The longest mirrored header value sent, as sent (after its base64 form when that applies).
 const HEADER_VALUE: usize = 16 * 1024;
 
+/// The Mcp-Session-Id of an answer: exactly one, of visible ASCII, as the protocol asks, and no
+/// longer than a header value the bridge sends. Anything else is no session id, so no answer can
+/// add to a later request's headers.
+fn session_id(values: &[&[u8]]) -> Option<String> {
+    let [id] = values else { return None };
+    let fits = !id.is_empty() && id.len() <= HEADER_VALUE && id.iter().all(|b| (0x21..=0x7e).contains(b));
+    if fits { String::from_utf8(id.to_vec()).ok() } else { None }
+}
+
 /// The longest reason of a connection that could not be opened, in characters.
 const REASON_CHARS: usize = 200;
 
@@ -549,13 +559,16 @@ pub struct Bridge {
     token: Result<String, String>,
     program: String,
     bounds: Bounds,
+    /// The session id of serve's last answer to `initialize`, when it gave one. It holds the
+    /// client's name and gives no access (mcp.rs).
+    session: Mutex<Option<String>>,
 }
 
 impl Bridge {
     /// `token`: the token, or the sentence of its problem. `program`: the words that run Chopmark,
     /// for the command that starts serve.
     pub fn new(endpoint: Endpoint, token: Result<String, String>, program: &str, bounds: Bounds) -> Bridge {
-        Bridge { endpoint, token, program: program.to_string(), bounds }
+        Bridge { endpoint, token, program: program.to_string(), bounds, session: Mutex::new(None) }
     }
 
     /// One line read from standard input, without its line end: the line to write (without "\n"),
@@ -580,8 +593,17 @@ impl Bridge {
         if let Some((_, part, _)) = mirrored.iter().find(|(_, _, value)| value.len() > HEADER_VALUE) {
             return (!peek.notification()).then(|| own_error(peek.id.clone(), &self.sentence(Said::Long(*part))));
         }
-        let said = match self.exchange(token, line, &mirrored).await {
-            Outcome::Pass(body) => return Some(body),
+        // `initialize` begins a session, so it carries none.
+        let begins = peek.method.as_deref() == Some("initialize");
+        let session = if begins { None } else { self.session.lock().expect("session").clone() };
+        let said = match self.exchange(token, line, &mirrored, session.as_deref()).await {
+            Outcome::Pass { status, body, session } => {
+                // Kept before the answer is written, so the client's next request carries it.
+                if begins && status == 200 {
+                    *self.session.lock().expect("session") = session;
+                }
+                return Some(body);
+            }
             Outcome::Accepted if peek.notification() => return None,
             Outcome::Accepted => Said::NotServe,
             Outcome::Said(said) => said,
@@ -628,8 +650,8 @@ impl Bridge {
     }
 
     /// The request's head: the ruled headers, and for a request of the 2026-07-28 revision the
-    /// three it mirrors from its body.
-    fn head(&self, token: &str, length: usize, mirrored: &[(&str, &str, String)]) -> String {
+    /// three it mirrors from its body. `session`: the session id serve gave, sent as it came.
+    fn head(&self, token: &str, length: usize, mirrored: &[(&str, &str, String)], session: Option<&str>) -> String {
         let mut head = format!(
             "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {length}\r\n",
             self.endpoint.host
@@ -637,12 +659,15 @@ impl Bridge {
         for (name, _, value) in mirrored {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
+        if let Some(id) = session {
+            head.push_str(&format!("Mcp-Session-Id: {id}\r\n"));
+        }
         head.push_str("Connection: close\r\n\r\n");
         head
     }
 
     /// One request on a connection of its own, and what came of it.
-    async fn exchange(&self, token: &str, line: &[u8], mirrored: &[(&str, &str, String)]) -> Outcome {
+    async fn exchange(&self, token: &str, line: &[u8], mirrored: &[(&str, &str, String)], session: Option<&str>) -> Outcome {
         let connect_by = Instant::now() + self.bounds.connect;
         let mut connected = None;
         // Each address tried ends as nothing there (refused, or no answer in time), unreachable
@@ -675,7 +700,7 @@ impl Bridge {
         };
         // The head and the body go out at once, without waiting for the head to be acknowledged.
         let _ = stream.set_nodelay(true);
-        let head = self.head(token, line.len(), mirrored);
+        let head = self.head(token, line.len(), mirrored, session);
         let sent_at = Instant::now();
         let (mut from, mut to) = stream.split();
         let reading = read_answer(&mut from, sent_at, &self.bounds);
@@ -793,7 +818,7 @@ async fn read_answer<R: AsyncRead + Unpin>(from: &mut R, sent_at: Instant, bound
         return Outcome::Said(Said::BigAnswer);
     }
     let length = length as usize;
-    let (status, json) = (head.status, head.json());
+    let (status, json, session) = (head.status, head.json(), session_id(&head.session));
     let www_bearer = matches!(&head.www_authenticate[..], [v] if v.eq_ignore_ascii_case(b"Bearer"));
     let mut body = buf.split_off(end + 4);
     drop(buf);
@@ -823,7 +848,7 @@ async fn read_answer<R: AsyncRead + Unpin>(from: &mut R, sent_at: Instant, bound
             let reason = SERVE_REFUSALS.iter().find(|(c, _, _)| *c == code).map_or("", |(_, _, r)| r);
             Outcome::Said(Said::Refused(code, reason))
         }
-        _ if json && one_object(&body) => Outcome::Pass(body),
+        _ if json && one_object(&body) => Outcome::Pass { status, body, session },
         _ => Outcome::Said(Said::NotServe),
     }
 }
@@ -843,6 +868,7 @@ struct Head<'a> {
     content_length: Vec<&'a [u8]>,
     content_type: Vec<&'a [u8]>,
     www_authenticate: Vec<&'a [u8]>,
+    session: Vec<&'a [u8]>,
     transfer_encoding: bool,
 }
 
@@ -868,6 +894,7 @@ impl<'a> Head<'a> {
             content_length: Vec::new(),
             content_type: Vec::new(),
             www_authenticate: Vec::new(),
+            session: Vec::new(),
             transfer_encoding: false,
         };
         for line in &lines[1..] {
@@ -886,6 +913,8 @@ impl<'a> Head<'a> {
                 head.content_type.push(value);
             } else if name.eq_ignore_ascii_case(b"www-authenticate") {
                 head.www_authenticate.push(value);
+            } else if name.eq_ignore_ascii_case(b"mcp-session-id") {
+                head.session.push(value);
             } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 head.transfer_encoding = true;
             }

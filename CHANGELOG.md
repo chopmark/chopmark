@@ -15,6 +15,10 @@ Each release is one version, the one in `Cargo.toml`. Security fixes are named a
 
 - **`chopmark demo`, a trial in one command.** It makes a throwaway Postgres in a private folder in the temporary folder, runs the real `init` and `serve` on it, proposes one sample change and says where to review it. After you approve, it offers the undo. Ctrl+C stops everything and removes the folder. It needs the programs of Postgres 14 to 18 on the machine, and a terminal. It passes no `CHOPMARK_` and no `PG` variable on to what it starts, so it cannot reach a database of yours through one. `init` and `serve` are unchanged. docs/INTERFACE.md describes it, and docs/NOTES.md has its limits.
 
+### Unreleased: fixes
+
+- **A change could be shown under another client's name.** When several MCP clients shared one `chopmark serve`, a change could be recorded and shown under the name of the client heard last, not of the one that proposed it. A change now carries the name its own client gave, or none; then the review page says "the agent". For this, serve gives each client a session id (`Mcp-Session-Id`) that holds the client's name, and `chopmark mcp` sends it back. The id gives no access and is no secret. After the update, start your MCP clients again, and update `chopmark mcp` where it runs from its own copy; until then their changes have no name. Records made before keep the name they have. The name never decided anything.
+
 ### Unreleased: other changes
 
 - On MySQL, an approval that met a change's lock could say that a session of another account held it when the holder had just left. Chopmark now looks twice, and says "another account" only when both looks agree.

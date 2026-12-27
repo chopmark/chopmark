@@ -288,7 +288,7 @@ pub fn agent_page(a: &AgentView) -> String {
     let host_path = a.mcp_url.strip_prefix("http://").unwrap_or(a.mcp_url);
     let label = a.side.label();
     let h2 = if a.side.name.is_some() { format!("<h2>{label}</h2>") } else { format!("<h2 class=\"plain\">{label}</h2>") };
-    // MCP over HTTP has no session: the name is whatever the client last said it was.
+    // This name is the one a client gave last, whichever client it was (design section 38).
     let name_note = if a.side.name.is_some() {
         " The name is the one the agent’s MCP client reported about itself; with several clients on one token, it is the name the last of them reported."
     } else {

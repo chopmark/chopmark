@@ -3668,3 +3668,64 @@ The links of DEMO-80 and the one of DEMO-51 stand in the cluster since this roun
 Runs on macOS with Postgres 16. In DEMO-95 and -96 three of the eight tries hold initdb's Postgres still (SIGSTOP) before the
 demo is ended; without a fix those always leave a segment, and of the other five some do, by chance. In DEMO-100 and -101
 the segment itself was left before the fix as well; what is missing is that the demo says so.
+
+## Whose name a change carries (rulings R-CN-1 to R-CN-4), written before the fix
+
+Several clients can share serve and its one token. A request that gave no name got the last name serve heard from any
+client, so a change could be recorded and shown under another client's name. The name is chosen in `src/mcp.rs`, for every
+engine, so most cases run on Postgres and four on MySQL.
+
+- **R-CN-1.** A change carries the name in its own request's `_meta`, or else the one its client gave on the `initialize` of the same MCP session.
+- **R-CN-2.** When Chopmark cannot tie a name to the request, the change has none, and the page says "the agent".
+- **R-CN-3.** The Agent page goes on showing the client heard last, and that name reaches no other client's change.
+- **R-CN-4.** What a request may do does not change: the token alone gives access.
+
+Where a client gave its name only on connecting, a case takes that name or none, and never another's. When serve gave the
+client a session id (`Mcp-Session-Id`), the client sends it back, and the case takes only its name. The controls with one
+client (-14, -18, -19, -31) hold the name itself. "Before" says whether the case failed before the fix, or passed (control).
+
+| Id | File | What it checks | Ruling | Before |
+|---|---|---|---|---|
+| NAME-CN-01 | ../client-name.test.ts | A connects, B connects, A proposes without its name in the request: not recorded or shown as B's | R-CN-1 | fails |
+| NAME-CN-02 | ../client-name.test.ts | the same, and B proposes: not A's | R-CN-1 | control |
+| NAME-CN-03 | ../client-name.test.ts | A and B propose in turn, and B connects again between them | R-CN-1 | fails |
+| NAME-CN-04 | ../client-name.test.ts | four clients connect at the same moment, then propose at the same moment | R-CN-1 | fails |
+| NAME-CN-05 | ../client-name.test.ts | A names itself in each request (2026-07-28), B connected last: A's change is A's | R-CN-1 | control |
+| NAME-CN-06 | ../client-name.test.ts | B connected, A names itself in a request, B proposes: not A's | R-CN-1 | fails |
+| NAME-CN-07 | ../client-name.test.ts | the name in the request comes before the one given on connecting | R-CN-1 | control |
+| NAME-CN-08 | ../client-name.test.ts | a client that connects without a name, between A and B: no name on the record, "the agent" on the page | R-CN-2 | fails |
+| NAME-CN-09 | ../client-name.test.ts | a request with no session and no name, after A connected: the same | R-CN-2, R-CN-4 | fails |
+| NAME-CN-10 | ../client-name.test.ts | a request of the 2026-07-28 revision without a name, after A named itself in one: the same | R-CN-2 | fails |
+| NAME-CN-11 | ../client-name.test.ts | a session id serve never gave: the request is answered, and its change has no name | R-CN-2, R-CN-4 | fails |
+| NAME-CN-12 | ../client-name.test.ts | A connected before serve was started again, B after: A is answered, and its change is not B's | R-CN-1, R-CN-4 | fails |
+| NAME-CN-13 | ../client-name.test.ts | two bridges (`chopmark mcp`), two names, in turn | R-CN-1 | fails |
+| NAME-CN-14 | ../client-name.test.ts | one bridge, one client: its name is recorded | R-CN-1 | control |
+| NAME-CN-15 | ../client-name.test.ts | A proposes the undo of B's change: the undo is not B's, and the change is not A's | R-CN-1 | fails |
+| NAME-CN-16 | ../client-name.test.ts | the Agent page and the sidebar show the client heard last; a request without a name does not change it | R-CN-3 | control |
+| NAME-CN-17 | ../client-name.test.ts | they show B while the change A proposed after that is not B's | R-CN-3 | fails |
+| NAME-CN-18 | ../client-name.test.ts | the MCP SDK's client alone, in both eras: its name is recorded and shown | R-CN-1 | control |
+| NAME-CN-19 | ../client-name.test.ts | one client whose name is long, or holds line ends and letters outside ASCII: the first 100 characters, as given | R-CN-1 | control |
+| NAME-CN-20 | ../client-name.test.ts | the only client gives no name: no name on the record, "the agent" on the page | R-CN-2 | control |
+| NAME-CN-21 | ../client-name.test.ts | a client with no session and no name gets the answers a named one gets; a wrong token is refused whatever name or session comes with it | R-CN-4 | control |
+| NAME-CN-22 | ../client-name.test.ts | after `chopmark demo` proposed its sample, the change of a client with no name is not the demo's | R-CN-2 | fails |
+| NAME-CN-31 | client-name.test.ts | on MySQL, one client: its name is recorded and shown | R-CN-1 | control |
+| NAME-CN-32 | client-name.test.ts | on MySQL, A and B in turn | R-CN-1 | fails |
+| NAME-CN-33 | client-name.test.ts | on MySQL, no session and no name, after A connected: no name | R-CN-2 | fails |
+| NAME-CN-34 | client-name.test.ts | on MySQL, A proposes the undo of B's change | R-CN-1 | fails |
+
+### Runs (before the fix, on macOS with Postgres 16 and MySQL 26.10)
+
+- Postgres: 22 cases, 13 fail, 9 controls pass. MySQL: 4 cases, 3 fail, 1 control passes. Each failure is another client's
+  name on the record.
+- Against a stand-in for the fix, which is not in the repository, all 26 pass. In it, serve gives a session id on
+  `initialize`, and `chopmark mcp` sends one with its later requests.
+
+### Runs (after the fix, on the same machine)
+
+- Postgres: all 22 cases pass. MySQL: all 4 pass.
+- With the bridge's files, `setup-pages` and all the demo files: 156 cases on Postgres and 6 on MySQL, none fails, none is
+  skipped.
+- The full runs were made just before the session id got its random part: Postgres 16, 1126 cases, 1113 pass, 13 skipped;
+  MySQL, 1439 cases, 1395 pass, 44 skipped. None fails.
+- `setup-pages.test.ts`: its raw client now sends back the session id it was given, as a client does. What it expects is
+  unchanged.
